@@ -1,0 +1,380 @@
+//! A phone can review and directly remove a computer selected from its account registry.
+
+use fed_core::rdv::{
+    approval_wire::fingerprint_code,
+    device_approval::{self as wire, DeviceId, RemovalAction, RemovalKind},
+    message::RegistryRow,
+};
+use reqwest::header::HeaderMap;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{
+    http::{Route, SignedFailure},
+    removal::{is_stored, single_header, ReviewedChallenge},
+    sign_with_approval_key, ApprovalClient, ApprovalError, ApprovalKey, LastApproverWarning,
+    PhoneRegistration, Proof, RemovalChallenge, RemovalView, Transcript,
+};
+
+const CHALLENGE_PATH: &str = "/v1/device/removals/other/challenge";
+const DECIDE_PATH: &str = "/v1/device/removals/other";
+
+/// A selected computer's Connected Devices entry, bound to the account that listed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtherRemovalTarget {
+    account: String,
+    device_id: String,
+    ed25519_pubkey_hex: String,
+    platform: String,
+    fingerprint: String,
+}
+
+impl OtherRemovalTarget {
+    /// Use the account and row from the app's current account registry. The server still
+    /// decides whether the phone may remove this entry.
+    pub fn from_registry(account: &str, row: &RegistryRow) -> Result<Self, ApprovalError> {
+        account
+            .parse::<wire::Ulid>()
+            .map_err(|_| ApprovalError::InvalidRemovalTarget)?;
+        if matches!(row.platform.as_str(), "ios" | "android") {
+            return Err(ApprovalError::UnsupportedRemovalTarget);
+        }
+        let (fingerprint, _) = fingerprint_code(
+            "rendezvous",
+            &row.x25519_pubkey_hex,
+            &row.ed25519_pubkey_hex,
+            Some(&row.x25519_pubkey_hex),
+        )
+        .map_err(|_| ApprovalError::InvalidRemovalTarget)?;
+        Ok(Self {
+            account: account.into(),
+            device_id: row.x25519_pubkey_hex.clone(),
+            ed25519_pubkey_hex: row.ed25519_pubkey_hex.clone(),
+            platform: row.platform.clone(),
+            fingerprint,
+        })
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    /// The entry's X25519 public key, in canonical lowercase hex.
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    pub fn ed25519_pubkey_hex(&self) -> &str {
+        &self.ed25519_pubkey_hex
+    }
+
+    pub fn platform(&self) -> &str {
+        &self.platform
+    }
+}
+
+/// How much of the selected computer this action takes off the account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovalScope {
+    /// Only the selected connection. Another entry may still be on the account.
+    Entry,
+    /// The service identified both halves of the computer. This is not a statement about
+    /// backup access or what other credentials the computer held.
+    Account,
+}
+
+/// Which roster issued an entry's device identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovalRoster {
+    Rendezvous,
+    Machine,
+}
+
+/// An entry included in the decision, in one of the two device rosters.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemovalEntry {
+    roster: RemovalRoster,
+    device_id: String,
+}
+
+impl RemovalEntry {
+    pub fn roster(&self) -> RemovalRoster {
+        self.roster
+    }
+
+    /// The X25519 public key for a Connected Devices entry, or a machine key ULID.
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+}
+
+/// The service's preview for one removal. Review it before consuming it with
+/// [`ApprovalClient::confirm_other_removal`]. It cannot be reused or constructed by the app.
+#[must_use]
+pub struct PreparedOtherRemoval {
+    checked: ReviewedChallenge,
+    token_binding: [u8; 32],
+    registration: PhoneRegistration,
+    target: OtherRemovalTarget,
+    scope: RemovalScope,
+    entries: Vec<RemovalEntry>,
+}
+
+impl PreparedOtherRemoval {
+    pub fn target(&self) -> &OtherRemovalTarget {
+        &self.target
+    }
+
+    pub fn scope(&self) -> RemovalScope {
+        self.scope
+    }
+
+    /// The selected Connected Devices entry comes first.
+    pub fn entries(&self) -> &[RemovalEntry] {
+        &self.entries
+    }
+
+    pub fn last_approver_warning(&self) -> LastApproverWarning {
+        self.checked.warning
+    }
+
+    /// The time on the service's clock, in Unix milliseconds.
+    pub fn expires_at_ms(&self) -> u64 {
+        self.checked.expires_at_ms
+    }
+}
+
+/// The confirmed result. `retiring` is a final decision, even while cleanup continues.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OtherRemovalResult {
+    pub removal: RemovalView,
+    pub scope: RemovalScope,
+    pub entries: Vec<RemovalEntry>,
+}
+
+/// How the signed removal ended.
+#[must_use]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OtherRemoval {
+    Removed(Box<OtherRemovalResult>),
+    /// No reply settled whether the signed request counted. Refresh the device list before
+    /// deciding what to do next; a missing entry does not prove that both halves are gone.
+    Unconfirmed {
+        cause: ApprovalError,
+    },
+}
+
+impl ApprovalClient {
+    /// Fetch the exact target set and warning to review. This creates no removal and does not
+    /// ask the signer. `device_token` and `registration` belong to this phone and the target's
+    /// account.
+    pub async fn prepare_other_removal(
+        &self,
+        device_token: &str,
+        registration: &PhoneRegistration,
+        target: OtherRemovalTarget,
+    ) -> Result<PreparedOtherRemoval, ApprovalError> {
+        let account = self.account(device_token)?;
+        let own_device = self.device.to_hex();
+        if target.account != account
+            || registration.account != account
+            || registration.device_id != own_device
+        {
+            return Err(ApprovalError::AccountMismatch);
+        }
+        if target.device_id == own_device {
+            return Err(ApprovalError::RemovalIsSelf);
+        }
+        registration
+            .validate()
+            .map_err(|_| ApprovalError::InvalidRegistration)?;
+        #[derive(Serialize)]
+        struct Start<'a> {
+            target_device_id: &'a str,
+        }
+        let reply = self
+            .http
+            .post(
+                Route::OtherRemovalChallenge,
+                device_token,
+                CHALLENGE_PATH,
+                &Start {
+                    target_device_id: &target.device_id,
+                },
+            )
+            .await?;
+        let line = check_other_challenge(&reply.value, registration, &target)?;
+        let (scope, entries) = entries_from_headers(&reply.removal_headers, &target)?;
+        let warning = LastApproverWarning::read(&reply.removal_headers)?;
+        let checked = ReviewedChallenge::new(self, reply.value, line, warning, reply.date_ms)?;
+        Ok(PreparedOtherRemoval {
+            checked,
+            token_binding: token_binding(device_token),
+            registration: registration.clone(),
+            target,
+            scope,
+            entries,
+        })
+    }
+
+    /// Sign a reviewed removal once, with the same client, token and registration as prepare.
+    /// A refusal `removal_changed` means the target set or last-approver status changed. Prepare
+    /// a new challenge and show it to the person again before asking for another signature.
+    /// If this future is dropped after signing, the removal may have counted.
+    pub async fn confirm_other_removal(
+        &self,
+        device_token: &str,
+        approval: ApprovalKey<'_>,
+        prepared: PreparedOtherRemoval,
+    ) -> Result<OtherRemoval, ApprovalError> {
+        prepared.checked.check_client(self)?;
+        if prepared.token_binding != token_binding(device_token) {
+            return Err(ApprovalError::WrongCredential);
+        }
+        if approval.registration != &prepared.registration {
+            return Err(ApprovalError::PreparedRemovalMismatch);
+        }
+        let public_key = approval
+            .registration
+            .validate()
+            .map_err(|_| ApprovalError::InvalidRegistration)?;
+        let checked = &prepared.checked;
+        let signature = checked
+            .patience
+            .ask(sign_with_approval_key(
+                approval.signer,
+                &public_key,
+                &checked.line,
+            ))
+            .await
+            .ok_or(ApprovalError::TooLate)??;
+        let proof = Proof {
+            challenge_id: &checked.challenge.challenge_id,
+            signature,
+        };
+        match self
+            .http
+            .post_signed(
+                Route::OtherRemoval,
+                device_token,
+                DECIDE_PATH,
+                &proof,
+                |result: OtherRemovalResult| {
+                    (is_stored(&result.removal, &checked.challenge)
+                        && result.removal.platform == prepared.target.platform
+                        && result.scope == prepared.scope
+                        && result.entries == prepared.entries)
+                        .then(|| OtherRemoval::Removed(Box::new(result)))
+                },
+            )
+            .await
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(SignedFailure::NotCounted(error)) => Err(error),
+            Err(SignedFailure::MayHaveCounted(cause)) => Ok(OtherRemoval::Unconfirmed { cause }),
+        }
+    }
+}
+
+fn token_binding(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+fn check_other_challenge(
+    challenge: &RemovalChallenge,
+    registration: &PhoneRegistration,
+    target: &OtherRemovalTarget,
+) -> Result<Transcript, ApprovalError> {
+    if challenge.account != target.account
+        || challenge.action != "authorize"
+        || challenge.kind != "revoke"
+        || challenge.removal_version != "1"
+        || challenge.target_roster != "rendezvous"
+        || challenge.target_device_id != target.device_id
+        || challenge.x25519_pubkey_hex.as_deref() != Some(&target.device_id)
+        || challenge.ed25519_pubkey_hex != target.ed25519_pubkey_hex
+        || challenge.target_approval_fingerprint != target.fingerprint
+        || challenge.actor_roster != "rendezvous"
+        || challenge.actor_device_id != registration.device_id
+        || challenge.actor_approval_generation != registration.approval_generation
+        || challenge.actor_key_id != registration.phone_key_id
+        || challenge.lifecycle_generation != registration.lifecycle_generation
+    {
+        return Err(ApprovalError::ChallengeMismatch);
+    }
+
+    // The challenge allocates the removal ID. There is no existing card to build from.
+    let build = || -> Result<_, wire::Error> {
+        wire::Removal {
+            account: challenge.account.parse()?,
+            lifecycle_generation: challenge.lifecycle_generation.parse()?,
+            removal_id: challenge.removal_id.parse()?,
+            removal_version: challenge.removal_version.parse()?,
+            kind: RemovalKind::Revoke,
+            target: DeviceId::Rendezvous(challenge.target_device_id.parse()?),
+            target_approval_generation: challenge.target_approval_generation.parse()?,
+            target_approval_fingerprint: challenge.target_approval_fingerprint.parse()?,
+            actor: challenge.actor_device_id.parse()?,
+            actor_approval_generation: challenge.actor_approval_generation.parse()?,
+            actor_key_id: challenge.actor_key_id.parse()?,
+            challenge: wire::Challenge {
+                id: challenge.challenge_id.parse()?,
+                nonce: challenge.nonce.parse()?,
+                expires_at_ms: challenge.expires_at_ms.parse()?,
+            },
+        }
+        .build(RemovalAction::Authorize)
+    };
+    let line = build().map_err(|_| ApprovalError::ChallengeMismatch)?;
+    if line.as_str() != challenge.transcript {
+        return Err(ApprovalError::ChallengeMismatch);
+    }
+    Ok(line)
+}
+
+fn entries_from_headers(
+    headers: &HeaderMap,
+    target: &OtherRemovalTarget,
+) -> Result<(RemovalScope, Vec<RemovalEntry>), ApprovalError> {
+    let invalid = ApprovalError::InvalidReply;
+    let scope = match single_header(headers, "ck-removal-scope")? {
+        Some("entry") => RemovalScope::Entry,
+        Some("account") => RemovalScope::Account,
+        _ => return Err(invalid),
+    };
+    let mut listed = single_header(headers, "ck-removal-entries")?
+        .ok_or(ApprovalError::InvalidReply)?
+        .split(',')
+        .map(|entry| entry.trim_matches([' ', '\t']));
+    let Some(("rendezvous", id)) = listed.next().and_then(|entry| entry.split_once(':')) else {
+        return Err(invalid);
+    };
+    if id != target.device_id {
+        return Err(invalid);
+    }
+    let mut entries = vec![RemovalEntry {
+        roster: RemovalRoster::Rendezvous,
+        device_id: id.into(),
+    }];
+    // A phone can remove a computer, not a second phone. For computers an account-wide
+    // result therefore needs the paired machine key; an unpaired entry is only entry scope.
+    if scope == RemovalScope::Account {
+        let Some(("machine", id)) = listed.next().and_then(|entry| entry.split_once(':')) else {
+            return Err(invalid);
+        };
+        id.parse::<wire::Ulid>()
+            .map_err(|_| ApprovalError::InvalidReply)?;
+        entries.push(RemovalEntry {
+            roster: RemovalRoster::Machine,
+            device_id: id.into(),
+        });
+    }
+    if listed.next().is_some() {
+        return Err(invalid);
+    }
+    Ok((scope, entries))
+}

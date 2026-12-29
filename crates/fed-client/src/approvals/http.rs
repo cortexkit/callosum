@@ -50,6 +50,8 @@ pub(super) enum Route {
     StopLink,
     OwnRemovalChallenge,
     OwnRemoval,
+    OtherRemovalChallenge,
+    OtherRemoval,
 }
 
 type Codes = &'static [(u16, &'static str)];
@@ -87,6 +89,14 @@ const DEVICE_ANSWER: Codes = &[(409, "enrollment_conflict")];
 const APPROVE: Codes = &[(503, "activation_pending")];
 const REMOVAL: Codes = &[(404, "removal_not_found"), (409, "removal_already_decided")];
 const AUTHORIZE: Codes = &[(409, "removal_conflict")];
+const REMOVAL_CHANGED: Codes = &[(409, "removal_changed")];
+const OTHER_TARGET: Codes = &[
+    (403, "action_key_required"),
+    (403, "target_not_allowed"),
+    (403, "step_up_required"),
+    (404, "target_not_found"),
+    (409, "removal_self"),
+];
 const LINK: Codes = &[(404, "merge_not_found"), (409, "merge_already_committed")];
 /// Replaces `EVERY_ROUTE`: the service shows one link without checking who may answer it.
 const LINK_STATE: Codes = &[
@@ -148,7 +158,26 @@ impl Route {
             Self::LinkChallenge => &[EVERY_ROUTE, POST, CHALLENGE, CARD, LINK],
             Self::StopLink => &[EVERY_ROUTE, POST, SIGNED, CARD, ANSWER, LINK],
             Self::OwnRemovalChallenge => &[OWN_REMOVAL_CHALLENGE, POST],
-            Self::OwnRemoval => &[OWN_REMOVAL, POST, SIGNED, CARD, ANSWER, AUTHORIZE],
+            Self::OwnRemoval => &[
+                OWN_REMOVAL,
+                POST,
+                SIGNED,
+                CARD,
+                ANSWER,
+                AUTHORIZE,
+                REMOVAL_CHANGED,
+            ],
+            Self::OtherRemovalChallenge => &[EVERY_ROUTE, POST, CHALLENGE, CARD, OTHER_TARGET],
+            Self::OtherRemoval => &[
+                EVERY_ROUTE,
+                POST,
+                SIGNED,
+                CARD,
+                ANSWER,
+                OTHER_TARGET,
+                AUTHORIZE,
+                REMOVAL_CHANGED,
+            ],
         }
     }
 
@@ -250,6 +279,8 @@ pub(super) struct Reply<T> {
     pub(super) value: T,
     /// What the service's own clock read when it answered.
     pub(super) date_ms: Option<u64>,
+    /// Only carried out of the transport for a direct-removal challenge.
+    pub(super) removal_headers: header::HeaderMap,
 }
 
 pub(super) struct Http {
@@ -376,9 +407,10 @@ impl Http {
             Err(error) => return Err(SignedFailure::NotCounted(error)),
         };
         sleep(REPEAT_AFTER).await;
-        // This refusal says that the removal is stored, so no later one can deny it.
-        let stored =
-            matches!(&first, ApprovalError::Refused(refusal) if refusal.code == "removal_conflict");
+        // A stored-removal refusal or an inconsistent direct-removal reply cannot be
+        // turned into a definite non-decision by a subsequent refusal.
+        let stored = matches!(&first, ApprovalError::Refused(refusal) if refusal.code == "removal_conflict")
+            || (route == Route::OtherRemoval && first == ApprovalError::InvalidReply);
         attempt(same, REPEAT_LIMIT).await.map_err(|error| {
             if settles_the_first(route, &error) && !stored {
                 SignedFailure::NotCounted(error)
@@ -425,9 +457,16 @@ impl Http {
         if status != 200 {
             return Err(route.refusal(status, &value));
         }
+        let removal_headers = match route {
+            Route::OwnRemovalChallenge | Route::OtherRemovalChallenge => {
+                std::mem::take(response.headers_mut())
+            }
+            _ => header::HeaderMap::new(),
+        };
         Ok(Reply {
             value: serde_json::from_value(value).map_err(|_| ApprovalError::InvalidReply)?,
             date_ms,
+            removal_headers,
         })
     }
 }

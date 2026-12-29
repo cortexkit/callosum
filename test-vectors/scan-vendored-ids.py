@@ -2169,6 +2169,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "routes.json": "604c43bdc8782d5b9dc6257da24bb36bb8cf34768d05f6ec37740ba4125ff5fe",
         }.items()
     },
+    **{
+        f"test-vectors/removals-other-v1/{name}": {
+            "sha256": digest,
+            "source_repo": "cortexkit-cloud (removals-other-v1 worker recordings)",
+            "source_path": f"removals-other-v1/{name}",
+        }
+        for name, digest in {
+            "SHA256SUMS": "f97d85838bd9c13b5bc7e5413683147bbece4f21e95afb231041bb3129a34958",
+            "routes.json": "5cdd76f56d775302566d6c061281c6ab1a76d005b201c06d89857f543b9b1dd0",
+        }.items()
+    },
     "test-vectors/device-approval-server/enroll-flow.json": {
         "sha256": "eee3e6928297eb488970066098e4252bbe8471f737a3d375d102fafaa1aa4a8d",
         "source_repo": "cortexkit-cloud (device-approval-enroll-flow-v1.1)",
