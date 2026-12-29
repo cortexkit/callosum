@@ -1208,6 +1208,41 @@
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }
+    #[test]
+    fn retirement_before_repair_expires_a_late_result_but_not_the_new_call() {
+        use crate::store::LedgerAdmitDecision::*;
+        let dir = temp_dir("ledger-retire-repair-running");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let fp = peer.fingerprint();
+        let pair = || store.roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0)).unwrap();
+        let entry = pair();
+        let effect = |seq| EffectRef {
+            incarnation: "88888888-8888-4888-8888-888888888888".to_string(),
+            seq,
+        };
+        assert_eq!(admit_running(&store, peer, &effect(1)), Admit);
+        assert_eq!(rdv_cli_retire_roster_entry(&dir.join("store.db"), &peer.to_hex(), entry.roster_version, false).unwrap(), RosterRetirementOutcome::Retired);
+        pair();
+        assert_eq!(admit_running(&store, peer, &effect(2)), Admit);
+        assert_eq!(admit_running(&store, peer, &effect(1)), Expired);
+        let before = store.audit_len().unwrap();
+        let audit = AuditEvent {
+            ts_unix_ms: 1, peer_fingerprint: fp.clone(), incarnation: effect(1).incarnation,
+            seq: 1, module: "m".into(), tool: "t".into(), decision: "settled".into(),
+            outcome: Some("ok".into()), duration_ms: None, detail: None,
+        };
+        store.ledger_record_audited(peer, &fp, &effect(1), "response", b"old", false, 0, &[audit]).unwrap();
+        assert_eq!(admit_running(&store, peer, &effect(1)), Expired);
+        assert_eq!(store.audit_len().unwrap(), before + 1);
+        assert_eq!(ledger_rows(&store, &fp), vec![(2, "admitted".into())]);
+        assert_eq!(store.ledger_usage(&fp).unwrap().row_count, 1);
+        store.ledger_record_audited(peer, &fp, &effect(2), "response", b"new", false, 0, &[]).unwrap();
+        assert!(matches!(admit_running(&store, peer, &effect(2)), ReplayRecorded { body, .. } if body == b"new"));
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A device with only its configuration row (paired, never verified on
     /// the roster) is still paired, so ledger admission accepts it; a
     /// tombstoned key is refused.
