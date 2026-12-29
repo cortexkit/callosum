@@ -248,6 +248,7 @@ async fn a_removed_computers_queue_waits_by_the_hour_and_goes_out_when_it_is_bac
         removed: Mutex::new(true),
         asked: Mutex::default(),
     });
+    install_self_key(&fixture.carrier, &vault.inner.0);
     Arc::get_mut(&mut fixture.carrier).unwrap().signer = Some(vault.clone());
     remove(&fixture);
     let revoke = revoke(1, Computers::Fleet, &"9".repeat(32));

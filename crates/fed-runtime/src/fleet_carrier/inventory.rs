@@ -907,9 +907,13 @@ fn decide_for_named(
     bytes: &[u8],
     record: &Record,
 ) -> Option<Decision> {
-    let machine = match Meta::from_record(record)?.computers {
-        Some(Computers::Listed(ids)) => ids.first()?,
-        _ => own,
-    };
+    let machine = named_computer(own, record)?;
     Some(decide(lease, book, now, machine, bytes).0)
+}
+
+pub(super) fn named_computer<'a>(own: &'a str, record: &'a Record) -> Option<&'a str> {
+    match Meta::from_record(record)?.computers {
+        Some(Computers::Listed(ids)) => ids.first().map(String::as_str),
+        _ => Some(own),
+    }
 }
