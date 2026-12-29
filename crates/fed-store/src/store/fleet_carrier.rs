@@ -24,7 +24,7 @@ pub struct FleetRemoval<'a> {
 
 /// How many containers of one group are kept whose signature can't be checked here. Anyone who
 /// can write the hub can make them.
-const UNVERIFIED_REMOVALS: i64 = 256;
+pub(super) const UNVERIFIED_REMOVALS: i64 = 256;
 
 pub struct FleetReportWrite<'a> {
     pub answer: &'a cortexkit_fleet_records::result::ResultRecord,

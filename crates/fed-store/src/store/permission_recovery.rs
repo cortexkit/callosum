@@ -34,6 +34,12 @@ pub use hold::{
     RecoveryIncidentScope,
 };
 
+#[path = "permission_recovery_status.rs"]
+mod status;
+pub use status::{
+    RecoveryStoredDone, RecoveryStoredPhase, RecoveryStoredStart, RecoveryStoredStatus,
+};
+
 #[cfg(test)]
 #[path = "permission_recovery_tests.rs"]
 mod tests;

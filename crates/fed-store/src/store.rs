@@ -2647,6 +2647,7 @@ pub use fleet_carrier::{
 pub use permission_recovery::{
     DebtGuard, DebtQuestion, DebtQuestions, DebtResync, FleetBookPermissions, RecoveryGuardAck,
     RecoveryGuardAckWrite, RecoveryHoldWrite, RecoveryIncidentScope, RecoverySkippedRemovals,
+    RecoveryStoredDone, RecoveryStoredPhase, RecoveryStoredStart, RecoveryStoredStatus,
 };
 mod trust;
 #[cfg(test)]

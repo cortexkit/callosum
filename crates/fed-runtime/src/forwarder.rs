@@ -136,6 +136,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::fleet_carrier::STATUS,
     crate::fleet_carrier::STATUS_WATCH,
     crate::fleet_carrier::COMPUTERS_READ,
+    crate::fleet_carrier::RECOVERY_STATUS,
     crate::ACCOUNT_READ_OPERATION,
     crate::PUSH_DEVICE_READ_OPERATION,
     crate::PUSH_TARGETS_READ_OPERATION,

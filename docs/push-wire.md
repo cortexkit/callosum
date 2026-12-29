@@ -4369,6 +4369,7 @@ it.
 | `callosum.fleet_record_status` | nonce-verified `fleet-guard/v1` module, reserved:cingulate or direct caller; a guard sees only records it issued | Never federated |
 | `callosum.fleet_record_status_watch` | nonce-verified `fleet-guard/v1` module, reserved:cingulate or direct caller; a guard sees only records it issued | Never federated |
 | `callosum.fleet_computers_read` | Direct caller (desktop app, `ck` terminal app) | Never federated |
+| `callosum.permission_recovery_status` | reserved:entorhinal or direct caller | Never federated |
 | `callosum.account_read` | Any local caller (including the local management client) | Never federated |
 | `callosum.account_pin_read` | `reserved:ckbus` only | Never federated |
 | `callosum.hub_read` | `reserved:ckbus` only | Never federated |
@@ -5903,6 +5904,73 @@ wrapper.
 
   [Generated acknowledgment requests and replies](../crates/fed-module/tests/fixtures/permission-recovery-hold-ack-v1/)
   are available for independent replay.
+
+### Read a local permission recovery incident
+
+`callosum.permission_recovery_status {incident_id}` is a local query for a
+Direct caller or `reserved:entorhinal`. It is available in reader mode and
+never federated. It reads stored state and locally observed facts; it does
+not refresh membership, call a guard, or change any recovery state. An
+unknown incident returns `recovery_unknown`, a malformed request (including
+an ID other than 32 lowercase hex digits) returns `fed_bad_request`, and
+other callers get `fed_not_authorized`. Unavailable local state returns
+the retryable `fed_not_ready` rather than an empty answer.
+
+| Reply member | Meaning |
+| --- | --- |
+| `held` | The current guard check proves the hold was acknowledged. `false` can also mean the incident is terminal or out of scope. Merely saving a hold does not prove acknowledgment. |
+| `blocked_modules` | Sorted module IDs from the guard check: missing acknowledgment, incomplete inventory, unlisted record kind, or a guard with `to_sign` above zero but no known local record. No record ID is invented. |
+| `missing_witnesses` | Sorted witnesses without a counted receipt, when the current local check knows the status of every witness. A verified receipt alone does not count if its pages do not check out. |
+| `phase` | `holding` until the start is saved; otherwise `refilling`, `checking`, or `waiting`. `waiting` includes a missing connection to the bound hub or unresolved hub scope. Terminal phases are `complete` and `overridden`. |
+| `blockers`, `more_blockers` | The first 64 unique known blockers, sorted by reason then ASCII identifier tuple, with absent identifiers before present ones. `more_blockers` is true exactly when more known blockers were left out. An empty or truncated list is not proof of readiness. |
+| `done` | `none` before completion, after override or on a non-witness; `pending` for a stored done intent waiting for publication; `acknowledged` after publication is acknowledged. |
+
+`held`, `blocked_modules`, `missing_witnesses`, and `done` are omitted when
+the local state does not establish a value. In particular, after a restart
+the guard and witness checks must run again; an omitted member is not
+`false`, an empty list, or `done:"none"`. A hold still appears as `holding`
+when its start is missing, even if the hub is disconnected or has changed.
+
+Every blocker has `reason` and `incident_id`, plus the following members:
+
+| Reason | Additional members, in sort order |
+| --- | --- |
+| `recovery_capacity` | none |
+| `recovery_evidence_conflict` | `bucket_key` |
+| `recovery_evidence_missing` | `bucket_key` |
+| `recovery_hub_changed` | none |
+| `recovery_removal_unresolved` | `module_id`, `record_id` |
+| `recovery_signer_unknown` | `machine_id` for a computer, followed by `key_fingerprint` when known; only `key_fingerprint` for a device |
+| `recovery_start_missing` | `origin` |
+| `removed_without_receipt` | `machine_id` |
+
+Keys are validated permission slots (`grant.<id>`, `revoke.<id>`,
+`deny.<id>`, or `lift.<id>`), `recovery.page.<recovery_id>.<signer>.<index>`
+for the first missing page of a verified receipt, or, on a non-witness,
+`recovery.receipt.<recovery_id>.<signer>` for a witness known to be without
+a verified receipt. Unreadable or refused contents at a relevant key count
+as missing evidence. IDs of incidents, machines, and records are 32 lowercase
+hex digits; recovery IDs and key fingerprints are 64. No container or
+unverified key name appears in the reply. In `complete`, only a pending
+done blocked by capacity can contribute `recovery_capacity`. A pending
+done blocked by `vault_unavailable` contributes no blocker.
+
+Runtime workers capture a `RecoveryStatusCut` before their checks. They use
+`RecoveryStatusFacts` to set the checked local activity, complete guard result,
+and per-witness receipt state (unknown, no verified receipt, verified but
+not counted, or counted), and to note validated current slot, removal,
+signer or capacity blockers. `set_recovery_status` replaces the incident's
+facts after rechecking the inputs; use an empty facts value to withdraw a
+check made stale by its input streams. A changed start, hold, fleet, hub
+link or registration invalidates the cut. Durable incident, done, skip and
+conflict rows are read separately. The start writer stores `witnesses` as
+the JSON array of sorted machine IDs. Saving a local receipt before it is
+published, or later acknowledging that publication, does not tell status
+which witnesses count. The facts are for display only, never receipt or
+release authority.
+
+[Generated requests and expected replies](../crates/fed-module/tests/fixtures/permission-recovery-status-v1/)
+are available for independent replay, not producer interoperability evidence.
 
 ### A computer that was removed from its account
 

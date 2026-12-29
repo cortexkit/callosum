@@ -45,6 +45,8 @@ mod publish_tests;
 mod reading_tests;
 #[path = "recovery_ack_tests.rs"]
 mod recovery_ack_tests;
+#[path = "recovery_status_tests.rs"]
+mod recovery_status_tests;
 #[path = "removed_tests.rs"]
 mod removed_tests;
 #[path = "service_reads_tests.rs"]
@@ -552,6 +554,7 @@ impl Fixture {
             resyncs: Mutex::default(),
             recovery_books: Mutex::default(),
             recovery_run: uuid::Uuid::new_v4(),
+            recovery_status: Mutex::default(),
             lines_wanted: tokio::sync::Notify::new(),
             republish: tokio::sync::Notify::new(),
             records_wanted: watch::Sender::new(0),

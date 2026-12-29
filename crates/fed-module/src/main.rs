@@ -547,6 +547,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 fleet_operation(fleet_carrier::RESYNC, "Request full fleet record redelivery to the caller.", ManagementOperationKind::Mutate),
                 fleet_operation(fleet_carrier::STATUS, "Read fleet record status.", ManagementOperationKind::Query),
                 fleet_operation(fleet_carrier::STATUS_WATCH, "Watch fleet record status.", ManagementOperationKind::Query),
+                fleet_operation(fleet_carrier::RECOVERY_STATUS, "Read a shared permissions recovery incident.", ManagementOperationKind::Query),
                 fleet_operation(fleet_carrier::COMPUTERS_READ, "Read which shared settings the CortexKit service of each computer in the account can read.", ManagementOperationKind::Query),
                 ManagementOperation {
                     name: ACCOUNT_READ_OPERATION.to_string(),
@@ -2652,6 +2653,7 @@ impl ModuleHandler for FedModuleHandler {
             | fleet_carrier::RESYNC
             | fleet_carrier::STATUS
             | fleet_carrier::STATUS_WATCH
+            | fleet_carrier::RECOVERY_STATUS
             | fleet_carrier::COMPUTERS_READ => {
                 fleet_carrier::handle_registered(
                     self.state.fleet_carrier.get(),

@@ -11,6 +11,7 @@ mod protocol;
 mod publish;
 mod reading;
 mod recovery_ack;
+mod recovery_status;
 mod returned_card;
 #[cfg(test)]
 pub(crate) use returned_card::command_question;
@@ -39,11 +40,15 @@ use crate::{
 };
 
 pub use management::{
-    handle, handle_registered, COMPUTERS_READ, DENY_SIGN, KEYBOOK_READ, KEYBOOK_WATCH, REPORT,
-    RESYNC, REVOKE_SIGN, STATUS, STATUS_WATCH,
+    handle, handle_registered, COMPUTERS_READ, DENY_SIGN, KEYBOOK_READ, KEYBOOK_WATCH,
+    RECOVERY_STATUS, REPORT, RESYNC, REVOKE_SIGN, STATUS, STATUS_WATCH,
 };
 pub(crate) use membership::ENTORHINAL_MODULE;
 pub use recovery_ack::GuardRoute;
+pub use recovery_status::{
+    RecoveryActivity, RecoveryReceiptStatus, RecoveryStatusCut, RecoveryStatusFacts,
+    RecoveryWitnessStatus,
+};
 pub use returned_card::{
     handle_shared_permissions_use, COMMAND_WARNING as SHARED_PERMISSIONS_USE_WARNING,
 };
@@ -490,6 +495,7 @@ pub struct FleetCarrier {
     resyncs: Mutex<BTreeMap<String, GuardResync>>,
     recovery_books: Mutex<recovery_ack::Books>,
     recovery_run: uuid::Uuid,
+    recovery_status: Mutex<recovery_status::Snapshots>,
     /// Asks for a check of this computer's own lines.
     lines_wanted: tokio::sync::Notify,
     /// Asks for a check that the hub still holds every guard's records.
@@ -571,6 +577,7 @@ impl FleetCarrier {
             resyncs: Mutex::default(),
             recovery_books: Mutex::default(),
             recovery_run: uuid::Uuid::new_v4(),
+            recovery_status: Mutex::default(),
             lines_wanted: tokio::sync::Notify::new(),
             republish: tokio::sync::Notify::new(),
             changed: watch::Sender::new(0),

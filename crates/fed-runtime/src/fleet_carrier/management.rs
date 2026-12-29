@@ -36,6 +36,7 @@ pub const RESYNC: &str = "callosum.fleet_resync";
 pub const STATUS: &str = "callosum.fleet_record_status";
 pub const STATUS_WATCH: &str = "callosum.fleet_record_status_watch";
 pub const COMPUTERS_READ: &str = "callosum.fleet_computers_read";
+pub const RECOVERY_STATUS: &str = "callosum.permission_recovery_status";
 
 #[derive(Debug)]
 pub(super) struct Error {
@@ -45,7 +46,7 @@ pub(super) struct Error {
     reason: Option<String>,
 }
 impl Error {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -231,6 +232,11 @@ async fn handle_request(
     request: &[u8],
     ctx: &RequestCtx,
 ) -> Result<Option<Value>, Error> {
+    if method == RECOVERY_STATUS {
+        return super::recovery_status::read(carrier, caller, request)
+            .await
+            .map(Some);
+    }
     if matches!(method, STATUS | STATUS_WATCH) {
         let reader = match caller {
             Some(Principal::Direct) => StatusReader::All,
