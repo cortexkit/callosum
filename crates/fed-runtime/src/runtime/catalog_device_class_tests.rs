@@ -637,6 +637,85 @@ async fn check_restart_declared_routes(class: DeviceClass) {
 }
 
 #[tokio::test]
+async fn a_phone_and_app_declaration_does_not_grant_the_paired_host() {
+    use crate::subc::{
+        ModulePhoneDeclaration, PhoneAudience, PhoneOperation, PhoneOperationSurface,
+    };
+    for (class, proof, allowed) in [
+        (DeviceClass::Computer, false, false),
+        (DeviceClass::App, false, true),
+        (DeviceClass::Phone, false, false),
+        (DeviceClass::Phone, true, true),
+        (DeviceClass::Sim, true, false),
+    ] {
+        let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+        let exposure = [ExposeEntry::Operation {
+            module: "quota".into(),
+            operation: "usage.get".into(),
+        }];
+        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+        let (mut session, _events, _dispatch, _link) =
+            harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
+        let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
+        roster.device_class = Some(class);
+        harness
+            .store
+            .roster_commit(harness.peer_public, roster.clone())
+            .unwrap();
+        assert!(harness.admission.publish_roster_entry(roster));
+        session.release_build = harness
+            .admission
+            .session_release_build(session.admission_generation);
+        session.release_build.store(proof, Ordering::Release);
+        session
+            .shared
+            .sharing
+            .register(&harness.store, harness.peer_public, &harness.admission)
+            .unwrap();
+        let mut local = sender_local_catalog(
+            1,
+            vec![sender_local_module(
+                "quota".into(),
+                vec![],
+                vec!["usage.get".into(), "usage.reset".into()],
+            )],
+        );
+        Arc::make_mut(&mut local.phone_declarations).insert(
+            "quota".into(),
+            ModulePhoneDeclaration {
+                management_descriptions: Default::default(),
+                unread: false,
+                operations: [(
+                    (PhoneOperationSurface::Management, "usage.reset".into()),
+                    PhoneOperation {
+                        audiences: [PhoneAudience::Phone, PhoneAudience::App].into(),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                module_name: "Quota".into(),
+                incarnation: Some("daemon".into()),
+                spawn: Some(7),
+                effective_digest: Some("effective".into()),
+            },
+        );
+        publish_catalog_if_changed(&session.shared, local.clone())
+            .await
+            .unwrap();
+        session.send_snapshot(&local, &mut None).await;
+        let (_, catalog) = catalog_frame(harness.next_peer_catalog_frame().await);
+        let names = management_operation_names(&catalog);
+        assert!(names.contains(&"usage.get"));
+        assert_eq!(
+            names.contains(&"usage.reset"),
+            allowed,
+            "{class:?} proof={proof}"
+        );
+        harness.cleanup();
+    }
+}
+
+#[tokio::test]
 async fn phone_declaration_catalog_is_release_phone_only_and_narrows_live() {
     use crate::subc::{
         ModulePhoneDeclaration, PhoneAudience, PhoneOperation, PhoneOperationSurface,
