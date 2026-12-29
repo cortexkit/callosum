@@ -16,6 +16,10 @@ use fed_core::introduce::{
 use rand::TryRngCore as _;
 use std::collections::HashSet;
 
+#[path = "phone_introduction.rs"]
+mod phone;
+pub use phone::PhoneIntroductionError;
+
 /// The most introductions of one introducer that can be undecided at a time:
 /// an account has at most this many devices.
 const MAX_LIVE_PER_INTRODUCER: i64 = 50;

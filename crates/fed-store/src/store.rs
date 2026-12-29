@@ -77,7 +77,7 @@ pub use remote_pair::{
 mod introduce;
 pub use introduce::{
     IntroducedBy, IntroducedMachine, IntroductionQuestion, Made, MadeEnd, MadeSide, MakeRefusal,
-    QuestionAnswer, ReceivedId,
+    PhoneIntroductionError, QuestionAnswer, ReceivedId,
 };
 
 #[cfg(any(test, feature = "fault-hooks"))]

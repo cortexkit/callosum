@@ -857,6 +857,192 @@ fn a_person_can_introduce_again_and_unpairing_ends_it() {
     assert!(made(&rig).is_empty());
 }
 
+fn introduction_requester(rig: &Rig) -> (PublicKey, u64) {
+    let phone = rig.fixture.phone;
+    rig.sql(
+        "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch,
+                             device_class, ceremony_counter, build_class)
+         VALUES (?1, 'local_verified', 1, '0', 'phone', 7, 'production')",
+        &[&phone.to_hex()],
+    );
+    (phone, 7)
+}
+
+#[test]
+fn guarded_phone_introduction_pins_pairings_and_rejects_competing_work() {
+    use crate::android_proof::{
+        fixture::{list_json, passed, OTHER_SERIAL, SERIAL},
+        ProofState,
+    };
+    use PhoneIntroductionError::*;
+
+    let (rig, b, c) = introducer();
+    let store = rig.store();
+    let now = now_unix_ms();
+    let caller = introduction_requester(&rig);
+    let left = (b, rig.generation(b));
+    let right = (c, rig.generation(c));
+    let request = || store.guarded_phone_introduction_make(caller, left, right, now);
+    let running = store.introduction_running(b, c).unwrap().unwrap();
+    assert_eq!(request(), Err(NotAvailable), "a competitor already started");
+    assert_eq!(store.introduction_running(b, c).unwrap(), Some(running));
+
+    let oldest = sql_integer(now - LIFETIME_MS).unwrap();
+    rig.sql("UPDATE introductions_made SET created_ms = ?1", &[&oldest]);
+    let expired = store.introduction_running(b, c).unwrap().unwrap();
+    // Include the expired row so the comparison catches a sweep on refusal.
+    let rows = || store.introductions_made(now - 1).unwrap();
+    let refuses = |error| {
+        let before = rows();
+        assert_eq!(request(), Err(error));
+        assert_eq!(rows(), before);
+    };
+    assert_eq!(
+        store.guarded_phone_introduction_make(caller, left, left, now),
+        Err(SameComputer)
+    );
+    for (key, counter) in [caller, left, right] {
+        let hex = key.to_hex();
+        let counter = sql_integer(counter).unwrap();
+        rig.sql(
+            "UPDATE roster SET ceremony_counter = ?2 WHERE peer_pubkey_hex = ?1",
+            &[&hex, &(counter + 1)],
+        );
+        refuses(PairingChanged);
+        rig.sql(
+            "UPDATE roster SET ceremony_counter = ?2 WHERE peer_pubkey_hex = ?1",
+            &[&hex, &counter],
+        );
+
+        rig.sql(
+            "INSERT INTO trust_restore_unconfirmed (peer_pubkey_hex, restored_at_ms) VALUES (?1, 0)",
+            &[&hex],
+        );
+        refuses(if key == caller.0 {
+            NotAvailable
+        } else {
+            PairingChanged
+        });
+        rig.sql(
+            "DELETE FROM trust_restore_unconfirmed WHERE peer_pubkey_hex = ?1",
+            &[&hex],
+        );
+    }
+    let hex = b.to_hex();
+    rig.sql(
+        "UPDATE roster SET resync_required = 1 WHERE peer_pubkey_hex = ?1",
+        &[&hex],
+    );
+    refuses(NotAvailable);
+    rig.sql(
+        "UPDATE roster SET resync_required = 0 WHERE peer_pubkey_hex = ?1",
+        &[&hex],
+    );
+
+    let phone = caller.0;
+    store.android_put_list_for_test(now, &[OTHER_SERIAL]);
+    assert_eq!(
+        store.android_record_for_test(phone, &passed(now)),
+        ProofState::Accepted
+    );
+    rig.sql(
+        "INSERT INTO remote_pair_grants (peer_pubkey_hex, pairing_generation, confirmer, vault_held)
+         VALUES (?1, ?2, ?3, 1)",
+        &[&phone.to_hex(), &sql_integer(caller.1).unwrap(), &rig.own().to_hex()],
+    );
+    assert_eq!(store.remote_pair_vault_hold(phone).unwrap(), Some(caller.1));
+    rig.fixture.clear_account_binding();
+    store.qr_select_credential(None, now).unwrap();
+    assert!(store.qr_account_binding().unwrap().is_none());
+
+    // Older computer pairings did not bind a machine ID.
+    let legacy = (key(0x0d), 13);
+    rig.sql(
+        "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch,
+                             device_class, ceremony_counter)
+         VALUES (?1, 'local_verified', 1, '0', 'computer', ?2)",
+        &[&legacy.0.to_hex(), &sql_integer(legacy.1).unwrap()],
+    );
+    assert!(rig.paired(legacy.0));
+    let before = rows();
+    assert_eq!(
+        store.guarded_phone_introduction_make(caller, left, legacy, now),
+        Err(NotAvailable)
+    );
+    assert_eq!(rows(), before);
+    let new = request().unwrap();
+    assert_ne!(new.id, expired.id);
+    assert_eq!((new.left.key, new.left.generation), left);
+    assert_eq!((new.right.key, new.right.generation), right);
+    assert_eq!(rows(), std::slice::from_ref(&new));
+    store
+        .introduction_report(b, left.1, new.id, refused(Refused::Declined), now)
+        .unwrap();
+
+    let changes = store
+        .android_install_list_for_test(&list_json(&[SERIAL]), now)
+        .unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].peer, phone);
+    assert_eq!(changes[0].state, ProofState::Withdrawn);
+    let ended = store.introductions_made(now).unwrap();
+    assert_eq!(ended[0].ended, Some(MadeEnd::Refused));
+    assert_eq!(
+        request(),
+        Err(NotAvailable),
+        "proof withdrawn without a re-pair"
+    );
+    assert_eq!(store.introductions_made(now).unwrap(), ended);
+}
+
+#[test]
+fn guarded_phone_introduction_distinguishes_unreadable_store_from_failed_commit() {
+    use PhoneIntroductionError::{NotAvailable, Unknown};
+
+    let (rig, b, c) = introducer();
+    let store = rig.store();
+    let now = now_unix_ms();
+    let caller = introduction_requester(&rig);
+    let left = (b, rig.generation(b));
+    let right = (c, rig.generation(c));
+    let request = || store.guarded_phone_introduction_make(caller, left, right, now);
+    let oldest = sql_integer(now - LIFETIME_MS).unwrap();
+    rig.sql("UPDATE introductions_made SET created_ms = ?1", &[&oldest]);
+    let expired = store.introduction_running(b, c).unwrap();
+
+    rig.sql(
+        "ALTER TABLE trust_restore_unconfirmed RENAME TO unreadable_holds",
+        &[],
+    );
+    assert_eq!(request(), Err(NotAvailable));
+    assert_eq!(store.introduction_running(b, c).unwrap(), expired);
+    rig.sql(
+        "ALTER TABLE unreadable_holds RENAME TO trust_restore_unconfirmed",
+        &[],
+    );
+
+    rig.sql(
+        "CREATE TABLE introduction_commit_parent(id INTEGER PRIMARY KEY)",
+        &[],
+    );
+    rig.sql(
+        "CREATE TABLE introduction_commit_child(
+            id INTEGER REFERENCES introduction_commit_parent(id) DEFERRABLE INITIALLY DEFERRED)",
+        &[],
+    );
+    rig.sql(
+        "CREATE TRIGGER fail_introduction_commit AFTER INSERT ON introductions_made
+         BEGIN INSERT INTO introduction_commit_child VALUES (1); END",
+        &[],
+    );
+    // The trigger allows the insert to finish, but the constraint fails at SQLite commit.
+    assert_eq!(request(), Err(Unknown));
+    assert_eq!(store.introduction_running(b, c).unwrap(), expired);
+    rig.sql("DROP TRIGGER fail_introduction_commit", &[]);
+    let new = request().unwrap();
+    assert_eq!(store.introduction_running(b, c).unwrap(), Some(new));
+}
+
 /// The person confirmed only the pairing by code, and that one is over.
 #[test]
 fn a_computer_that_came_back_through_an_introduction_needs_the_question_about_the_hub() {
