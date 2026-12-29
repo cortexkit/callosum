@@ -479,7 +479,7 @@ async fn removal(
         let preview = if is_self {
             let preview = preview_self_removal(ops, &confirmed).await?;
             if preview.last_approver_warning {
-                writeln!(output, "This is the last device that can approve another device. If you remove it, adding a new device may take 48 hours to seven days.")
+                writeln!(output, "After this removal, no device in your account will be able to approve a new one.")
                     .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
             }
             Some(preview)
@@ -763,7 +763,8 @@ mod tests {
     #[tokio::test]
     async fn self_removal_previews_before_retype_and_only_acknowledges_a_warning() {
         const ACCOUNT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
-        const WARNING: &str = "This is the last device that can approve another device. If you remove it, adding a new device may take 48 hours to seven days.";
+        const WARNING: &str =
+            "After this removal, no device in your account will be able to approve a new one.";
         let fixture = fed_runtime::fixture::Fixture::new();
         let device = DeviceKeypair::generate().unwrap();
         fixture

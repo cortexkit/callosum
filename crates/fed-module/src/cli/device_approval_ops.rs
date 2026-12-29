@@ -298,15 +298,17 @@ pub(super) async fn execute_in(
             "approval card has no revision; refresh device approvals",
         )
     })?;
-    writeln!(
-        output,
-        "{}",
-        serde_json::to_string_pretty(card).expect("approval card")
-    )
-    .and_then(|_| output.flush())
-    .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
     let kind = card["kind"].as_str().unwrap_or("");
     let is_join_cancel = kind == "join" && decision.as_str() == "cancel";
+    if json || !is_join_cancel {
+        writeln!(
+            output,
+            "{}",
+            serde_json::to_string_pretty(card).expect("approval card")
+        )
+        .and_then(|_| output.flush())
+        .map_err(output_error)?;
+    }
     if is_join_cancel {
         // The joins worth cancelling are the ones the person did not start,
         // whose screen they cannot see. Cancel only refuses entry, so no
@@ -333,13 +335,17 @@ pub(super) async fn execute_in(
             )
             .await
             .map_err(ops_error)?;
-        writeln!(
-            output,
-            "{}",
-            serde_json::to_string_pretty(&reply).expect("approval result")
-        )
+        if json {
+            writeln!(
+                output,
+                "{}",
+                serde_json::to_string_pretty(&reply).expect("approval result")
+            )
+        } else {
+            writeln!(output, "Declined. This device can ask again in 24 hours.")
+        }
         .and_then(|_| output.flush())
-        .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+        .map_err(output_error)?;
         return Ok(());
     }
     if kind == "join" {
@@ -589,6 +595,8 @@ mod tests {
         .await
         .unwrap();
         let shown = String::from_utf8(output).unwrap();
+        assert!(shown.ends_with("Declined. This device can ask again in 24 hours.\n"));
+        assert!(!shown.contains('{'));
         assert!(
             shown.contains("Cancel the join request from \"Office computer\" (macos)? [y/N] "),
             "join cancel prompt text: {shown}"
@@ -604,6 +612,19 @@ mod tests {
                 )
             );
         }
+        let mut machine = Vec::new();
+        execute(
+            &ops,
+            &["cancel".into(), "join".into(), JOIN_ID.into()],
+            true,
+            &b"y\n"[..],
+            &mut machine,
+        )
+        .await
+        .unwrap();
+        let machine = String::from_utf8(machine).unwrap();
+        assert!(machine.contains("\"revision\": \"3\""));
+        assert!(!machine.contains("Declined."));
         // Anything other than yes sends nothing.
         let ops = JoinOps {
             calls: Mutex::new(vec![]),
