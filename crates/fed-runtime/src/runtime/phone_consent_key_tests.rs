@@ -6,6 +6,9 @@ use crate::presence::{self, PresenceRegistry};
 use subc_protocol::approver::{ApproverAlg, ApproverKey, ApproverKind};
 use subc_protocol::session::{PresenceOutcome, PresenceRequest};
 
+#[path = "phone_management_tests.rs"]
+mod phone_management_tests;
+
 /// A peer session's serving side for the phone consent-key operations: the
 /// production `PeerDispatch` over a disconnected consumer (so anything
 /// forwarded to the daemon is counted), with the in-process service
@@ -14,7 +17,7 @@ struct ConsentPeer {
     harness: Harness,
     session: PeerSession,
     dispatch: Arc<ConsumerDispatchShared>,
-    forwarder: Forwarder<PeerDispatch>,
+    forwarder: Arc<Forwarder<PeerDispatch>>,
     output: mpsc::Receiver<OutboundCallFrame>,
     events: mpsc::Receiver<SessionEvent>,
     offers: Arc<RecordingOffers>,
@@ -38,14 +41,30 @@ impl ConsentPeer {
     }
 
     fn with_exposure(
-        mut harness: Harness,
+        harness: Harness,
         class: Option<DeviceClass>,
         release_build: bool,
         exposure: &[ExposeEntry],
     ) -> Self {
+        Self::with_exposure_and_dispatch(
+            harness,
+            class,
+            release_build,
+            exposure,
+            ConsumerDispatchShared::disconnected(),
+        )
+    }
+
+    fn with_exposure_and_dispatch(
+        mut harness: Harness,
+        class: Option<DeviceClass>,
+        release_build: bool,
+        exposure: &[ExposeEntry],
+        dispatch: Arc<ConsumerDispatchShared>,
+    ) -> Self {
         let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
         let (mut session, events, dispatch, _link) =
-            harness.peer_session_with_catalog_and_exposure(None, None, exposure, catalog);
+            harness.peer_session_with_dispatch(None, None, exposure, catalog, dispatch);
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = class;
         harness.admission.lock_state().roster_entry = Some(entry.clone());
@@ -150,7 +169,7 @@ impl ConsentPeer {
             harness,
             session,
             dispatch,
-            forwarder,
+            forwarder: Arc::new(forwarder),
             output,
             events,
             offers,

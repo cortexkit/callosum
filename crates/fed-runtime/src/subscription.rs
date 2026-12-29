@@ -534,6 +534,8 @@ impl Drop for SubscriptionSlot {
 pub(crate) enum ModuleWatchEnd {
     /// The module sent `StreamEnd`.
     Completed,
+    /// An in-process watch lost its caller's authority.
+    Revoked,
     /// The module answered with an Error frame; the encoded error body.
     ModuleError(Vec<u8>),
     /// The SDK's event buffer for this subscription filled because callosum
@@ -627,6 +629,10 @@ pub(crate) trait WatchRoutes: Send + Sync + 'static {
 
 fn is_presence_watch(module: &str, op: &str) -> bool {
     module == crate::consent_key::MODULE && op == crate::presence::WATCH
+}
+
+fn is_computer_page_watch(module: &str, op: &str) -> bool {
+    module == crate::consent_key::MODULE && op == crate::runtime::phone_management::WATCH
 }
 
 /// The production watch routes: one shared consumer, with the peer's watch
@@ -822,6 +828,11 @@ impl WatchRoutes for PeerWatchRoutes {
         timings: &mut crate::subc::PeerDispatchTimings,
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
         let identity = (self.identity)();
+        if crate::runtime::phone_management::operation(module, CallSurfaceKind::Management, op)
+            .is_some()
+        {
+            return Err(FED_NOT_EXPOSED.into());
+        }
         if is_presence_watch(module, op) {
             let (Some(peer), Some(presence)) = (self.federated_peer, self.dispatch.presence())
             else {
@@ -1397,6 +1408,7 @@ pub(crate) struct SubscriptionRelay {
     health: Arc<HealthState>,
     routes: Arc<dyn WatchRoutes>,
     own_declared_operations: Option<declared_operations::OwnDeclaredOperations>,
+    phone_management: std::sync::OnceLock<crate::runtime::phone_management::PhoneManagement>,
     batch_offers: std::sync::OnceLock<crate::remote_pairing_batch::PeerOffers>,
     entries: StdMutex<HashMap<u64, Entry>>,
     /// Set when every subscription of the session was ended together (key
@@ -1445,6 +1457,7 @@ impl SubscriptionRelay {
             health: parts.health,
             routes: parts.routes,
             own_declared_operations,
+            phone_management: std::sync::OnceLock::new(),
             batch_offers: std::sync::OnceLock::new(),
             entries: StdMutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
@@ -1496,6 +1509,13 @@ impl SubscriptionRelay {
 
     pub(crate) fn set_batch_offers(&self, offers: crate::remote_pairing_batch::PeerOffers) {
         let _ = self.batch_offers.set(offers);
+    }
+
+    pub(crate) fn set_phone_management(
+        &self,
+        service: crate::runtime::phone_management::PhoneManagement,
+    ) {
+        let _ = self.phone_management.set(service);
     }
 
     fn is_batch_watch(module: &str, op: &str) -> bool {
@@ -1626,6 +1646,7 @@ impl SubscriptionRelay {
     /// [`SubscriptionRelay::dispatch`].
     fn admit(&self, module: &str, op: &str, body: &[u8]) -> Result<Admitted, &'static str> {
         let snapshot = self.authority.snapshot();
+        let phone_watch = is_computer_page_watch(module, op);
         if !snapshot.effective_verified {
             return Err(FED_NOT_EXPOSED);
         }
@@ -1643,6 +1664,17 @@ impl SubscriptionRelay {
             max_subscriptions,
             Instant::now(),
         );
+        if crate::runtime::phone_management::operation(module, CallSurfaceKind::Management, op)
+            .is_some()
+        {
+            if !phone_watch {
+                return Err(FED_NOT_EXPOSED);
+            }
+            self.phone_management
+                .get()
+                .ok_or(FED_NOT_EXPOSED)?
+                .watch_refusal()?;
+        }
         if !self.authority.serving_gate_open() || self.drain.is_draining() {
             return Err(FED_TARGET_UNAVAILABLE);
         }
@@ -1662,7 +1694,7 @@ impl SubscriptionRelay {
         let own_watch = self.own_declared_watch(module, op).is_some();
         let batch_watch = Self::is_batch_watch(module, op);
         let presence_watch = is_presence_watch(module, op);
-        let builtin_watch = own_watch || batch_watch || presence_watch;
+        let builtin_watch = own_watch || batch_watch || presence_watch || phone_watch;
         if (presence_watch && !self.routes.permits_presence_watch())
             || (module == crate::consent_key::MODULE
                 && matches!(
@@ -1690,6 +1722,7 @@ impl SubscriptionRelay {
         }
         if !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&op)
             && !batch_watch
+            && !phone_watch
             && (snapshot.module_unavailable(module)
                 || (!builtin_watch && snapshot.device_access_pending))
         {
@@ -1804,7 +1837,13 @@ impl SubscriptionRelay {
         if concurrency == WireConcurrency::Serial {
             return Err(FED_NOT_EXPOSED);
         }
-        let request = module_request(op, body).ok_or(FED_BAD_CALL)?;
+        let request = if phone_watch {
+            // The local phone watch checks the durable pairing before it
+            // examines params. No daemon route receives this body.
+            body.to_vec()
+        } else {
+            module_request(op, body).ok_or(FED_BAD_CALL)?
+        };
         if batch_watch {
             crate::remote_pairing_batch::PeerOffers::watch_params(&request)?;
         }
@@ -1867,8 +1906,10 @@ impl SubscriptionRelay {
         } = pending;
         let own_watch = self.own_declared_watch(&module, &op);
         let batch_watch = Self::is_batch_watch(&module, &op);
+        let phone_watch = is_computer_page_watch(&module, &op);
         let declaration_fence =
-            if own_watch.is_some() || batch_watch || is_presence_watch(&module, &op) {
+            if own_watch.is_some() || batch_watch || phone_watch || is_presence_watch(&module, &op)
+            {
                 None
             } else {
                 snapshot.declaration_only_fence(
@@ -1894,6 +1935,16 @@ impl SubscriptionRelay {
             let device_class = self.authority.device_class();
             if let Some(operations) = own_watch {
                 Ok((operations.watch(), device_class))
+            } else if phone_watch {
+                match self.phone_management.get() {
+                    Some(service) => cancelled
+                        .run_until_cancelled(service.open_watch(&self.peer, &request))
+                        .await
+                        .unwrap_or(Err(FED_CANCELLED))
+                        .map(|watch| (watch, Some("phone")))
+                        .map_err(str::to_owned),
+                    None => Err(FED_NOT_EXPOSED.into()),
+                }
             } else if batch_watch {
                 match self.batch_offers.get() {
                     Some(offers) => offers
@@ -1932,8 +1983,12 @@ impl SubscriptionRelay {
                 if self.take_pending(id) {
                     let code = if batch_watch && error == "fed_not_authorized" {
                         "fed_not_authorized"
-                    } else if batch_watch && error == "fed_bad_request" {
+                    } else if (batch_watch || phone_watch) && error == "fed_bad_request" {
                         "fed_bad_request"
+                    } else if phone_watch && error == "fed_session_closed" {
+                        "fed_session_closed"
+                    } else if phone_watch && error == "fed_admission_fenced" {
+                        "fed_admission_fenced"
                     } else if error == FED_NOT_EXPOSED {
                         FED_NOT_EXPOSED
                     } else {
@@ -2346,6 +2401,7 @@ impl SubscriptionRelay {
     async fn module_ended(&self, id: u64, end: ModuleWatchEnd) {
         let reason = match end {
             ModuleWatchEnd::Completed => END_COMPLETED,
+            ModuleWatchEnd::Revoked => END_REVOKED,
             ModuleWatchEnd::ModuleError(body) => {
                 let open = match self.entries().get(&id) {
                     Some(Entry::Open(served)) => Some(Arc::clone(served)),
@@ -2475,6 +2531,13 @@ impl SubscriptionRelay {
             .iter()
             .any(|served| is_presence_watch(&served.module, &served.op))
             && self.routes.permits_presence_watch();
+        let phone_admitted = open
+            .iter()
+            .any(|served| is_computer_page_watch(&served.module, &served.op))
+            && self
+                .phone_management
+                .get()
+                .is_some_and(|service| service.watch_refusal().is_ok());
         // The catalog is borrowed only while deciding, with no other lock held
         // and no await. A subscription that ended meanwhile is skipped by
         // `end`, and one that opened after the list was taken rechecks for
@@ -2510,6 +2573,9 @@ impl SubscriptionRelay {
                     if Self::is_batch_watch(&served.module, &served.op) {
                         return (!crate::remote_pairing_batch::class_admits(snapshot.device_class))
                             .then_some((id, END_REVOKED));
+                    }
+                    if is_computer_page_watch(&served.module, &served.op) {
+                        return (!phone_admitted).then_some((id, END_REVOKED));
                     }
                     if is_presence_watch(&served.module, &served.op) {
                         if !presence_admitted {

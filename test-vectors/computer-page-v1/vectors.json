@@ -1,0 +1,845 @@
+{
+  "cases": [
+    {
+      "id": "no-main-computer",
+      "steps": [
+        {
+          "outcome": {
+            "reply": {
+              "can": {
+                "leave": "yes",
+                "rename": "not_signed_in"
+              },
+              "computer": {
+                "fingerprint": "8cc5e76e360c2208d19ea6a490354c2f"
+              },
+              "devices": [
+                {
+                  "can": {
+                    "unpair": "yes"
+                  },
+                  "class": "computer",
+                  "connected": true,
+                  "fingerprint": "1663945714ac14c3d81ca17232fcd264",
+                  "last_seen_ms": 1789999998000,
+                  "name": "Maple desk",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                },
+                {
+                  "can": {
+                    "unpair": "self"
+                  },
+                  "class": "phone",
+                  "connected": false,
+                  "fingerprint": "fbb9909c372069e8fb2edcbd4ef1f17a",
+                  "name": "Pocket phone",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                }
+              ],
+              "main": null,
+              "missing_links": [],
+              "phone": "fbb9909c372069e8fb2edcbd4ef1f17a",
+              "served_at_ms": 1790000000000
+            }
+          },
+          "request": {
+            "method": "callosum.computer_page_read",
+            "module": "callosum",
+            "params": {}
+          }
+        }
+      ]
+    },
+    {
+      "id": "this-computer-is-main",
+      "steps": [
+        {
+          "outcome": {
+            "reply": {
+              "can": {
+                "leave": "yes",
+                "rename": "not_signed_in"
+              },
+              "computer": {
+                "fingerprint": "8cc5e76e360c2208d19ea6a490354c2f"
+              },
+              "devices": [
+                {
+                  "can": {
+                    "unpair": "yes"
+                  },
+                  "class": "computer",
+                  "connected": true,
+                  "fingerprint": "1663945714ac14c3d81ca17232fcd264",
+                  "last_seen_ms": 1789999998000,
+                  "name": "Maple desk",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                },
+                {
+                  "can": {
+                    "unpair": "self"
+                  },
+                  "class": "phone",
+                  "connected": false,
+                  "fingerprint": "fbb9909c372069e8fb2edcbd4ef1f17a",
+                  "name": "Pocket phone",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                }
+              ],
+              "main": {
+                "fingerprint": "8cc5e76e360c2208d19ea6a490354c2f"
+              },
+              "missing_links": [],
+              "phone": "fbb9909c372069e8fb2edcbd4ef1f17a",
+              "served_at_ms": 1790000000000
+            }
+          },
+          "request": {
+            "method": "callosum.computer_page_read",
+            "module": "callosum",
+            "params": {}
+          }
+        }
+      ]
+    },
+    {
+      "id": "peer-is-main-read-and-watch",
+      "steps": [
+        {
+          "outcome": {
+            "reply": {
+              "can": {
+                "leave": "yes",
+                "rename": "not_signed_in"
+              },
+              "computer": {
+                "fingerprint": "8cc5e76e360c2208d19ea6a490354c2f"
+              },
+              "devices": [
+                {
+                  "can": {
+                    "unpair": "yes"
+                  },
+                  "class": "computer",
+                  "connected": true,
+                  "fingerprint": "1663945714ac14c3d81ca17232fcd264",
+                  "last_seen_ms": 1789999998000,
+                  "name": "Maple desk",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                },
+                {
+                  "can": {
+                    "unpair": "self"
+                  },
+                  "class": "phone",
+                  "connected": false,
+                  "fingerprint": "fbb9909c372069e8fb2edcbd4ef1f17a",
+                  "name": "Pocket phone",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                }
+              ],
+              "main": {
+                "fingerprint": "1663945714ac14c3d81ca17232fcd264",
+                "name": "Maple desk"
+              },
+              "missing_links": [],
+              "phone": "fbb9909c372069e8fb2edcbd4ef1f17a",
+              "served_at_ms": 1790000000000
+            }
+          },
+          "request": {
+            "method": "callosum.computer_page_read",
+            "module": "callosum",
+            "params": {}
+          }
+        },
+        {
+          "outcome": {
+            "notice": {
+              "can": {
+                "leave": "yes",
+                "rename": "not_signed_in"
+              },
+              "computer": {
+                "fingerprint": "8cc5e76e360c2208d19ea6a490354c2f"
+              },
+              "devices": [
+                {
+                  "can": {
+                    "unpair": "yes"
+                  },
+                  "class": "computer",
+                  "connected": true,
+                  "fingerprint": "1663945714ac14c3d81ca17232fcd264",
+                  "last_seen_ms": 1789999998000,
+                  "name": "Maple desk",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                },
+                {
+                  "can": {
+                    "unpair": "self"
+                  },
+                  "class": "phone",
+                  "connected": false,
+                  "fingerprint": "fbb9909c372069e8fb2edcbd4ef1f17a",
+                  "name": "Pocket phone",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                }
+              ],
+              "main": {
+                "fingerprint": "1663945714ac14c3d81ca17232fcd264",
+                "name": "Maple desk"
+              },
+              "missing_links": [],
+              "phone": "fbb9909c372069e8fb2edcbd4ef1f17a",
+              "served_at_ms": 1790000000000
+            }
+          },
+          "request": {
+            "method": "callosum.computer_page_watch",
+            "module": "callosum",
+            "params": {}
+          }
+        }
+      ]
+    },
+    {
+      "caller": "computer",
+      "id": "computer-even-with-explicit-profile",
+      "steps": [
+        {
+          "outcome": {
+            "error": {
+              "code": "fed_not_exposed",
+              "message": "operation is not exposed to this peer"
+            }
+          },
+          "request": {
+            "method": "callosum.computer_page_read",
+            "module": "callosum",
+            "params": {}
+          }
+        }
+      ]
+    },
+    {
+      "id": "rename-signed-out",
+      "steps": [
+        {
+          "outcome": {
+            "error": {
+              "code": "not_available",
+              "message": "this computer is not signed in"
+            }
+          },
+          "request": {
+            "effect": {
+              "incarnation": "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e",
+              "seq": 1
+            },
+            "method": "callosum.phone_rename",
+            "module": "callosum",
+            "params": {
+              "name": "Willow workshop"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "rename-accepted-by-account-service",
+      "steps": [
+        {
+          "outcome": {
+            "reply": {}
+          },
+          "request": {
+            "effect": {
+              "incarnation": "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e",
+              "seq": 2
+            },
+            "method": "callosum.phone_rename",
+            "module": "callosum",
+            "params": {
+              "name": "Willow workshop"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "rename-lost-account-service-response",
+      "steps": [
+        {
+          "outcome": {
+            "error": {
+              "code": "fed_dispatch_ambiguous",
+              "message": "local dispatch outcome is unknown"
+            }
+          },
+          "request": {
+            "effect": {
+              "incarnation": "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e",
+              "seq": 3
+            },
+            "method": "callosum.phone_rename",
+            "module": "callosum",
+            "params": {
+              "name": "Willow workshop"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "introduction-confirmed-with-duplicate-in-flight",
+      "steps": [
+        {
+          "outcome": {
+            "reply": {
+              "can": {
+                "leave": "yes",
+                "rename": "not_signed_in"
+              },
+              "computer": {
+                "fingerprint": "8cc5e76e360c2208d19ea6a490354c2f"
+              },
+              "devices": [
+                {
+                  "can": {
+                    "unpair": "yes"
+                  },
+                  "class": "computer",
+                  "connected": false,
+                  "fingerprint": "42bb44f0cde5c2b242eb0164777cae63",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:2"
+                },
+                {
+                  "can": {
+                    "unpair": "yes"
+                  },
+                  "class": "computer",
+                  "connected": false,
+                  "fingerprint": "bae93fea81e79281b7ba008980d59f0a",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:1"
+                },
+                {
+                  "can": {
+                    "unpair": "self"
+                  },
+                  "class": "phone",
+                  "connected": false,
+                  "fingerprint": "fbb9909c372069e8fb2edcbd4ef1f17a",
+                  "name": "test peer",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                }
+              ],
+              "main": null,
+              "missing_links": [
+                {
+                  "can": {
+                    "introduce": "yes"
+                  },
+                  "left": "bae93fea81e79281b7ba008980d59f0a",
+                  "right": "42bb44f0cde5c2b242eb0164777cae63",
+                  "state": "not_paired"
+                }
+              ],
+              "phone": "fbb9909c372069e8fb2edcbd4ef1f17a",
+              "served_at_ms": 1790000000000
+            }
+          },
+          "request": {
+            "method": "callosum.computer_page_read",
+            "module": "callosum",
+            "params": {}
+          }
+        },
+        {
+          "outcome": {
+            "reply": {}
+          },
+          "request": {
+            "effect": {
+              "incarnation": "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e",
+              "seq": 1002
+            },
+            "method": "callosum.phone_introduce",
+            "module": "callosum",
+            "params": {
+              "left": "bae93fea81e79281b7ba008980d59f0a",
+              "right": "42bb44f0cde5c2b242eb0164777cae63"
+            }
+          },
+          "while_pending": [
+            {
+              "delivery": "duplicate_wire_request_while_pending",
+              "outcome": {
+                "error": {
+                  "code": "fed_seq_fenced",
+                  "message": "effect sequence is fenced by the serving ledger"
+                }
+              },
+              "request": {
+                "effect": {
+                  "incarnation": "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e",
+                  "seq": 1002
+                },
+                "method": "callosum.phone_introduce",
+                "module": "callosum",
+                "params": {
+                  "left": "bae93fea81e79281b7ba008980d59f0a",
+                  "right": "42bb44f0cde5c2b242eb0164777cae63"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "unpair-approval-malformed",
+      "steps": [
+        {
+          "outcome": {
+            "error": {
+              "code": "fed_bad_request",
+              "message": "expected fingerprint, pairing_id and optional approval"
+            }
+          },
+          "request": {
+            "effect": {
+              "incarnation": "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e",
+              "seq": 4
+            },
+            "method": "callosum.phone_unpair",
+            "module": "callosum",
+            "params": {
+              "approval": null,
+              "fingerprint": "f607f61561f553af45ab936be7baa672",
+              "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "unpair-approval-bad-base64url",
+      "steps": [
+        {
+          "outcome": {
+            "error": {
+              "code": "approval_invalid",
+              "message": "the phone approval is not valid"
+            }
+          },
+          "request": {
+            "effect": {
+              "incarnation": "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e",
+              "seq": 5
+            },
+            "method": "callosum.phone_unpair",
+            "module": "callosum",
+            "params": {
+              "approval": {
+                "issued_at_ms": 1790000000000,
+                "signature_b64url": "not+base64url"
+              },
+              "fingerprint": "f607f61561f553af45ab936be7baa672",
+              "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "unpair-yes-to-check-and-new-signed-effect",
+      "steps": [
+        {
+          "outcome": {
+            "reply": {
+              "can": {
+                "leave": "yes",
+                "rename": "not_signed_in"
+              },
+              "computer": {
+                "fingerprint": "8cc5e76e360c2208d19ea6a490354c2f"
+              },
+              "devices": [
+                {
+                  "can": {
+                    "unpair": "yes"
+                  },
+                  "class": "computer",
+                  "connected": false,
+                  "fingerprint": "f607f61561f553af45ab936be7baa672",
+                  "name": "Birch desk",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                },
+                {
+                  "can": {
+                    "unpair": "self"
+                  },
+                  "class": "phone",
+                  "connected": false,
+                  "fingerprint": "fbb9909c372069e8fb2edcbd4ef1f17a",
+                  "name": "Pocket phone",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                }
+              ],
+              "main": null,
+              "missing_links": [],
+              "phone": "fbb9909c372069e8fb2edcbd4ef1f17a",
+              "served_at_ms": 1790000000000
+            }
+          },
+          "request": {
+            "method": "callosum.computer_page_read",
+            "module": "callosum",
+            "params": {}
+          }
+        },
+        {
+          "outcome": {
+            "error": {
+              "code": "approval_required",
+              "message": "this device removal needs approval"
+            }
+          },
+          "request": {
+            "effect": {
+              "incarnation": "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e",
+              "seq": 2
+            },
+            "method": "callosum.phone_unpair",
+            "module": "callosum",
+            "params": {
+              "fingerprint": "f607f61561f553af45ab936be7baa672",
+              "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+            }
+          }
+        },
+        {
+          "outcome": {
+            "reply": {
+              "can": {
+                "leave": "yes",
+                "rename": "not_signed_in"
+              },
+              "computer": {
+                "fingerprint": "8cc5e76e360c2208d19ea6a490354c2f"
+              },
+              "devices": [
+                {
+                  "can": {
+                    "unpair": "check"
+                  },
+                  "class": "computer",
+                  "connected": false,
+                  "fingerprint": "f607f61561f553af45ab936be7baa672",
+                  "name": "Birch desk",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                },
+                {
+                  "can": {
+                    "unpair": "self"
+                  },
+                  "class": "phone",
+                  "connected": false,
+                  "fingerprint": "fbb9909c372069e8fb2edcbd4ef1f17a",
+                  "name": "Pocket phone",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                }
+              ],
+              "main": null,
+              "missing_links": [],
+              "phone": "fbb9909c372069e8fb2edcbd4ef1f17a",
+              "served_at_ms": 1790000000000
+            }
+          },
+          "request": {
+            "method": "callosum.computer_page_read",
+            "module": "callosum",
+            "params": {}
+          }
+        },
+        {
+          "approval_public_key_b64url": "BGv4XV_oRZixDKYZnsCczX013NcZX90dx3N6DGcAbvJRuVLyXuwd7tH8oZGDiZBGY1fTFK37fpdguNmvyPOala0",
+          "approval_statement_utf8": "{\"computer\":\"8cc5e76e360c2208d19ea6a490354c2f\",\"issued_at_ms\":1790000000000,\"phone\":\"fbb9909c372069e8fb2edcbd4ef1f17a\",\"phone_pairing_id\":\"00000000-0000-4000-8000-000000000022:0\",\"target\":\"f607f61561f553af45ab936be7baa672\",\"target_pairing_id\":\"00000000-0000-4000-8000-000000000022:0\",\"v\":\"ck-phone-unpair/v1\"}",
+          "outcome": {
+            "reply": {}
+          },
+          "request": {
+            "effect": {
+              "incarnation": "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e",
+              "seq": 6
+            },
+            "method": "callosum.phone_unpair",
+            "module": "callosum",
+            "params": {
+              "approval": {
+                "issued_at_ms": 1790000000000,
+                "signature_b64url": "MEQCIG609h3tRQP1oTU-oiiHEbHb7uTYR3pPptoGTtk7__b4AiBQD0MuzeaelBO8sMITZOFLFZWvN4Cxh3rb_Sx0YaIlUQ"
+              },
+              "fingerprint": "f607f61561f553af45ab936be7baa672",
+              "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "unpair-approval-key-not-registered",
+      "steps": [
+        {
+          "outcome": {
+            "error": {
+              "code": "approval_invalid",
+              "message": "the phone approval is not valid"
+            }
+          },
+          "request": {
+            "effect": {
+              "incarnation": "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e",
+              "seq": 2
+            },
+            "method": "callosum.phone_unpair",
+            "module": "callosum",
+            "params": {
+              "fingerprint": "7f343b4e27b5f5b85a5c9ec725811987",
+              "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "unpair-lost-reply-readback-only",
+      "steps": [
+        {
+          "outcome": {
+            "reply": {
+              "can": {
+                "leave": "yes",
+                "rename": "not_signed_in"
+              },
+              "computer": {
+                "fingerprint": "8cc5e76e360c2208d19ea6a490354c2f"
+              },
+              "devices": [
+                {
+                  "can": {
+                    "unpair": "unavailable"
+                  },
+                  "class": "computer",
+                  "connected": false,
+                  "fingerprint": "7f343b4e27b5f5b85a5c9ec725811987",
+                  "name": "Cedar desk",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                },
+                {
+                  "can": {
+                    "unpair": "yes"
+                  },
+                  "class": "sim",
+                  "connected": false,
+                  "fingerprint": "daba700a7d933651835618c4a927d9ed",
+                  "name": "Sample simulator",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                },
+                {
+                  "can": {
+                    "unpair": "self"
+                  },
+                  "class": "phone",
+                  "connected": false,
+                  "fingerprint": "fbb9909c372069e8fb2edcbd4ef1f17a",
+                  "name": "Pocket phone",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                }
+              ],
+              "main": null,
+              "missing_links": [],
+              "phone": "fbb9909c372069e8fb2edcbd4ef1f17a",
+              "served_at_ms": 1790000000000
+            }
+          },
+          "request": {
+            "method": "callosum.computer_page_read",
+            "module": "callosum",
+            "params": {}
+          }
+        },
+        {
+          "outcome": {
+            "result": "unknown",
+            "terminal": "lost"
+          },
+          "request": {
+            "effect": {
+              "incarnation": "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e",
+              "seq": 3
+            },
+            "method": "callosum.phone_unpair",
+            "module": "callosum",
+            "params": {
+              "fingerprint": "daba700a7d933651835618c4a927d9ed",
+              "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+            }
+          }
+        },
+        {
+          "outcome": {
+            "reply": {
+              "can": {
+                "leave": "yes",
+                "rename": "not_signed_in"
+              },
+              "computer": {
+                "fingerprint": "8cc5e76e360c2208d19ea6a490354c2f"
+              },
+              "devices": [
+                {
+                  "can": {
+                    "unpair": "unavailable"
+                  },
+                  "class": "computer",
+                  "connected": false,
+                  "fingerprint": "7f343b4e27b5f5b85a5c9ec725811987",
+                  "name": "Cedar desk",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                },
+                {
+                  "can": {
+                    "unpair": "self"
+                  },
+                  "class": "phone",
+                  "connected": false,
+                  "fingerprint": "fbb9909c372069e8fb2edcbd4ef1f17a",
+                  "name": "Pocket phone",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                }
+              ],
+              "main": null,
+              "missing_links": [],
+              "phone": "fbb9909c372069e8fb2edcbd4ef1f17a",
+              "served_at_ms": 1790000000000
+            }
+          },
+          "request": {
+            "method": "callosum.computer_page_read",
+            "module": "callosum",
+            "params": {}
+          }
+        }
+      ]
+    },
+    {
+      "id": "leave-then-old-pairing-id-on-new-pairing",
+      "steps": [
+        {
+          "outcome": {
+            "reply": {
+              "can": {
+                "leave": "yes",
+                "rename": "not_signed_in"
+              },
+              "computer": {
+                "fingerprint": "8cc5e76e360c2208d19ea6a490354c2f"
+              },
+              "devices": [
+                {
+                  "can": {
+                    "unpair": "self"
+                  },
+                  "class": "phone",
+                  "connected": false,
+                  "fingerprint": "fbb9909c372069e8fb2edcbd4ef1f17a",
+                  "name": "Pocket phone",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+                }
+              ],
+              "main": null,
+              "missing_links": [],
+              "phone": "fbb9909c372069e8fb2edcbd4ef1f17a",
+              "served_at_ms": 1790000000000
+            }
+          },
+          "request": {
+            "method": "callosum.computer_page_read",
+            "module": "callosum",
+            "params": {}
+          }
+        },
+        {
+          "outcome": {
+            "reply": {}
+          },
+          "request": {
+            "effect": {
+              "incarnation": "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e",
+              "seq": 2
+            },
+            "method": "callosum.phone_leave",
+            "module": "callosum",
+            "params": {
+              "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+            }
+          }
+        },
+        {
+          "outcome": {
+            "reply": {
+              "can": {
+                "leave": "yes",
+                "rename": "not_signed_in"
+              },
+              "computer": {
+                "fingerprint": "8cc5e76e360c2208d19ea6a490354c2f"
+              },
+              "devices": [
+                {
+                  "can": {
+                    "unpair": "self"
+                  },
+                  "class": "phone",
+                  "connected": false,
+                  "fingerprint": "fbb9909c372069e8fb2edcbd4ef1f17a",
+                  "pairing_id": "00000000-0000-4000-8000-000000000022:1"
+                }
+              ],
+              "main": null,
+              "missing_links": [],
+              "phone": "fbb9909c372069e8fb2edcbd4ef1f17a",
+              "served_at_ms": 1790000000000
+            }
+          },
+          "request": {
+            "method": "callosum.computer_page_read",
+            "module": "callosum",
+            "params": {}
+          }
+        },
+        {
+          "outcome": {
+            "error": {
+              "code": "pairing_changed",
+              "message": "this phone's pairing has changed"
+            }
+          },
+          "request": {
+            "effect": {
+              "incarnation": "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e",
+              "seq": 4
+            },
+            "method": "callosum.phone_leave",
+            "module": "callosum",
+            "params": {
+              "pairing_id": "00000000-0000-4000-8000-000000000022:0"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

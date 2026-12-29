@@ -77,11 +77,24 @@ pub use remote_pair::{
 mod introduce;
 pub use introduce::{
     IntroducedBy, IntroducedMachine, IntroductionQuestion, Made, MadeEnd, MadeSide, MakeRefusal,
-    QuestionAnswer, ReceivedId,
+    PhoneIntroductionError, QuestionAnswer, ReceivedId,
 };
 
 #[cfg(any(test, feature = "fault-hooks"))]
 pub use introduce::fixture as introduce_test_support;
+
+#[path = "store/phone_management.rs"]
+mod phone_management;
+pub use phone_management::{
+    ApprovalCapability, CurrentDevicePairing, CurrentPhoneStatus, PhoneApprovalKeyStatus,
+    PhoneManagementDevice, PhoneManagementSnapshot, PhonePageSnapshot,
+};
+
+#[path = "store/phone_retirement.rs"]
+mod phone_retirement;
+pub use phone_retirement::{
+    phone_unpair_approval_statement, PhoneRetirementError, PhoneUnpairApproval,
+};
 
 #[path = "store/sharing.rs"]
 mod sharing;
@@ -97,7 +110,10 @@ pub use hub::hub_cli_chosen_fingerprint;
 
 #[path = "store/hub_local.rs"]
 mod hub_local;
-pub use hub_local::{DetachedHubRole, EffectiveHubChoice, EffectiveHubRole, PendingHubLeave};
+pub use hub_local::{
+    DetachedHubRole, EffectiveHubChoice, EffectiveHubRole, HubHelloAttempt, HubHelloAttempts,
+    HubHelloSnapshot, PendingHubLeave,
+};
 
 #[path = "store/hub_move.rs"]
 mod hub_move;
@@ -1834,6 +1850,7 @@ pub struct FedStore {
     /// Held by whoever uses the one pending key in `hub_move_pending`, from before the
     /// key is saved until it is gone or given up, so nobody cancels a running move.
     pub hub_move_turn: tokio::sync::Mutex<()>,
+    hub_hello_revision: std::sync::Mutex<u64>,
     #[cfg(any(test, feature = "fault-hooks"))]
     pub remote_pair_grant_busy: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     store: SqliteStore,
@@ -2560,13 +2577,13 @@ pub use pairing_cli::rdv_cli_confirm_pairing_ceremony_for_machine;
 #[cfg(test)]
 pub use pairing_cli::rdv_cli_pairing_ceremony;
 pub use pairing_cli::rdv_cli_retire_roster_entry;
-pub use pairing_cli::rdv_cli_unpair_device;
 #[cfg(any(test, feature = "fault-hooks"))]
 pub use pairing_cli::roster_cli_compare_and_grant;
 pub use pairing_cli::roster_cli_reenrolled_pending;
 #[cfg(any(test, feature = "fault-hooks"))]
 pub use pairing_cli::roster_cli_set_class;
 use pairing_cli::*;
+pub use pairing_cli::{rdv_cli_unpair_device, unpair_device};
 
 #[cfg(test)]
 mod n1_ceremony_binding_tests;

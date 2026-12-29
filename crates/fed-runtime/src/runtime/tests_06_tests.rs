@@ -862,6 +862,7 @@
         );
         assert_eq!(recovery, ActivationRecovery::Background);
         let prepared = PreparedSession {
+            hub_pairing: None,
             limits: None,
             settled_hello_log: None,
             remote_pairing_generation: None,
@@ -2009,6 +2010,7 @@
             .unwrap();
         (
             RawConnection {
+                hub_attempt: TEST_HUB_ATTEMPT,
                 stream: Box::new(stream),
                 noise,
                 local_attempt_id: None,
@@ -2104,7 +2106,12 @@
             .unwrap();
 
         assert!(accepted_tx
-            .send((stream, noise, RemoteEndpoint::Unknown))
+            .send(RawConnection::accepted_tcp(
+                stream,
+                noise,
+                RemoteEndpoint::Unknown,
+                TEST_HUB_ATTEMPT
+            ))
             .await
             .is_ok());
         let (mut manager, attempt) = timeout(Duration::from_secs(30), dial)

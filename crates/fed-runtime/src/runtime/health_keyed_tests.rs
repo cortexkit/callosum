@@ -178,6 +178,7 @@ fn clean_applied_facts_clear_stale_alerts_but_live_conflicts_remain() {
         &peer,
         &admission,
         Some(ceremony_counter),
+        TEST_HUB_ATTEMPT,
         &conflicting_facts,
     );
     let after_conflict = shared.health.identity_alerts_snapshot();
@@ -195,6 +196,7 @@ fn clean_applied_facts_clear_stale_alerts_but_live_conflicts_remain() {
         &peer,
         &admission,
         Some(ceremony_counter),
+        TEST_HUB_ATTEMPT,
         &fed_core::frame::HelloAnnouncement::default(),
     );
     let after_clean = shared.health.identity_alerts_snapshot();

@@ -1335,6 +1335,7 @@ async fn run_module(
         settings: Some(managed_settings.active.subscribe()),
         remote_pairing: Default::default(),
         secrets: std::sync::OnceLock::from(Arc::clone(&secrets)),
+        local_pairing: handler_state.local_pairing.clone(),
         keypair: Arc::clone(&keypair),
         catalog: CatalogClient::new(&connection_file),
         catalog_tx: new_catalog_watch(),
@@ -1346,6 +1347,7 @@ async fn run_module(
         own_module_id: module_id,
         store: Arc::clone(&store),
         roster,
+        transient_tombstones: Arc::default(),
         local_membership: fed_module::roster::LocalMembershipAuthority::new(),
         authority_domains,
         profile,
@@ -2964,6 +2966,20 @@ impl ModuleHandler for FedModuleHandler {
                         runtime.as_ref().map(|runtime| runtime.remote_pairing())
                     });
                 fed_module::remote_pair_runtime::introduce::handle_ask(
+                    hub.as_ref(),
+                    caller.as_ref(),
+                    &request.value["params"],
+                    self.state.module_handle.get(),
+                    &ctx,
+                )
+                .await
+            }
+            fed_module::remote_pair_runtime::introduction_question::OPERATION => {
+                let hub =
+                    self.state.peer_keys.lock().ok().and_then(|runtime| {
+                        runtime.as_ref().map(|runtime| runtime.remote_pairing())
+                    });
+                fed_module::remote_pair_runtime::introduction_question::handle(
                     hub.as_ref(),
                     caller.as_ref(),
                     &request.value["params"],

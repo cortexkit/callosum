@@ -293,6 +293,15 @@ impl AcceptRouter {
         roster: Arc<RosterAuthority>,
         local_membership: Option<Arc<LocalMembershipAuthority>>,
     ) -> Self {
+        Self::with_tombstones(store, roster, local_membership, Arc::default())
+    }
+
+    pub(super) fn with_tombstones(
+        store: Arc<FedStore>,
+        roster: Arc<RosterAuthority>,
+        local_membership: Option<Arc<LocalMembershipAuthority>>,
+        transient_tombstones: Arc<TransientTombstones>,
+    ) -> Self {
         let grant_publisher = Arc::new(GrantPublisher::default());
         Self {
             inner: Arc::new(AcceptRouterInner {
@@ -308,7 +317,7 @@ impl AcceptRouter {
                 senders: StdMutex::new(HashMap::new()),
                 inbound_accept_drop_logs: StdMutex::default(),
                 unpaired_goodbye_logs: StdMutex::default(),
-                transient_tombstones: StdMutex::new(HashMap::new()),
+                transient_tombstones,
                 tombstone_gates: StdMutex::new(HashMap::new()),
                 transient_roster_refusals: StdMutex::new(HashSet::new()),
                 tombstone_retries: StdMutex::new(HashMap::new()),
@@ -396,6 +405,7 @@ impl AcceptRouter {
             let mut tombstones = self
                 .inner
                 .transient_tombstones
+                .0
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let state = tombstones.entry(pubkey).or_default();
@@ -445,6 +455,7 @@ impl AcceptRouter {
         let mut tombstones = self
             .inner
             .transient_tombstones
+            .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(state) = tombstones.get_mut(&pubkey) else {
@@ -469,10 +480,11 @@ impl AcceptRouter {
     pub(super) fn transiently_tombstoned(&self, pubkey: PublicKey) -> bool {
         self.inner
             .transient_tombstones
+            .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&pubkey)
-            .is_some_and(|state| state.legacy || !state.generations.is_empty())
+            .is_some_and(TransientTombstoneState::is_active)
     }
 
     pub(super) fn reconcile_tombstone_and_admission(
@@ -486,6 +498,7 @@ impl AcceptRouter {
         let mut tombstones = self
             .inner
             .transient_tombstones
+            .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // A new tombstone is published under this gate as well, so none can fall
@@ -739,32 +752,35 @@ impl AcceptRouter {
             .collect()
     }
 
-    pub fn route(&self, stream: TcpStream, session: NoiseSession) {
-        drop(self.route_task(stream, session));
+    pub fn route(&self, stream: TcpStream, session: NoiseSession, hub_attempt: HubHelloAttempt) {
+        drop(self.route_task_with_handoff(stream, session, hub_attempt, None, None));
     }
 
     pub(super) fn route_from_listener(
         &self,
         stream: TcpStream,
         session: NoiseSession,
+        hub_attempt: HubHelloAttempt,
         outside: Option<OutsideSession>,
         handoff: Arc<super::listener::ListenerHandoff>,
     ) {
-        drop(self.route_task_with_handoff(stream, session, outside, Some(handoff)));
+        drop(self.route_task_with_handoff(stream, session, hub_attempt, outside, Some(handoff)));
     }
 
+    #[cfg(test)]
     pub(super) fn route_task(
         &self,
         stream: TcpStream,
         session: NoiseSession,
     ) -> crate::blocking::BlockingTask<()> {
-        self.route_task_with_handoff(stream, session, None, None)
+        self.route_task_with_handoff(stream, session, TEST_HUB_ATTEMPT, None, None)
     }
 
     fn route_task_with_handoff(
         &self,
         stream: TcpStream,
         session: NoiseSession,
+        hub_attempt: HubHelloAttempt,
         outside: Option<OutsideSession>,
         handoff: Option<Arc<super::listener::ListenerHandoff>>,
     ) -> crate::blocking::BlockingTask<()> {
@@ -786,7 +802,13 @@ impl AcceptRouter {
         let router = self.clone();
         crate::blocking::start_blocking("accepted socket routing", move || {
             let _permit = permit;
-            router.route_checked_with_handoff(stream, session, outside, handoff.as_deref());
+            router.route_checked_with_handoff(
+                stream,
+                session,
+                hub_attempt,
+                outside,
+                handoff.as_deref(),
+            );
         })
     }
 
@@ -810,13 +832,14 @@ impl AcceptRouter {
 
     #[cfg(test)]
     pub(super) fn route_checked(&self, stream: TcpStream, session: NoiseSession) {
-        self.route_checked_with_handoff(stream, session, None, None);
+        self.route_checked_with_handoff(stream, session, TEST_HUB_ATTEMPT, None, None);
     }
 
     fn route_checked_with_handoff(
         &self,
         stream: TcpStream,
         session: NoiseSession,
+        hub_attempt: HubHelloAttempt,
         outside: Option<OutsideSession>,
         handoff: Option<&super::listener::ListenerHandoff>,
     ) {
@@ -898,12 +921,17 @@ impl AcceptRouter {
             // is logged because it had already completed Noise authentication.
             let send = || {
                 let stream = Box::new(CountedStream::new(stream, outside));
-                tx.try_send((stream, session, remote_endpoint))
-                    .err()
-                    .map(|error| match error {
-                        mpsc::error::TrySendError::Full(_) => "its accept queue was full",
-                        mpsc::error::TrySendError::Closed(_) => "its peer runtime is gone",
-                    })
+                tx.try_send(RawConnection::accepted_tcp(
+                    stream,
+                    session,
+                    remote_endpoint,
+                    hub_attempt,
+                ))
+                .err()
+                .map(|error| match error {
+                    mpsc::error::TrySendError::Full(_) => "its accept queue was full",
+                    mpsc::error::TrySendError::Closed(_) => "its peer runtime is gone",
+                })
             };
             // Routing can outlive the listener while it waits on SQLite. The
             // last check is here, immediately before the peer queue handoff.
@@ -1320,6 +1348,20 @@ impl RendezvousRuntime {
             begun_earlier,
             mut answer,
         } = withdrawal;
+        if removed && !begun_earlier && self.shared.roster.leave_teardown.defers_missing_row(key) {
+            let store = Arc::clone(&self.shared.store);
+            let missing = matches!(
+                crate::blocking::run_blocking("profile withdrawal roster read", move || {
+                    store.roster_entry(key)
+                })
+                .await,
+                Ok(Ok(None))
+            );
+            if missing && self.shared.roster.leave_teardown.defers_missing_row(key) {
+                // Retry the policy after the terminal's transport is released.
+                return Some(key);
+            }
+        }
         if removed {
             admission.notice_machine(&self.shared, &key.fingerprint(), "unpaired");
         }
@@ -1546,6 +1588,7 @@ impl RendezvousRuntime {
             }
         };
         if let Some(entry) = roster_entry {
+            self.observe_leave_pairing(peer.public_key, &entry);
             self.shared.roster.publish(peer.public_key, entry.clone());
             let verified = entry.effective_verified();
             if verified {
@@ -4117,6 +4160,7 @@ impl RendezvousRuntime {
                 control.try_send(PeerControl::RosterChanged(entry.clone()));
             }
         }
+        self.observe_leave_pairing(pubkey, &entry);
         // A ceremony can commit through another SQLite connection. Wake local
         // readers after publishing admission so a newly admitted peer is visible.
         self.shared.store.management_signals.pairing_changed();
@@ -4152,6 +4196,9 @@ impl RendezvousRuntime {
     }
 
     async fn withdraw_missing_roster_entry(&self, pubkey: PublicKey, current: RosterEntry) {
+        if self.shared.roster.leave_teardown.defers_missing_row(pubkey) {
+            return;
+        }
         if !self.shared.roster.withdraw_if(pubkey, &current) {
             return;
         }
@@ -4190,10 +4237,25 @@ impl RendezvousRuntime {
                 admission.withdraw_roster_entry(withdrawal.clone());
                 control.try_send(PeerControl::RosterChanged(withdrawal.clone()));
             }
+            self.shared
+                .roster
+                .leave_teardown
+                .retirement_published(pubkey);
         }
         self.shared.store.management_signals.pairing_changed();
         self.reconcile_exposure_for_roster(pubkey, &withdrawal)
             .await;
+    }
+
+    fn observe_leave_pairing(&self, pubkey: PublicKey, entry: &RosterEntry) {
+        let holds = &self.shared.roster.leave_teardown;
+        if entry.effective_verified() && holds.fenced(pubkey) {
+            if let Ok(Some(counter)) = self.shared.store.roster_ceremony_counter(pubkey) {
+                if let Ok(counter) = u64::try_from(counter) {
+                    holds.newer_pairing(pubkey, counter);
+                }
+            }
+        }
     }
 
     /// Re-read one CLI-written roster row before deciding a sender's offer.
@@ -4851,10 +4913,11 @@ pub(super) fn spawn_tombstone_retry(
 pub fn build_runtimes_with_control(
     shared: Arc<Shared>,
 ) -> (Vec<PeerRuntime>, AcceptRouter, Arc<RendezvousRuntime>) {
-    let router = AcceptRouter::new_with_roster(
+    let router = AcceptRouter::with_tombstones(
         Arc::clone(&shared.store),
         Arc::clone(&shared.roster),
         Some(Arc::clone(&shared.local_membership)),
+        Arc::clone(&shared.transient_tombstones),
     );
     let _ = shared.remote_pairing.set(router.remote_pairing());
     let control = Arc::new(RendezvousRuntime::new(Arc::clone(&shared), router.clone()));

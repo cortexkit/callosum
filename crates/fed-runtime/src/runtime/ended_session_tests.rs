@@ -327,6 +327,7 @@ async fn an_answer_about_a_change_that_is_being_saved_stays_true_on_the_next_ses
         manager.install_active_session(
             &mut active,
             ActivePeerSession {
+                hub_pairing: None,
                 candidate: candidate("b"),
                 handle: harness.handle.clone(),
                 last_heard: just_heard(),
@@ -397,6 +398,7 @@ async fn an_answer_about_a_change_that_is_being_saved_stays_true_on_the_next_ses
                 exchange_hello(&mut remote, &mut peer_noise, &theirs),
             );
             let prepared = PreparedSession {
+                hub_pairing: None,
                 limits: None,
                 settled_hello_log: None,
                 remote_pairing_generation: None,

@@ -607,9 +607,9 @@ async fn device_hears_removal(case: Removal, class: DeviceClass) {
         let (prepared_tx, resume_rx) = setup.take().unwrap();
         tokio::spawn(async move {
             let mut manager = ConnectionManager::new(peer);
-            let (stream, noise, remote) = manager.runtime.accepted_rx.recv().await.unwrap();
+            let raw = manager.runtime.accepted_rx.recv().await.unwrap();
             let prepared = manager
-                .prepare_session(RawConnection::accepted_tcp(stream, noise, remote))
+                .prepare_session(raw)
                 .await
                 .expect("hello negotiated before unpair");
             prepared_tx.send(()).unwrap();

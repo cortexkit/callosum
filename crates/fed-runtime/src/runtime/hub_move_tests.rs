@@ -1300,6 +1300,10 @@ async fn hub_move_refuses_a_choice_that_came_from_another_computer() {
             .record_session_facts(
                 peer,
                 counter,
+                fed_store::store::HubHelloAttempt {
+                    role_revision: 0,
+                    pairing: Some(counter),
+                },
                 &fed_core::frame::HelloAnnouncement {
                     hub,
                     ..Default::default()

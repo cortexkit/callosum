@@ -652,9 +652,11 @@ impl FedStore {
         let mut repeated_proof = false;
         let result = with_write_transaction(self, |conn| {
             write_ledger_riders(self, conn, peer_fp, &riders)?;
-            let row: Option<LedgerRowState> = conn
+            let row: Option<(LedgerRowState, bool)> = conn
                 .query_row(
-                    "SELECT state, outcome_kind, outcome_body, reservation_bytes, outcome_binary
+                    "SELECT state, outcome_kind, outcome_body, reservation_bytes, outcome_binary,
+                            EXISTS (SELECT 1 FROM ledger_meta WHERE peer_fp = ?1
+                                    AND incarnation = ?2 AND expired_floor_seq >= ?3)
                      FROM dedup_ledger
                      WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
                     rusqlite::params![
@@ -664,16 +666,22 @@ impl FedStore {
                     ],
                     |row| {
                         Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
+                            (
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ),
+                            row.get(5)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((state, stored_kind, stored_body, reservation_bytes, stored_binary)) = row
+            let Some((
+                (state, stored_kind, stored_body, reservation_bytes, stored_binary),
+                expired,
+            )) = row
             else {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             };
@@ -816,10 +824,10 @@ impl FedStore {
                 update_usage_row(conn, peer_fp, next_usage)?;
             }
             append_audit_rows_tx(conn, audit)?;
-            // A device removed while this dispatch ran keeps no ledger: its
-            // outcome and audit rows commit above, and the row goes in the
-            // same commit (see `retire_serving_ledger_conn`).
-            if serving_peer_removed_conn(conn, peer_key)? {
+            // Retirement raises the floor but leaves running calls to settle.
+            // The same key may already be paired again. Never turn an expired
+            // admission back into a replayable result for that new pairing.
+            if expired || serving_peer_removed_conn(conn, peer_key)? {
                 conn.execute(
                     "DELETE FROM dedup_ledger WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
                     rusqlite::params![

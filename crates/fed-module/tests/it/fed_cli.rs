@@ -1521,6 +1521,10 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
         .record_session_facts(
             computer,
             TRUST_CONFIRMER_GENERATION,
+            fed_store::store::HubHelloAttempt {
+                role_revision: 0,
+                pairing: Some(TRUST_CONFIRMER_GENERATION),
+            },
             &fed_core::frame::HelloAnnouncement {
                 hub: Some(fed_core::frame::HubAnnouncement {
                     choice: fed_core::frame::HubChoice {

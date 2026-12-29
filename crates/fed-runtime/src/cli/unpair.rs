@@ -8,7 +8,17 @@ pub(crate) enum UnpairError {
     Storage(String),
 }
 
+#[cfg(test)]
 pub(crate) fn unpair(store: &Path, fingerprint: &str) -> Result<(), UnpairError> {
+    unpair_in(store, None, fingerprint)
+}
+
+/// `live` is the running service's own store, when it is the one that unpairs.
+pub(crate) fn unpair_in(
+    store: &Path,
+    live: Option<&crate::store::FedStore>,
+    fingerprint: &str,
+) -> Result<(), UnpairError> {
     fn storage(error: impl std::fmt::Display) -> UnpairError {
         UnpairError::Storage(format!("could not unpair device: {error}"))
     }
@@ -22,7 +32,11 @@ pub(crate) fn unpair(store: &Path, fingerprint: &str) -> Result<(), UnpairError>
         .chain(roster.into_iter().map(|(key, _)| key))
         .find(|key| key.fingerprint() == fingerprint)
         .ok_or(UnpairError::UnknownPeer)?;
-    match crate::store::rdv_cli_unpair_device(store, peer).map_err(storage)? {
+    let retired = match live {
+        Some(live) => crate::store::unpair_device(live, peer),
+        None => crate::store::rdv_cli_unpair_device(store, peer),
+    };
+    match retired.map_err(storage)? {
         RosterRetirementOutcome::Retired | RosterRetirementOutcome::NoSuchRow => Ok(()),
         other => Err(storage(format!("roster retirement refused: {other:?}"))),
     }

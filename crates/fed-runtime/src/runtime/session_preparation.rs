@@ -106,8 +106,8 @@ impl SessionPreparation {
         let own = shared.keypair.public().fingerprint();
         let (hub, hub_detached) = match shared
             .store
-            .hub_effective_role(&own)
-            .map(|role| role.choice)
+            .hub_hello_snapshot(&own, peer.public_key)
+            .map(|snapshot| snapshot.role.choice)
         {
             Ok(EffectiveHubChoice::Detached(_)) => (None, true),
             Ok(EffectiveHubChoice::Shared(hub)) => (hub, false),
@@ -135,6 +135,7 @@ impl SessionPreparation {
     async fn record_peer_announcement(
         &self,
         captured_ceremony_counter: Option<i64>,
+        hub_attempt: HubHelloAttempt,
         announced: &HelloAnnouncement,
     ) -> Result<(), crate::blocking::BlockingTaskFailed> {
         let shared = Arc::clone(&self.shared);
@@ -147,6 +148,7 @@ impl SessionPreparation {
                 &peer,
                 &admission,
                 captured_ceremony_counter,
+                hub_attempt,
                 &announced,
             )
         })
@@ -223,6 +225,7 @@ impl SessionPreparation {
         peer: &Peer,
         admission: &PeerAdmission,
         captured_ceremony_counter: Option<i64>,
+        hub_attempt: HubHelloAttempt,
         announced: &HelloAnnouncement,
     ) {
         let fingerprint = peer.public_key.fingerprint();
@@ -260,10 +263,13 @@ impl SessionPreparation {
         let Some(captured) = captured_ceremony_counter else {
             return;
         };
-        match shared
-            .store
-            .record_session_facts(peer.public_key, captured, announced, unix_now_ms())
-        {
+        match shared.store.record_session_facts(
+            peer.public_key,
+            captured,
+            hub_attempt,
+            announced,
+            unix_now_ms(),
+        ) {
             Ok(SessionFactsOutcome::Applied {
                 name_conflict,
                 keys,
@@ -674,9 +680,13 @@ impl SessionPreparation {
                 return None;
             }
         }
-        self.record_peer_announcement(captured_ceremony_counter, &negotiated.peer_announcement)
-            .await
-            .ok()?;
+        self.record_peer_announcement(
+            captured_ceremony_counter,
+            raw.hub_attempt,
+            &negotiated.peer_announcement,
+        )
+        .await
+        .ok()?;
         self.record_app_version(captured_ceremony_counter, &negotiated)
             .await;
 
@@ -708,6 +718,7 @@ impl SessionPreparation {
             own_record_hello,
             remote_pairing_generation: captured_ceremony_counter
                 .and_then(|counter| counter.try_into().ok()),
+            hub_pairing: raw.hub_attempt.pairing,
             settled_hello_log: Some(settled_hello_log),
         })
     }

@@ -506,7 +506,7 @@ impl FedStore {
                 return Ok(outcome);
             }
             choose(&tx, None, Some(own), own)?;
-            tx.commit()?;
+            self.commit_hub_hello(tx)?;
             Ok(outcome)
         })?;
         if outcome == UnconfirmedSelfChoice::FirstChoice {
@@ -530,7 +530,7 @@ impl FedStore {
             }
             let old = read(&tx)?;
             choose(&tx, old, fingerprint, set_by)?;
-            tx.commit()?;
+            self.commit_hub_hello(tx)?;
             Ok(true)
         })?;
         if changed {
@@ -612,7 +612,7 @@ impl FedStore {
             }
             choose(&tx, old, Some(&target), own)?;
             tx.execute("UPDATE hub SET after_pairing = 1 WHERE singleton = 1", [])?;
-            tx.commit()?;
+            self.commit_hub_hello(tx)?;
             Ok(AfterPairingChoice::Chosen)
         })?;
         if outcome == AfterPairingChoice::Chosen {
@@ -660,14 +660,16 @@ impl FedStore {
                     } else {
                         tx.execute("DELETE FROM hub_local_pin", [])?;
                     }
+                    // This pin is projected only to the local bus, never in hello.
+                    tx.commit()?;
                 }
                 EffectiveHubChoice::Shared(Some(mut hub)) => {
                     hub.pin = pin;
                     write(&tx, &hub)?;
+                    self.commit_hub_hello(tx)?;
                 }
                 EffectiveHubChoice::Shared(None) => return Ok(false),
             }
-            tx.commit()?;
             Ok(true)
         })?;
         if changed {

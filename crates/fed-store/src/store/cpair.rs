@@ -973,7 +973,7 @@ impl FedStore {
                 ));
             }
         };
-        let granted = with_write_transaction(self, |tx| {
+        let granted = with_hello_pairing_transaction(self, |tx| {
             // The deadline is judged by the clock now, after the journal and
             // the write lock were taken, not by when the caller asked.
             let now = now.max(fed_core::time::now_ms());

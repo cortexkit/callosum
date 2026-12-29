@@ -166,7 +166,7 @@ impl FedStore {
             let own = plan.own.fingerprint();
             let wanted = plan.peer.unwrap_or(plan.own).fingerprint();
             hub::choose(&tx, hub::read(&tx)?, Some(&wanted), &own)?;
-            tx.commit()?;
+            self.commit_hub_hello(tx)?;
             Ok(HubMoveWrite::Done)
         });
         // After an error the choice may be written all the same, so readers look again.

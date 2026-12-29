@@ -36,14 +36,16 @@ use fed_core::{
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use subc_control::RouteTargetPin;
-use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+#[cfg(test)]
+use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     effect_status_hold::{RunningDispatch, RunningDispatches},
     runtime::{
-        declared_operations as phone_switches, CatalogWatchValue, DispatchAuthoritySnapshot,
-        InboundDispatchGuard, PeerAdmission,
+        declared_operations as phone_switches, phone_management, CatalogWatchValue,
+        DispatchAuthoritySnapshot, InboundDispatchGuard, PeerAdmission,
     },
     store::{AuditEvent, FedStore},
     subc::{PeerDispatchStage, PeerDispatchTimings},
@@ -55,6 +57,11 @@ use crate::store::FaultPoint;
 mod audit_queue;
 mod canonical;
 mod effect_registry;
+mod execution_budget;
+pub(crate) use execution_budget::{ExecutionBudget, ExecutionPermit};
+mod final_start;
+mod phone_mutation;
+pub(crate) use phone_mutation::AdmittedPhoneMutation;
 mod never_federate;
 mod restart_wait;
 
@@ -499,6 +506,12 @@ pub trait LocalDispatch: Send + Sync + 'static {
             && !phone_switches::is_own_declared_operation_call(module, surface, name)
             && !crate::remote_pairing_batch::offer_operation(module, surface, name)
     }
+
+    /// Only an ordinary peer dispatch has the session and pairing needed by
+    /// the phone-management gate.
+    async fn admits_phone_management(&self) -> bool {
+        false
+    }
     /// Execute the (already exposure-checked, canonicalized) body against
     /// the local module. Cancellation of the returned future MUST be safe:
     /// the forwarder drops it when it abandons the dispatch -- a pure call on
@@ -543,6 +556,7 @@ pub struct PreparedDispatch {
     pub(crate) selector: Option<subc_protocol::scope::ScopeSelector>,
     pub(crate) _lease: Option<Arc<dyn Send + Sync>>,
     pub(crate) _scope_guard: Option<Arc<InboundDispatchGuard>>,
+    pub(crate) phone_mutation: Option<Arc<AdmittedPhoneMutation>>,
 }
 
 #[derive(Clone)]
@@ -713,9 +727,7 @@ pub struct OutboundCallFrame {
     pub binary: bool,
     /// A replay omitted its stored body because the current peer cap is smaller.
     pub body_omitted: bool,
-    /// Keeps the inbound-dispatch guard alive until the session command is queued,
-    /// so membership drain cannot finish before the terminal handoff.
-    pub(crate) wire_handoff: Option<Arc<InboundDispatchGuard>>,
+    pub(crate) wire_handoff: Option<Arc<phone_mutation::TerminalHandoff>>,
     /// The audit row that must be durable before this frame is sent. Such a
     /// frame goes through the session's audit queue, which writes the row and
     /// then sends the frame; `None` for a frame with no row of its own.
@@ -764,11 +776,6 @@ impl OutboundCallFrame {
         }
     }
 
-    pub(crate) fn with_wire_handoff(mut self, guard: Option<InboundDispatchGuard>) -> Self {
-        self.wire_handoff = guard.map(Arc::new);
-        self
-    }
-
     fn with_pending_audit(mut self, event: AuditEvent) -> Self {
         self.pending_audit = Some(Box::new(event));
         self
@@ -777,122 +784,6 @@ impl OutboundCallFrame {
     /// Whether this frame carries an audit row that must be written first.
     pub(crate) fn needs_audit(&self) -> bool {
         self.pending_audit.is_some()
-    }
-}
-
-/// A peer-static-key execution budget shared by every session forwarder.
-///
-/// Tokio's semaphore owns the usable permits. The small synchronous state only
-/// tracks resize debt so a lower primary-session limit can grandfather permits
-/// that are already held without allowing new dispatches above the new limit.
-///
-/// THIS BUDGET SIZES CALLS THAT END. Every holder is a dispatch running against
-/// a deadline, so a permit is short-lived and the capacity bounds concurrency
-/// rather than lifetime. A HELD-OPEN CALL BREAKS THAT ASSUMPTION AND MUST NOT
-/// TAKE A PERMIT FROM HERE: it holds one for the life of a subscription, so N
-/// of them permanently remove N slots from a budget whose default is 64, and
-/// the surface answers `fed_busy` to every ordinary call after that. The
-/// failure is a whole-surface outage caused by clients doing exactly what the
-/// feature invited, and it is not observable in testing at low N -- it arrives
-/// when the Nth phone subscribes.
-///
-/// That is why subscriptions (fed-wire §8.9, the `subscribe-v1` feature) have
-/// their own limits rather than a larger number here: `max_subscriptions` per
-/// peer, a capped dedicated watch route per module, and their own open-rate
-/// bucket. None of them takes an `ExecutionBudget` permit. Raising this
-/// capacity instead would only trade the outage for a slower one, with unary
-/// traffic sharing a pool with holders that never return.
-pub(crate) struct ExecutionBudget {
-    slots: Arc<Semaphore>,
-    resize: StdMutex<ExecutionResize>,
-}
-
-struct ExecutionResize {
-    target_capacity: usize,
-    semaphore_capacity: usize,
-    share_permits: usize,
-}
-
-impl ExecutionBudget {
-    pub(crate) fn new(capacity: usize) -> Arc<Self> {
-        Arc::new(Self {
-            slots: Arc::new(Semaphore::new(capacity)),
-            resize: StdMutex::new(ExecutionResize {
-                target_capacity: capacity,
-                semaphore_capacity: capacity,
-                share_permits: 0,
-            }),
-        })
-    }
-
-    pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<ExecutionPermit> {
-        let _resize = self.resize.lock().unwrap_or_else(|p| p.into_inner());
-        Arc::clone(&self.slots)
-            .try_acquire_owned()
-            .ok()
-            .map(|permit| ExecutionPermit {
-                budget: Arc::clone(self),
-                permit: Some(permit),
-                share: false,
-            })
-    }
-
-    pub(crate) fn try_acquire_share(self: &Arc<Self>) -> Option<ExecutionPermit> {
-        let mut resize = self.resize.lock().unwrap_or_else(|p| p.into_inner());
-        if self.slots.available_permits() < 2
-            || resize.share_permits >= fed_core::share::SHARE_PERMITS_MAX
-        {
-            return None;
-        }
-        let permit = Arc::clone(&self.slots).try_acquire_owned().ok()?;
-        resize.share_permits += 1;
-        Some(ExecutionPermit {
-            budget: Arc::clone(self),
-            permit: Some(permit),
-            share: true,
-        })
-    }
-
-    pub(crate) fn resize(&self, capacity: usize) {
-        let mut resize = self.resize.lock().unwrap_or_else(|p| p.into_inner());
-        resize.target_capacity = capacity;
-        if capacity < resize.semaphore_capacity {
-            let requested = resize.semaphore_capacity - capacity;
-            let forgotten = self.slots.forget_permits(requested);
-            resize.semaphore_capacity -= forgotten;
-        } else if capacity > resize.semaphore_capacity {
-            let added = capacity - resize.semaphore_capacity;
-            self.slots.add_permits(added);
-            resize.semaphore_capacity = capacity;
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn available_permits(&self) -> usize {
-        self.slots.available_permits()
-    }
-}
-
-pub(crate) struct ExecutionPermit {
-    budget: Arc<ExecutionBudget>,
-    permit: Option<OwnedSemaphorePermit>,
-    share: bool,
-}
-
-impl Drop for ExecutionPermit {
-    fn drop(&mut self) {
-        let mut resize = self.budget.resize.lock().unwrap_or_else(|p| p.into_inner());
-        if self.share {
-            resize.share_permits -= 1;
-        }
-        if let Some(permit) = self.permit.take() {
-            if resize.semaphore_capacity > resize.target_capacity {
-                permit.forget();
-                resize.semaphore_capacity -= 1;
-            } else {
-                drop(permit);
-            }
-        }
     }
 }
 
@@ -1691,73 +1582,6 @@ impl<D: LocalDispatch> Forwarder<D> {
         let _ = flushed.await;
     }
 
-    async fn final_start(
-        &self,
-        peer: &Peer,
-        surface: CallSurfaceKind,
-        module: &str,
-        name: &str,
-        snapshot: &DispatchAuthoritySnapshot,
-    ) -> Result<Option<InboundDispatchGuard>, FinalStartRefusal> {
-        #[cfg(test)]
-        {
-            let wait = self
-                .final_start_wait
-                .lock()
-                .expect("final start wait lock poisoned")
-                .take();
-            if let Some(wait) = wait {
-                let _ = wait.entered.send(());
-                let _ = wait.release.await;
-            }
-        }
-        if surface == CallSurfaceKind::Management
-            && name == fed_core::profile::QUANTUM_SAFE_VAULT_OPERATION
-            && !self.quantum_safe
-        {
-            return Err(FinalStartRefusal::link_not_quantum_safe());
-        }
-        if surface == CallSurfaceKind::Management
-            && fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name)
-        {
-            let Some(authority) = self.authority.as_ref().cloned() else {
-                return Ok(None);
-            };
-            let store = Arc::clone(&self.store);
-            let peer = peer.clone();
-            let module = module.to_owned();
-            let name = name.to_owned();
-            let snapshot = snapshot.clone();
-            return crate::blocking::run_blocking("approver vault dispatch fence", move || {
-                let _fence = store
-                    .remote_vault_fence
-                    .lock()
-                    .map_err(|_| FinalStartRefusal::plain("fed_not_exposed"))?;
-                match store.remote_pair_vault_hold(peer.public_key) {
-                    Ok(None) => {}
-                    Ok(Some(_)) => return Err(FinalStartRefusal::vault_hold()),
-                    Err(_) => return Err(FinalStartRefusal::plain("fed_not_exposed")),
-                }
-                authority
-                    .final_start_checked(&peer, surface, &module, &name, &snapshot)
-                    .map(Some)
-                    .map_err(FinalStartRefusal::plain)
-            })
-            .await
-            .unwrap_or_else(|_| Err(FinalStartRefusal::plain("fed_not_exposed")));
-        }
-        match &self.authority {
-            Some(authority) => authority
-                .final_start_checked(peer, surface, module, name, snapshot)
-                .map(Some)
-                .map_err(FinalStartRefusal::plain),
-            // The legacy constructor remains available for profile-only unit
-            // tests. Runtime-created forwarders always install an authority and
-            // therefore cannot take this compatibility path.
-            None => Ok(None),
-        }
-    }
-
     /// The terminal for a call the final-start fence refused. A route that no
     /// longer permits the call is a definite refusal; a module or grant that
     /// is not settled yet is transient, like the same verdict at the first
@@ -2234,9 +2058,12 @@ impl<D: LocalDispatch> Forwarder<D> {
             canonicalize_framed_management_body(&call.body)
                 .map_err(|message| PreAdmissionRefusal::new("", "fed_bad_call", &message))?
         } else {
-            surface
-                .canonicalize(&call.body)
-                .map_err(|message| PreAdmissionRefusal::new("", "fed_bad_call", &message))?
+            surface.canonicalize(&call.body).or_else(|message| {
+                (surface_kind == CallSurfaceKind::Management)
+                    .then(|| phone_management::malformed_call(&call.module, &call.body))
+                    .flatten()
+                    .ok_or_else(|| PreAdmissionRefusal::new("", "fed_bad_call", &message))
+            })?
         };
         if matches!(
             canonical.name.as_str(),
@@ -2269,6 +2096,24 @@ impl<D: LocalDispatch> Forwarder<D> {
                 .map_err(|code| {
                 PreAdmissionRefusal::new(&canonical.name, code, "invalid batch offer parameters")
             })?;
+        }
+        let phone_operation =
+            phone_management::operation(&call.module, surface_kind, &canonical.name);
+        if phone_operation.is_some() {
+            if let Some(code) = self
+                .authority
+                .as_ref()
+                .and_then(|authority| authority.session_refusal(&call.authority_snapshot))
+                .filter(|code| {
+                    *code != "fed_admission_fenced" || call.authority_snapshot.effective_verified
+                })
+            {
+                return Err(PreAdmissionRefusal::new(
+                    &canonical.name,
+                    code,
+                    "serving session no longer admits calls",
+                ));
+            }
         }
         if !self
             .dispatch
@@ -2339,6 +2184,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         if matches!(surface_kind, CallSurfaceKind::Management)
             && !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&canonical.name.as_str())
             && !batch_offer
+            && phone_operation.is_none()
             && call.authority_snapshot.module_unavailable(&call.module)
         {
             return Err(PreAdmissionRefusal::new(
@@ -2527,6 +2373,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         if is_watch
             || (batch_offer && canonical.name == crate::remote_pairing_batch::OFFER_WATCH)
             || (approval_call && canonical.name == crate::presence::WATCH)
+            || phone_operation == Some(phone_management::Operation::Watch)
         {
             // A watch is never a unary call, whatever this session negotiated:
             // it is held open only as a subscription (fed-wire §8.1, §8.9).
@@ -2775,6 +2622,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         let admission_call = call_meta.clone();
         let late_effect = effect.clone();
         let execution_budget = Arc::clone(&self.execution_budget);
+        let peer_authority = self.authority.clone();
         let drain = Arc::clone(&self.drain);
         let blocking_precommit = Arc::clone(&precommit);
         let reservation_bytes = self.peer_max_body_bytes;
@@ -2819,6 +2667,14 @@ impl<D: LocalDispatch> Forwarder<D> {
             let mut acquire = || {
                 let ledgered = (!passes_drain).then(|| drain.hold_ledgered());
                 if ledgered.is_some() && drain.is_draining() {
+                    return false;
+                }
+                // A leave can win the store transaction after this call passed
+                // its final start check. Only fresh admissions need a slot.
+                if peer_authority
+                    .as_ref()
+                    .is_some_and(|peer| peer.phone_leave_fenced())
+                {
                     return false;
                 }
                 execution_budget.try_acquire().is_some_and(|permit| {
@@ -3031,6 +2887,14 @@ impl<D: LocalDispatch> Forwarder<D> {
         // The gauge unit now belongs to the dispatch task, which releases it
         // once the outcome is recorded or the row abandoned.
         let admitted_at = tokio::time::Instant::now();
+        if phone_management::operation(&call.module, surface_kind, &canonical.name)
+            == Some(phone_management::Operation::Mutation)
+        {
+            prepared.phone_mutation = Some(Arc::new(AdmittedPhoneMutation::new(
+                effect,
+                canonical.name.clone(),
+            )));
+        }
         prepared.timings = Some(timings);
         let mut task = self.dispatch_task(
             &call,
@@ -3142,7 +3006,11 @@ impl<D: LocalDispatch> Forwarder<D> {
                         message: DRAINING_MESSAGE.to_string(),
                     });
                 }
-                let Some(permit) = self.execution_budget.try_acquire() else {
+                let presence_answer = !call.framed
+                    && canonical.name == crate::presence::ANSWER
+                    && answers_presence(&call.module, surface_kind, &canonical.name);
+                let Some(permit) = self.execution_budget.try_acquire_for_pure(presence_answer)
+                else {
                     break 'admission Err(AdmissionDecision::Refuse {
                         code: "fed_busy",
                         message: "max_in_flight reached".to_string(),
@@ -3574,7 +3442,7 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// deadline, cancel or session close already ended the call on the wire.
     async fn run_ledgered(
         task: DispatchTask<D>,
-        execution_permit: ExecutionPermit,
+        mut execution_permit: ExecutionPermit,
         ledgered_hold: Option<LedgeredInFlight>,
         running: RunningDispatch,
         admitted_at: tokio::time::Instant,
@@ -3607,8 +3475,12 @@ impl<D: LocalDispatch> Forwarder<D> {
         // recorded or abandoned the ledger row and queued its terminal.
         let _ledgered_hold = ledgered_hold;
         let mut wire_handoff = final_start_guard;
+        if prepared.phone_mutation.is_some() && call_name == phone_management::INTRODUCE {
+            execution_permit.mark_introduction();
+        }
         let mut execution_permit = Some(execution_permit);
         let dispatch_body = body;
+        let phone_mutation = prepared.phone_mutation.clone();
         let mut dispatch_task = tokio::spawn({
             let dispatch = Arc::clone(&dispatch);
             let effect = effect.clone();
@@ -3658,7 +3530,14 @@ impl<D: LocalDispatch> Forwarder<D> {
                 let settlement_module = module.clone();
                 let settlement_call_name = call_name.clone();
                 let settlement_call_meta = call_meta.clone();
+                let settlement_phone_mutation = phone_mutation.clone();
                 let settlement = ledger_completion_unit(move || {
+                    #[cfg(test)]
+                    if settlement_call_name == phone_management::LEAVE {
+                        settlement_store
+                            .fault_hooks()
+                            .check(FaultPoint::AfterTerminalBeforeSettle);
+                    }
                     // Dropped on every way out of this unit, once the ledger
                     // holds what this dispatch will ever record.
                     let _running = running;
@@ -3669,6 +3548,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         module: &settlement_module,
                         tool: &settlement_call_name,
                         payload_len,
+                        phone_mutation: settlement_phone_mutation.as_deref(),
                     };
                     let dispatch_frame = dispatch_outcome_to_frame(
                         &settlement_effect,
@@ -3763,7 +3643,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 })
                 .await;
 
-                match settlement {
+                let frame = match settlement {
                     Ok((frame, settled)) => {
                         #[cfg(any(test, feature = "fault-hooks"))]
                         if settled {
@@ -3773,8 +3653,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         }
                         #[cfg(not(any(test, feature = "fault-hooks")))]
                         let _ = settled;
-                        let frame = frame.with_wire_handoff(wire_handoff.take());
-                        let _ = out.send(frame).await;
+                        frame
                     }
                     Err(error) => {
                         tracing::error!(target: "forwarder", effect_id = %effect, %error,
@@ -3786,16 +3665,17 @@ impl<D: LocalDispatch> Forwarder<D> {
                             tracing::error!(target: "forwarder", effect_id = %effect,
                                 "the queue of the call ledger refused to release a call");
                         }
-                        let frame = control_terminal(
+                        control_terminal(
                             &effect,
                             FED_DISPATCH_AMBIGUOUS,
                             "local dispatch outcome could not be recorded",
                         )
                         .0
-                        .with_wire_handoff(wire_handoff.take());
-                        let _ = out.send(frame).await;
                     }
-                }
+                };
+                let frame =
+                    frame.with_ledgered_handoff(wire_handoff.take(), phone_mutation.as_deref());
+                let _ = out.send(frame).await;
             }
             TerminalChoice::Deadline | TerminalChoice::Cancelled | TerminalChoice::Shutdown => {
                 // These advisories end only the wire arm. The admitted mutation
@@ -3843,6 +3723,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                                 module: &module,
                                 tool: &call_name,
                                 payload_len,
+                                phone_mutation: phone_mutation.as_deref(),
                             };
                             match late_joined_dispatch_frame(&effect, &module, outcome, true) {
                                 Some(DispatchFrame::Terminal {
@@ -3912,14 +3793,16 @@ impl<D: LocalDispatch> Forwarder<D> {
                         let _ = (&mut dispatch_task).await;
                         drop(execution_permit.take());
                         if let Err(error) = ledger_completion_unit(move || {
-                            append_allowed_audit(
-                                &store,
-                                &peer_fingerprint,
-                                &effect,
-                                &module,
-                                &call_name,
+                            LedgeredAudit {
+                                store: &store,
+                                peer_fingerprint: &peer_fingerprint,
+                                effect: &effect,
+                                module: &module,
+                                tool: &call_name,
                                 payload_len,
-                            );
+                                phone_mutation: phone_mutation.as_deref(),
+                            }
+                            .append_allowed();
                             log_refused_abandon(
                                 admission.abandon_admitted(&peer_fingerprint, &effect),
                                 &effect,
@@ -3956,14 +3839,16 @@ impl<D: LocalDispatch> Forwarder<D> {
                 .0
                 .with_wire_handoff(wire_handoff.take());
                 if let Err(error) = ledger_completion_unit(move || {
-                    append_allowed_audit(
-                        &store,
-                        &peer_fingerprint,
-                        &effect,
-                        &module,
-                        &call_name,
+                    LedgeredAudit {
+                        store: &store,
+                        peer_fingerprint: &peer_fingerprint,
+                        effect: &effect,
+                        module: &module,
+                        tool: &call_name,
                         payload_len,
-                    );
+                        phone_mutation: phone_mutation.as_deref(),
+                    }
+                    .append_allowed();
                     if let Some(hold) = &registry_hold {
                         hold.end();
                     }
@@ -4742,20 +4627,6 @@ fn payload_audit_detail(payload_len: Option<usize>, detail: Option<String>) -> O
     })
 }
 
-fn append_allowed_audit(
-    store: &FedStore,
-    peer_fingerprint: &str,
-    effect: &EffectRef,
-    module: &str,
-    tool: &str,
-    payload_len: Option<usize>,
-) {
-    let event = allowed_audit_event(peer_fingerprint, effect, module, tool, payload_len);
-    if let Err(error) = store.append_audit(&event) {
-        tracing::error!(target: "forwarder", %error, "could not write an audit row");
-    }
-}
-
 fn settled_audit_event(
     peer_fingerprint: &str,
     effect: &EffectRef,
@@ -4801,18 +4672,33 @@ struct LedgeredAudit<'a> {
     tool: &'a str,
     /// A framed call's payload length, recorded on the `allowed` row.
     payload_len: Option<usize>,
+    phone_mutation: Option<&'a AdmittedPhoneMutation>,
 }
 
 impl LedgeredAudit<'_> {
-    fn append_allowed(&self) {
-        append_allowed_audit(
-            self.store,
+    fn allowed(&self) -> AuditEvent {
+        let mut event = allowed_audit_event(
             self.peer_fingerprint,
             self.effect,
             self.module,
             self.tool,
             self.payload_len,
         );
+        if let Some(phone) = self.phone_mutation {
+            event.detail = payload_audit_detail(self.payload_len, phone.audit_detail());
+        }
+        event
+    }
+
+    fn append_allowed(&self) {
+        let mut event = self.allowed();
+        if self.phone_mutation.is_some() {
+            // The audit can report uncertainty without recording a ledger result.
+            event.outcome = Some(FED_DISPATCH_AMBIGUOUS.into());
+        }
+        if let Err(error) = self.store.append_audit(&event) {
+            tracing::error!(target: "forwarder", %error, "could not write an audit row");
+        }
     }
 
     /// Record `frame` as the call's outcome together with its `allowed` and
@@ -4828,13 +4714,7 @@ impl LedgeredAudit<'_> {
         not_dispatched: bool,
     ) -> Result<(), String> {
         let rows = [
-            allowed_audit_event(
-                self.peer_fingerprint,
-                self.effect,
-                self.module,
-                self.tool,
-                self.payload_len,
-            ),
+            self.allowed(),
             settled_audit_event(
                 self.peer_fingerprint,
                 self.effect,

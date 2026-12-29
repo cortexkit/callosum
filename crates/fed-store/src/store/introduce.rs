@@ -16,6 +16,10 @@ use fed_core::introduce::{
 use rand::TryRngCore as _;
 use std::collections::HashSet;
 
+#[path = "phone_introduction.rs"]
+mod phone;
+pub use phone::PhoneIntroductionError;
+
 /// The most introductions of one introducer that can be undecided at a time:
 /// an account has at most this many devices.
 const MAX_LIVE_PER_INTRODUCER: i64 = 50;
@@ -535,16 +539,8 @@ impl FedStore {
     /// Every introduction that this computer makes or made within the last 30
     /// days, the newest first.
     pub fn introductions_made(&self, now: u64) -> Result<Vec<Made>, StoreError> {
-        self.store.with_conn(|conn| {
-            conn.prepare_cached(concat!(
-                "SELECT ",
-                made_columns!(),
-                " FROM introductions_made WHERE created_ms > ?1
-                  ORDER BY created_ms DESC, rowid DESC"
-            ))?
-            .query_map([sql_integer(now.saturating_sub(LIFETIME_MS))?], made_row)?
-            .collect()
-        })
+        self.store
+            .with_conn(|conn| introductions_made_conn(conn, now))
     }
 
     /// The machine ids of all computers whose pairing works, as bound at the
@@ -679,6 +675,20 @@ impl FedStore {
         }
         Ok(())
     }
+}
+
+pub(super) fn introductions_made_conn(
+    conn: &rusqlite::Connection,
+    now: u64,
+) -> rusqlite::Result<Vec<Made>> {
+    conn.prepare_cached(concat!(
+        "SELECT ",
+        made_columns!(),
+        " FROM introductions_made WHERE created_ms > ?1
+          ORDER BY created_ms DESC, rowid DESC"
+    ))?
+    .query_map([sql_integer(now.saturating_sub(LIFETIME_MS))?], made_row)?
+    .collect()
 }
 
 fn running_conn(
@@ -1251,7 +1261,7 @@ impl FedStore {
     ) -> Result<Commit, StoreError> {
         let mut journal = lock_roster_retirement_journal(self.data_dir())?;
         let mut renamed = false;
-        let commit = with_write_transaction(self, |tx| {
+        let commit = with_hello_pairing_transaction(self, |tx| {
             // The 30 days are judged after the locks were taken.
             let now = now.max(now_unix_ms());
             let only = |state| Commit {
@@ -1291,7 +1301,13 @@ impl FedStore {
                     {
                         super::paired_devices::bump_revision(tx)?;
                     }
-                    delete_roster_row_tx(tx, Some(&mut journal), &old_hex, version).map_err(sql)?;
+                    delete_roster_row_tx(
+                        tx,
+                        Some(&mut RetirementJournal::new(&mut journal)),
+                        &old_hex,
+                        version,
+                    )
+                    .map_err(sql)?;
                     forget_ledgers_tx(tx, &old_hex).map_err(sql)?;
                     renamed = self.renew_instance_tx(tx, instance::Renewal::Unpaired)?;
                     Some(old)
@@ -1464,7 +1480,7 @@ impl FedStore {
     /// End a pairing whose computer turned out to be another one than the one
     /// that was introduced.
     pub fn end_introduced_pairing(&self, peer: PublicKey) -> Result<(), StoreError> {
-        unpair_device_unmarked(&self.database_path, peer).map(|_| ())
+        unpair_device_unmarked(self, peer).map(|_| ())
     }
 
     /// Whether the pairing with `peer` came through an introduction and the

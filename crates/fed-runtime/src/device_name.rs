@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use subc_client_rs::HandlerOutcome;
 use subc_protocol::ErrorBody;
 
-use crate::rdv_control::{device_update_client, device_update_url};
+use crate::rdv_control::{device_update_client, device_update_client_builder, device_update_url};
 use crate::secret_ops::Context;
 
 pub(crate) const REFUSED: &str = "fed_rename_refused";
@@ -24,12 +24,12 @@ fn refused(reason: &str, message: impl Into<String>) -> ErrorBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Rename {
+pub(crate) struct Rename {
     name: String,
 }
 
 impl Rename {
-    fn parse(params: Value) -> Result<Self, ErrorBody> {
+    pub(crate) fn parse(params: Value) -> Result<Self, ErrorBody> {
         let rename: Self = serde_json::from_value(params)
             .map_err(|_| ErrorBody::new("fed_bad_request", "rename expects a name string"))?;
         let name = checked_name(&rename.name)?;
@@ -90,9 +90,30 @@ fn name_request(
     device_token: &str,
     rename: &Rename,
 ) -> Result<RequestBuilder, ErrorBody> {
+    build_name_request(control_url, device_token, rename, device_update_client)
+}
+
+pub(crate) fn phone_name_request(
+    control_url: &str,
+    device_token: &str,
+    rename: &Rename,
+) -> Result<RequestBuilder, ErrorBody> {
+    build_name_request(control_url, device_token, rename, || {
+        device_update_client_builder()
+            .retry(reqwest::retry::never())
+            .build()
+    })
+}
+
+fn build_name_request(
+    control_url: &str,
+    device_token: &str,
+    rename: &Rename,
+    client: impl FnOnce() -> Result<reqwest::Client, reqwest::Error>,
+) -> Result<RequestBuilder, ErrorBody> {
     let url = device_update_url(control_url, DEVICE_NAME_PATH)
         .map_err(|error| ErrorBody::new(FAILED, error))?;
-    Ok(device_update_client()
+    Ok(client()
         .map_err(|error| ErrorBody::new(UNAVAILABLE, error.to_string()))?
         .put(url)
         .bearer_auth(device_token)
@@ -110,6 +131,30 @@ async fn put_name(control_url: &str, device_token: &str, rename: &Rename) -> Res
             )
         })?;
     name_reply(response.status(), read_refusal_body(response)).await
+}
+
+/// A phone must distinguish a refusal from an attempt that may have renamed
+/// the computer. Unlike a direct call, it cannot take other statuses as a
+/// definitive answer or relay the account service's response text.
+pub(crate) async fn phone_name_reply(request: RequestBuilder) -> PhoneNameReply {
+    match request.send().await {
+        Ok(response) => match response.status() {
+            StatusCode::OK => PhoneNameReply::Renamed,
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND => {
+                PhoneNameReply::Refused
+            }
+            _ => PhoneNameReply::Unknown,
+        },
+        Err(error) if error.is_builder() || error.is_connect() => PhoneNameReply::NotSent,
+        Err(_) => PhoneNameReply::Unknown,
+    }
+}
+
+pub(crate) enum PhoneNameReply {
+    Renamed,
+    Refused,
+    NotSent,
+    Unknown,
 }
 
 async fn name_reply(

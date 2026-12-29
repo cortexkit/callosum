@@ -413,6 +413,7 @@ async fn origin_watch_provider_session_loss(duplicate: bool) {
         manager.install_active_session(
             &mut active,
             ActivePeerSession {
+                hub_pairing: None,
                 candidate: SessionCandidate {
                     connection_attempt_id_hex: Some("0000000000000000000000000000000b".into()),
                     initiator_pubkey,
@@ -426,6 +427,7 @@ async fn origin_watch_provider_session_loss(duplicate: bool) {
             },
         );
         let challenger = PreparedSession {
+            hub_pairing: None,
             limits: None,
             stream,
             noise,
