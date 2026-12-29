@@ -15,6 +15,8 @@ pub struct SeenFleetContainer<'a> {
 pub struct FleetRemoval<'a> {
     pub key: &'a str,
     pub hash: &'a str,
+    /// Canonical record digest, when the record could be decoded.
+    pub record_digest: Option<&'a str>,
     pub container: &'a [u8],
     /// Whether its signature was checked here.
     pub is_checked: bool,
@@ -286,13 +288,16 @@ impl FedStore {
         })
     }
 
-    /// Keep these for good, in one transaction. One that is known already only becomes verified.
+    /// Keep removals, record any capacity skips, and apply definite rejections
+    /// (bucket key, container digest) in one transaction. Never discard a
+    /// previously verified removal.
     pub fn fleet_keep_removals(
         &self,
         fleet: &str,
         removals: &[FleetRemoval<'_>],
+        rejected: &[(&str, &str)],
     ) -> Result<(), StoreError> {
-        with_write_transaction(self, |tx| keep_removals(tx, fleet, removals))
+        with_write_transaction(self, |tx| keep_removals(tx, fleet, removals, rejected))
     }
 
     /// The key and hash of every kept removal, and whether it is verified. Those come first, so
@@ -839,9 +844,11 @@ impl FedStore {
                 &[FleetRemoval {
                     key,
                     hash,
+                    record_digest: Some(&pending.digest),
                     container,
                     is_checked: true,
                 }],
+                &[],
             )?;
             Ok(true)
         })
@@ -901,31 +908,73 @@ fn keep_removals(
     tx: &rusqlite::Transaction<'_>,
     fleet: &str,
     removals: &[FleetRemoval<'_>],
+    rejected: &[(&str, &str)],
 ) -> rusqlite::Result<()> {
+    use super::permission_recovery::{remember_removal_skip, resolve_removal_skips};
+
+    for (key, hash) in rejected {
+        tx.execute(
+            "DELETE FROM fleet_removals
+             WHERE fleet_id = ?1 AND bucket_key = ?2 AND container_hash = ?3 AND verified = 0",
+            rusqlite::params![fleet, key, hash],
+        )?;
+        resolve_removal_skips(tx, fleet, key, hash, None)?;
+    }
+
     let mut verified = tx.prepare(
         "INSERT INTO fleet_removals (fleet_id, bucket_key, container_hash, container, verified)
          VALUES (?1, ?2, ?3, ?4, 1)
          ON CONFLICT(fleet_id, bucket_key, container_hash) DO UPDATE SET verified = 1
          WHERE verified = 0",
     )?;
+    // Apply proofs first, so rechecking a batch frees room before admitting
+    // new held removals. A record digest already verified in this batch needs no skip.
+    let mut proved_digests = std::collections::BTreeSet::new();
+    for row in removals.iter().filter(|row| row.is_checked) {
+        verified.execute(rusqlite::params![fleet, row.key, row.hash, row.container])?;
+        resolve_removal_skips(tx, fleet, row.key, row.hash, row.record_digest)?;
+        proved_digests.extend(row.record_digest);
+    }
+
     let mut unverified = tx.prepare(
         "INSERT OR IGNORE INTO fleet_removals (fleet_id, bucket_key, container_hash, container, verified)
          SELECT ?1, ?2, ?3, ?4, 0 WHERE (
              SELECT COUNT(*) FROM fleet_removals WHERE fleet_id = ?1 AND verified = 0) < ?5",
     )?;
-    for row in removals {
+    let mut already_kept = tx.prepare(
+        "SELECT EXISTS (SELECT 1 FROM fleet_removals
+         WHERE fleet_id = ?1 AND bucket_key = ?2 AND container_hash = ?3)",
+    )?;
+    let mut known_digest = tx.prepare(
+        "SELECT EXISTS (SELECT 1 FROM fleet_removals r JOIN fleet_containers_seen s
+            USING (fleet_id, bucket_key, container_hash)
+         WHERE r.fleet_id = ?1 AND r.bucket_key = ?2 AND verified = 1 AND s.record_digest = ?3)",
+    )?;
+    for row in removals.iter().filter(|row| !row.is_checked) {
         let (key, hash, container) = (row.key, row.hash, row.container);
-        if row.is_checked {
-            verified.execute(rusqlite::params![fleet, key, hash, container])?;
-        } else {
-            unverified.execute(rusqlite::params![
-                fleet,
-                key,
-                hash,
-                container,
-                UNVERIFIED_REMOVALS
-            ])?;
+        if unverified.execute(rusqlite::params![
+            fleet,
+            key,
+            hash,
+            container,
+            UNVERIFIED_REMOVALS
+        ])? != 0
+            || already_kept.query_row(rusqlite::params![fleet, key, hash], |row| {
+                row.get::<_, bool>(0)
+            })?
+        {
+            continue;
         }
+        if let Some(digest) = row.record_digest {
+            if proved_digests.contains(digest)
+                || known_digest.query_row(rusqlite::params![fleet, key, digest], |row| {
+                    row.get::<_, bool>(0)
+                })?
+            {
+                continue;
+            }
+        }
+        remember_removal_skip(tx, fleet, key, hash, row.record_digest)?;
     }
     Ok(())
 }

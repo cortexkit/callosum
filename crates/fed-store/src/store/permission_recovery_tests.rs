@@ -14,6 +14,148 @@ const RECEIPT: &[u8] = b"receipt";
 const CONTAINER: &[u8] = b"held\x00container";
 const DONE: &[u8] = b"pending done";
 
+#[test]
+fn skipped_removal_blockers_require_exact_or_verified_record_evidence() {
+    let dir = TestDir::new("recovery-skips");
+    let descriptor = trust_store_descriptor(&dir.join("store.db"));
+    let store = FedStore::open(&descriptor).unwrap();
+    with_write_transaction(&store, |tx| {
+        seed_incident(tx, INCIDENT_A, FLEET_A, HUB_A, "active")?;
+        tx.execute(
+            "INSERT INTO permission_recovery_holds VALUES (?1, 'hold-a', 'membership-a')",
+            [FLEET_A],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let keys: Vec<_> = (0..256).map(|n| format!("revoke.{n:032x}")).collect();
+    let mut filled: Vec<_> = keys
+        .iter()
+        .map(|key| FleetRemoval {
+            key,
+            hash: "fill",
+            record_digest: None,
+            container: CONTAINER,
+            is_checked: false,
+        })
+        .collect();
+    store.fleet_keep_removals(FLEET_A, &filled, &[]).unwrap();
+    let matched = "revoke.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let unknown = "revoke.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let refused = "revoke.cccccccccccccccccccccccccccccccc";
+    let keep = |store: &FedStore, fleet, key, hash, digest, verified| {
+        store
+            .fleet_keep_removals(
+                fleet,
+                &[FleetRemoval {
+                    key,
+                    hash,
+                    record_digest: digest,
+                    container: CONTAINER,
+                    is_checked: verified,
+                }],
+                &[],
+            )
+            .unwrap();
+    };
+    keep(&store, FLEET_A, matched, "skipped", Some("record"), false);
+    keep(&store, FLEET_A, unknown, "undecodable", None, false);
+    keep(&store, FLEET_A, refused, "bad", Some("bad record"), false);
+    store
+        .store
+        .with_read(|conn| {
+            let rows = conn
+                .prepare("SELECT bucket_key, container_digest, record_digest FROM permission_recovery_skips WHERE fleet_id = ?1 ORDER BY bucket_key")?
+                .query_map([FLEET_A], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<(String, String, Option<String>)>>>()?;
+            assert_eq!(rows, [
+                (matched.into(), "skipped".into(), Some("record".into())),
+                (unknown.into(), "undecodable".into(), None),
+                (refused.into(), "bad".into(), Some("bad record".into())),
+            ]);
+            Ok(())
+        })
+        .unwrap();
+    assert!(store
+        .fleet_removal_container(FLEET_A, unknown, "undecodable")
+        .unwrap()
+        .is_none());
+
+    // Resolve the 256 retained removals while the skipped bytes are unavailable.
+    filled.iter_mut().for_each(|row| row.is_checked = true);
+    let invalid = filled.pop().unwrap();
+    store
+        .fleet_keep_removals(FLEET_A, &filled, &[(invalid.key, invalid.hash)])
+        .unwrap();
+    assert_eq!(store.fleet_removals(FLEET_A).unwrap().len(), 255);
+    drop(store);
+
+    let store = FedStore::open(&descriptor).unwrap();
+    let assert_blockers = |keys: &[&str]| {
+        with_write_transaction(&store, |tx| {
+            let blockers = skipped_removal_blockers(tx, FLEET_A)?;
+            assert_eq!(blockers.bucket_keys, keys);
+            assert_eq!(blockers.blocks_recovery(), !keys.is_empty());
+            assert!(!skipped_removal_blockers(tx, FLEET_B)?.blocks_recovery());
+            Ok(())
+        })
+        .unwrap();
+    };
+    assert_blockers(&[matched, unknown, refused]);
+    keep(
+        &store,
+        FLEET_B,
+        matched,
+        "replacement",
+        Some("record"),
+        true,
+    );
+    keep(&store, FLEET_A, matched, "claimed", Some("record"), false);
+    keep(
+        &store,
+        FLEET_A,
+        matched,
+        "other",
+        Some("different record"),
+        true,
+    );
+    keep(
+        &store,
+        FLEET_A,
+        unknown,
+        "other",
+        Some("likely record"),
+        true,
+    );
+    store
+        .fleet_keep_removals(FLEET_A, &[], &[(refused, "other")])
+        .unwrap();
+    assert_blockers(&[matched, unknown, refused]);
+
+    keep(
+        &store,
+        FLEET_A,
+        matched,
+        "replacement",
+        Some("record"),
+        true,
+    );
+    store
+        .fleet_keep_removals(FLEET_A, &[], &[(refused, "bad")])
+        .unwrap();
+    assert_blockers(&[unknown]);
+    keep(
+        &store,
+        FLEET_A,
+        unknown,
+        "undecodable",
+        Some("decoded later"),
+        true,
+    );
+    assert_blockers(&[]);
+}
+
 fn provenance(store: &FedStore) -> (String, bool) {
     store
         .store

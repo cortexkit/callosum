@@ -122,9 +122,11 @@ impl Computer {
                 &[crate::store::FleetRemoval {
                     key: &records::bucket_key(record).unwrap(),
                     hash: &fingerprint(&container),
+                    record_digest: None,
                     container: &container,
                     is_checked: true,
                 }],
+                &[],
             )
             .unwrap();
     }
