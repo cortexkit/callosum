@@ -550,6 +550,9 @@ pub(crate) trait ModuleWatch: Send + 'static {
     fn relay_queue_bytes(&self) -> usize {
         RELAY_QUEUE_BYTES
     }
+    fn relay_queue_notices(&self) -> usize {
+        RELAY_QUEUE_NOTICES
+    }
     /// Cancel the held request, freeing its route credit.
     fn unsubscribe(&mut self);
     /// Cancel it because the connection to the device was lost, so the device
@@ -636,6 +639,7 @@ pub(crate) struct PeerWatchRoutes {
     /// Whether our hello on this session listed `presence-marks-v1`.
     presence_marks: bool,
     presence_words: bool,
+    presence_results: bool,
     federated_peer: Option<fed_core::identity::PublicKey>,
     pairing_counter: Option<u64>,
     dispatch: Arc<ConsumerDispatchShared>,
@@ -686,6 +690,7 @@ impl PeerWatchRoutes {
             peer_max_body_bytes: fed_core::profile::DEFAULT_MAX_BODY_BYTES,
             presence_marks: false,
             presence_words: false,
+            presence_results: false,
             dispatch,
             identity,
             release_proof: None,
@@ -720,6 +725,11 @@ impl PeerWatchRoutes {
 
     pub(crate) fn with_presence_words(mut self, announced: bool) -> Self {
         self.presence_words = announced;
+        self
+    }
+
+    pub(crate) fn with_presence_results(mut self, announced: bool) -> Self {
+        self.presence_results = announced;
         self
     }
 
@@ -842,6 +852,7 @@ impl WatchRoutes for PeerWatchRoutes {
                 self.peer_max_body_bytes,
                 self.presence_marks,
                 self.presence_words,
+                self.presence_results,
             );
             return presence
                 .watch_opts(peer, self.pairing_counter, options)
@@ -1043,6 +1054,7 @@ pub(crate) struct ServedSubscription {
     held: StdMutex<Option<HeldSubscription>>,
     lane: Arc<dyn NoticeLane>,
     relay_queue_bytes: usize,
+    relay_queue_notices: usize,
     queue: StdMutex<RelayQueue>,
     /// Woken whenever the relay queue or the lane count shrinks, for an end
     /// that waits for this subscription's notices to be written.
@@ -1139,6 +1151,7 @@ impl ServedSubscription {
         lane: Arc<dyn NoticeLane>,
         live_count: LiveCount,
         relay_queue_bytes: usize,
+        relay_queue_notices: usize,
     ) -> (Arc<Self>, StopRequest) {
         let (stop, stop_rx) = oneshot::channel();
         let served = Arc::new(Self {
@@ -1151,6 +1164,7 @@ impl ServedSubscription {
             held: StdMutex::new(Some(HeldSubscription { stop, _slot: slot })),
             lane,
             relay_queue_bytes,
+            relay_queue_notices,
             queue: StdMutex::new(RelayQueue::default()),
             drained: Notify::new(),
             module_error: StdMutex::new(None),
@@ -2023,6 +2037,7 @@ impl SubscriptionRelay {
             lane,
             live_count,
             watch.relay_queue_bytes(),
+            watch.relay_queue_notices(),
         );
         let ending = {
             let mut entries = self.entries();
@@ -2593,15 +2608,10 @@ impl SubscriptionRelay {
         }
         // The byte budget also refuses a single notice larger than the whole
         // queue, even when the queue is empty.
-        let notice_limit = if is_presence_watch(&served.module, &served.op) {
-            // A replay can deliver all held and device-route requests before
-            // the session's writer gets a turn, and a mark after them.
-            crate::presence::MAX_QUEUED_NOTICES
-        } else {
-            RELAY_QUEUE_NOTICES
-        };
+        // The notice limit of a presence watch is higher: a replay can deliver
+        // everything it has before the session's writer gets a turn.
         if len as u64 > self.peer_max_body_bytes
-            || queue.notices.len() >= notice_limit
+            || queue.notices.len() >= served.relay_queue_notices
             || queue.bytes + len > served.relay_queue_bytes
         {
             return false;
@@ -3375,7 +3385,7 @@ mod tests {
     /// The body cap the recorded peer advertises.
     const PEER_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 
-    pub(crate) fn assert_presence_replay_queues(budget: usize, notices: Vec<Vec<u8>>) {
+    pub(crate) fn assert_presence_replay_queues(watch: &dyn ModuleWatch, notices: Vec<Vec<u8>>) {
         let fixture = Fixture::new(1);
         let module = crate::consent_key::MODULE;
         let slot = fixture
@@ -3391,7 +3401,8 @@ mod tests {
             slot,
             fixture.relay.wire.notice_lane(1),
             LiveCount::open(Arc::clone(&fixture.health), fixture.peer.public_key),
-            budget,
+            watch.relay_queue_bytes(),
+            watch.relay_queue_notices(),
         );
         // Do not yield to the writer: the open watch can replay all its
         // notices in one burst when the writer has no room to take them.

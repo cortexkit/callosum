@@ -9,7 +9,10 @@ use fed_core::{
         RelayChallenge, RelayGrant, RelayReady, ServerMessage,
     },
     remote_pair::{Mode, Purpose},
-    session::{FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_REVIEW_V1, FEATURE_PRESENCE_WORDS_V1},
+    session::{
+        FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_RESULT_V1, FEATURE_PRESENCE_REVIEW_V1,
+        FEATURE_PRESENCE_WORDS_V1,
+    },
     transport::{initiate_remote_pairing, WsCarrier},
 };
 use futures_util::SinkExt;
@@ -553,6 +556,7 @@ async fn leaf_reconnect_reads_presence_features_from_each_peer_hello() {
     assert!(session.peer_announces_presence_review());
     assert!(!session.peer_announces_presence_marks());
     assert!(session.peer_announces_presence_words());
+    assert!(!session.peer_announces_presence_result());
     assert!(session.is_quantum_safe());
     assert!(!first
         .hello
@@ -566,12 +570,19 @@ async fn leaf_reconnect_reads_presence_features_from_each_peer_hello() {
 
     let mut params = serving_hello();
     params.features.push(FEATURE_PRESENCE_MARKS_V1.into());
+    params.features.push(FEATURE_PRESENCE_RESULT_V1.into());
     params.quantum_safe_link = false;
     let mut next = accept_ordinary_leaf(&listener, &leaf, &peer, params).await;
     let session = timeout(GUARD, link.session()).await.unwrap().unwrap();
     assert!(!session.peer_announces_presence_review());
     assert!(session.peer_announces_presence_marks());
     assert!(!session.peer_announces_presence_words());
+    assert!(session.peer_announces_presence_result());
+    assert!(!next
+        .hello
+        .peer_offered_features
+        .iter()
+        .any(|feature| feature == FEATURE_PRESENCE_RESULT_V1));
     assert!(!session.is_quantum_safe());
     timeout(GUARD, link.shutdown()).await.unwrap();
     timeout(GUARD, &mut next.driver).await.unwrap().unwrap();

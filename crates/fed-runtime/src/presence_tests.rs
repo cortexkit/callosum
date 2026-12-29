@@ -580,7 +580,7 @@ fn presence_any_watch_opt_in_is_exact() {
         let request = crate::subscription::module_request(WATCH, body).unwrap();
         let call: Value = serde_json::from_slice(&request).unwrap();
         assert_eq!(
-            watch_params(&call["params"], 131_072, false, false).any_device,
+            watch_params(&call["params"], 131_072, false, false, false).any_device,
             opt_in,
             "{body:?}"
         );
@@ -611,10 +611,10 @@ fn presence_review_watch_opt_in_is_independent_when_advertised() {
         (json!({"reviews":true}), false),
         (json!({"reviews":true,"any_device":true}), true),
     ] {
-        let disabled = parse_watch_params(&params, REVIEW_TEST_CAP, false, false, false);
+        let disabled = parse_watch_params(&params, REVIEW_TEST_CAP, false, false, false, false);
         assert!(!disabled.any_device);
         assert_eq!(disabled.review_cap, None);
-        let enabled = watch_params(&params, REVIEW_TEST_CAP, false, false);
+        let enabled = watch_params(&params, REVIEW_TEST_CAP, false, false, false);
         assert_eq!(enabled.any_device, any_device);
         assert_eq!(enabled.review_cap, Some(REVIEW_TEST_CAP));
     }
@@ -624,7 +624,7 @@ fn presence_review_watch_opt_in_is_independent_when_advertised() {
         json!({"reviews":true,"extra":true}),
     ] {
         assert_eq!(
-            watch_params(&params, REVIEW_TEST_CAP, false, false).review_cap,
+            watch_params(&params, REVIEW_TEST_CAP, false, false, false).review_cap,
             None
         );
     }
@@ -713,7 +713,7 @@ async fn review_watch(g: &AnyFixture, peer: PublicKey, cap: u64) -> Box<dyn Modu
         .watch_opts(
             peer,
             Some(if peer == g.app { 2 } else { 1 }),
-            watch_params(&json!({"reviews":true}), cap, false, false),
+            watch_params(&json!({"reviews":true}), cap, false, false, false),
         )
         .await
         .unwrap()
@@ -991,6 +991,11 @@ async fn presence_marks_full_maximum_replay_and_its_mark_fit_the_relay_queue() {
     full_review_replay(json!({"reviews": true, "marks": true}), 1).await;
 }
 
+#[tokio::test]
+async fn presence_results_full_maximum_replay_fits_the_relay_queue() {
+    full_review_replay(json!({"reviews": true, "marks": true, "results": true}), 1).await;
+}
+
 async fn full_review_replay(params: Value, marks: usize) {
     let mut g = AnyFixture::new();
     g.f.configure(|registry| registry.now_ms = || REVIEW_TEST_NOW);
@@ -1003,6 +1008,25 @@ async fn full_review_replay(params: Value, marks: usize) {
     let cancel = CancellationToken::new();
     let mut tasks = Vec::new();
     let mut watch = review_watch(&g, g.f.phone, REVIEW_TEST_CAP).await;
+    let verdicts = if params.get("results").is_some() {
+        super::results::MAX_KEPT_ANSWERS
+    } else {
+        0
+    };
+    // Each verdict as long as it can be: six causes with the longest code fit.
+    let causes = vec![json!({"module":"subc","group":"permission","code":"x".repeat(64)}); 6];
+    for id in 101..101 + verdicts as u64 {
+        let task = start_review(&g, review_request(id, None, None), cancel.clone());
+        let shown = notice(&mut *watch).await;
+        let answer = signed(&shown, Answer::Approve, &g.f.key);
+        assert_eq!(g.f.answer(answer).await, json!({}));
+        assert_eq!(join_review(task).await["outcome"], "verified");
+        notice(&mut *watch).await;
+        let result = json!({"op": "presence.result", "request_id": shown["request_id"],
+            "device": g.f.phone.fingerprint(), "counted": false, "causes": causes});
+        let result = serde_json::from_value(result).unwrap();
+        g.f.registry.relay_result(result).await;
+    }
     for id in 1..=MAX_PENDING {
         tasks.push(start_review(
             &g,
@@ -1040,12 +1064,18 @@ async fn full_review_replay(params: Value, marks: usize) {
         assert!(ids.insert(doc["request_id"].as_str().unwrap().to_owned()));
         notices.push(bytes);
     }
+    for _ in 0..verdicts {
+        let bytes = tokio::time::timeout(WAIT, replay.next()).await.unwrap();
+        let shown: Value = serde_json::from_slice(bytes.as_ref().unwrap()).unwrap();
+        assert_eq!(shown["result"]["causes"], json!(causes));
+        notices.extend(bytes);
+    }
     for _ in 0..marks {
         let bytes = tokio::time::timeout(WAIT, replay.next()).await.unwrap();
         assert_eq!(bytes.as_deref(), Some(REPLAYED_MARK));
         notices.extend(bytes);
     }
-    crate::subscription::assert_presence_replay_queues(replay.relay_queue_bytes(), notices);
+    crate::subscription::assert_presence_replay_queues(&*replay, notices);
     cancel.cancel();
     for task in tasks {
         assert_eq!(join_review(task).await["reason"], "withdrawn");
@@ -2234,6 +2264,10 @@ impl subc_client_rs::ModuleHandler for PresenceTestModule {
     ) -> PresenceReviewOutcome {
         handle_daemon_request_review(Some(&self.0), request, cancel).await
     }
+
+    async fn presence_result(&self, result: subc_protocol::session::PresenceResult) {
+        self.0.relay_result(result).await;
+    }
 }
 
 #[tokio::test]
@@ -2276,6 +2310,10 @@ async fn presence_sdk_wire_validates_requests_and_replies_on_original_correlatio
     g.f.configure(|registry| registry.now_ms = || REVIEW_TEST_NOW);
     let mut phone = g.watch(g.f.phone, true).await;
     let mut app = g.watch(g.app, true).await;
+    let results = json!({"any_device": true, "results": true});
+    let results = watch_params(&results, REVIEW_TEST_CAP, false, false, true);
+    let told = g.f.registry.watch_opts(g.f.phone, Some(1), results).await;
+    let mut told = told.unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let key = [7; file::MIN_KEY_LEN];
     let daemon_id = [0; file::DAEMON_ID_LEN];
@@ -2396,6 +2434,41 @@ async fn presence_sdk_wire_validates_requests_and_replies_on_original_correlatio
             );
             notice(&mut *phone).await;
             notice(&mut *app).await;
+
+            // The verdict comes as a push on channel 0. A malformed one tells
+            // the device nothing and leaves the connection open.
+            let mut verdict: Value = serde_json::from_str(include_str!(
+                "../../fed-module/tests/fixtures/presence-result-v1/waiting-key.json"
+            ))
+            .unwrap();
+            verdict["request_id"] = req.request_id.into();
+            verdict["device"] = winner.fingerprint().into();
+            for (member, bad) in [
+                ("op", json!("presence.verdict")),
+                ("device", json!("short")),
+                ("counted", json!(true)),
+                ("counted", json!("no")),
+                ("causes", json!([])),
+                ("causes", json!("Something private")),
+            ] {
+                let mut malformed = verdict.clone();
+                malformed[member] = bad;
+                let body = serde_json::to_vec(&malformed).unwrap();
+                send(&mut stream, FrameType::Push, 0, body).await;
+            }
+            assert_eq!(notice(&mut *told).await, phone_notice);
+            assert!(notice(&mut *told).await["ended"].is_string());
+            no_presence_notice(&mut *told).await;
+            let body = serde_json::to_vec(&verdict).unwrap();
+            send(&mut stream, FrameType::Push, 0, body).await;
+            if winner == g.f.phone {
+                let told = notice(&mut *told).await;
+                assert_eq!(told["request_id"], verdict["request_id"]);
+                assert_eq!(told["result"]["causes"], verdict["causes"]);
+            } else {
+                // The app declined without a signature.
+                no_presence_notice(&mut *told).await;
+            }
         }
 
         let req = g.daemon_request(4, ANY_NAME);
@@ -2413,6 +2486,7 @@ async fn presence_sdk_wire_validates_requests_and_replies_on_original_correlatio
         assert_eq!(notice(&mut *phone).await, withdrawn);
         assert_eq!(notice(&mut *app).await, withdrawn);
         drop(phone);
+        drop(told);
         drop(app);
 
         let fingerprint = g.f.phone.fingerprint();
@@ -3863,6 +3937,7 @@ async fn presence_requests_during_a_drain_are_refused_without_an_alert() {
         REVIEW_TEST_CAP,
         false,
         false,
+        false,
     );
     let watch = g.f.registry.watch_opts(g.f.phone, Some(1), options).await;
     drop(watch.unwrap());
@@ -4175,13 +4250,19 @@ async fn a_key_that_an_android_phone_loses_ends_what_waits_for_its_answer() {
 }
 
 /// Open the phone's watch as on a session whose hello listed
-/// `presence-marks-v1`.
+/// `presence-marks-v1`, and `presence-result-v1` if the parameters need it.
 async fn marks_watch(g: &AnyFixture, params: Value) -> Box<dyn ModuleWatch> {
     g.f.registry
         .watch_opts(
             g.f.phone,
             Some(1),
-            watch_params(&params, REVIEW_TEST_CAP, true, false),
+            watch_params(
+                &params,
+                REVIEW_TEST_CAP,
+                true,
+                false,
+                params.get("results").is_some(),
+            ),
         )
         .await
         .unwrap()
@@ -4194,7 +4275,7 @@ fn replayed() -> Value {
 #[test]
 fn presence_marks_opt_in_counts_only_when_the_hello_listed_the_feature() {
     let read = |params: &Value, announced| {
-        let options = watch_params(params, REVIEW_TEST_CAP, announced, false);
+        let options = watch_params(params, REVIEW_TEST_CAP, announced, false, false);
         (options.any_device, options.review_cap, options.marks)
     };
     let cap = Some(REVIEW_TEST_CAP);
@@ -4295,7 +4376,7 @@ async fn presence_marks_request_started_during_the_replay_comes_exactly_once() {
     let phone = g.f.phone;
     let opening = tokio::spawn(async move {
         let params = json!({"any_device": true, "marks": true});
-        let options = watch_params(&params, REVIEW_TEST_CAP, true, false);
+        let options = watch_params(&params, REVIEW_TEST_CAP, true, false, false);
         registry.watch_opts(phone, Some(1), options).await
     });
     tokio::task::spawn_blocking(move || is_reached.recv_timeout(WAIT).unwrap())
@@ -4596,13 +4677,12 @@ async fn words_of_the_service_reach_a_watch_that_asked_for_them() {
     let g = AnyFixture::new();
     let words = json!({"code":"ask_reset_cache", "module":"subc"});
     let watch = json!({"any_device":true, "words":true});
-    let options = watch_params(&watch, REVIEW_TEST_CAP, false, PRESENCE_WORDS_SERVED);
-    let mut notices = g
-        .f
-        .registry
-        .watch_opts(g.f.phone, Some(1), options)
-        .await
-        .unwrap();
+    let options = watch_params(&watch, REVIEW_TEST_CAP, false, PRESENCE_WORDS_SERVED, false);
+    let mut notices =
+        g.f.registry
+            .watch_opts(g.f.phone, Some(1), options)
+            .await
+            .unwrap();
     let mut request = g.daemon_request(1, "Studio");
     request.words = Some(words.clone());
     let cancel = CancellationToken::new();
@@ -4629,8 +4709,11 @@ async fn presence_words_vectors_match_production() {
     let with_words = json!({"any_device":true, "reviews":true, "words":true});
     let without_words = json!({"any_device":true, "reviews":true});
     let open = |params: &Value, cap| {
-        g.f.registry
-            .watch_opts(g.f.phone, Some(1), watch_params(params, cap, false, true))
+        g.f.registry.watch_opts(
+            g.f.phone,
+            Some(1),
+            watch_params(params, cap, false, true, false),
+        )
     };
     let mut localized = open(&with_words, REVIEW_TEST_CAP).await.unwrap();
     let mut plain = open(&without_words, REVIEW_TEST_CAP).await.unwrap();

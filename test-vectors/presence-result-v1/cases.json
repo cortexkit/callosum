@@ -1,0 +1,485 @@
+{
+  "answers": [
+    {
+      "answer": {
+        "reply": {},
+        "request": {
+          "method": "callosum.presence_answer",
+          "params": {
+            "request_id": "00000000000000000000000000000001",
+            "signature": "MEUCIQCj8PjnLKk0PNdG48P41XPPMW2fUWvZnmbJk9XFkAFa+QIgVpkilz643UQ72LicLyEEimbd01hIrZyOTb9HRPSqrRc=",
+            "statement": "{\"answer\":\"approve\",\"computer\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"device_fingerprint\":\"75877bb41d393b5fb8455ce60ecd8dda\",\"expires_at_ms\":\"4102444800000\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1\",\"request_id\":\"00000000000000000000000000000001\",\"summary_sha256\":\"sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf\",\"v\":\"cortexkit-operator-presence-v1\"}"
+          }
+        }
+      },
+      "answer_sha256": "bfae9109e4fae05ca1cc2cb390ed0c1cf1f9c18da317aea0896cbce1f16ad08c",
+      "case": "counted_yes",
+      "key": "p256",
+      "notices": [
+        {
+          "asked_by": "example-module",
+          "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+          "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+          "expires_at_ms": 4102444800000,
+          "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+          "remaining_ms": 2305757099000,
+          "request_id": "00000000000000000000000000000001",
+          "summary": "Confirm this action ✓",
+          "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
+        },
+        {
+          "ended": "answered",
+          "request_id": "00000000000000000000000000000001"
+        },
+        {
+          "ended": "answered",
+          "request_id": "00000000000000000000000000000001",
+          "result": {
+            "answer_sha256": "bfae9109e4fae05ca1cc2cb390ed0c1cf1f9c18da317aea0896cbce1f16ad08c",
+            "counted": true
+          }
+        }
+      ],
+      "service_push": {
+        "counted": true,
+        "device": "75877bb41d393b5fb8455ce60ecd8dda",
+        "op": "presence.result",
+        "request_id": "00000000000000000000000000000001"
+      }
+    },
+    {
+      "answer": {
+        "reply": {},
+        "request": {
+          "method": "callosum.presence_answer",
+          "params": {
+            "request_id": "00000000000000000000000000000002",
+            "signature": "MEUCIQDKqkXHjXYvtMcC9FSGLJWcOsVnANF5RGL16kDsgPKyHgIgBnibqvo9CNAZsvi9QhQA09HAbnGSW2g9c5MMEQH7FgU=",
+            "statement": "{\"answer\":\"decline\",\"computer\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"device_fingerprint\":\"75877bb41d393b5fb8455ce60ecd8dda\",\"expires_at_ms\":\"4102444800000\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1\",\"request_id\":\"00000000000000000000000000000002\",\"summary_sha256\":\"sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf\",\"v\":\"cortexkit-operator-presence-any-v1\"}"
+          }
+        }
+      },
+      "answer_sha256": "3976d4bcfcb992154629553dcb0bf2ded9ee5289da1087cd538c8797ddf5fbc5",
+      "case": "counted_no",
+      "key": "p256",
+      "notices": [
+        {
+          "any_device": true,
+          "asked_by": "example-module",
+          "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+          "computer_name": "Example Computer",
+          "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+          "expires_at_ms": 4102444800000,
+          "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+          "remaining_ms": 2305757098000,
+          "request_id": "00000000000000000000000000000002",
+          "request_ref": "f6ed2e655ba57e384dcb8add259be67e",
+          "summary": "Confirm this action ✓",
+          "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
+        },
+        {
+          "ended": "answered",
+          "request_id": "00000000000000000000000000000002",
+          "request_ref": "f6ed2e655ba57e384dcb8add259be67e"
+        },
+        {
+          "ended": "answered",
+          "request_id": "00000000000000000000000000000002",
+          "result": {
+            "answer_sha256": "3976d4bcfcb992154629553dcb0bf2ded9ee5289da1087cd538c8797ddf5fbc5",
+            "counted": true
+          }
+        }
+      ],
+      "other_device_notice": {
+        "ended": "withdrawn",
+        "request_id": "00000000000000000000000000000002",
+        "request_ref": "f6ed2e655ba57e384dcb8add259be67e"
+      },
+      "service_push": {
+        "counted": true,
+        "device": "75877bb41d393b5fb8455ce60ecd8dda",
+        "op": "presence.result",
+        "request_id": "00000000000000000000000000000002"
+      }
+    },
+    {
+      "answer": {
+        "reply": {},
+        "request": {
+          "method": "callosum.presence_answer",
+          "params": {
+            "request_id": "00000000000000000000000000000003",
+            "signature": "HFcvwqusgnEpDze+ULBfaLZrAfTX5E+8wtjn3idp0zcO3COIrEMYK7qN89Ge4Z7/jDutbRQr8rRumB+eE1kMQ0PKSXSCG2z4D3Hn6PHjRGPeZrU11jsMVPtgcUoOFBOoPCC0auQ1N6aYFTL0esuonLo3IUXCSyCGMf9F/Ej92uiEFbLVkCqvRnlhYe8Xlboido8m3wI4P3+X3lsDvqui+5mtSQRLFH4tb3KOvR3YYGByDzS/HLse9yNQmwrLShQnmESCXPWPdIcrAdkp5IGUBr84w+zoWl3PRAA2aquhZw2sK1lPGtnrt5gKUexJxLSouNMY0fIKw+jGst6Nj19C9g==",
+            "statement": "{\"answer\":\"approve\",\"computer\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"device_fingerprint\":\"9f4fb68f3e1dac82202f9aa581ce0bbf\",\"expires_at_ms\":\"4102444800000\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:2\",\"request_id\":\"00000000000000000000000000000003\",\"summary_sha256\":\"sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf\",\"v\":\"cortexkit-operator-presence-any-v1\"}"
+          }
+        }
+      },
+      "answer_sha256": "8668c617074701697eaa67ae9dfe21555cb541c00785183025d085432605526d",
+      "case": "waiting_key_rsa",
+      "key": "rsa-2048",
+      "notices": [
+        {
+          "any_device": true,
+          "asked_by": "example-module",
+          "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+          "computer_name": "Example Computer",
+          "device_fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf",
+          "expires_at_ms": 4102444800000,
+          "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:2",
+          "remaining_ms": 2305757097000,
+          "request_id": "00000000000000000000000000000003",
+          "request_ref": "04b68a9dde3e2c4bc13aeb5ea520bf3c",
+          "summary": "Confirm this action ✓",
+          "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
+        },
+        {
+          "ended": "answered",
+          "request_id": "00000000000000000000000000000003",
+          "request_ref": "04b68a9dde3e2c4bc13aeb5ea520bf3c"
+        },
+        {
+          "ended": "answered",
+          "request_id": "00000000000000000000000000000003",
+          "result": {
+            "answer_sha256": "8668c617074701697eaa67ae9dfe21555cb541c00785183025d085432605526d",
+            "causes": [
+              {
+                "code": "approval_key_waits",
+                "group": "permission",
+                "module": "subc"
+              }
+            ],
+            "counted": false
+          }
+        }
+      ],
+      "other_device_notice": {
+        "ended": "withdrawn",
+        "request_id": "00000000000000000000000000000003",
+        "request_ref": "04b68a9dde3e2c4bc13aeb5ea520bf3c"
+      },
+      "service_push": {
+        "causes": [
+          {
+            "code": "approval_key_waits",
+            "group": "permission",
+            "module": "subc"
+          }
+        ],
+        "counted": false,
+        "device": "9f4fb68f3e1dac82202f9aa581ce0bbf",
+        "op": "presence.result",
+        "request_id": "00000000000000000000000000000003"
+      }
+    },
+    {
+      "answer": {
+        "reply": {},
+        "request": {
+          "method": "callosum.presence_answer",
+          "params": {
+            "request_id": "00000000000000000000000000000004",
+            "signature": "MEUCIE1XSWSrYkYqOJRs07OgIiB/47vVKmhMRLF2EsWSWXtmAiEArhx2TJo/noZktf7Z1GizNChF59YHGfgxL/Wg1DpAexE=",
+            "statement": "{\"answer\":\"approve\",\"computer\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"device_fingerprint\":\"75877bb41d393b5fb8455ce60ecd8dda\",\"expires_at_ms\":\"1796687990000\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1\",\"request_id\":\"00000000000000000000000000000004\",\"review_digest\":\"6ec6a8f3c7800f0b2736aeae705493d8d115f568d4f586fd8e0e2667e11a0eda\",\"scope\":\"any\",\"v\":\"cortexkit-operator-presence-review-v1\"}"
+          }
+        }
+      },
+      "answer_sha256": "4a3139f44a32914c8123109a7b71876084d93634487b87828810cc2ff1858219",
+      "case": "invalid_proof_review",
+      "key": "p256",
+      "notices": [
+        {
+          "any_device": true,
+          "asked_by": "Example Module",
+          "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+          "computer_name": "Example Computer",
+          "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+          "expires_at_ms": 1796687990000,
+          "opened_by": "Example App",
+          "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+          "remaining_ms": 286000,
+          "request_id": "00000000000000000000000000000004",
+          "request_ref": "29ec43a3540a5b385244ba3b22707ee6",
+          "review": "eyJhc2tlZF9ieSI6IkV4YW1wbGUgTW9kdWxlIiwiY29tcHV0ZXJfbmFtZSI6IkV4YW1wbGUgQ29tcHV0ZXIiLCJleHBpcmVzX2F0X21zIjoxNzk2Njg3OTkwMDAwLCJmb3JtYXQiOiJvcGVyYXRvci1yZXZpZXctY2Fub25pY2FsL3YxIiwib3BlbmVkX2J5IjoiRXhhbXBsZSBBcHAiLCJyZXF1ZXN0X2lkIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDQiLCJyZXZpZXciOnsiZm9ybWF0Ijoib3BlcmF0b3ItcmV2aWV3L3YxIiwic2VjdGlvbnMiOlt7ImVudHJpZXMiOlt7ImRldGFpbCI6IkV4YW1wbGUgb25seSIsImxhYmVsIjoiU2FtcGxlIHNldHRpbmcifV0sImhlYWRpbmciOiJFeGFtcGxlIHNldHRpbmdzIn1dLCJ0aXRsZSI6IkVuYWJsZSBleGFtcGxlIHNldHRpbmdzIn0sInN1bW1hcnkiOiJFbmFibGUgZXhhbXBsZSBzZXR0aW5ncyJ9",
+          "review_digest": "6ec6a8f3c7800f0b2736aeae705493d8d115f568d4f586fd8e0e2667e11a0eda",
+          "scope": "any",
+          "summary": "Enable example settings"
+        },
+        {
+          "ended": "answered",
+          "request_id": "00000000000000000000000000000004",
+          "request_ref": "29ec43a3540a5b385244ba3b22707ee6"
+        },
+        {
+          "ended": "answered",
+          "request_id": "00000000000000000000000000000004",
+          "result": {
+            "answer_sha256": "4a3139f44a32914c8123109a7b71876084d93634487b87828810cc2ff1858219",
+            "causes": [
+              {
+                "code": "approval_proof_invalid",
+                "group": "permission",
+                "module": "subc"
+              }
+            ],
+            "counted": false
+          }
+        }
+      ],
+      "other_device_notice": {
+        "ended": "withdrawn",
+        "request_id": "00000000000000000000000000000004",
+        "request_ref": "29ec43a3540a5b385244ba3b22707ee6"
+      },
+      "service_push": {
+        "causes": [
+          {
+            "code": "approval_proof_invalid",
+            "group": "permission",
+            "module": "subc"
+          }
+        ],
+        "counted": false,
+        "device": "75877bb41d393b5fb8455ce60ecd8dda",
+        "op": "presence.result",
+        "request_id": "00000000000000000000000000000004"
+      }
+    },
+    {
+      "answer": {
+        "reply": {},
+        "request": {
+          "method": "callosum.presence_answer",
+          "params": {
+            "request_id": "00000000000000000000000000000005",
+            "signature": "MEYCIQCdm3mv+dNKItf7tWlRZqhX+Kz+gGkplKxlZTgq9O9gCgIhAPnbLOQxqPTShJoeVH094eYfv05Q0YFQifgkZoknh+9C",
+            "statement": "{\"answer\":\"approve\",\"computer\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"device_fingerprint\":\"75877bb41d393b5fb8455ce60ecd8dda\",\"expires_at_ms\":\"1796687990000\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1\",\"request_id\":\"00000000000000000000000000000005\",\"review_digest\":\"6260a25862bb890db73b9cfb07ce9f6ff747150d2de98bebcd890ed913fa0713\",\"scope\":\"device\",\"v\":\"cortexkit-operator-presence-review-v1\"}"
+          }
+        }
+      },
+      "answer_sha256": "3c37b617a374bf1328d321e1e94221a441b10aa854bc3a4acbfc286a65562871",
+      "case": "answered_elsewhere_review",
+      "key": "p256",
+      "notices": [
+        {
+          "asked_by": "Example Module",
+          "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+          "computer_name": "Example Computer",
+          "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+          "expires_at_ms": 1796687990000,
+          "opened_by": "Example Device",
+          "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+          "remaining_ms": 285000,
+          "request_id": "00000000000000000000000000000005",
+          "review": "eyJhc2tlZF9ieSI6IkV4YW1wbGUgTW9kdWxlIiwiY29tcHV0ZXJfbmFtZSI6IkV4YW1wbGUgQ29tcHV0ZXIiLCJleHBpcmVzX2F0X21zIjoxNzk2Njg3OTkwMDAwLCJmb3JtYXQiOiJvcGVyYXRvci1yZXZpZXctY2Fub25pY2FsL3YxIiwib3BlbmVkX2J5IjoiRXhhbXBsZSBEZXZpY2UiLCJyZXF1ZXN0X2lkIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDUiLCJyZXZpZXciOnsiZm9ybWF0Ijoib3BlcmF0b3ItcmV2aWV3L3YxIiwic2VjdGlvbnMiOlt7ImVudHJpZXMiOlt7ImRldGFpbCI6IkV4YW1wbGUgb25seSIsImxhYmVsIjoiU2FtcGxlIHNldHRpbmcifV0sImhlYWRpbmciOiJFeGFtcGxlIHNldHRpbmdzIn1dLCJ0aXRsZSI6IkVuYWJsZSBleGFtcGxlIHNldHRpbmdzIn0sInN1bW1hcnkiOiJFbmFibGUgZXhhbXBsZSBzZXR0aW5ncyJ9",
+          "review_digest": "6260a25862bb890db73b9cfb07ce9f6ff747150d2de98bebcd890ed913fa0713",
+          "scope": "device",
+          "summary": "Enable example settings"
+        },
+        {
+          "ended": "answered",
+          "request_id": "00000000000000000000000000000005"
+        },
+        {
+          "ended": "answered",
+          "request_id": "00000000000000000000000000000005",
+          "result": {
+            "answer_sha256": "3c37b617a374bf1328d321e1e94221a441b10aa854bc3a4acbfc286a65562871",
+            "causes": [
+              {
+                "code": "answered_elsewhere",
+                "group": "other",
+                "module": "subc"
+              }
+            ],
+            "counted": false
+          }
+        }
+      ],
+      "service_push": {
+        "causes": [
+          {
+            "code": "answered_elsewhere",
+            "group": "other",
+            "module": "subc"
+          }
+        ],
+        "counted": false,
+        "device": "75877bb41d393b5fb8455ce60ecd8dda",
+        "op": "presence.result",
+        "request_id": "00000000000000000000000000000005"
+      }
+    },
+    {
+      "answer": {
+        "reply": {},
+        "request": {
+          "method": "callosum.presence_answer",
+          "params": {
+            "request_id": "00000000000000000000000000000006",
+            "signature": "MEUCIFtd9wYha1VHzMI5+jBvSOWrOjo26WJva4TQxH7SAhWTAiEA+Z90XOCt1ufrQ9PBXywKBdqJg7TfkyQ/G+kMED3gtyg=",
+            "statement": "{\"answer\":\"approve\",\"computer\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"device_fingerprint\":\"75877bb41d393b5fb8455ce60ecd8dda\",\"expires_at_ms\":\"4102444800000\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1\",\"request_id\":\"00000000000000000000000000000006\",\"summary_sha256\":\"sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf\",\"v\":\"cortexkit-operator-presence-v1\"}"
+          }
+        }
+      },
+      "answer_sha256": "337b61b1c6ded93ec346154348d4aa47ad68605a089d8f87bd41b812c5c7d3f1",
+      "case": "unknown_cause",
+      "key": "p256",
+      "notices": [
+        {
+          "asked_by": "example-module",
+          "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+          "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+          "expires_at_ms": 4102444800000,
+          "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+          "remaining_ms": 2305757094000,
+          "request_id": "00000000000000000000000000000006",
+          "summary": "Confirm this action ✓",
+          "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
+        },
+        {
+          "ended": "answered",
+          "request_id": "00000000000000000000000000000006"
+        },
+        {
+          "ended": "answered",
+          "request_id": "00000000000000000000000000000006",
+          "result": {
+            "answer_sha256": "337b61b1c6ded93ec346154348d4aa47ad68605a089d8f87bd41b812c5c7d3f1",
+            "causes": [
+              {
+                "code": "example_future_cause",
+                "group": "permission",
+                "module": "subc"
+              }
+            ],
+            "counted": false
+          }
+        }
+      ],
+      "service_push": {
+        "causes": [
+          {
+            "code": "example_future_cause",
+            "group": "permission",
+            "module": "subc"
+          }
+        ],
+        "counted": false,
+        "device": "75877bb41d393b5fb8455ce60ecd8dda",
+        "op": "presence.result",
+        "request_id": "00000000000000000000000000000006"
+      }
+    }
+  ],
+  "hello_feature": "presence-result-v1",
+  "public_keys": {
+    "p256_sec1_hex": "04f68b1de0f5ce686192f4bd0fd34163863f2e89d385f8bcfb85979533a57ac9b04f022ab6b096c8bf42804d8e67d38b3f88866980cc903f68fde9d2e143d93267",
+    "rsa_spki_hex": "30820122300d06092a864886f70d01010105000382010f003082010a0282010100a996f2c536e1bdf23d47f711b2dcf06f41d565923305dbd376b0bbf680cc2d8fb7a8f68b56e54b89826d43529cc5b7406531b96f08d616e25d09309eeb62d5fd89f09a2f80e2e73c65082fdc44721cbf77db96046370169138e06cff904db4f0e6ffae5ac1b8299780e7a32270be723e660830b6c91912aa5eefdaa3633b9f0b7d9b5ecb8e49aaa9108fd1b470ac6a690681fc569c8864dec70bd7ca7bad7a04882093dd701abd4b4b7fc6f05150258d3e8cf151b733ff12852d2bfd9ab122d7e774fcf175cb921f9edf55ccea108557805be5c0786ddc723e4c303dd27253a42ffd337d62605bb92ab2cbb19a8a13dc40709b1f7dc02c6618a7d051c42d88e70203010001"
+  },
+  "reconnect": {
+    "notices": [
+      {
+        "ended": "answered",
+        "request_id": "00000000000000000000000000000001",
+        "result": {
+          "answer_sha256": "bfae9109e4fae05ca1cc2cb390ed0c1cf1f9c18da317aea0896cbce1f16ad08c",
+          "counted": true
+        }
+      },
+      {
+        "ended": "answered",
+        "request_id": "00000000000000000000000000000002",
+        "result": {
+          "answer_sha256": "3976d4bcfcb992154629553dcb0bf2ded9ee5289da1087cd538c8797ddf5fbc5",
+          "counted": true
+        }
+      },
+      {
+        "ended": "answered",
+        "request_id": "00000000000000000000000000000004",
+        "result": {
+          "answer_sha256": "4a3139f44a32914c8123109a7b71876084d93634487b87828810cc2ff1858219",
+          "causes": [
+            {
+              "code": "approval_proof_invalid",
+              "group": "permission",
+              "module": "subc"
+            }
+          ],
+          "counted": false
+        }
+      },
+      {
+        "ended": "answered",
+        "request_id": "00000000000000000000000000000005",
+        "result": {
+          "answer_sha256": "3c37b617a374bf1328d321e1e94221a441b10aa854bc3a4acbfc286a65562871",
+          "causes": [
+            {
+              "code": "answered_elsewhere",
+              "group": "other",
+              "module": "subc"
+            }
+          ],
+          "counted": false
+        }
+      },
+      {
+        "ended": "answered",
+        "request_id": "00000000000000000000000000000006",
+        "result": {
+          "answer_sha256": "337b61b1c6ded93ec346154348d4aa47ad68605a089d8f87bd41b812c5c7d3f1",
+          "causes": [
+            {
+              "code": "example_future_cause",
+              "group": "permission",
+              "module": "subc"
+            }
+          ],
+          "counted": false
+        }
+      },
+      {
+        "replayed": true
+      }
+    ],
+    "request": {
+      "method": "callosum.presence_watch",
+      "params": {
+        "any_device": true,
+        "marks": true,
+        "results": true,
+        "reviews": true
+      }
+    }
+  },
+  "reconnect_after_120_seconds": {
+    "notices": [
+      {
+        "replayed": true
+      }
+    ],
+    "request": {
+      "method": "callosum.presence_watch",
+      "params": {
+        "any_device": true,
+        "marks": true,
+        "results": true,
+        "reviews": true
+      }
+    }
+  },
+  "service_capability": "presence-result/v1",
+  "version": "presence-result-v1",
+  "watch": {
+    "method": "callosum.presence_watch",
+    "params": {
+      "any_device": true,
+      "marks": true,
+      "results": true,
+      "reviews": true
+    }
+  }
+}
