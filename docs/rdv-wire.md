@@ -384,8 +384,10 @@ in §3.3, before either step saves anything.
     removal, a new enrollment can start.
 - **A chosen copy signing in again (§3.3).** If both device keys are unchanged,
   the verified `ed25519_sig_hex` already supplies the stored key's signature
-  over `context_hash`. With no `rotation_sig_hex`, it counts as the rotation
-  proof only for a valid `CK-Device-Copy` with positive `counts_since_ms`
+  over `context_hash`. With no `rotation_sig_hex`, the service may accept it
+  as the rotation proof if this feature is enabled for the account. Otherwise
+  a live key still gives `409 enroll_conflict` after the lost-reply checks.
+  The exception requires a valid `CK-Device-Copy` with positive `counts_since_ms`
   that passes the copy checks: no choice is stored, the choice is newer,
   or the same copy is signing in again. A smaller positive number from that
   same copy does not lower the stored number. An equal number
