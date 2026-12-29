@@ -1005,7 +1005,9 @@ impl ConnectionManager {
                 }
                 TurnGate::Membership(status) => status,
             };
-            if membership_status != PeerMembershipStatus::Allowed {
+            if !(membership_status == PeerMembershipStatus::Allowed
+                || (membership_status == PeerMembershipStatus::Leaving && active.is_some()))
+            {
                 self.cancel_pending_connections().await;
                 self.close_active_for_roster(&mut active, &mut dormant)
                     .await;
@@ -1013,9 +1015,9 @@ impl ConnectionManager {
                     PeerMembershipStatus::Allowed => unreachable!("allowed status handled above"),
                     PeerMembershipStatus::Unpaired => "unpaired",
                     PeerMembershipStatus::Removed => health::TUNNEL_TOMBSTONED,
-                    PeerMembershipStatus::Refused | PeerMembershipStatus::Unreadable => {
-                        FED_SUSPENDED_BYE
-                    }
+                    PeerMembershipStatus::Leaving
+                    | PeerMembershipStatus::Refused
+                    | PeerMembershipStatus::Unreadable => FED_SUSPENDED_BYE,
                 };
                 self.runtime
                     .shared
@@ -3062,9 +3064,17 @@ impl ConnectionManager {
             session_close_task_id: Arc::new(StdMutex::new(None)),
         };
         let (notice_tx, notices) = mpsc::channel(1);
+        let leave_session = pairing_counter.map(|counter| {
+            self.runtime.shared.roster.leave_teardown.register(
+                peer.public_key,
+                counter,
+                handle.clone(),
+            )
+        });
         #[cfg(test)]
         let activation_session_closed = self.activation_session_closed.clone();
         let task = tokio::spawn(async move {
+            let _leave_session = leave_session;
             let reason = session.run_with_notice(events, notice_tx).await;
             driver_task.abort();
             #[cfg(test)]

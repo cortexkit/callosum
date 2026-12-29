@@ -2112,6 +2112,7 @@ impl PeerAdmission {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
         Self::session_refusal_locked(&self.lock_state(), &local, expected)
+            .or_else(|| self.phone_leave_fenced().then_some("fed_admission_fenced"))
     }
 
     /// Recheck every authorization predicate at the dispatch linearization
@@ -2219,6 +2220,9 @@ impl PeerAdmission {
         }
         if let Some(code) = Self::session_refusal_locked(&state, &local, snapshot) {
             return Err(code);
+        }
+        if self.phone_leave_fenced() {
+            return Err("fed_admission_fenced");
         }
         let phone_management = super::phone_management::operation(module, surface, name).is_some();
         // Checked against the current publication, after every gate above:
@@ -2419,6 +2423,14 @@ impl PeerAdmission {
                 }
             }
             Ok(None) => {
+                if !admission_refused
+                    && admission
+                        .reconnect_authority
+                        .as_ref()
+                        .is_some_and(|(key, roster)| roster.leave_teardown.defers_missing_row(*key))
+                {
+                    return PeerMembershipStatus::Leaving;
+                }
                 if admission_entry
                     .as_ref()
                     .is_some_and(RosterEntry::effective_verified)
@@ -2470,7 +2482,11 @@ impl PeerAdmission {
         state: &PeerAdmissionState,
         now_ms: u64,
     ) -> bool {
-        if state.tombstoned || state.membership_latched || state.exposure_indeterminate {
+        if state.tombstoned
+            || state.membership_latched
+            || state.exposure_indeterminate
+            || self.phone_leave_fenced()
+        {
             return false;
         }
         let Some(entry) = state.roster_entry.as_ref() else {
@@ -2480,6 +2496,12 @@ impl PeerAdmission {
             Some((peer, roster)) => roster.org_session_admission_fresh(*peer, entry, now_ms),
             None => org_session_admission_fresh(entry, now_ms),
         }
+    }
+
+    pub(crate) fn phone_leave_fenced(&self) -> bool {
+        self.reconnect_authority
+            .as_ref()
+            .is_some_and(|(key, roster)| roster.leave_teardown.fenced(*key))
     }
 
     pub(super) fn membership_token(&self) -> CancellationToken {

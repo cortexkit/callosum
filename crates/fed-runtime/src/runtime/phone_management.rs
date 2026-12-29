@@ -124,6 +124,16 @@ pub(crate) struct PhoneManagement {
 }
 
 impl PhoneManagement {
+    // Called by the leave dispatcher from the guarded retirement's precommit hook.
+    #[cfg(test)]
+    pub(crate) fn begin_leave_hold(&self) -> super::leave_teardown::LeaveHold {
+        self.shared.roster.leave_teardown.begin(
+            Arc::clone(&self.shared.store),
+            self.caller,
+            self.pairing_counter,
+        )
+    }
+
     pub(super) fn for_session(session: &PeerSession) -> Option<Self> {
         Some(Self {
             shared: Arc::clone(&session.shared),

@@ -2731,6 +2731,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         let admission_call = call_meta.clone();
         let late_effect = effect.clone();
         let execution_budget = Arc::clone(&self.execution_budget);
+        let peer_authority = self.authority.clone();
         let drain = Arc::clone(&self.drain);
         let blocking_precommit = Arc::clone(&precommit);
         let reservation_bytes = self.peer_max_body_bytes;
@@ -2775,6 +2776,14 @@ impl<D: LocalDispatch> Forwarder<D> {
             let mut acquire = || {
                 let ledgered = (!passes_drain).then(|| drain.hold_ledgered());
                 if ledgered.is_some() && drain.is_draining() {
+                    return false;
+                }
+                // A leave can win the store transaction after this call passed
+                // its final start check. Only fresh admissions need a slot.
+                if peer_authority
+                    .as_ref()
+                    .is_some_and(|peer| peer.phone_leave_fenced())
+                {
                     return false;
                 }
                 execution_budget.try_acquire().is_some_and(|permit| {

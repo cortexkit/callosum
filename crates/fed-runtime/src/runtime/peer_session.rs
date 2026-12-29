@@ -2637,6 +2637,15 @@ impl PeerSession {
                     }
                     return PeerSessionState::Active;
                 };
+                if self.link.admission.phone_leave_fenced() {
+                    self.refuse_inbound_call(
+                        &call,
+                        "fed_admission_fenced",
+                        "serving session no longer admits calls",
+                    )
+                    .await;
+                    return PeerSessionState::Active;
+                }
                 #[cfg(test)]
                 self.shared
                     .store

@@ -1333,6 +1333,20 @@ impl RendezvousRuntime {
             begun_earlier,
             mut answer,
         } = withdrawal;
+        if removed && !begun_earlier && self.shared.roster.leave_teardown.defers_missing_row(key) {
+            let store = Arc::clone(&self.shared.store);
+            let missing = matches!(
+                crate::blocking::run_blocking("profile withdrawal roster read", move || {
+                    store.roster_entry(key)
+                })
+                .await,
+                Ok(Ok(None))
+            );
+            if missing && self.shared.roster.leave_teardown.defers_missing_row(key) {
+                // Retry the policy after the terminal's transport is released.
+                return Some(key);
+            }
+        }
         if removed {
             admission.notice_machine(&self.shared, &key.fingerprint(), "unpaired");
         }
@@ -1559,6 +1573,7 @@ impl RendezvousRuntime {
             }
         };
         if let Some(entry) = roster_entry {
+            self.observe_leave_pairing(peer.public_key, &entry);
             self.shared.roster.publish(peer.public_key, entry.clone());
             let verified = entry.effective_verified();
             if verified {
@@ -4130,6 +4145,7 @@ impl RendezvousRuntime {
                 control.try_send(PeerControl::RosterChanged(entry.clone()));
             }
         }
+        self.observe_leave_pairing(pubkey, &entry);
         // A ceremony can commit through another SQLite connection. Wake local
         // readers after publishing admission so a newly admitted peer is visible.
         self.shared.store.management_signals.pairing_changed();
@@ -4165,6 +4181,9 @@ impl RendezvousRuntime {
     }
 
     async fn withdraw_missing_roster_entry(&self, pubkey: PublicKey, current: RosterEntry) {
+        if self.shared.roster.leave_teardown.defers_missing_row(pubkey) {
+            return;
+        }
         if !self.shared.roster.withdraw_if(pubkey, &current) {
             return;
         }
@@ -4203,10 +4222,25 @@ impl RendezvousRuntime {
                 admission.withdraw_roster_entry(withdrawal.clone());
                 control.try_send(PeerControl::RosterChanged(withdrawal.clone()));
             }
+            self.shared
+                .roster
+                .leave_teardown
+                .retirement_published(pubkey);
         }
         self.shared.store.management_signals.pairing_changed();
         self.reconcile_exposure_for_roster(pubkey, &withdrawal)
             .await;
+    }
+
+    fn observe_leave_pairing(&self, pubkey: PublicKey, entry: &RosterEntry) {
+        let holds = &self.shared.roster.leave_teardown;
+        if entry.effective_verified() && holds.fenced(pubkey) {
+            if let Ok(Some(counter)) = self.shared.store.roster_ceremony_counter(pubkey) {
+                if let Ok(counter) = u64::try_from(counter) {
+                    holds.newer_pairing(pubkey, counter);
+                }
+            }
+        }
     }
 
     /// Re-read one CLI-written roster row before deciding a sender's offer.
