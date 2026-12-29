@@ -222,10 +222,15 @@ fn samples(cases: Vec<Value>) {
 
 #[tokio::test]
 async fn recovery_ack_waits_for_the_checked_emit_and_refuses_an_overtaken_one() {
-    let fixture = Fixture::with_ids(A, SELF, VAULT_MODULE_ID);
+    let mut fixture = Fixture::with_ids(A, SELF, VAULT_MODULE_ID);
     let live = register(&fixture, 1);
     let mut rpc = Client::with_guard_route(&fixture, VAULT, Some(route(&live))).await;
     refused(&mut rpc, &ack(EXAMPLE_OLD), "fed_not_ready").await;
+    assert!(fixture.carrier.try_caught_up_for_test(Some(0)).await);
+    assert_eq!(
+        fixture.next_call("fleet.records_caught_up").await["fleet_id"],
+        A
+    );
     add_hold(&fixture, A, A);
 
     // Let an emit succeed, time out its waiting caller, or overtake it with a
@@ -263,6 +268,11 @@ async fn recovery_ack_waits_for_the_checked_emit_and_refuses_an_overtaken_one() 
             .await
             .unwrap()
             .unwrap();
+        // The guard previously heard caught-up, but has not read this hold.
+        // Pending acknowledgment must not be mistaken for an observed pause.
+        assert!(!acknowledged(&fixture, &token, &live));
+        assert!(!fixture.carrier.try_caught_up_for_test(Some(0)).await);
+        assert!(fixture.calls.try_recv().is_err());
         let ack_corr = rpc.send(&request).await;
         until("ack waits for its own in-flight emit", || {
             fixture.carrier.guard_ack_waiting(VAULT_MODULE_ID)
@@ -292,6 +302,8 @@ async fn recovery_ack_waits_for_the_checked_emit_and_refuses_an_overtaken_one() 
                     json!({})
                 );
                 assert!(acknowledged(&fixture, &token, &live));
+                assert!(!fixture.carrier.try_caught_up_for_test(Some(0)).await);
+                assert!(fixture.calls.try_recv().is_err());
             }
             1 => {
                 assert!(!acknowledged(&fixture, &token, &live));

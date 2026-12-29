@@ -122,7 +122,7 @@ fn recovery_hold_membership_follows_only_the_current_active_set() {
     })
     .unwrap();
     assert!(store.fleet_book_permissions(Some(B)).is_err());
-    assert!(store.permission_recovery_blocks_caught_up(B).is_err());
+    assert!(store.ordinary_catch_up_debts(B).is_err());
     assert!(book(Some(A)).hold.is_none());
 }
 

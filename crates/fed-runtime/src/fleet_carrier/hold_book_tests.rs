@@ -297,3 +297,101 @@ async fn recovery_hold_blocks_queued_and_offline_caught_up_for_its_fleet_only() 
         B
     );
 }
+
+pub(super) fn seed_catch_up_debt(fixture: &Fixture, fleet: &str, module: &str, state: &str) {
+    // Seed the durable state left by a release without making the test pass
+    // through receipt verification or asking a guard to create its own debt.
+    rusqlite::Connection::open(fixture._dir.join("store.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO permission_recovery_debts (fleet_id, module_id, state) VALUES (?1, ?2, ?3)
+             ON CONFLICT(fleet_id, module_id) DO UPDATE SET state = excluded.state",
+            rusqlite::params![fleet, module, state],
+        )
+        .unwrap();
+}
+
+struct PausedCaughtUp {
+    sent: mpsc::UnboundedSender<Value>,
+    release_reply: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl GuardCaller for PausedCaughtUp {
+    async fn call(&self, _: &Guard, method: &str, params: Value) -> Result<Value, GuardError> {
+        assert_eq!(method, "fleet.records_caught_up");
+        let pause = params["fleet_id"] == B;
+        self.sent.send(params).unwrap();
+        if pause {
+            self.release_reply.notified().await;
+        }
+        Ok(json!({}))
+    }
+}
+
+#[tokio::test]
+async fn recovery_debt_blocks_queued_caught_up_but_can_never_be_settled_by_an_old_reply() {
+    let mut fixture = Fixture::with_ids(A, SELF, ISSUER);
+    let (sent, mut calls) = mpsc::unbounded_channel();
+    let caller = Arc::new(PausedCaughtUp {
+        sent,
+        release_reply: tokio::sync::Notify::new(),
+    });
+    Arc::get_mut(&mut fixture.carrier).unwrap().caller = caller.clone();
+
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    *fixture.bucket.pause_next_get.lock().unwrap() = Some(paused);
+    let carrier = fixture.carrier.clone();
+    let queued = tokio::spawn(async move { carrier.try_caught_up_for_test(Some(0)).await });
+    until("the queued caught-up reached the hub read", || {
+        fixture.bucket.pause_next_get.lock().unwrap().is_none()
+    })
+    .await;
+    seed_catch_up_debt(&fixture, A, ISSUER, "open");
+    // No watch signal accompanies this fixture write: the call itself must
+    // reread the durable state to see a debt incurred while it was queued.
+    resume.send(()).unwrap();
+    assert!(!tokio::time::timeout(Duration::from_secs(30), queued)
+        .await
+        .unwrap()
+        .unwrap());
+    assert!(calls.try_recv().is_err());
+
+    seed_catch_up_debt(&fixture, A, ISSUER, "settled");
+    assert!(!fixture.carrier.try_caught_up_for_test(Some(0)).await);
+    assert!(calls.try_recv().is_err());
+
+    assert!(set_fleet(&fixture, Ok(Some(B.into()))).await);
+    // The ordinary call must go through in B even though the same guard has
+    // a debt in A. Stall its reply until a debt has been opened in B too.
+    let carrier = fixture.carrier.clone();
+    let in_flight = tokio::spawn(async move { carrier.try_caught_up_for_test(Some(0)).await });
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(30), calls.recv())
+            .await
+            .unwrap()
+            .unwrap()["fleet_id"],
+        B
+    );
+    seed_catch_up_debt(&fixture, B, ISSUER, "open");
+    caller.release_reply.notify_one();
+    assert!(tokio::time::timeout(Duration::from_secs(30), in_flight)
+        .await
+        .unwrap()
+        .unwrap());
+    let db = rusqlite::Connection::open(fixture._dir.join("store.db")).unwrap();
+    let state: String = db
+        .query_row(
+            "SELECT state FROM permission_recovery_debts WHERE fleet_id = ?1 AND module_id = ?2",
+            [B, ISSUER],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "open");
+
+    db.execute_batch("ALTER TABLE permission_recovery_debts RENAME TO unreadable_debts")
+        .unwrap();
+    caller.release_reply.notify_one();
+    assert!(!fixture.carrier.try_caught_up_for_test(Some(0)).await);
+    assert!(calls.try_recv().is_err());
+}

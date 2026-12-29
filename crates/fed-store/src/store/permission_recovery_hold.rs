@@ -138,13 +138,26 @@ impl FedStore {
         })
     }
 
-    /// Do not issue an ordinary caught-up when the hold cannot be read.
-    pub fn permission_recovery_blocks_caught_up(&self, fleet: &str) -> Result<bool, StoreError> {
+    /// `None` blocks every guard (a hold or outside the account). Otherwise,
+    /// only the listed guards owe a recovery catch-up. Settled debts still
+    /// block ordinary cuts, which do not prove a fresh delivery for a question.
+    pub fn ordinary_catch_up_debts(
+        &self,
+        fleet: &str,
+    ) -> Result<Option<BTreeSet<String>>, StoreError> {
         self.store.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let blocked = load_hold(&tx, Some(fleet))?.is_some() || is_outside(&tx)?;
+            let debts = if load_hold(&tx, Some(fleet))?.is_some() || is_outside(&tx)? {
+                None
+            } else {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT module_id FROM permission_recovery_debts WHERE fleet_id = ?1",
+                )?;
+                let rows = stmt.query_map([fleet], |row| row.get(0))?;
+                Some(rows.collect::<Result<_, _>>()?)
+            };
             tx.commit()?;
-            Ok(blocked)
+            Ok(debts)
         })
     }
 
