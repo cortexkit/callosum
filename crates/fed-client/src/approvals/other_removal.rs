@@ -1,9 +1,14 @@
 //! A phone can review and directly remove a computer selected from its account registry.
 
-use fed_core::rdv::{
-    approval_wire::fingerprint_code,
-    device_approval::{self as wire, DeviceId, RemovalAction, RemovalKind},
-    message::RegistryRow,
+use std::{fmt, sync::Arc, time::Duration};
+
+use fed_core::{
+    rdv::{
+        approval_wire::fingerprint_code,
+        device_approval::{self as wire, DeviceId, RemovalAction, RemovalKind},
+        message::RegistryRow,
+    },
+    time::SleepClock,
 };
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -17,8 +22,8 @@ use super::{
 };
 
 const CHALLENGE_PATH: &str = "/v1/device/removals/other/challenge";
-const DECIDE_PATH: &str = "/v1/device/removals/other";
 const MAX_RENDEZVOUS_ENTRIES: usize = 50;
+const RETRY_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A selected computer's Connected Devices entry, bound to the account that listed it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,14 +165,70 @@ pub struct OtherRemovalResult {
 
 /// How the signed removal ended.
 #[must_use]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum OtherRemoval {
     Removed(Box<OtherRemovalResult>),
     /// No reply settled whether the signed request counted. Refresh the device list before
     /// deciding what to do next; one missing entry does not prove all reviewed entries are gone.
     Unconfirmed {
         cause: ApprovalError,
+        /// When present, the app may explicitly retry the same decision without signing again.
+        retry: Option<OtherRemovalRetry>,
     },
+}
+
+/// An in-memory signed decision for [`ApprovalClient::retry_other_removal`]. Only the original
+/// client can use it. It expires no later than 24 hours after signing and must not be persisted.
+#[must_use]
+pub struct OtherRemovalRetry(Box<RetryDecision>);
+
+impl fmt::Debug for OtherRemovalRetry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OtherRemovalRetry(..)")
+    }
+}
+
+struct RetryDecision {
+    client: Arc<()>,
+    clock: Arc<dyn SleepClock>,
+    registration: PhoneRegistration,
+    signing_started: Duration,
+    body: Vec<u8>,
+    challenge: RemovalChallenge,
+    platform: String,
+    scope: RemovalScope,
+    entries: Vec<RemovalEntry>,
+}
+
+impl OtherRemovalRetry {
+    fn within_window(&self) -> bool {
+        self.0
+            .clock
+            .now()
+            .checked_sub(self.0.signing_started)
+            .is_some_and(|age| age < RETRY_WINDOW)
+    }
+
+    fn unconfirmed(self, cause: ApprovalError) -> OtherRemoval {
+        OtherRemoval::Unconfirmed {
+            cause,
+            retry: self.within_window().then_some(self),
+        }
+    }
+}
+
+impl RetryDecision {
+    fn read(&self, result: OtherRemovalResult) -> Result<OtherRemoval, ApprovalError> {
+        if is_stored(&result.removal, &self.challenge)
+            && result.removal.platform == self.platform
+            && result.scope == self.scope
+            && result.entries == self.entries
+        {
+            Ok(OtherRemoval::Removed(Box::new(result)))
+        } else {
+            Err(ApprovalError::InvalidReply)
+        }
+    }
 }
 
 impl ApprovalClient {
@@ -244,7 +305,10 @@ impl ApprovalClient {
             .registration
             .validate()
             .map_err(|_| ApprovalError::InvalidRegistration)?;
-        let checked = &prepared.checked;
+        let checked = prepared.checked;
+        // The hardware may sign before its hook returns. Start the sleep-counting clock
+        // before asking so the replay window cannot outlast the signature's maximum age.
+        let signing_started = self.clock.now();
         let signature = checked
             .patience
             .ask(sign_with_approval_key(
@@ -254,30 +318,74 @@ impl ApprovalClient {
             ))
             .await
             .ok_or(ApprovalError::TooLate)??;
-        let proof = Proof {
+        let body = serde_json::to_vec(&Proof {
             challenge_id: &checked.challenge.challenge_id,
             signature,
-        };
+        })
+        .map_err(|_| ApprovalError::Transport)?;
+        let retry = OtherRemovalRetry(Box::new(RetryDecision {
+            client: Arc::clone(&self.removal_client),
+            clock: Arc::clone(&self.clock),
+            registration: prepared.registration,
+            signing_started,
+            body,
+            challenge: checked.challenge,
+            platform: prepared.target.platform,
+            scope: prepared.scope,
+            entries: prepared.entries,
+        }));
         match self
             .http
-            .post_signed(
-                Route::OtherRemoval,
+            .post_other_removal(
                 device_token,
-                DECIDE_PATH,
-                &proof,
-                |result: OtherRemovalResult| {
-                    (is_stored(&result.removal, &checked.challenge)
-                        && result.removal.platform == prepared.target.platform
-                        && result.scope == prepared.scope
-                        && result.entries == prepared.entries)
-                        .then(|| OtherRemoval::Removed(Box::new(result)))
-                },
+                &retry.0.body,
+                || retry.within_window(),
+                |result| retry.0.read(result),
             )
             .await
         {
             Ok(outcome) => Ok(outcome),
             Err(SignedFailure::NotCounted(error)) => Err(error),
-            Err(SignedFailure::MayHaveCounted(cause)) => Ok(OtherRemoval::Unconfirmed { cause }),
+            Err(SignedFailure::MayHaveCounted(cause)) => Ok(retry.unconfirmed(cause)),
+        }
+    }
+
+    /// On explicit app request, send the original signed decision once, without starting a
+    /// challenge or asking a signer. A renewed token for the same account and phone can be used.
+    /// A refusal or unusable reply cannot prove that the original decision didn't count.
+    /// If this future is dropped, the handle is lost and the removal may still have counted.
+    pub async fn retry_other_removal(
+        &self,
+        device_token: &str,
+        registration: &PhoneRegistration,
+        retry: OtherRemovalRetry,
+    ) -> OtherRemoval {
+        if !Arc::ptr_eq(&retry.0.client, &self.removal_client)
+            || registration != &retry.0.registration
+        {
+            return retry.unconfirmed(ApprovalError::OtherRemovalRetryMismatch);
+        }
+        // Token claims are only a local identity check. The service authenticates the
+        // bearer and checks the approval generation bound to the signed challenge.
+        match self.account(device_token) {
+            Ok(account) if account == registration.account => {}
+            Ok(_) => return retry.unconfirmed(ApprovalError::AccountMismatch),
+            Err(cause) => return retry.unconfirmed(cause),
+        }
+        if !retry.within_window() {
+            return OtherRemoval::Unconfirmed {
+                cause: ApprovalError::OtherRemovalRetryExpired,
+                retry: None,
+            };
+        }
+        match self
+            .http
+            .retry_other_removal(device_token, &retry.0.body)
+            .await
+            .and_then(|result| retry.0.read(result))
+        {
+            Ok(outcome) => outcome,
+            Err(cause) => retry.unconfirmed(cause),
         }
     }
 }

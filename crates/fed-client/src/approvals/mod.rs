@@ -21,6 +21,7 @@
 //! [`Answer::Cancel`].
 //!
 //! [`ApprovalClient::prepare_other_removal`] previews removing a computer without a card.
+//! An unconfirmed removal may carry a handle for [`ApprovalClient::retry_other_removal`].
 //! [`ApprovalClient::prepare_own_removal`] previews taking this device off the account, for an
 //! app's "Sign out". It needs no card and no device token, and works without an approval key.
 
@@ -59,8 +60,8 @@ pub use fed_core::rdv::{
     },
 };
 pub use other_removal::{
-    OtherRemoval, OtherRemovalResult, OtherRemovalTarget, PreparedOtherRemoval, RemovalEntry,
-    RemovalRoster, RemovalScope,
+    OtherRemoval, OtherRemovalResult, OtherRemovalRetry, OtherRemovalTarget, PreparedOtherRemoval,
+    RemovalEntry, RemovalRoster, RemovalScope,
 };
 pub use own_removal::{ApprovalKey, OwnRemoval, PreparedOwnRemoval};
 pub use removal::LastApproverWarning;
