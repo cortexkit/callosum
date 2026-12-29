@@ -1,5 +1,25 @@
 use super::*;
 
+// Select the provenance before running any migration, but insert it in the
+// transaction that creates the recovery tables and records the schema version.
+macro_rules! permission_recovery_step {
+    ($existing_store:literal) => {
+        Migration {
+            version: PERMISSION_RECOVERY_SCHEMA,
+            statements: concat!(
+                include_str!("permission_recovery.sql"),
+                "INSERT INTO permission_recovery_schema VALUES (0, '",
+                env!("CARGO_PKG_VERSION"),
+                "', ",
+                $existing_store,
+                ");"
+            ),
+        }
+    };
+}
+
+pub(super) const PERMISSION_RECOVERY_EXISTING_STEP: Migration = permission_recovery_step!(1);
+
 pub(super) const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -2550,6 +2570,8 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    // An older binary cannot serve while ignoring a permission hold.
+    permission_recovery_step!(0),
 ];
 
 /// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store

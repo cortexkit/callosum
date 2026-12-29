@@ -864,22 +864,34 @@ impl FedStore {
         })
     }
 
-    /// Forget every fleet but `fleet`. Rejoining one starts from the hub and
-    /// the guards again, and a result's revision continues from its hub slot.
+    /// Drop ordinary fleet state for every fleet except `fleet`. Keep queued
+    /// and retained removals for any fleet with a recovery incident, since
+    /// other witnesses may still need them after this computer releases its hold.
     pub fn fleet_drop_others(&self, fleet: Option<&str>) -> Result<(), StoreError> {
+        use super::permission_recovery::{FLEET_HAS_RECOVERY, QUEUED_REMOVAL};
+
         self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            for table in [
-                "fleet_outbox",
-                "fleet_answers",
-                "fleet_containers_seen",
-                "fleet_removals",
-            ] {
+            for table in ["fleet_answers", "fleet_containers_seen"] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE ?1 IS NULL OR fleet_id != ?1"),
                     [fleet],
                 )?;
             }
+            tx.execute(
+                &format!(
+                    "DELETE FROM fleet_outbox AS f WHERE (?1 IS NULL OR fleet_id != ?1)
+                     AND NOT ({QUEUED_REMOVAL} AND {FLEET_HAS_RECOVERY})"
+                ),
+                [fleet],
+            )?;
+            tx.execute(
+                &format!(
+                    "DELETE FROM fleet_removals AS f WHERE (?1 IS NULL OR fleet_id != ?1)
+                     AND NOT {FLEET_HAS_RECOVERY}"
+                ),
+                [fleet],
+            )?;
             tx.commit()
         })
     }

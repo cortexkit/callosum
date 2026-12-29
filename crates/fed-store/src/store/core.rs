@@ -72,7 +72,7 @@ impl FedStore {
             .parent()
             .ok_or_else(|| StoreError::Backend("store path has no directory".into()))?
             .to_path_buf();
-        let outcome = store.migrate_marked("fed", CHAIN)?;
+        let outcome = super::permission_recovery::migrate(&store)?;
         // A newer program may have added steps that this one can go on without, and the
         // store says up to which one it can't. Refuse the rest, naming both versions: the
         // repair is a newer binary, never a store edit.

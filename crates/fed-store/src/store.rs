@@ -199,6 +199,7 @@ const REPLACEMENT_SCHEMA: u32 = 117;
 const FIRST_MARKED_SCHEMA: u32 = 118;
 const SAME_KEY_REPLACEMENT_SCHEMA: u32 = 119;
 const UNPAIRED_DEVICES_SCHEMA: u32 = 120;
+const PERMISSION_RECOVERY_SCHEMA: u32 = 121;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -588,6 +589,25 @@ const DERIVED_TABLES: &[&str] = &[
     // Whether this computer was replaced belongs to this computer alone. A trust
     // import brings another computer's pairings, and must neither carry nor clear it.
     "replacements",
+    // Recovery obligations and evidence belong to this installation, not its pairings.
+    "permission_recovery_schema",
+    "permission_recovery_incidents",
+    "permission_recovery_starts",
+    "permission_recovery_pages",
+    "permission_recovery_receipts",
+    "permission_recovery_containers",
+    "permission_recovery_done",
+    "permission_recovery_overrides",
+    "permission_recovery_holds",
+    "permission_recovery_guards",
+    "permission_recovery_acks",
+    "permission_recovery_intents",
+    "permission_recovery_skips",
+    "permission_recovery_skip_overflow",
+    "permission_recovery_conflicts",
+    "permission_recovery_conflict_overflow",
+    "permission_recovery_debts",
+    "permission_recovery_questions",
 ];
 
 const EPHEMERAL_TABLES: &[&str] = &[
@@ -2619,6 +2639,7 @@ mod send_log;
 use send_log::*;
 
 mod fleet_carrier;
+mod permission_recovery;
 pub use fleet_carrier::{
     FleetDenyWrite, FleetPublication, FleetRecordKeys, FleetRemoval, FleetReportWrite, QueuedDeny,
     SeenFleetContainer,
