@@ -338,10 +338,11 @@ as a computer of its own, run `ck callosum keep-as-new` on it and verify it's yo
 Fonsos and sign-ins that the new computer took over stay there. Then add it to your
 account again with `ck account login --pair`, and pair it with your other computers.
 
-If all its data was copied to the new computer and you want to go on with the old one
-after all, run `ck machine use-again` on it, and then `ck account login --pair`. Until you
-have signed in, the new computer goes on, and your phones and other computers don't
-connect to the old one.
+**If you copied all the data to a new computer and chose it to replace the old
+one, keep using the new computer.** Do not run `ck machine use-again` on the old
+computer. If you already ran it, do not finish switching back by signing in there.
+Switching back can leave your Fonsos unavailable on both computers. Keep both
+copies intact and contact [support](https://cortexkit.io/support).
 
 ### Remove a device
 
