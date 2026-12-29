@@ -1191,6 +1191,18 @@ impl RemotePairHub {
         self.project_missing_links(&computers, made, true, connected)
     }
 
+    /// The mutation needs only this pair's state, not the waiting location or
+    /// a projection of every pair on the computer page.
+    pub(crate) fn missing_link_for_pair(
+        &self,
+        mut pair: [(PublicKey, u64); 2],
+        made: &[Made],
+    ) -> Option<MissingLink> {
+        pair.sort_unstable_by_key(|(key, _)| *key.as_bytes());
+        self.project_missing_links(&pair, made, true, |_, _| false)
+            .pop()
+    }
+
     fn project_missing_links(
         &self,
         computers: &[(PublicKey, u64)],

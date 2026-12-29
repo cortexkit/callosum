@@ -14,7 +14,7 @@ pub(crate) struct AdmittedPhoneMutation {
 #[derive(Default)]
 struct MutationAudit {
     caller_name: Option<String>,
-    targets: [Option<PublicKey>; 2],
+    targets: [Option<String>; 2],
 }
 
 impl AdmittedPhoneMutation {
@@ -39,6 +39,17 @@ impl AdmittedPhoneMutation {
     }
 
     pub(crate) fn remember_targets(&self, targets: [Option<PublicKey>; 2]) {
+        self.set_targets(targets.map(|key| key.map(|key| key.fingerprint())));
+    }
+
+    pub(crate) fn remember_target_fingerprints(&self, targets: [&str; 2]) {
+        self.set_targets(
+            targets
+                .map(|target| fed_core::frame::valid_machine_id(target).then(|| target.to_owned())),
+        );
+    }
+
+    fn set_targets(&self, targets: [Option<String>; 2]) {
         if let Ok(mut audit) = self.audit.lock() {
             audit.targets = targets;
         }
@@ -46,12 +57,7 @@ impl AdmittedPhoneMutation {
 
     pub(super) fn audit_detail(&self) -> Option<String> {
         let audit = self.audit.lock().ok()?;
-        let targets: Vec<_> = audit
-            .targets
-            .iter()
-            .flatten()
-            .map(|key| key.fingerprint())
-            .collect();
+        let targets: Vec<_> = audit.targets.iter().flatten().collect();
         let mut detail = json!({"targets": targets});
         if let Some(name) = &audit.caller_name {
             detail["caller_name"] = json!(name);

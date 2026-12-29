@@ -1,21 +1,21 @@
-use super::{capabilities, PhoneManagement, RENAME};
+use super::{capabilities, PhoneManagement, INTRODUCE, RENAME};
 use crate::device_name::{self, PhoneNameReply, Rename};
 use crate::forwarder::{AdmittedPhoneMutation, DispatchOutcome};
 use crate::store::CurrentPhoneStatus;
 use serde_json::Value;
 use std::sync::Arc;
 
-enum MutationRefusal {
+pub(super) enum MutationRefusal {
     BadRequest(&'static str),
-    PairingChanged,
+    PairingChanged(&'static str),
     NotAvailable(&'static str),
 }
 
 impl MutationRefusal {
-    fn outcome(self) -> DispatchOutcome {
+    pub(super) fn outcome(self) -> DispatchOutcome {
         let (code, message) = match self {
             Self::BadRequest(message) => ("fed_bad_request", message),
-            Self::PairingChanged => ("pairing_changed", "this phone's pairing has changed"),
+            Self::PairingChanged(message) => ("pairing_changed", message),
             Self::NotAvailable(message) => ("not_available", message),
         };
         DispatchOutcome::BuiltinError {
@@ -25,7 +25,7 @@ impl MutationRefusal {
     }
 }
 
-fn mutation_params(name: &str, body: &[u8]) -> Result<Value, MutationRefusal> {
+pub(super) fn mutation_params(name: &str, body: &[u8]) -> Result<Value, MutationRefusal> {
     let bad_request = || MutationRefusal::BadRequest("expected an object for params");
     crate::forwarder::canonicalize_management_body(body)
         .ok()
@@ -44,11 +44,12 @@ impl PhoneManagement {
     ) -> DispatchOutcome {
         match operation {
             RENAME => self.rename(body, admitted).await,
+            INTRODUCE => self.introduce(body, admitted).await,
             _ => DispatchOutcome::NotExposed,
         }
     }
 
-    fn remember_mutation_caller_name(&self, admitted: &AdmittedPhoneMutation) {
+    pub(super) fn remember_mutation_caller_name(&self, admitted: &AdmittedPhoneMutation) {
         let name = self
             .shared
             .store
@@ -70,7 +71,9 @@ impl PhoneManagement {
             .store
             .current_phone(self.caller, self.pairing_counter)
         {
-            Ok(CurrentPhoneStatus::PairingChanged) => Err(MutationRefusal::PairingChanged),
+            Ok(CurrentPhoneStatus::PairingChanged) => Err(MutationRefusal::PairingChanged(
+                "this phone's pairing has changed",
+            )),
             Ok(CurrentPhoneStatus::Current)
                 if self.shared.transient_tombstones.allows(self.caller) =>
             {

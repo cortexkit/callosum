@@ -1,7 +1,9 @@
 use super::*;
-use crate::runtime::phone_management::{self, READ, RENAME, WATCH};
+use crate::runtime::phone_management::{self, INTRODUCE, READ, RENAME, WATCH};
 use serde_json::{json, Value};
 
+#[path = "phone_introduction_tests.rs"]
+mod phone_introduction_tests;
 #[path = "phone_rename_tests.rs"]
 mod phone_rename_tests;
 
@@ -9,7 +11,7 @@ const RESERVED: [&str; 6] = [
     READ,
     WATCH,
     RENAME,
-    "callosum.phone_introduce",
+    INTRODUCE,
     "callosum.phone_unpair",
     "callosum.phone_leave",
 ];
@@ -54,6 +56,24 @@ fn phone_with_harness(
     build: Option<&str>,
     explicit: bool,
 ) -> ConsentPeer {
+    phone_with_dispatch(
+        harness,
+        class,
+        proof,
+        build,
+        explicit,
+        ConsumerDispatchShared::disconnected(),
+    )
+}
+
+fn phone_with_dispatch(
+    harness: Harness,
+    class: Option<DeviceClass>,
+    proof: bool,
+    build: Option<&str>,
+    explicit: bool,
+    dispatch: Arc<ConsumerDispatchShared>,
+) -> ConsentPeer {
     let exposure = if explicit {
         RESERVED
             .map(|name| ExposeEntry::Operation {
@@ -64,7 +84,8 @@ fn phone_with_harness(
     } else {
         Vec::new()
     };
-    let mut peer = ConsentPeer::with_exposure(harness, class, proof, &exposure);
+    let mut peer =
+        ConsentPeer::with_exposure_and_dispatch(harness, class, proof, &exposure, dispatch);
     db(&peer)
         .execute(
             "UPDATE roster SET build_class = ?2 WHERE peer_pubkey_hex = ?1",
@@ -102,6 +123,10 @@ fn install_page_watch(peer: &mut ConsentPeer) {
 }
 
 fn install_forwarder(peer: &mut ConsentPeer, body_limit: u64) {
+    install_forwarder_with_bound(peer, body_limit, Duration::from_secs(30));
+}
+
+fn install_forwarder_with_bound(peer: &mut ConsentPeer, body_limit: u64, bound: Duration) {
     let (out, output) = mpsc::channel(8);
     let dispatch = PeerDispatch::with_identity_provider(
         Arc::clone(&peer.dispatch),
@@ -126,7 +151,7 @@ fn install_forwarder(peer: &mut ConsentPeer, body_limit: u64) {
         Arc::clone(&peer.harness.store),
         peer.harness.peer_fp.clone(),
         crate::forwarder::ExecutionBudget::new(8),
-        Duration::from_secs(30),
+        bound,
         true,
         body_limit,
         Some(Arc::clone(&peer.harness.admission)),
@@ -181,10 +206,16 @@ async fn phone_management_call_checks_authority_before_params_even_with_a_profil
         body(&peer.call(5, read_request(json!({}))).await)["code"],
         "fed_session_closed"
     );
-    assert_eq!(
-        body(&peer.call(6, json!({"method": RENAME, "params": []})).await)["code"],
-        "fed_session_closed"
-    );
+    for (seq, method) in [(6, RENAME), (7, INTRODUCE)] {
+        assert_eq!(
+            body(
+                &peer
+                    .call(seq, json!({"method": method, "params": []}))
+                    .await
+            )["code"],
+            "fed_session_closed"
+        );
+    }
     peer.cleanup();
 }
 
@@ -232,6 +263,7 @@ async fn phone_management_catalog_is_derived_from_current_authority_not_the_prof
             vec![
                 json!({"name":READ,"kind":"query"}),
                 json!({"name":RENAME,"kind":"mutation"}),
+                json!({"name":INTRODUCE,"kind":"mutation"}),
             ]
         } else {
             Vec::new()
@@ -620,6 +652,10 @@ impl PageFixture {
     }
 
     async fn with_control_url(control_url: String) -> Self {
+        Self::with_dispatch(control_url, ConsumerDispatchShared::disconnected()).await
+    }
+
+    async fn with_dispatch(control_url: String, dispatch: Arc<ConsumerDispatchShared>) -> Self {
         let mut harness = phone_harness().await;
         let (settings, receiver) = watch::channel(Some(crate::settings::Settings::default()));
         harness.settings = Some(receiver);
@@ -630,12 +666,13 @@ impl PageFixture {
             allow_insecure_enrollment: false,
         });
         Self {
-            peer: phone_with_harness(
+            peer: phone_with_dispatch(
                 harness,
                 Some(DeviceClass::Phone),
                 true,
                 Some("production"),
                 false,
+                dispatch,
             ),
             settings,
             seq: 0,
@@ -970,7 +1007,16 @@ fn install_link_hub(
 async fn report_missing_link(
     peer: &ConsentPeer,
     hub: &Arc<crate::remote_pair_runtime::RemotePairHub>,
+    sender: (PublicKey, u64),
+) {
+    report_links(peer, hub, sender, Vec::new()).await;
+}
+
+async fn report_links(
+    peer: &ConsentPeer,
+    hub: &Arc<crate::remote_pair_runtime::RemotePairHub>,
     (key, generation): (PublicKey, u64),
+    links: Vec<fed_core::introduce::Fingerprint>,
 ) {
     let control = crate::remote_pair_runtime::Control {
         key,
@@ -990,7 +1036,7 @@ async fn report_missing_link(
         rotate: None,
     };
     assert!(
-        hub.introduction_frame(&control, fed_core::introduce::Frame::Links(vec![]))
+        hub.introduction_frame(&control, fed_core::introduce::Frame::Links(links))
             .await
     );
 }
