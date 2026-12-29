@@ -3442,8 +3442,12 @@ or:
   changes at most once, from `replaced` to `kept`.
 - A reader may compare two `at_ms` with each other, but never with a time of
   its own clock.
-- A reader that was off can see `kept` first, without the `replaced` before it. The
-  other computer took over all the same: what was here before that belongs to it.
+- A reader that was off can see `kept` first, without the `replaced` before it.
+  Check `same_key` on either state, never infer it from a missing `by`. With
+  `same_key: true`, the original takes back the same computer identity. Keep its
+  membership and catch up with changes the copy made under that identity before
+  writing. With a different key the replacement is a different computer. In
+  neither case does `kept` alone prove that sign-in has finished.
 
 Row rules:
 
