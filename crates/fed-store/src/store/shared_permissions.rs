@@ -176,11 +176,11 @@ pub(super) fn is_outside(conn: &rusqlite::Connection) -> rusqlite::Result<bool> 
     Ok(read_field(conn, OUTSIDE_SHARED_PERMISSIONS)?.is_some())
 }
 
-fn new_membership() -> String {
+pub(super) fn new_membership() -> String {
     hex::encode(rand::random::<[u8; 16]>())
 }
 
-fn read_membership(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
+pub(super) fn read_membership(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
     read_field(conn, SHARED_MEMBERSHIP)?
         .map(|value| {
             let membership: String = serde_json::from_value(value).map_err(conversion_error)?;
@@ -198,7 +198,10 @@ fn read_membership(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Strin
         .transpose()
 }
 
-fn write_membership(conn: &rusqlite::Connection, membership: &str) -> rusqlite::Result<()> {
+pub(super) fn write_membership(
+    conn: &rusqlite::Connection,
+    membership: &str,
+) -> rusqlite::Result<()> {
     write_fields(conn, &[(SHARED_MEMBERSHIP, membership.into())])
 }
 

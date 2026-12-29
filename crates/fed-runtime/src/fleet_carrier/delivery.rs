@@ -406,6 +406,7 @@ impl FleetCarrier {
         let mut wanted = self.records_wanted.subscribe();
         loop {
             wanted.borrow_and_update();
+            let recovery_blocks = self.recovery_blocks_caught_up(lease).await;
             // An error queued behind the cut invalidates its barrier.
             while let Some(next) = changes.next().now_or_never() {
                 updates.push(
@@ -419,7 +420,7 @@ impl FleetCarrier {
             // so this is the end of the catching up after a return.
             if let Some(nonce) = footing
                 .to_finish()
-                .filter(|_| !offline && all_told(guards, &lanes))
+                .filter(|_| !offline && !recovery_blocks && all_told(guards, &lanes))
             {
                 self.finish_catching_up(nonce).await?;
                 footing.finished();
@@ -483,7 +484,8 @@ impl FleetCarrier {
                 wake = wake.min(swept_at + next);
             }
             // The receivers would let permissions count again that the unread change ends.
-            let tells_caught_up = sweep.unread_removal.is_none()
+            let tells_caught_up = !recovery_blocks
+                && sweep.unread_removal.is_none()
                 && footing.allows_caught_up(&now)
                 && removals.is_none_or(|removals| removals == KeptRemovals::InReading);
             let mut offered = by_guard(sweep.deliveries);
@@ -755,6 +757,14 @@ impl FleetCarrier {
         if let Some(name) = &key.request {
             params["request"] = json!(name);
         }
+        // A hold can arrive after this cut queued the call (including while
+        // the live bucket read was pending). Check again for both send paths.
+        if self.recovery_blocks_caught_up(&lease).await || standing.has_changed().unwrap_or(true) {
+            return Ok(Done::CaughtUp {
+                module: guard.module,
+                sent: None,
+            });
+        }
         let offline_nonce = now.nonce().filter(|_| offline);
         if let Some(nonce) = offline_nonce {
             let mut told = start.offline_told.lock().unwrap_or_else(|p| p.into_inner());
@@ -790,6 +800,51 @@ impl FleetCarrier {
             module: guard.module,
             sent: sent.map(|sent| sent.map(drop)),
         })
+    }
+
+    async fn recovery_blocks_caught_up(self: &Arc<Self>, lease: &FleetLease) -> bool {
+        let carrier = self.clone();
+        let lease = lease.clone();
+        run_blocking("check recovery hold before fleet catch-up", move || {
+            let fence = carrier.fence.lock().unwrap_or_else(|p| p.into_inner());
+            let fleet = fence.answer.as_ref().and_then(|answer| answer.as_deref());
+            fleet != Some(lease.id.as_str())
+                || !carrier.is_current(&lease)
+                || carrier
+                    .store
+                    .permission_recovery_blocks_caught_up(&lease.id)
+                    .unwrap_or(true)
+        })
+        .await
+        .unwrap_or(true)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn try_caught_up_for_test(self: &Arc<Self>, through: Option<u64>) -> bool {
+        let lease = self.active().unwrap();
+        let guard = self.guards.borrow().values().next().unwrap().clone();
+        let link = self
+            .bucket
+            .as_ref()
+            .and_then(|bucket| bucket.link(&lease.id));
+        let start = CutStart {
+            footing: self.read_footing(link).await.unwrap(),
+            resyncs: Arc::default(),
+            offline_told: Arc::default(),
+        };
+        if let Some(nonce) = start.footing.nonce() {
+            start.offline_told.lock().unwrap().for_nonce(nonce);
+        }
+        matches!(
+            self.clone()
+                .tell_caught_up(lease, guard, through, start)
+                .await
+                .unwrap(),
+            Done::CaughtUp {
+                sent: Some(Ok(())),
+                ..
+            }
+        )
     }
 
     fn is_question_current(&self, guard: &Guard, key: &OfflineKey) -> bool {

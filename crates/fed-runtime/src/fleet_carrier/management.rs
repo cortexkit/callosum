@@ -372,20 +372,44 @@ impl FleetCarrier {
             .map(|book| book.wire(takes_taps))
             .map_err(Error::backend)?;
         book["box_id"] = json!(self.machine);
-        // A guard ends its shared permissions on `null`, so that is only for a
-        // vault that said "no fleet", and for a computer that was removed from
-        // its account: there they don't count, whatever the vault says and also
-        // before it has answered. Otherwise the member is missing without an answer.
-        match self.store.shared_membership().map_err(Error::backend)? {
-            None => book["fleet_id"] = Value::Null,
-            Some(membership) => {
-                book["membership"] = json!(membership);
-                if let Some(fleet) = &fence.answer {
-                    book["fleet_id"] = json!(fleet);
-                }
-            }
+        for (field, value) in self.book_scope(&fence) {
+            book[field] = value;
         }
         Ok(book)
+    }
+
+    fn book_scope(&self, fence: &super::Fence) -> serde_json::Map<String, Value> {
+        let fleet = fence.answer.as_ref().and_then(|answer| answer.as_deref());
+        let Ok(scope) = self.store.fleet_book_permissions(fleet) else {
+            // An unreadable hold is not the absence of a hold or of a fleet.
+            return serde_json::Map::new();
+        };
+        let Some(membership) = scope.membership else {
+            // Outside the account, even a missing vault answer is authoritative.
+            return [("fleet_id".into(), Value::Null)].into_iter().collect();
+        };
+        let mut book = serde_json::Map::new();
+        book.insert("membership".into(), json!(membership));
+        if let Some(answer) = &fence.answer {
+            book.insert("fleet_id".into(), json!(answer));
+        }
+        if let Some(hold) = scope.hold {
+            book.insert("hold".into(), json!(hold));
+        }
+        book
+    }
+
+    async fn book_scope_is_current(self: &Arc<Self>, book: &Value) -> Result<bool, Error> {
+        let carrier = self.clone();
+        let fields = ["fleet_id", "hold", "membership"];
+        let offered = fields.map(|field| book.get(field).cloned());
+        run_blocking("recheck fleet key book scope", move || {
+            let fence = carrier.fence.lock().unwrap_or_else(|p| p.into_inner());
+            let current = carrier.book_scope(&fence);
+            fields.map(|field| current.get(field)) == offered.each_ref().map(Option::as_ref)
+        })
+        .await
+        .map_err(Error::backend)
     }
 
     /// Keep a guard's deny until it is signed and published. Returns its id.
@@ -631,17 +655,29 @@ async fn watch(
         };
         let value =
             tokio::select! { biased; () = &mut ended => return Ok(()), result = read => result? };
-        // The guard may have been replaced during the read.
+        let changed = last.as_ref() != Some(&value);
+        // The guard or the scope may have changed during the read.
         match &watched {
             Watched::KeyBook(reader) => {
+                if changed && !carrier.book_scope_is_current(&value).await? {
+                    continue;
+                }
                 carrier.takes_taps(reader)?;
             }
             Watched::Status(reader, _) => {
                 reader.check_live(&carrier.guards.borrow())?;
             }
         }
-        if last.as_ref() != Some(&value) {
+        if changed {
             tokio::select! { biased; () = &mut ended => return Ok(()), sent = ctx.emit(body(&value)) => if sent.is_err() { return Ok(()); } }
+            if matches!(&watched, Watched::KeyBook(_))
+                && !carrier.book_scope_is_current(&value).await?
+            {
+                // The emit was overtaken. Send the latest book even if it is
+                // identical to the one that preceded the overtaken book.
+                last = None;
+                continue;
+            }
             last = Some(value);
         }
         tokio::select! {

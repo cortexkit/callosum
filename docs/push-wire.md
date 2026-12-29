@@ -5728,12 +5728,29 @@ wrapper.
   removal it is `null` whatever the vault says, and also before the vault has answered.
   Otherwise the member is missing until the vault has answered for the first time since
   Connected Devices started, so a missing `fleet_id` says nothing: keep the shared permissions that you have. A
-  later answer that fails changes nothing. A missing `box_id` means "not known yet",
+  later answer that fails changes nothing. The member is also missing while Connected
+  Devices cannot read the durable permission recovery state. A missing `box_id` means "not known yet",
   too. The rows and both ids are of the same moment, and a change of the group
   arrives as one object.
   The local [membership value](#noticing-a-removal-while-you-were-stopped) is
   absent while this computer stands outside, but is present before the vault
-  has answered and when it answers "no group". It is never `null`.
+  has answered (once the durable state can be read) and when it answers "no group". It is never `null`.
+  An authoritative book for a fleet with unresolved permission recovery also has
+  `"hold": "<32 lowercase hex>"`. It is one opaque token for that fleet's active
+  incidents, not an incident ID. The token changes when the nonempty set changes.
+  The local `membership` is renewed on each active-set change in the current fleet,
+  including the first book without `hold` after final release. A book never names
+  another fleet's hold. Before the vault answers `fleet.list` after startup, its
+  book omits `hold`; the vault answers that separate call without waiting for an
+  authoritative book. While outside the account, `fleet_id` is `null` and neither
+  `membership` nor `hold` is present, once durable state can be read.
+  Every reader gets `hold`, including Approvals and Agents and Projects. A guard
+  that supports `record-hold/v1` pauses shared allows on observation; verification
+  keys remain available to check signed answers, and local permissions and denies
+  still count. Connected Devices sends no `fleet.records_caught_up` for a held fleet,
+  including to a guard that does not advertise `record-hold/v1`.
+  [Hold key-book samples](../crates/fed-module/tests/fixtures/permission-recovery-hold-book-v1/cases.json)
+  are generated from Connected Devices' handlers, not from a guard's implementation.
   The device rows are `{fingerprint, public_key_b64url, registered_at_ms, removed_after?}`;
   the computer rows are `{box_id, public_keys_b64url: [...], paired?}`. `paired: true`
   marks another computer that is paired here now, and that was neither removed
