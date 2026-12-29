@@ -46,6 +46,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::device_approvals::ANSWER,
     crate::secret_ops::ENROLL,
     crate::secret_ops::LOGIN,
+    crate::secret_ops::SELF_REMOVAL_PREVIEW,
     crate::secret_ops::REMOVE,
     crate::secret_ops::REMOVAL_CANCEL,
     crate::secret_ops::WITHDRAW,

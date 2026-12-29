@@ -216,8 +216,8 @@ pub struct NegotiatedSession {
     pub peer_offered_features: Vec<String>,
     /// Optional fed-wire r5 attempt id advertised by the peer's hello.
     pub peer_connection_attempt_id: Option<String>,
-    /// The peer's validated identity fields (`machine_id`, `key_record`,
-    /// `key_record_seen`). Each is a claim to check, never an authority.
+    /// The peer's validated identity fields, including its hub announcement.
+    /// Each is a claim to check, never an authority.
     pub peer_announcement: HelloAnnouncement,
     /// The session the peer's hello asked for (fed-wire §6). Only a Noise
     /// initiator may ask for a share session; [`exchange_hello`] refuses a
@@ -354,6 +354,10 @@ pub fn encode_share_hello(params: &HelloParams, announce: &HelloAnnouncement) ->
         serde_json::from_slice(&encode_hello(params, announce)).expect("our hello is JSON");
     hello["session_kind"] = serde_json::Value::String(SESSION_KIND_SHARE.to_string());
     remove_app_version(&mut hello);
+    hello
+        .as_object_mut()
+        .expect("our hello is an object")
+        .remove("hub_detached");
     serde_json::to_vec(&hello).expect("hello serialization cannot fail")
 }
 
@@ -411,10 +415,8 @@ pub struct HelloParams {
     pub app_version: Option<AppVersion>,
 }
 
-/// Build our hello header: the negotiation parameters plus the optional
-/// identity fields (r6.5 `machine_id`, r6.6 `key_record` and `key_record_seen`). A field that is `None` is omitted entirely, never sent
-/// empty, because absence is what a peer that predates the field sends and
-/// an empty value would be a protocol violation.
+/// Build our hello header: the negotiation parameters plus any identity
+/// fields we announce. Absent fields are omitted, not sent as null.
 pub fn encode_hello(params: &HelloParams, announce: &HelloAnnouncement) -> Vec<u8> {
     params.encode_with(announce, true)
 }
@@ -463,7 +465,10 @@ impl HelloParams {
         if let Some(seen) = &announce.key_record_seen {
             hello["key_record_seen"] = seen.to_wire();
         }
-        if let Some(hub) = &announce.hub {
+        if announce.hub_detached {
+            // Older peers ignore the top-level marker and must see no choice.
+            hello["hub_detached"] = true.into();
+        } else if let Some(hub) = &announce.hub {
             hello["hub"] = hub.to_wire();
         }
         if let Some(app_version) = &self.app_version {
@@ -8746,7 +8751,39 @@ mod tests {
             "fingerprint": "11".repeat(16), "generation": "3", "set_by": "22".repeat(16)},
             "pin": {"spki_sha256": "ab".repeat(32), "leaf_port": 7422}});
         let received = accepted("hub", hub.clone()).await;
+        assert!(!received.hub_detached);
         assert_eq!(received.hub.unwrap().to_wire(), hub);
+        let nested = serde_json::json!({"hub_detached": true, "choice": hub["choice"]});
+        assert_refused("hub", nested.clone()).await;
+        for value in [hub.clone(), nested, serde_json::json!("bad hub")] {
+            let received = receive_hello(crafted_hello(|doc| {
+                doc.insert("hub_detached".into(), true.into());
+                doc.insert("hub".into(), value);
+            }))
+            .await
+            .expect("a detached hello does not interpret its hub")
+            .peer_announcement;
+            assert!(received.hub_detached);
+            assert!(received.hub.is_none());
+        }
+        for value in [
+            serde_json::json!(false),
+            serde_json::json!(1),
+            serde_json::json!("true"),
+            serde_json::json!(null),
+            serde_json::json!({"value": true}),
+            serde_json::json!([true]),
+        ] {
+            let received = receive_hello(crafted_hello(|doc| {
+                doc.insert("hub_detached".into(), value);
+                doc.insert("hub".into(), hub.clone());
+            }))
+            .await
+            .expect("only a boolean true is a detachment")
+            .peer_announcement;
+            assert!(!received.hub_detached);
+            assert_eq!(received.hub.unwrap().to_wire(), hub);
+        }
         for generation in [
             serde_json::json!("00"),
             serde_json::json!(3),
@@ -9217,6 +9254,7 @@ mod tests {
                     key_record: Some(vector_record()),
                     key_record_seen: Some(vector_seen()),
                     hub: None,
+                    hub_detached: false,
                 },
             ),
             (

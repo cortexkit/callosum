@@ -226,6 +226,10 @@ const RESTARTED_GENERATION: u64 = 1_000_000_000;
 /// is added after the others are further ahead.
 const MAX_STEP_AFTER_RESTART: u64 = 1_000_000;
 
+fn generation_is_too_far(known: u64, incoming: u64) -> bool {
+    known >= RESTARTED_GENERATION && incoming.saturating_sub(known) > MAX_STEP_AFTER_RESTART
+}
+
 /// What one peer's hub announcement did to the stored hub row.
 #[derive(Debug, Default)]
 pub(super) struct HubMerge {
@@ -237,8 +241,81 @@ pub(super) struct HubMerge {
     pub(super) remote_hub_change: Option<HubChoice>,
 }
 
-/// Called only inside the session-facts transaction, after its pairing checks.
-pub(super) fn merge(
+fn record_peer_choice(
+    conn: &rusqlite::Connection,
+    key: &str,
+    fingerprint: Option<&str>,
+) -> rusqlite::Result<()> {
+    if let Some(fingerprint) = fingerprint {
+        conn.execute(
+            "INSERT INTO hub_peer_choices (peer_key_hex, fingerprint) VALUES (?1, ?2)
+             ON CONFLICT(peer_key_hex) DO UPDATE SET fingerprint = excluded.fingerprint",
+            [key, fingerprint],
+        )?;
+    } else {
+        conn.execute(
+            "DELETE FROM hub_peer_choices WHERE peer_key_hex = ?1",
+            [key],
+        )?;
+    }
+    Ok(())
+}
+
+/// Called only inside the session-facts transaction, for a verified computer
+/// under its current pairing.
+pub(super) fn record_announcement(
+    conn: &rusqlite::Connection,
+    sender: PublicKey,
+    announced: &fed_core::frame::HelloAnnouncement,
+) -> rusqlite::Result<HubMerge> {
+    let detached = conn
+        .query_row(
+            "SELECT generation_floor, (SELECT generation FROM hub) FROM hub_local_state
+             WHERE singleton = 1 AND EXISTS (SELECT 1 FROM hub_detachment)",
+            [],
+            |row| {
+                Ok((
+                    sql_optional_unsigned(row, 0)?,
+                    sql_optional_unsigned(row, 1)?,
+                ))
+            },
+        )
+        .optional()?;
+    let incoming = announced
+        .hub
+        .as_ref()
+        .filter(|hub| !announced.hub_detached && hub.choice.kind != "hosted");
+    if let Some((floor, stored_generation)) = detached {
+        // A detached computer remembers what peers named without following
+        // them or changing anyone's membership in the retained choice.
+        record_peer_choice(
+            conn,
+            &sender.to_hex(),
+            incoming.and_then(|hub| hub.choice.fingerprint.as_deref()),
+        )?;
+        if let Some(generation) = incoming.map(|hub| hub.choice.generation) {
+            let known = floor.unwrap_or(0).max(stored_generation.unwrap_or(0));
+            if floor.is_none_or(|floor| generation > floor)
+                && !generation_is_too_far(known, generation)
+            {
+                conn.execute(
+                    "UPDATE hub_local_state SET generation_floor = ?1 WHERE singleton = 1",
+                    [sql_integer(generation)?],
+                )?;
+            }
+        }
+        return Ok(HubMerge::default());
+    }
+    if announced.hub_detached {
+        let key = sender.to_hex();
+        conn.execute("DELETE FROM hub_joined WHERE peer_key_hex = ?1", [&key])?;
+        record_peer_choice(conn, &key, None)?;
+        return Ok(HubMerge::default());
+    }
+    merge(conn, sender, incoming)
+}
+
+fn merge(
     conn: &rusqlite::Connection,
     sender: PublicKey,
     incoming: Option<&HubAnnouncement>,
@@ -249,39 +326,26 @@ pub(super) fn merge(
         [&key],
         |row| row.get(0),
     )?;
-    let incoming = incoming.filter(|hub| hub.choice.kind != "hosted");
     let old = read(conn)?;
     let known = old.as_ref().map_or(0, |hub| hub.choice.generation);
-    let is_too_far = known >= RESTARTED_GENERATION
-        && incoming.is_some_and(|hub| {
-            hub.choice.generation.saturating_sub(known) > MAX_STEP_AFTER_RESTART
-        });
+    let is_too_far =
+        incoming.is_some_and(|hub| generation_is_too_far(known, hub.choice.generation));
     if !already_joined {
         let Some(fingerprint) = incoming.and_then(|hub| hub.choice.fingerprint.as_deref()) else {
-            conn.execute(
-                "DELETE FROM hub_peer_choices WHERE peer_key_hex = ?1",
-                [&key],
-            )?;
+            record_peer_choice(conn, &key, None)?;
             return Ok(HubMerge::default());
         };
         if old
             .as_ref()
             .is_some_and(|hub| hub.choice.fingerprint.as_deref() != Some(fingerprint))
         {
-            conn.execute(
-                "INSERT INTO hub_peer_choices (peer_key_hex, fingerprint) VALUES (?1, ?2)
-                 ON CONFLICT(peer_key_hex) DO UPDATE SET fingerprint = excluded.fingerprint",
-                [&key, fingerprint],
-            )?;
+            record_peer_choice(conn, &key, Some(fingerprint))?;
             return Ok(HubMerge::default());
         }
         if !is_too_far {
             conn.execute("INSERT INTO hub_joined (peer_key_hex) VALUES (?1)", [&key])?;
         }
-        conn.execute(
-            "DELETE FROM hub_peer_choices WHERE peer_key_hex = ?1",
-            [&key],
-        )?;
+        record_peer_choice(conn, &key, None)?;
     }
     let Some(incoming) = incoming else {
         return Ok(HubMerge::default());

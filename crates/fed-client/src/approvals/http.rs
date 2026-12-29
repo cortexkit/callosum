@@ -27,6 +27,7 @@ const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 const FIRST_ANSWER_LIMIT: Duration = Duration::from_secs(15);
 const REPEAT_AFTER: Duration = Duration::from_secs(1);
 const REPEAT_LIMIT: Duration = Duration::from_secs(14);
+const OTHER_REMOVAL_PATH: &str = "/v1/device/removals/other";
 // Fifty cards of about 1.3 KiB, each with a name of up to 256 bytes that JSON may escape.
 const MAX_REPLY_BYTES: usize = 256 * 1024;
 
@@ -50,6 +51,8 @@ pub(super) enum Route {
     StopLink,
     OwnRemovalChallenge,
     OwnRemoval,
+    OtherRemovalChallenge,
+    OtherRemoval,
 }
 
 type Codes = &'static [(u16, &'static str)];
@@ -87,6 +90,14 @@ const DEVICE_ANSWER: Codes = &[(409, "enrollment_conflict")];
 const APPROVE: Codes = &[(503, "activation_pending")];
 const REMOVAL: Codes = &[(404, "removal_not_found"), (409, "removal_already_decided")];
 const AUTHORIZE: Codes = &[(409, "removal_conflict")];
+const REMOVAL_CHANGED: Codes = &[(409, "removal_changed")];
+const OTHER_TARGET: Codes = &[
+    (403, "action_key_required"),
+    (403, "target_not_allowed"),
+    (403, "step_up_required"),
+    (404, "target_not_found"),
+    (409, "removal_self"),
+];
 const LINK: Codes = &[(404, "merge_not_found"), (409, "merge_already_committed")];
 /// Replaces `EVERY_ROUTE`: the service shows one link without checking who may answer it.
 const LINK_STATE: Codes = &[
@@ -148,7 +159,26 @@ impl Route {
             Self::LinkChallenge => &[EVERY_ROUTE, POST, CHALLENGE, CARD, LINK],
             Self::StopLink => &[EVERY_ROUTE, POST, SIGNED, CARD, ANSWER, LINK],
             Self::OwnRemovalChallenge => &[OWN_REMOVAL_CHALLENGE, POST],
-            Self::OwnRemoval => &[OWN_REMOVAL, POST, SIGNED, CARD, ANSWER, AUTHORIZE],
+            Self::OwnRemoval => &[
+                OWN_REMOVAL,
+                POST,
+                SIGNED,
+                CARD,
+                ANSWER,
+                AUTHORIZE,
+                REMOVAL_CHANGED,
+            ],
+            Self::OtherRemovalChallenge => &[EVERY_ROUTE, POST, CHALLENGE, CARD, OTHER_TARGET],
+            Self::OtherRemoval => &[
+                EVERY_ROUTE,
+                POST,
+                SIGNED,
+                CARD,
+                ANSWER,
+                OTHER_TARGET,
+                AUTHORIZE,
+                REMOVAL_CHANGED,
+            ],
         }
     }
 
@@ -250,6 +280,8 @@ pub(super) struct Reply<T> {
     pub(super) value: T,
     /// What the service's own clock read when it answered.
     pub(super) date_ms: Option<u64>,
+    /// Only carried out of the transport for a direct-removal challenge.
+    pub(super) removal_headers: header::HeaderMap,
 }
 
 pub(super) struct Http {
@@ -320,6 +352,44 @@ impl Http {
         .await
     }
 
+    pub(super) async fn post_other_removal<T: DeserializeOwned, R>(
+        &self,
+        bearer: &str,
+        body: &[u8],
+        within_window: impl Fn() -> bool,
+        accept: impl Fn(T) -> Result<R, ApprovalError>,
+    ) -> Result<R, SignedFailure> {
+        let request = self
+            .other_removal_request(bearer, body)
+            .map_err(SignedFailure::NotCounted)?;
+        self.send_signed_within(Route::OtherRemoval, request, within_window, |answer| {
+            accept(answer?)
+        })
+        .await
+    }
+
+    /// An app-requested retry sends the saved body once, without the automatic repeat used
+    /// during confirmation.
+    pub(super) async fn retry_other_removal<T: DeserializeOwned>(
+        &self,
+        bearer: &str,
+        body: &[u8],
+    ) -> Result<T, ApprovalError> {
+        let request = self.other_removal_request(bearer, body)?;
+        Ok(self.send(Route::OtherRemoval, request).await?.value)
+    }
+
+    fn other_removal_request(&self, bearer: &str, body: &[u8]) -> Result<Request, ApprovalError> {
+        let url = self.url(OTHER_REMOVAL_PATH)?;
+        build(
+            self.client
+                .post(url)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.to_vec()),
+            bearer,
+        )
+    }
+
     /// Ask for the challenge of this device's own removal. It takes no device token, so an
     /// expired one doesn't matter. The route is fixed here so that no other one can be called
     /// without a token by mistake.
@@ -354,11 +424,21 @@ impl Http {
         .await
     }
 
-    /// `read` turns each of the at most two answers into the result, or into why there is none.
     async fn send_signed<T: DeserializeOwned, R>(
         &self,
         route: Route,
         request: Request,
+        read: impl Fn(Result<T, ApprovalError>) -> Result<R, ApprovalError>,
+    ) -> Result<R, SignedFailure> {
+        self.send_signed_within(route, request, || true, read).await
+    }
+
+    /// `read` turns each of the at most two answers into the result, or into why there is none.
+    async fn send_signed_within<T: DeserializeOwned, R>(
+        &self,
+        route: Route,
+        request: Request,
+        within_window: impl Fn() -> bool,
         read: impl Fn(Result<T, ApprovalError>) -> Result<R, ApprovalError>,
     ) -> Result<R, SignedFailure> {
         let read = &read;
@@ -376,11 +456,16 @@ impl Http {
             Err(error) => return Err(SignedFailure::NotCounted(error)),
         };
         sleep(REPEAT_AFTER).await;
-        // This refusal says that the removal is stored, so no later one can deny it.
-        let stored =
-            matches!(&first, ApprovalError::Refused(refusal) if refusal.code == "removal_conflict");
+        if !within_window() {
+            return Err(SignedFailure::MayHaveCounted(first));
+        }
+        // The service can return removal_conflict after storing a removal.
+        // Neither then nor after a lost direct removal reply can a later
+        // refusal prove that the first request changed nothing.
+        let still_uncertain = matches!(&first, ApprovalError::Refused(refusal) if refusal.code == "removal_conflict")
+            || route == Route::OtherRemoval;
         attempt(same, REPEAT_LIMIT).await.map_err(|error| {
-            if settles_the_first(route, &error) && !stored {
+            if settles_the_first(route, &error) && !still_uncertain {
                 SignedFailure::NotCounted(error)
             } else {
                 SignedFailure::MayHaveCounted(error)
@@ -425,9 +510,16 @@ impl Http {
         if status != 200 {
             return Err(route.refusal(status, &value));
         }
+        let removal_headers = match route {
+            Route::OwnRemovalChallenge | Route::OtherRemovalChallenge => {
+                std::mem::take(response.headers_mut())
+            }
+            _ => header::HeaderMap::new(),
+        };
         Ok(Reply {
             value: serde_json::from_value(value).map_err(|_| ApprovalError::InvalidReply)?,
             date_ms,
+            removal_headers,
         })
     }
 }

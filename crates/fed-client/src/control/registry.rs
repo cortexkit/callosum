@@ -17,11 +17,24 @@ use crate::{ClientStore, StoreError};
 /// };
 /// ```
 #[derive(Debug)]
-pub struct RegistryUpdate(RegistryUpdateView);
+pub struct RegistryUpdate(RegistryUpdateView, Option<bool>);
 
 impl RegistryUpdate {
     pub(crate) fn verified(view: RegistryUpdateView) -> Self {
-        Self(view)
+        Self(view, None)
+    }
+
+    pub(crate) fn verified_tombstone(
+        record: LocalTombstoneRecord,
+        removal_self: Option<bool>,
+    ) -> Self {
+        Self(RegistryUpdateView::Tombstone(record), removal_self)
+    }
+
+    /// Whether the removed device requested its own removal, if the verified
+    /// tombstone says. This is absent for all other updates.
+    pub fn removal_self(&self) -> Option<bool> {
+        self.1
     }
 
     /// Inspect the contents after the engine verifies the update.

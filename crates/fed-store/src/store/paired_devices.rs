@@ -8,6 +8,8 @@ pub(in crate::store) fn undo_paired_device_schema_fixture(
     // migration log. Undo the schema changes their replay will reapply.
     conn.execute_batch(
         "DROP TABLE device_removal_other_operations;
+         ALTER TABLE rdv_tombstones DROP COLUMN removal_self;
+         ALTER TABLE rdv_tombstones DROP COLUMN removal_binding;
          DROP TRIGGER direct_phone_pairing_roster_delete;
          DROP TRIGGER direct_phone_pairing_roster_change;
          DROP TABLE direct_phone_pairings;

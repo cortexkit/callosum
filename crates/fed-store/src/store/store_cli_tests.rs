@@ -474,9 +474,13 @@ fn direct_phone_pairing_migrates_without_backfilling_older_grants() {
     )
     .unwrap();
     assert!(!table_exists(&conn, "direct_phone_pairings").unwrap());
+    // The old program can still open the database after this step alone.
+    let through = MarkedChain::new(&MIGRATIONS[..=before], &HARMLESS[..=harmless]);
+    sqlite.migrate_marked("fed", through).unwrap();
+    assert!(old.check(&conn, "fed").unwrap().can_serve());
     drop(sqlite);
     let store = FedStore::open(&desc).unwrap();
-    assert!(old.check(&conn, "fed").unwrap().can_serve());
+    assert!(!old.check(&conn, "fed").unwrap().can_serve());
     let snapshot = store.paired_devices_account_snapshot(true).unwrap();
     assert_eq!(snapshot.devices.len(), 1);
     assert_eq!(snapshot.devices[0].device.key, phone);
@@ -592,6 +596,9 @@ fn unpaired_devices_migrate_from_an_older_store_and_prune_oldest() {
     let sqlite = open_sqlite(&desc).unwrap();
     sqlite.migrate_marked("fed", old).unwrap();
     assert!(!table_exists(&raw(&path), "unpaired_devices").unwrap());
+    let through = MarkedChain::new(&MIGRATIONS[..=before], &HARMLESS[..=harmless]);
+    sqlite.migrate_marked("fed", through).unwrap();
+    assert!(old.check(&raw(&path), "fed").unwrap().can_serve());
     drop(sqlite);
     let store = FedStore::open(&desc).unwrap();
     let mut keys = Vec::new();
@@ -639,7 +646,7 @@ fn unpaired_devices_migrate_from_an_older_store_and_prune_oldest() {
         .unwrap();
     assert_eq!(count, 63);
     assert!(!store.unpaired_device_candidates().contains(&expired));
-    assert!(old.check(&conn, "fed").unwrap().can_serve());
+    assert!(!old.check(&conn, "fed").unwrap().can_serve());
 
     for class in ["phone", "computer"] {
         let gone = peer_key();

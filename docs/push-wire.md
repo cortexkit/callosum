@@ -1446,6 +1446,12 @@ leaves it out. The `machine_ids` filter applies to it too.
   the service's time in Unix milliseconds, so it's the same on every computer.
   `removal_id` is the one that `device_removed.v1` and the vault's `tombstones`
   carry. A device that is only missing from the account's list never appears here.
+- A row can include `"self":true` if the device requested its own removal, or
+  `"self":false` if another device did. Only an explicit `false` qualifies as a
+  removal by another device for backup deletion. When the signed tombstone has
+  no known origin or verified values conflict, Callosum omits `self`. A removal
+  receipt, a `retiring` status, or disappearance from the list is not proof of
+  removal by another device.
 - **The list may be incomplete.** It names only computers that are or were paired
   with this one and whose machine id was bound at the pairing. After the store was
   put back from an older copy, or moved to another computer, earlier unpaired ones
@@ -1459,7 +1465,7 @@ leaves it out. The `machine_ids` filter applies to it too.
   takes a computer off a list of its own does so only if the computer was put on
   that list before `removed_at_ms`, and acts on each `removal_id` once.
 
-See `test-vectors/computers-read-v1.6/` for samples.
+See `test-vectors/computers-read-v1.7/` for samples.
 
 ## Paired device names by fingerprint: `callosum.device_names`
 
@@ -1678,6 +1684,20 @@ another sign-in over the join.
   else polls a saved join, so `ck account` calls this each time it checks its own
   half. While the daemon is running, a call before the saved join's poll delay
   elapses answers `pending` without another cloud request.
+  `ck callosum join status --with-waiting-date` sends `{"with_waiting_date":true}`
+  instead of `{}`. Only that opt-in adds `activate_after_ms` to a `pending` reply
+  (a decimal string of Unix milliseconds, as in `join_enroll`). A successful
+  poll uses the date in its reply, which may move earlier or later even when
+  `state_version` stays the same. During the poll delay, or when the cloud
+  asks the daemon to wait without supplying a new view, the date is the last one
+  saved, not a deadline the cloud just confirmed. A failed poll, including a
+  malformed cloud reply without the date, still reports an error, not the saved
+  date. The CLI retries with `{}` only on the exact parameter refusal an older
+  local service returns before polling; its pending reply has no date. A lost
+  reply or a successful reply without a date does not cause a retry, since status
+  may have collected the credential. Without the flag, the request and all
+  replies are unchanged for strict readers. See
+  [samples](../test-vectors/join-waiting-date-v1/README.md).
 - `callosum.join_copy {}` is read-only and has the same callers as `join_status`.
   `ck callosum join copy` reads no input and exits 0 with `{"device_copy":"v1 <copy> <counts_since_ms>"}`,
   or `{}` when the local service did not supply the copy information.
@@ -4381,6 +4401,7 @@ it.
 | `callosum.enroll` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.login` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.rename` | Direct caller (`ck`, trusted desktop app) | Never federated |
+| `callosum.self_removal_preview` | Direct caller (`ck`); checks only this computer's removal before asking for its code, without signing or deciding it | Never federated |
 | `callosum.device_remove` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.device_removal_cancel` | Direct caller (`ck` terminal app, desktop app, `ck` commands); operator confirmation | Never federated |
 | `callosum.withdraw` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
@@ -5173,9 +5194,17 @@ exception below applies, the operator must confirm
 confirmation fallback as sharing: when the daemon reports that this platform
 has no prompt, the trusted Direct app's own confirmation counts as the operator
 act. There is no confirmation token in the request. With
-`/devices/confirm_hub_change` set to `false`, choosing or clearing skips only
-confirmation. Setup's `only_if_lone` form, which chooses this computer only
-while no hub choice and no paired computer exist, keeps its own checks.
+`/devices/confirm_hub_change` set to `false`, an ordinary choice or clear skips
+only confirmation. This setting is read once per request; changing it can't
+answer an open question. Setup's `only_if_lone` form, which chooses this computer
+only while no hub choice and no paired computer exist, keeps its own checks.
+
+Rejoining another computer's hub and leaving it each require a fresh yes to
+their own question. Neither uses the setting or the Direct app fallback. The
+`choose_computer_hub` phrase uses `rejoin` or `leave` with the verified pairing
+name as `target`, or `rejoin_unnamed` or `leave_unnamed` without `target` when
+the name is missing or withheld. These questions say that your other computers
+don't change.
 
 `{"self":true}` skips the first-time prompt if no hub choice has been recorded
 (not even a cleared choice) and there are no computer pairing records. Records
@@ -6567,6 +6596,7 @@ the test-vector set that publishes them.
 | `join-enroll-v1` | Added `callosum.join_enroll`: it enrolls only Connected Devices, for a computer whose account machine key works already. `callosum.join_status` and `callosum.join_cancel` cover such a request with their usual replies. |
 | `join-cancel-v1` | `callosum.join_cancel` takes an optional `enrollment_id` and then stops only the join saved under it. Without the member nothing changed. |
 | `computers-read-v1.6` | The reply of `callosum.computers_read` for `reserved:engram` has the new member `removed`: the computers that were taken out of the account, with the time. Every other reply keeps its bytes. |
+| `computers-read-v1.7` | Only `reserved:engram` can see the optional boolean `self` on `removed` rows. It is omitted unless the signed tombstone establishes the origin. Removal IDs and previous replies are unchanged. |
 | `computers-read-v1.5` | The rows of `callosum.computers_read` for `reserved:claustrum` have `connected` and `last_seen_ms`, with the same meaning as for `reserved:engram`. Every other reply keeps its bytes. |
 | `computers-read-v1.4` | The rows of `callosum.computers_read` for `reserved:engram` have the optional member `introduced_by`: the computer whose introduction made the pairing. `verified_by_person` is `false` for such a computer. Two more modules may call it: `reserved:plexus` gets names and ids, and `reserved:entorhinal` gets those with `verified_by_person` and `introduced_by`. Every other reply keeps its bytes. |
 | `introduce-v1` | A computer introduces two of its paired computers to each other: added `callosum.introduce`, `introduced_by` and `missing_links` in `callosum.devices_read` and `callosum.devices_watch`, `also_pairs` in `callosum.pairing_computer_watch`, `allow_introductions` in `callosum.pairing_computer_confirm`, and the optional `computer` in `callosum.remote_pairing_permission_set`. Requests without the new members mean what they meant before. |

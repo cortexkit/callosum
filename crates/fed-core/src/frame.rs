@@ -492,6 +492,8 @@ pub struct HelloHeader {
     pub key_record_seen: Option<Value>,
     /// Kept raw so malformed hub announcements receive `fed_limits_unsupported`.
     pub hub: Option<Value>,
+    /// True only when the hello carries the top-level boolean `hub_detached: true`.
+    pub hub_detached: bool,
     /// fed-wire §6 optional `session_kind`, exactly as received (see
     /// `machine_id`); read it through [`HelloHeader::session_kind`].
     pub session_kind: Option<Value>,
@@ -980,6 +982,7 @@ pub struct HelloAnnouncement {
     /// The versions the sender holds of the RECEIVER's keys, per kind.
     pub key_record_seen: Option<KeyRecordSeen>,
     pub hub: Option<HubAnnouncement>,
+    pub hub_detached: bool,
 }
 
 /// The inner protocol version this implementation speaks. Production code
@@ -1099,9 +1102,9 @@ impl HelloHeader {
         }
     }
 
-    /// The validated identity fields. Any value outside its bounds fails
-    /// the whole hello with `fed_limits_unsupported`; nothing is partially
-    /// accepted.
+    /// The validated identity fields. A malformed machine ID, key claim or
+    /// hub choice fails the whole hello with `fed_limits_unsupported`, except
+    /// that a detached sender's hub choice is ignored entirely.
     pub fn announcement(&self) -> Result<HelloAnnouncement, HelloRangeError> {
         let machine_id = match &self.machine_id {
             None => None,
@@ -1126,12 +1129,13 @@ impl HelloHeader {
             machine_id,
             key_record,
             key_record_seen,
-            hub: match &self.hub {
-                Some(value) => {
+            hub: match (self.hub_detached, &self.hub) {
+                (false, Some(value)) => {
                     Some(HubAnnouncement::from_wire(value).ok_or(HelloRangeError::BadHub)?)
                 }
-                None => None,
+                _ => None,
             },
+            hub_detached: self.hub_detached,
         })
     }
 
@@ -1356,6 +1360,7 @@ pub fn parse_header_for_session(bytes: &[u8], share_v2: bool) -> Result<FedHeade
             key_record: obj.get("key_record").cloned(),
             key_record_seen: obj.get("key_record_seen").cloned(),
             hub: obj.get("hub").cloned(),
+            hub_detached: obj.get("hub_detached").and_then(Value::as_bool) == Some(true),
             session_kind: obj.get("session_kind").cloned(),
             bridge_id: obj.get("bridge_id").cloned(),
             link_kem,
@@ -3497,6 +3502,7 @@ mod tests {
             key_record: None,
             key_record_seen: None,
             hub: None,
+            hub_detached: false,
             session_kind: None,
             bridge_id: None,
             link_kem: None,

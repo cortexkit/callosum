@@ -23,6 +23,9 @@ use crate::pair_join::{
 /// The largest request accepted on stdin; a join view is a few kilobytes.
 const MAX_INPUT_BYTES: u64 = 64 * 1024;
 
+const OLD_STATUS_PARAMETER_REFUSAL: &str =
+    "invalid join parameters: unknown field `with_waiting_date`, there are no fields";
+
 pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     let (verb, rest) = args
         .split_first()
@@ -36,7 +39,9 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         "proofs" => (PROOFS, true),
         "adopt" => (ADOPT, true),
         "enroll" => (ENROLL, true),
-        "status" => (STATUS, false),
+        "status" => {
+            return status_with(rest, request_management, &mut std::io::stdout().lock());
+        }
         "copy" => (COPY, false),
         "cancel" => {
             let reply = request_management(CANCEL, cancel_params(rest)?);
@@ -47,6 +52,34 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     no_extra_arguments(rest.first())?;
     let reply = request(method, reads_input);
     finish(reply, &mut std::io::stdout().lock())
+}
+
+fn status_with(
+    args: &[OsString],
+    mut request: impl FnMut(&str, Value) -> Result<Value, subc_protocol::ErrorBody>,
+    output: &mut impl Write,
+) -> Result<(), CliError> {
+    let reply = match args.split_first() {
+        None => request(STATUS, json!({})),
+        Some((flag, rest)) if flag == "--with-waiting-date" => {
+            no_extra_arguments(rest.first())?;
+            match request(STATUS, json!({"with_waiting_date": true})) {
+                // The old service decodes an empty, deny-unknown-fields struct before
+                // polling. No other error proves that status hasn't tried to collect.
+                Err(body)
+                    if body.code == REFUSED
+                        && body.message == OLD_STATUS_PARAMETER_REFUSAL
+                        && body.detail
+                            == Some(refusal_detail(RefusalReason::InvalidRequest, None)) =>
+                {
+                    request(STATUS, json!({}))
+                }
+                reply => reply,
+            }
+        }
+        Some((flag, _)) => return Err(unexpected_argument(flag)),
+    };
+    finish(reply, output)
 }
 
 /// `[--enrollment <id>]`. The daemon checks the id, so that a malformed one gets the same error
@@ -243,6 +276,140 @@ mod tests {
             finish(Ok(serde_json::from_str(stdout).unwrap()), &mut output).unwrap();
             assert_eq!(output, stdout.as_bytes());
             assert_eq!(sample["stderr"], "");
+        }
+    }
+
+    #[test]
+    fn status_sends_the_flag_only_when_requested_and_falls_back_once() {
+        let flag = OsString::from("--with-waiting-date");
+        let with_date = json!({"with_waiting_date": true});
+        for (args, old_service, expected) in [
+            (&[][..], false, vec![json!({})]),
+            (std::slice::from_ref(&flag), false, vec![with_date.clone()]),
+            (
+                std::slice::from_ref(&flag),
+                true,
+                vec![with_date, json!({})],
+            ),
+        ] {
+            let mut requests = Vec::new();
+            let mut output = Vec::new();
+            status_with(args, |method, params| {
+                assert_eq!(method, STATUS);
+                requests.push(params);
+                if old_service && requests.len() == 1 {
+                    let mut body = subc_protocol::ErrorBody::new(
+                        "fed_join_refused",
+                        "invalid join parameters: unknown field `with_waiting_date`, there are no fields",
+                    );
+                    body.detail = Some(json!({"reason": "invalid_request"}));
+                    return Err(body);
+                }
+                // A successful reply without a date is printed, never queried again.
+                Ok(json!({"state": "pending", "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW"}))
+            }, &mut output).unwrap();
+            assert_eq!(requests, expected);
+            assert_eq!(
+                output,
+                b"{\"enrollment_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAW\",\"state\":\"pending\"}\n"
+            );
+        }
+
+        for args in [
+            vec![flag.clone(), flag],
+            vec![OsString::from("--waiting-date")],
+        ] {
+            let mut output = Vec::new();
+            assert!(status_with(
+                &args,
+                |_, _| panic!("invalid arguments reached the daemon"),
+                &mut output
+            )
+            .is_err());
+            assert!(output.is_empty());
+        }
+    }
+
+    #[test]
+    fn status_never_retries_a_reply_that_may_have_polled() {
+        let args = [OsString::from("--with-waiting-date")];
+        let reason = json!({"reason": "invalid_request"});
+        for (args, code, message, detail) in [
+            (&args[..], "fed_target_unavailable", "lost reply", None),
+            (
+                &args[..],
+                "fed_bad_request",
+                OLD_STATUS_PARAMETER_REFUSAL,
+                Some(reason.clone()),
+            ),
+            (
+                &args[..],
+                REFUSED,
+                "invalid join parameters: some other refusal",
+                Some(reason.clone()),
+            ),
+            (&args[..], REFUSED, OLD_STATUS_PARAMETER_REFUSAL, None),
+            (
+                &args[..],
+                REFUSED,
+                OLD_STATUS_PARAMETER_REFUSAL,
+                Some(json!({"reason": "invalid_request", "extra": true})),
+            ),
+            (&[][..], REFUSED, OLD_STATUS_PARAMETER_REFUSAL, Some(reason)),
+        ] {
+            let mut calls = 0;
+            let mut output = Vec::new();
+            let error = status_with(
+                args,
+                |_, _| {
+                    calls += 1;
+                    let mut body = subc_protocol::ErrorBody::new(code, message);
+                    body.detail = detail.clone();
+                    Err(body)
+                },
+                &mut output,
+            )
+            .unwrap_err();
+            assert_eq!(calls, 1, "{code}: {message}");
+            assert_eq!(error.exit_code, join_step_exit_for(code));
+            let printed: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(printed["error"]["code"], code);
+            assert_eq!(printed["error"]["message"], message);
+            assert_eq!(printed["error"].get("detail"), detail.as_ref());
+        }
+    }
+
+    #[test]
+    fn status_samples_keep_the_legacy_shape_for_strict_readers() {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct LegacyPending {
+            state: String,
+            enrollment_id: String,
+        }
+
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../../test-vectors/join-waiting-date-v1/cases.json"
+        ))
+        .unwrap();
+        for sample in vectors["cases"].as_array().unwrap() {
+            let Some(reply) = sample.get("reply") else {
+                continue;
+            };
+            let mut stdout = Vec::new();
+            finish(Ok(reply.clone()), &mut stdout).unwrap();
+            let legacy = serde_json::from_slice::<LegacyPending>(&stdout);
+            let params = &sample["request"]["params"];
+            if params == &json!({}) {
+                let legacy = legacy.unwrap();
+                assert_eq!(legacy.state, "pending");
+                assert_eq!(legacy.enrollment_id, "01ARZ3NDEKTSV4RRFFQ69G5FAW");
+            } else {
+                assert_eq!(*params, json!({"with_waiting_date": true}));
+                assert!(
+                    matches!(legacy, Err(error) if error.to_string().contains("unknown field `activate_after_ms`"))
+                );
+            }
         }
     }
 

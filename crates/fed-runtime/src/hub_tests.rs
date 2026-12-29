@@ -121,6 +121,115 @@ async fn hub_set_says_when_this_computer_is_not_set_up_to_ask() {
         "The hub is unchanged.",
     );
     assert_eq!(f.shared.store.hub_read().unwrap(), before);
+
+    assert_hub_set_succeeded(
+        set_with(
+            Some(f.runtime.clone()),
+            Some(&Principal::Direct),
+            &json!({"params": {"clear": true}}),
+            |_| async { Err(OperatorConfirmError::PresenceUnsupportedPlatform) },
+        )
+        .await,
+    );
+    let cleared = f.shared.store.hub_read().unwrap().unwrap();
+    assert_eq!(cleared.choice.kind, "none");
+}
+
+#[tokio::test]
+async fn hub_questions_distinguish_a_daemon_yes_from_the_direct_fallback() {
+    use OperatorConfirmError::{Declined, PresenceUnsupportedPlatform};
+
+    for (leaving, paired_name, name_withheld, choice, english) in [
+        (
+            false,
+            Some("Studio"),
+            false,
+            "rejoin",
+            "Make this computer use \"Studio\" as its hub? Your other computers don't change.",
+        ),
+        (
+            false,
+            Some("Studio"),
+            true,
+            "rejoin_unnamed",
+            "Make this computer use the other computer as its hub? Your other computers don't change.",
+        ),
+        (
+            true,
+            Some("Studio"),
+            false,
+            "leave",
+            "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+        ),
+        (
+            true,
+            None,
+            false,
+            "leave_unnamed",
+            "Stop joining the other computer and use this computer's own hub again? Your other computers don't change.",
+        ),
+    ] {
+        let ask = || {
+            if leaving {
+                HubQuestion::Leave { paired_name, name_withheld }
+            } else {
+                HubQuestion::Rejoin { paired_name, name_withheld }
+            }
+        };
+        let yes = ask()
+            .confirm(
+                |question| async move {
+                    assert_eq!(question.english(), english);
+                    use cortexkit_causes::{Text, Value as Word};
+                    let Some(Text::Phrase(phrase)) = question.words() else {
+                        panic!("expected a phrase for {question:?}");
+                    };
+                    assert_eq!(phrase.code, "choose_computer_hub");
+                    assert_eq!(phrase.values.get("choice"), Some(&Word::choice(choice)));
+                    let expected_target = paired_name.filter(|_| !name_withheld).map(Word::name);
+                    assert_eq!(phrase.values.get("target"), expected_target.as_ref());
+                    Ok(())
+                },
+                "The hub is unchanged.",
+            )
+            .await
+            .unwrap();
+        assert_eq!(yes, HubConfirmation::AnsweredYes);
+
+        for (error, reason) in [(PresenceUnsupportedPlatform, "unavailable"), (Declined, "declined")] {
+            let refusal = ask()
+                .confirm(|_| async { Err(error) }, "The hub is unchanged.")
+                .await
+                .unwrap_err();
+            assert!(matches!(refusal, HandlerOutcome::ErrorWithDetail { code, detail, .. }
+                if code == "fed_operator_confirmation_refused" && detail == json!({"reason":reason})));
+        }
+    }
+
+    for (ask, answer, expected) in [
+        (true, Ok(()), HubConfirmation::AnsweredYes),
+        (
+            true,
+            Err(PresenceUnsupportedPlatform),
+            HubConfirmation::WithoutAnswer,
+        ),
+        (false, Err(Declined), HubConfirmation::WithoutAnswer),
+    ] {
+        let question = HubQuestion::Ordinary { ask, name: None };
+        let mut asked = false;
+        let confirmed = question
+            .confirm(
+                |_| {
+                    asked = true;
+                    async { answer }
+                },
+                "The hub is unchanged.",
+            )
+            .await
+            .unwrap();
+        assert_eq!(asked, ask);
+        assert_eq!(confirmed, expected);
+    }
 }
 
 #[tokio::test]
@@ -866,7 +975,19 @@ async fn hub_live_setting_skips_prompt_for_choice_and_clear_but_not_setup_checks
     let f = InventoryFixture::new("hub-live-setting", peer());
     let own = f.runtime.own_fingerprint();
     let mut changes = f.shared.store.management_signals.subscribe_hub();
-    f.apply_settings(json!({"devices":{"confirm_hub_change":false}}));
+    let refused = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &json!({"params":{"fingerprint":own}}),
+        |_| async {
+            f.apply_settings(json!({"devices":{"confirm_hub_change":false}}));
+            Err(OperatorConfirmError::Declined)
+        },
+    )
+    .await;
+    assert_eq!(code(refused), "fed_operator_confirmation_refused");
+    assert!(!changes.has_changed().unwrap());
+
     for (selector, fingerprint) in [
         (json!({"fingerprint":own}), Some(own.as_str())),
         (json!({"clear":true}), None),

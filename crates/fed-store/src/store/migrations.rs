@@ -2664,6 +2664,41 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         ",
     },
     Migration {
+        version: TOMBSTONE_SELF_SCHEMA,
+        statements: "
+            ALTER TABLE rdv_tombstones ADD COLUMN removal_binding TEXT;
+            -- NULL: unknown, 0/1: verified boolean, 2: conflicting verified values.
+            ALTER TABLE rdv_tombstones ADD COLUMN removal_self INTEGER
+                CHECK (removal_self IS NULL OR
+                       (removal_binding IS NOT NULL AND removal_self IN (0, 1, 2)));
+
+            -- Origin can be learned on replay without changing the removal or
+            -- revoking a presence opt-in made after the device rejoined.
+            DROP TRIGGER rdv_tombstone_revision_update;
+            CREATE TRIGGER rdv_tombstone_revision_update
+            AFTER UPDATE OF row_id, x25519_pubkey_hex, enrollment_id, generation, issued_at_ms,
+                record_json, created_ms, supersession_generation ON rdv_tombstones
+            BEGIN
+                INSERT INTO rdv_tombstone_revision (peer_pubkey_hex, history_revision)
+                VALUES (OLD.x25519_pubkey_hex, 1)
+                ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+                    history_revision = history_revision + 1;
+                INSERT INTO rdv_tombstone_revision (peer_pubkey_hex, history_revision)
+                SELECT NEW.x25519_pubkey_hex, 1
+                 WHERE NEW.x25519_pubkey_hex != OLD.x25519_pubkey_hex
+                ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+                    history_revision = history_revision + 1;
+            END;
+            DROP TRIGGER presence_opt_in_tombstone_update;
+            CREATE TRIGGER presence_opt_in_tombstone_update
+            AFTER UPDATE OF row_id, x25519_pubkey_hex, enrollment_id, generation, issued_at_ms,
+                record_json, created_ms, supersession_generation ON rdv_tombstones
+            BEGIN
+                DELETE FROM presence_opt_ins WHERE peer_pubkey_hex IN (OLD.x25519_pubkey_hex, NEW.x25519_pubkey_hex);
+            END;
+        ",
+    },
+    Migration {
         version: REMOVAL_OTHER_SCHEMA,
         statements: "
             CREATE TABLE device_removal_other_operations (

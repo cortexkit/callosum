@@ -418,6 +418,20 @@ fn trust_tables_at(schema: u32) -> impl Iterator<Item = TrustTableSpec> {
             schema >= INTRODUCTIONS_SCHEMA
                 || !matches!(spec.name, "introduction_marks" | "introduced_computers")
         })
+        .map(move |mut spec| {
+            if schema < TOMBSTONE_SELF_SCHEMA && spec.name == "rdv_tombstones" {
+                spec.columns = &[
+                    "x25519_pubkey_hex",
+                    "enrollment_id",
+                    "generation",
+                    "issued_at_ms",
+                    "record_json",
+                    "created_ms",
+                    "supersession_generation",
+                ];
+            }
+            spec
+        })
         .chain(
             (APPROVAL_KEY_REMOVALS_SCHEMA..FLEET_CARRIER_SCHEMA)
                 .contains(&schema)

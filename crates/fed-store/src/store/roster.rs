@@ -980,7 +980,7 @@ impl FedStore {
                 }
             }
             let hub = if entry.device_class == Some(DeviceClass::Computer) {
-                super::hub::merge(tx, peer, announced.hub.as_ref())?
+                super::hub::record_announcement(tx, peer, announced)?
             } else {
                 super::hub::HubMerge::default()
             };
@@ -1832,14 +1832,34 @@ fn removed_computers_conn(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<R
              WHERE peer_pubkey_hex = ?1 AND device_class = 'computer'),
             (SELECT machine_id FROM unpaired_computers WHERE peer_pubkey_hex = ?1))",
     )?;
+    let binding = pairing::selected_binding(conn)?;
+    let mut origin = conn.prepare(
+        "SELECT removal_self FROM rdv_tombstones
+         WHERE x25519_pubkey_hex = ?1 AND enrollment_id = ?2 AND generation = ?3
+           AND removal_binding = ?4 AND removal_self IN (0, 1)
+           AND EXISTS (SELECT 1 FROM rdv_peer_accounts
+                       WHERE peer_pubkey_hex = ?1 AND binding = ?4)",
+    )?;
     let mut removed = Vec::new();
     for (key, removal) in rendezvous::current_account_tombstones_conn(conn)? {
         let id = machine_id.query_row([key.to_hex()], |row| row.get::<_, Option<String>>(0))?;
         if let Some(machine_id) = id {
+            let removal_self = origin
+                .query_row(
+                    rusqlite::params![
+                        key.to_hex(),
+                        removal.enrollment_id,
+                        removal.generation.as_str(),
+                        binding
+                    ],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?;
             removed.push(RemovedComputer {
                 key,
                 machine_id,
                 removal,
+                removal_self,
             });
         }
     }

@@ -122,6 +122,30 @@ fn question_samples(name: &str) -> Vec<Question> {
         crate::local_approval_key::approval_key_question(true),
         crate::hub::hub_question(None),
         crate::hub::hub_question(Some("Studio")),
+        crate::hub::HubQuestion::Rejoin {
+            paired_name: Some(name),
+            name_withheld: false,
+        }
+        .summary()
+        .unwrap(),
+        crate::hub::HubQuestion::Rejoin {
+            paired_name: Some("Studio"),
+            name_withheld: true,
+        }
+        .summary()
+        .unwrap(),
+        crate::hub::HubQuestion::Leave {
+            paired_name: Some(name),
+            name_withheld: false,
+        }
+        .summary()
+        .unwrap(),
+        crate::hub::HubQuestion::Leave {
+            paired_name: None,
+            name_withheld: false,
+        }
+        .summary()
+        .unwrap(),
         crate::replacement::question(None),
         crate::replacement::question(Some(name)),
         crate::sharing::sharing_question("Studio", "Share notes", key, 1),

@@ -258,10 +258,7 @@ where
     // The same setting as for `callosum.hub_set`. Its other ways around the question
     // are for setup and for a pairing just made, and don't apply here.
     let ask = runtime.access_settings().confirm_hub_change;
-    change(runtime, request, holds, ask, |question| async move {
-        crate::sharing::direct_confirmation(confirm(question).await)
-    })
-    .await
+    change(runtime, request, holds, ask, confirm).await
 }
 
 pub(crate) struct Request {
@@ -373,11 +370,15 @@ where
             "Agents and Projects on this computer can't take part in this change now.",
         );
     }
-    if ask {
-        let question = crate::hub::hub_question(Some(&wanted.name));
-        if let Err(refusal) = confirm(question).await {
-            return crate::trust_confirmation::refused(&refusal, "The main computer is unchanged.");
-        }
+    let question = crate::hub::HubQuestion::Ordinary {
+        ask,
+        name: Some(&wanted.name),
+    };
+    if let Err(refusal) = question
+        .confirm(confirm, "The main computer is unchanged.")
+        .await
+    {
+        return refusal;
     }
     // Its own task, because a caller that goes away must not leave a hold behind or
     // stop between the hold and the choice.

@@ -1,0 +1,84 @@
+{
+  "cases": [
+    {
+      "name": "initial_date",
+      "reply": {
+        "activate_after_ms": "172801000",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "state": "pending"
+      },
+      "request": {
+        "method": "callosum.join_status",
+        "params": {
+          "with_waiting_date": true
+        }
+      }
+    },
+    {
+      "name": "legacy_pending",
+      "reply": {
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "state": "pending"
+      },
+      "request": {
+        "method": "callosum.join_status",
+        "params": {}
+      }
+    },
+    {
+      "name": "date_moves_later",
+      "reply": {
+        "activate_after_ms": "259201000",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "state": "pending"
+      },
+      "request": {
+        "method": "callosum.join_status",
+        "params": {
+          "with_waiting_date": true
+        }
+      }
+    },
+    {
+      "name": "saved_date_during_floor",
+      "reply": {
+        "activate_after_ms": "259201000",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "state": "pending"
+      },
+      "request": {
+        "method": "callosum.join_status",
+        "params": {
+          "with_waiting_date": true
+        }
+      }
+    },
+    {
+      "name": "date_moves_earlier",
+      "reply": {
+        "activate_after_ms": "86401000",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "state": "pending"
+      },
+      "request": {
+        "method": "callosum.join_status",
+        "params": {
+          "with_waiting_date": true
+        }
+      }
+    },
+    {
+      "error": {
+        "code": "fed_target_unavailable",
+        "message": "the service's reply has no `activate_after_ms`"
+      },
+      "name": "missing_cloud_date",
+      "request": {
+        "method": "callosum.join_status",
+        "params": {
+          "with_waiting_date": true
+        }
+      }
+    }
+  ]
+}

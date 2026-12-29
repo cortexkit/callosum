@@ -1105,28 +1105,6 @@ impl CatalogClient {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Ask the daemon for the current advertisement, not the last projected
-    /// peer catalog, which can retain offers through a module restart.
-    /// The capabilities all come from one read, so callers can ask for several.
-    /// An unreachable catalog cannot establish what the module provides.
-    pub(crate) async fn running_module_provides<const N: usize>(
-        &self,
-        module: &str,
-        capabilities: [&str; N],
-    ) -> Option<[bool; N]> {
-        let (_, entries, _) = self.catalog_read(None, CONTROL_TIMEOUT).await.ok()?;
-        Some(capabilities.map(|capability| {
-            entries.iter().any(|entry| {
-                entry.module_id == module
-                    && matches!(entry.state, None | Some(CatalogState::Running))
-                    && entry
-                        .capabilities
-                        .as_ref()
-                        .is_some_and(|caps| caps.provides.iter().any(|name| name == capability))
-            })
-        }))
-    }
-
     async fn catalog_read(
         &self,
         module_id: Option<&str>,
@@ -3831,7 +3809,7 @@ fn classify_call_error(error: CallError) -> DispatchOutcome {
     }
 }
 
-fn allows_non_dispatch_proof(
+pub(crate) fn allows_non_dispatch_proof(
     never_forwarded: Option<bool>,
     cause: Option<subc_client_rs::consumer::NotSentCause>,
 ) -> bool {
@@ -3853,6 +3831,9 @@ fn allows_non_dispatch_proof(
             )
         )
 }
+
+#[path = "subc/running_registration.rs"]
+mod running_registration;
 
 /// Reduce the daemon's `route.open` refusal to the closed hint fed-wire §8.5
 /// lets a peer see on `fed_target_unavailable`.

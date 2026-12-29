@@ -186,6 +186,8 @@ mod leaf_bridge {
     #[tokio::test]
     async fn bridge_hello_identity_fields_are_never_read() {
         let mut hello = bridge_hello_doc(None);
+        assert!(hello.get("hub_detached").is_none());
+        hello["hub_detached"] = json!(true);
         hello["machine_id"] = json!("0123456789abcdef0123456789abcdef");
         let negotiated = receive_hello(serde_json::to_vec(&hello).unwrap(), true)
             .await

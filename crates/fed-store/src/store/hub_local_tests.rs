@@ -241,6 +241,143 @@ fn hub_local_generations_respect_the_floor_even_for_bootstrap_and_rollover() {
     assert_eq!(generation(), 1_000_000_001);
 }
 
+#[test]
+fn detached_receiver_preserves_hub_and_membership_and_keeps_only_peer_choices_and_floor() {
+    let dir = TestDir::new("hub-local-receive");
+    let path = dir.join("store.db");
+    let desc = trust_store_descriptor(&path);
+    let store = FedStore::open(&desc).unwrap();
+    let [old_hub, unjoined, third, own] =
+        ["11", "22", "33", "77"].map(|byte| PublicKey::from_hex(&byte.repeat(32)).unwrap());
+    for peer in [old_hub, unjoined] {
+        rdv_cli_begin_pairing_ceremony_for_machine(&path, peer, now_unix_ms() + 600_000, None)
+            .unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, None, "computer").unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+    }
+    let old_fingerprint = old_hub.fingerprint();
+    let third_fingerprint = third.fingerprint();
+    let own_fingerprint = own.fingerprint();
+    let base = 1_000_000_000;
+    with_write_transaction(&store, |tx| {
+        tx.execute(
+            "INSERT INTO hub (singleton, kind, fingerprint, generation, set_by,
+                spki_sha256, leaf_port, after_pairing)
+             VALUES (1, 'computer', ?1, ?2, ?1, ?3, 7422, 1)",
+            rusqlite::params![old_fingerprint, sql_integer(base)?, "aa".repeat(32)],
+        )?;
+        start_detachment(tx)?;
+        // The leave clears membership. Seed one row to check that receipt
+        // doesn't write membership at all, even if a stale row exists.
+        tx.execute("INSERT INTO hub_joined VALUES (?1)", [old_hub.to_hex()])?;
+        Ok(())
+    })
+    .unwrap();
+    let retained = store.hub_read().unwrap();
+    let effective = store.hub_effective_role(&own_fingerprint).unwrap();
+    let check = |store: &FedStore, peer: PublicKey, announced: HelloAnnouncement, choice, floor| {
+        let mut changes = store.management_signals.subscribe_hub();
+        changes.borrow_and_update();
+        let pairing = store.roster_ceremony_counter(peer).unwrap().unwrap();
+        assert!(matches!(
+            store
+                .record_session_facts(peer, pairing, &announced, 1)
+                .unwrap(),
+            SessionFactsOutcome::Applied {
+                hub_changed: false,
+                hub_announcement_changed: false,
+                remote_hub_change: None,
+                ..
+            }
+        ));
+        assert!(!changes.has_changed().unwrap());
+        assert_eq!(store.hub_read().unwrap(), retained);
+        assert_eq!(
+            store.hub_effective_role(&own_fingerprint).unwrap(),
+            effective
+        );
+        assert_eq!(store.hub_joined().unwrap(), vec![old_hub]);
+        store
+            .store
+            .with_conn(|conn| {
+                let (stored_choice, stored_floor, after_pairing) = conn.query_row(
+                    "SELECT (SELECT fingerprint FROM hub_peer_choices WHERE peer_key_hex = ?1),
+                        generation_floor, (SELECT after_pairing FROM hub) FROM hub_local_state",
+                    [peer.to_hex()],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            sql_unsigned::<u64>(row, 1)?,
+                            row.get::<_, bool>(2)?,
+                        ))
+                    },
+                )?;
+                assert_eq!(stored_choice.as_deref(), choice);
+                assert_eq!(stored_floor, floor);
+                assert!(after_pairing);
+                Ok(())
+            })
+            .unwrap();
+    };
+    let announced = |fingerprint: Option<&str>, generation| HelloAnnouncement {
+        hub: Some(HubAnnouncement {
+            choice: HubChoice {
+                kind: if fingerprint.is_some() {
+                    "computer"
+                } else {
+                    "none"
+                }
+                .into(),
+                fingerprint: fingerprint.map(str::to_owned),
+                generation,
+                set_by: old_fingerprint.clone(),
+            },
+            pin: Some(HubPin {
+                spki_sha256: "bb".repeat(32),
+                leaf_port: 8433,
+            }),
+        }),
+        ..Default::default()
+    };
+    let old = Some(old_fingerprint.as_str());
+    let third = Some(third_fingerprint.as_str());
+    let own = Some(own_fingerprint.as_str());
+    check(&store, old_hub, announced(old, base), old, base); // Only the pin changed.
+    let mut floor = base;
+    for peer in [old_hub, unjoined] {
+        for choice in [old, third, own] {
+            floor += 150_000;
+            check(&store, peer, announced(choice, floor), choice, floor);
+        }
+    }
+
+    drop(store);
+    let store = FedStore::open(&desc).unwrap();
+    check(
+        &store,
+        old_hub,
+        announced(old, floor + 1_000_001),
+        old,
+        floor,
+    );
+    check(&store, unjoined, announced(third, base + 1), third, floor);
+    floor += 1_000_000;
+    check(&store, old_hub, announced(None, floor), None, floor);
+    check(&store, unjoined, HelloAnnouncement::default(), None, floor);
+    check(
+        &store,
+        old_hub,
+        HelloAnnouncement {
+            hub_detached: true,
+            ..announced(own, floor + 1)
+        },
+        None,
+        floor,
+    );
+}
+
 fn local_rows(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Vec<rusqlite::types::Value>>> {
     let mut snapshot = Vec::new();
     for table in [

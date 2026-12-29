@@ -1,0 +1,170 @@
+{
+  "format": "tombstone-self-v1",
+  "test_only": "All keys and tokens are invented test material.",
+  "account_signing_key": {
+    "key_id": "0011223344556677",
+    "ed25519_pubkey_hex": "e92eb6054fe9bc682a1bcf3b759f65ab38a4cfbd81c4d1f3342e4cc9cded8b0b"
+  },
+  "cases": [
+    {
+      "name": "live-self-opted-in",
+      "request": {
+        "method": "GET",
+        "path": "/v1/ws",
+        "headers": {
+          "CK-Rendezvous-Accept": "tombstone-self-v1",
+          "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MEZFUDg4WERINUdGWk5XVzUiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZmZjOTUxYWE2ZjJmYTAzMDk2ZDFkMWI1Nzk3MzViMmY2Zjg0MDE5ZmUyZjYxN2FhNjVmZjNkNjg3MDVmMjUyNyJ9.iOyCpaOBRx1romIWhLXFpWwruHo_JdeSxGvUT4bs-lU",
+          "connection": "Upgrade",
+          "upgrade": "websocket",
+          "sec-websocket-protocol": "rdv-v1"
+        }
+      },
+      "frame": "{\"type\":\"signed\",\"key_id\":\"0011223344556677\",\"payload\":{\"type\":\"tombstone\",\"x25519_pubkey_hex\":\"e5cde2019dc0b3e464d3d8e12952426e0acca21beabd1e499fb0265bd1e9614d\",\"enrollment_id\":\"01R0JWVT40FEP88XDH5GFZNWWD\",\"generation\":\"1\",\"supersession_generation\":\"2\",\"issued_at_ms\":\"1924779600000\",\"self\":true,\"server_seq\":\"5\"},\"sig_hex\":\"3f5b41b55c50c2494cef1cbca5bb06d86b34da59c2816d88e849395d97cb373229ed357dd1e6b365bd31c39745ba8240fb13249aacc211834fe407178aafa604\"}"
+    },
+    {
+      "name": "live-self-legacy",
+      "request": {
+        "method": "GET",
+        "path": "/v1/ws",
+        "headers": {
+          "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MEZFUDg4WERINUdGWk5XVzkiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNjI3OTY3YWM4MzNkMDdhZDI3NGJkZmI2ZmI3YmEyYTMzNjc4MGU3MjFlODJmMTQ0N2U4NTliZjkwYTY5YWQ2MiJ9.lKTu_qAkJjyihf4zRBxanujOVFt5aJ5QByljP45xr6Y",
+          "connection": "Upgrade",
+          "upgrade": "websocket",
+          "sec-websocket-protocol": "rdv-v1"
+        }
+      },
+      "frame": "{\"type\":\"signed\",\"key_id\":\"0011223344556677\",\"payload\":{\"type\":\"tombstone\",\"x25519_pubkey_hex\":\"e5cde2019dc0b3e464d3d8e12952426e0acca21beabd1e499fb0265bd1e9614d\",\"enrollment_id\":\"01R0JWVT40FEP88XDH5GFZNWWD\",\"generation\":\"1\",\"supersession_generation\":\"2\",\"issued_at_ms\":\"1924779600000\",\"server_seq\":\"3\"},\"sig_hex\":\"a476862ab9e8e58f06c33a4b871e6e76ab1fef6b253ffae0200c6378b1bdac233687571bf6d800e6b4d63c065e38e8d85caad4317aa0c261a37a2e85ae4a160a\"}"
+    },
+    {
+      "name": "reconnect-self-legacy-to-opted-in",
+      "request": {
+        "method": "GET",
+        "path": "/v1/ws",
+        "headers": {
+          "CK-Rendezvous-Accept": "tombstone-self-v1",
+          "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MEZFUDg4WERINUdGWk5XVzkiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNjI3OTY3YWM4MzNkMDdhZDI3NGJkZmI2ZmI3YmEyYTMzNjc4MGU3MjFlODJmMTQ0N2U4NTliZjkwYTY5YWQ2MiJ9.lKTu_qAkJjyihf4zRBxanujOVFt5aJ5QByljP45xr6Y",
+          "connection": "Upgrade",
+          "upgrade": "websocket",
+          "sec-websocket-protocol": "rdv-v1"
+        }
+      },
+      "frame": "{\"type\":\"signed\",\"key_id\":\"0011223344556677\",\"payload\":{\"type\":\"tombstone\",\"x25519_pubkey_hex\":\"e5cde2019dc0b3e464d3d8e12952426e0acca21beabd1e499fb0265bd1e9614d\",\"enrollment_id\":\"01R0JWVT40FEP88XDH5GFZNWWD\",\"generation\":\"1\",\"supersession_generation\":\"2\",\"issued_at_ms\":\"1924779600000\",\"self\":true,\"server_seq\":\"7\"},\"sig_hex\":\"a5a00cc4a298719b1e090f6ae0ae8f18cb0dc9115b6706d5ee9ea6cafcacaa0203524294e5390bbdfc6964f46ecc68856735be717c2a0c21ffad8ada394d8707\"}"
+    },
+    {
+      "name": "live-other-opted-in",
+      "request": {
+        "method": "GET",
+        "path": "/v1/ws",
+        "headers": {
+          "CK-Rendezvous-Accept": "tombstone-self-v1",
+          "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MEZFUDg4WERINUdGWk5XWEEiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZmZjOTUxYWE2ZjJmYTAzMDk2ZDFkMWI1Nzk3MzViMmY2Zjg0MDE5ZmUyZjYxN2FhNjVmZjNkNjg3MDVmMjUyNyJ9.NnuPBq04NtaGiR8tiZbZ4RQQpu4B8CSwiPFYTY5tzNQ",
+          "connection": "Upgrade",
+          "upgrade": "websocket",
+          "sec-websocket-protocol": "rdv-v1"
+        }
+      },
+      "frame": "{\"type\":\"signed\",\"key_id\":\"0011223344556677\",\"payload\":{\"type\":\"tombstone\",\"x25519_pubkey_hex\":\"e5cde2019dc0b3e464d3d8e12952426e0acca21beabd1e499fb0265bd1e9614d\",\"enrollment_id\":\"01R0JWVT40FEP88XDH5GFZNWXJ\",\"generation\":\"1\",\"supersession_generation\":\"2\",\"issued_at_ms\":\"1924779600000\",\"self\":false,\"server_seq\":\"5\"},\"sig_hex\":\"5df7b548a6e67c7ccdc48414e7bc6b26e71c51b2b7099e2d6be6516be0c4f12d092c69df45ccd0cb09b93623964fe210375e6d50124b321fad9ca92f29b1c606\"}"
+    },
+    {
+      "name": "live-other-legacy",
+      "request": {
+        "method": "GET",
+        "path": "/v1/ws",
+        "headers": {
+          "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MEZFUDg4WERINUdGWk5XWEUiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNjI3OTY3YWM4MzNkMDdhZDI3NGJkZmI2ZmI3YmEyYTMzNjc4MGU3MjFlODJmMTQ0N2U4NTliZjkwYTY5YWQ2MiJ9.KABR2cLzQGivGGGg2y-fxl68yZCuSYb9WWZ5-WbvPRI",
+          "connection": "Upgrade",
+          "upgrade": "websocket",
+          "sec-websocket-protocol": "rdv-v1"
+        }
+      },
+      "frame": "{\"type\":\"signed\",\"key_id\":\"0011223344556677\",\"payload\":{\"type\":\"tombstone\",\"x25519_pubkey_hex\":\"e5cde2019dc0b3e464d3d8e12952426e0acca21beabd1e499fb0265bd1e9614d\",\"enrollment_id\":\"01R0JWVT40FEP88XDH5GFZNWXJ\",\"generation\":\"1\",\"supersession_generation\":\"2\",\"issued_at_ms\":\"1924779600000\",\"server_seq\":\"3\"},\"sig_hex\":\"615493f5eff241876b95b7af276600e8f9543cf33c380b258f1e964950eb5c4b5825addad2ae366ff1660696d94b600ff4c15dcd9e6aad180466a55940f46f06\"}"
+    },
+    {
+      "name": "reconnect-other-opted-in-to-legacy",
+      "request": {
+        "method": "GET",
+        "path": "/v1/ws",
+        "headers": {
+          "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MEZFUDg4WERINUdGWk5XWEEiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZmZjOTUxYWE2ZjJmYTAzMDk2ZDFkMWI1Nzk3MzViMmY2Zjg0MDE5ZmUyZjYxN2FhNjVmZjNkNjg3MDVmMjUyNyJ9.NnuPBq04NtaGiR8tiZbZ4RQQpu4B8CSwiPFYTY5tzNQ",
+          "connection": "Upgrade",
+          "upgrade": "websocket",
+          "sec-websocket-protocol": "rdv-v1"
+        }
+      },
+      "frame": "{\"type\":\"signed\",\"key_id\":\"0011223344556677\",\"payload\":{\"type\":\"tombstone\",\"x25519_pubkey_hex\":\"e5cde2019dc0b3e464d3d8e12952426e0acca21beabd1e499fb0265bd1e9614d\",\"enrollment_id\":\"01R0JWVT40FEP88XDH5GFZNWXJ\",\"generation\":\"1\",\"supersession_generation\":\"2\",\"issued_at_ms\":\"1924779600000\",\"server_seq\":\"11\"},\"sig_hex\":\"4d66cadff4b34e8cc355c9b9318020c7bf5860458271b6568d6996ddfdfcdc205f1676060a297575a58950eb2e056ec7e39dfd0ad3d1c4017822ec26a774cc0d\"}"
+    },
+    {
+      "name": "replay-self-opted-in",
+      "request": {
+        "method": "GET",
+        "path": "/v1/ws",
+        "headers": {
+          "CK-Rendezvous-Accept": "tombstone-self-v1",
+          "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MEZFUDg4WERINUdGWk5XWUoiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZmZjOTUxYWE2ZjJmYTAzMDk2ZDFkMWI1Nzk3MzViMmY2Zjg0MDE5ZmUyZjYxN2FhNjVmZjNkNjg3MDVmMjUyNyJ9.JUbZQ0nAsHcknIqyk3DCFFNBS_q9uWkD_UBlmZShkHQ",
+          "connection": "Upgrade",
+          "upgrade": "websocket",
+          "sec-websocket-protocol": "rdv-v1"
+        }
+      },
+      "frame": "{\"type\":\"signed\",\"key_id\":\"0011223344556677\",\"payload\":{\"type\":\"tombstone\",\"x25519_pubkey_hex\":\"e5cde2019dc0b3e464d3d8e12952426e0acca21beabd1e499fb0265bd1e9614d\",\"enrollment_id\":\"01R0JWVT40FEP88XDH5GFZNWYT\",\"generation\":\"1\",\"supersession_generation\":\"2\",\"issued_at_ms\":\"1924779600000\",\"self\":true,\"server_seq\":\"7\"},\"sig_hex\":\"3abe55d87f67d1ac21043407fba51a1ed63feee26e573d8c941e8ecb903e432fdf9fe65a13c4e7a29263a27f8ca283c16a989b2535a5e350083badcbc2102507\"}"
+    },
+    {
+      "name": "replay-self-legacy",
+      "request": {
+        "method": "GET",
+        "path": "/v1/ws",
+        "headers": {
+          "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MEZFUDg4WERINUdGWk5XWVAiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNjI3OTY3YWM4MzNkMDdhZDI3NGJkZmI2ZmI3YmEyYTMzNjc4MGU3MjFlODJmMTQ0N2U4NTliZjkwYTY5YWQ2MiJ9.UYjIvtT63W2-QDGsruczrnHPuCsRHfn6ViI7FV39y0Y",
+          "connection": "Upgrade",
+          "upgrade": "websocket",
+          "sec-websocket-protocol": "rdv-v1"
+        }
+      },
+      "frame": "{\"type\":\"signed\",\"key_id\":\"0011223344556677\",\"payload\":{\"type\":\"tombstone\",\"x25519_pubkey_hex\":\"e5cde2019dc0b3e464d3d8e12952426e0acca21beabd1e499fb0265bd1e9614d\",\"enrollment_id\":\"01R0JWVT40FEP88XDH5GFZNWYT\",\"generation\":\"1\",\"supersession_generation\":\"2\",\"issued_at_ms\":\"1924779600000\",\"server_seq\":\"5\"},\"sig_hex\":\"089cbe9abce68bb6fcb2038ec895d86090c44fb7252240e44680f34cca7d72f32fbde8adacfac2ec3b0c5da6d966aa56b5b4e03f92b4ecbe8b22a62da36f5401\"}"
+    },
+    {
+      "name": "replay-other-opted-in",
+      "request": {
+        "method": "GET",
+        "path": "/v1/ws",
+        "headers": {
+          "CK-Rendezvous-Accept": "tombstone-self-v1",
+          "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MEZFUDg4WERINUdGWk5XWlAiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZmZjOTUxYWE2ZjJmYTAzMDk2ZDFkMWI1Nzk3MzViMmY2Zjg0MDE5ZmUyZjYxN2FhNjVmZjNkNjg3MDVmMjUyNyJ9._-o5GezOSqyjxEkI-RxHUOIfzTSkUkwSTop-Xc0J9Lg",
+          "connection": "Upgrade",
+          "upgrade": "websocket",
+          "sec-websocket-protocol": "rdv-v1"
+        }
+      },
+      "frame": "{\"type\":\"signed\",\"key_id\":\"0011223344556677\",\"payload\":{\"type\":\"tombstone\",\"x25519_pubkey_hex\":\"e5cde2019dc0b3e464d3d8e12952426e0acca21beabd1e499fb0265bd1e9614d\",\"enrollment_id\":\"01R0JWVT40FEP88XDH5GFZNWZY\",\"generation\":\"1\",\"supersession_generation\":\"2\",\"issued_at_ms\":\"1924779600000\",\"self\":false,\"server_seq\":\"7\"},\"sig_hex\":\"a9e6ef7ef32490ac5d3f797b2e69726d069afd77828732afa408f9ddd5ab3be5bd007379800f7ad5c62cadd44c34826589b510ee78327d11d6894efe3d426803\"}"
+    },
+    {
+      "name": "replay-other-legacy",
+      "request": {
+        "method": "GET",
+        "path": "/v1/ws",
+        "headers": {
+          "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MEZFUDg4WERINUdGWk5XWlQiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNjI3OTY3YWM4MzNkMDdhZDI3NGJkZmI2ZmI3YmEyYTMzNjc4MGU3MjFlODJmMTQ0N2U4NTliZjkwYTY5YWQ2MiJ9.8md4wUuH0ecwtzxcoJXtQBhIFrF86P9Y7x2CKNAwp7U",
+          "connection": "Upgrade",
+          "upgrade": "websocket",
+          "sec-websocket-protocol": "rdv-v1"
+        }
+      },
+      "frame": "{\"type\":\"signed\",\"key_id\":\"0011223344556677\",\"payload\":{\"type\":\"tombstone\",\"x25519_pubkey_hex\":\"e5cde2019dc0b3e464d3d8e12952426e0acca21beabd1e499fb0265bd1e9614d\",\"enrollment_id\":\"01R0JWVT40FEP88XDH5GFZNWZY\",\"generation\":\"1\",\"supersession_generation\":\"2\",\"issued_at_ms\":\"1924779600000\",\"server_seq\":\"5\"},\"sig_hex\":\"343d66d7ae978289d0e4cdb488f294304b7f057363e77944211b4af5f3e41dd9a0e551ae91c25d30b2b489e99e3b033842f41c04cace9503b407fcb75a18d901\"}"
+    },
+    {
+      "name": "replay-unknown-origin-opted-in",
+      "request": {
+        "method": "GET",
+        "path": "/v1/ws",
+        "headers": {
+          "CK-Rendezvous-Accept": "tombstone-self-v1",
+          "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MEZFUDg4WERINUdGWk5YMFciLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZmZjOTUxYWE2ZjJmYTAzMDk2ZDFkMWI1Nzk3MzViMmY2Zjg0MDE5ZmUyZjYxN2FhNjVmZjNkNjg3MDVmMjUyNyJ9.n9MnUD8EzHgfFAOiOdb_DHjtWMHbPRc1eWHfWAtf37Q",
+          "connection": "Upgrade",
+          "upgrade": "websocket",
+          "sec-websocket-protocol": "rdv-v1"
+        }
+      },
+      "frame": "{\"type\":\"signed\",\"key_id\":\"0011223344556677\",\"payload\":{\"type\":\"tombstone\",\"x25519_pubkey_hex\":\"e5cde2019dc0b3e464d3d8e12952426e0acca21beabd1e499fb0265bd1e9614d\",\"enrollment_id\":\"01R0JWVT40FEP88XDH5GFZNX14\",\"generation\":\"1\",\"supersession_generation\":\"2\",\"issued_at_ms\":\"1924779600000\",\"server_seq\":\"4\"},\"sig_hex\":\"237169bcbd85abb5b950eb8ccedf1c8d45d4e69b7548cbcd0224ab15f4fd928afddffcb42770df2b057146aebb6f4474facdd2ea1aa4fc79cbd12b3f00c22f04\"}"
+    }
+  ]
+}

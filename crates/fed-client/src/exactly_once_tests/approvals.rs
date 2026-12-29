@@ -37,6 +37,8 @@ use tokio::{
 
 use super::{check_now::HandClock, GUARD};
 
+#[path = "other_removal.rs"]
+mod other_removal;
 #[path = "own_removal.rs"]
 mod own_removal;
 
@@ -75,6 +77,7 @@ fn text<'a>(row: &'a Value, name: &str) -> &'a str {
 enum Reply {
     Answer {
         status: u16,
+        headers: String,
         body: String,
     },
     /// Read the whole request, then hang up.
@@ -90,6 +93,7 @@ fn ok(body: impl ToString) -> Reply {
 fn answer(status: u16, body: impl ToString) -> Reply {
     Reply::Answer {
         status,
+        headers: String::new(),
         body: body.to_string(),
     }
 }
@@ -157,8 +161,12 @@ impl Service {
                         None => answer(599, "no answer was prepared"),
                     }
                 };
-                let (status, body) = match reply {
-                    Reply::Answer { status, body } => (status, body),
+                let (status, headers, body) = match reply {
+                    Reply::Answer {
+                        status,
+                        headers,
+                        body,
+                    } => (status, headers, body),
                     Reply::Lost => continue,
                     Reply::Silence => {
                         silent.push(socket);
@@ -170,7 +178,7 @@ impl Service {
                     .unwrap()
                     .map_or(String::new(), |date| format!("Date: {date}\r\n"));
                 let response = format!(
-                    "HTTP/1.1 {status} Stub\r\n{date}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} Stub\r\n{date}{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = socket.write_all(response.as_bytes()).await;
@@ -257,6 +265,34 @@ impl Service {
             }
         })
         .await;
+    }
+}
+
+fn removal_recording(name: &str) -> Value {
+    let recordings: Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/removals-other-v1.1/routes.json"
+    ))
+    .unwrap();
+    recordings["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == name)
+        .unwrap_or_else(|| panic!("missing recording: {name}"))
+        .clone()
+}
+
+fn recorded_removal_reply(recording: &Value) -> Reply {
+    let reply = &recording["reply"];
+    Reply::Answer {
+        status: u16::try_from(reply["status"].as_u64().unwrap()).unwrap(),
+        headers: reply["headers"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| format!("{key}: {}\r\n", value.as_str().unwrap()))
+            .collect(),
+        body: text(reply, "body").into(),
     }
 }
 
