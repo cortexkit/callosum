@@ -1,7 +1,8 @@
-use super::{bounded_utf8_prefix, EffectRef};
+use super::{bounded_utf8_prefix, EffectRef, InboundDispatchGuard, OutboundCallFrame};
+use crate::runtime::leave_teardown::LeaveHold;
 use fed_core::identity::PublicKey;
 use serde_json::json;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Only the serving forwarder can authorize this effect for dispatch, after
 /// checking the session, recording the admission, and taking ownership of it.
@@ -9,6 +10,7 @@ pub(crate) struct AdmittedPhoneMutation {
     effect: EffectRef,
     operation: String,
     audit: Mutex<MutationAudit>,
+    leave_hold: Mutex<Option<LeaveHold>>,
 }
 
 #[derive(Default)]
@@ -23,6 +25,7 @@ impl AdmittedPhoneMutation {
             effect,
             operation,
             audit: Mutex::default(),
+            leave_hold: Mutex::default(),
         }
     }
 
@@ -63,5 +66,43 @@ impl AdmittedPhoneMutation {
             detail["caller_name"] = json!(name);
         }
         Some(detail.to_string())
+    }
+
+    pub(crate) fn keep_leave_hold(&self, hold: LeaveHold) {
+        *crate::lock_poison::lock(&self.leave_hold) = Some(hold);
+    }
+}
+
+/// Keeps the inbound guard through the terminal handoff. A leave additionally
+/// waits for the terminal's write receipt before releasing its teardown hold.
+pub(crate) struct TerminalHandoff {
+    _inbound: Option<InboundDispatchGuard>,
+    leave: Option<LeaveHold>,
+}
+
+impl TerminalHandoff {
+    pub(crate) fn waits_for_write(&self) -> bool {
+        self.leave.is_some()
+    }
+}
+
+impl OutboundCallFrame {
+    pub(crate) fn with_wire_handoff(self, guard: Option<InboundDispatchGuard>) -> Self {
+        self.with_ledgered_handoff(guard, None)
+    }
+
+    pub(super) fn with_ledgered_handoff(
+        mut self,
+        guard: Option<InboundDispatchGuard>,
+        mutation: Option<&AdmittedPhoneMutation>,
+    ) -> Self {
+        let leave = mutation.and_then(|m| crate::lock_poison::lock(&m.leave_hold).take());
+        if guard.is_some() || leave.is_some() {
+            self.wire_handoff = Some(Arc::new(TerminalHandoff {
+                _inbound: guard,
+                leave,
+            }));
+        }
+        self
     }
 }

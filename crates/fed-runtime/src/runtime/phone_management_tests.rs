@@ -1,24 +1,19 @@
 use super::*;
-use crate::runtime::phone_management::{self, INTRODUCE, READ, RENAME, UNPAIR, WATCH};
+use crate::runtime::phone_management::{self, INTRODUCE, LEAVE, READ, RENAME, UNPAIR, WATCH};
 use serde_json::{json, Value};
 
 #[path = "phone_introduction_tests.rs"]
 mod phone_introduction_tests;
 #[path = "phone_leave_hold_tests.rs"]
 mod phone_leave_hold_tests;
+#[path = "phone_leave_tests.rs"]
+mod phone_leave_tests;
 #[path = "phone_rename_tests.rs"]
 mod phone_rename_tests;
 #[path = "phone_unpair_tests.rs"]
 mod phone_unpair_tests;
 
-const RESERVED: [&str; 6] = [
-    READ,
-    WATCH,
-    RENAME,
-    INTRODUCE,
-    UNPAIR,
-    "callosum.phone_leave",
-];
+const RESERVED: [&str; 6] = [READ, WATCH, RENAME, INTRODUCE, UNPAIR, LEAVE];
 
 const CALLERS: [(Option<DeviceClass>, bool, Option<&str>); 6] = [
     (Some(DeviceClass::Computer), true, None),
@@ -216,7 +211,7 @@ async fn phone_management_call_checks_authority_before_params_even_with_a_profil
         body(&peer.call(5, read_request(json!({}))).await)["code"],
         "fed_session_closed"
     );
-    for (seq, method) in [(6, RENAME), (7, INTRODUCE), (8, UNPAIR)] {
+    for (seq, method) in [(6, RENAME), (7, INTRODUCE), (8, UNPAIR), (9, LEAVE)] {
         assert_eq!(
             body(
                 &peer
@@ -275,6 +270,7 @@ async fn phone_management_catalog_is_derived_from_current_authority_not_the_prof
                 json!({"name":RENAME,"kind":"mutation"}),
                 json!({"name":INTRODUCE,"kind":"mutation"}),
                 json!({"name":UNPAIR,"kind":"mutation"}),
+                json!({"name":LEAVE,"kind":"mutation"}),
             ]
         } else {
             Vec::new()

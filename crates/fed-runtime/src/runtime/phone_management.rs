@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 mod capabilities;
 mod introduction;
+mod leave;
 mod mutations;
 mod page;
 mod unpair;
@@ -22,7 +23,7 @@ pub(crate) const WATCH: &str = "callosum.computer_page_watch";
 pub(crate) const RENAME: &str = "callosum.phone_rename";
 pub(crate) const INTRODUCE: &str = "callosum.phone_introduce";
 pub(crate) const UNPAIR: &str = "callosum.phone_unpair";
-const LEAVE: &str = "callosum.phone_leave";
+pub(crate) const LEAVE: &str = "callosum.phone_leave";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Operation {
@@ -102,6 +103,7 @@ pub(super) fn project_catalog(
             json!({"name": RENAME, "kind": "mutation"}),
             json!({"name": INTRODUCE, "kind": "mutation"}),
             json!({"name": UNPAIR, "kind": "mutation"}),
+            json!({"name": LEAVE, "kind": "mutation"}),
         ];
         if subscriptions {
             operations.push(json!({"name": WATCH, "kind": "query", "delivery": "watch"}));
@@ -124,8 +126,6 @@ pub(crate) struct PhoneManagement {
 }
 
 impl PhoneManagement {
-    // Called by the leave dispatcher from the guarded retirement's precommit hook.
-    #[cfg(test)]
     pub(crate) fn begin_leave_hold(&self) -> super::leave_teardown::LeaveHold {
         self.shared.roster.leave_teardown.begin(
             Arc::clone(&self.shared.store),

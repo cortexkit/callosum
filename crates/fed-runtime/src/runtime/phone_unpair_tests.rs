@@ -95,7 +95,7 @@ fn journal(peer: &ConsentPeer) -> Vec<u8> {
     .unwrap()
 }
 
-fn save_device(peer: &ConsentPeer, key: PublicKey, name: &str) {
+pub(super) fn save_device(peer: &ConsentPeer, key: PublicKey, name: &str) {
     crate::store::device_configuration_cli_write(&peer.harness.root.join("store.db"), |config| {
         config.devices.retain(|device| device.public_key != key);
         config.devices.push(crate::store::PairedDevice {

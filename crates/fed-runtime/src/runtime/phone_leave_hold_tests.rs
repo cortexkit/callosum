@@ -56,7 +56,13 @@ async fn phone_leave_hold_fences_admission_and_push_targets_before_goodbye() {
         .to_owned();
     let store = Arc::clone(&shared.store);
     let hold = crate::blocking::run_blocking("test guarded leave", move || {
-        store.guarded_phone_leave(key, pairing, &pairing_id, || phone.begin_leave_hold())
+        store.guarded_phone_leave(
+            key,
+            pairing,
+            &pairing_id,
+            || true,
+            || phone.begin_leave_hold(),
+        )
     })
     .await
     .unwrap()

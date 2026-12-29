@@ -1454,15 +1454,28 @@ impl PeerSession {
             true,
             body_omitted,
         );
-        let _ = self
-            .handle
-            .send(OutboundFrame {
-                header_json: header,
-                body,
-            })
-            .await;
-        // Releasing this guard is the membership drain's wire-handoff signal.
-        drop(wire_handoff);
+        let frame = OutboundFrame {
+            header_json: header,
+            body,
+        };
+        if wire_handoff
+            .as_ref()
+            .is_some_and(|guard| guard.waits_for_write())
+        {
+            let handle = self.handle.clone();
+            tokio::spawn(async move {
+                // A stuck writer must not delay teardown for independent causes.
+                // This handle is tied to the departing transport, not its replacement.
+                if let Ok(written) = handle.send_tracked(frame).await {
+                    let _ = written.await;
+                }
+                drop(wire_handoff);
+            });
+        } else {
+            let _ = self.handle.send(frame).await;
+            // Releasing this guard is the membership drain's wire-handoff signal.
+            drop(wire_handoff);
+        }
     }
 
     pub(super) async fn drain_forwarder_outputs_until(
