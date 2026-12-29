@@ -39,6 +39,8 @@ pub mod batch;
 pub(crate) mod confirmer;
 #[path = "remote_pair/introduce.rs"]
 pub mod introduce;
+#[path = "remote_pair/introduction_question.rs"]
+pub mod introduction_question;
 #[cfg(test)]
 #[path = "remote_pair/tests.rs"]
 mod tests;

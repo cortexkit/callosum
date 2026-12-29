@@ -3462,7 +3462,7 @@ impl ConsumerDispatchShared {
     }
 }
 
-fn own_key_bind_identity() -> BindIdentity {
+pub(crate) fn own_key_bind_identity() -> BindIdentity {
     BindIdentity::new(
         "callosum-self".to_string(),
         "callosum-own-key-record".to_string(),

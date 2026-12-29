@@ -9,6 +9,33 @@ const PHONE_ONLY: &[&str] = &[
     "callosum.phone_leave",
 ];
 
+#[test]
+fn introduction_question_is_local_and_not_a_declared_confirmation() {
+    let question = fed_module::remote_pair_runtime::introduction_question::OPERATION;
+    let manifest = serde_json::to_value(local_manifest("callosum")).unwrap();
+    for list in ["confirm_operations", "routine_operations"] {
+        assert!(
+            manifest[list]
+                .as_array()
+                .is_none_or(|ops| !ops.contains(&serde_json::json!(question))),
+            "{list}"
+        );
+    }
+    assert!(manifest["confirm_operations"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(
+            fed_module::remote_pair_runtime::introduce::ASK_OPERATION
+        )));
+    assert!(
+        !manifest["provider_declarations"]["callosum"]["phone_operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op["name"] == question)
+    );
+}
+
 #[tokio::test]
 async fn phone_management_is_unknown_to_local_callers() {
     use subc_client_rs::{test_support::ModuleHarness, RouteBindRequest, RouteHandle};
@@ -35,7 +62,15 @@ async fn phone_management_is_unknown_to_local_callers() {
                 module_id: "prefrontal".into(),
             },
         ),
+        (
+            3,
+            Principal::Reserved {
+                module_id: "callosum".into(),
+            },
+        ),
     ] {
+        let is_callosum =
+            matches!(&principal, Principal::Reserved { module_id } if module_id == "callosum");
         let route = module
             .bind_route(
                 RouteBindRequest::new(
@@ -65,6 +100,26 @@ async fn phone_management_is_unknown_to_local_callers() {
                 format!("unknown management method '{operation}'")
             );
         }
+        let question = fed_module::remote_pair_runtime::introduction_question::OPERATION;
+        let corr = module
+            .send_request(
+                route,
+                serde_json::to_vec(&serde_json::json!({"method": question, "params": {}})).unwrap(),
+            )
+            .await;
+        let reply = tokio::time::timeout(Duration::from_secs(30), module.read_reply(route, corr))
+            .await
+            .unwrap();
+        assert_eq!(reply.header.ty, FrameType::Error, "{question}");
+        let reply: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(
+            reply["code"],
+            if is_callosum {
+                "fed_bad_request"
+            } else {
+                "fed_not_authorized"
+            }
+        );
     }
     module.shutdown().await;
     drop(module);
@@ -279,6 +334,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.remote_pairing_permission_set", "direct caller"),
         ("callosum.introduce", "direct caller"),
         ("callosum.introduce_ask", "reserved:callosum"),
+        ("callosum.introduce_confirm_local", "reserved:callosum"),
         ("callosum.vault_hold_clear", "direct caller"),
         ("callosum.shared_permissions_use", "direct caller"),
         ("callosum.push_device_read", "reserved:prefrontal"),
@@ -380,6 +436,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("remote_pair_runtime::handle_approval_key_confirm(")
                 // Admits only this module itself, before it reads the params.
                 || body.contains("introduce::handle_ask(")
+                || body.contains("introduction_question::handle(")
                 || body.contains("local_approval_key::handle(")
                 || body.contains("vault_approval_key::handle(")
                 || body.contains("tap_key::handle(")
@@ -522,6 +579,9 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "fed_module::INTRODUCE_OPERATION" => "callosum.introduce",
                 "fed_module::remote_pair_runtime::introduce::ASK_OPERATION" => {
                     "callosum.introduce_ask"
+                }
+                "fed_module::remote_pair_runtime::introduction_question::OPERATION" => {
+                    "callosum.introduce_confirm_local"
                 }
                 "VAULT_HOLD_CLEAR_OPERATION" => "callosum.vault_hold_clear",
                 "SHARED_PERMISSIONS_USE_OPERATION" => "callosum.shared_permissions_use",
