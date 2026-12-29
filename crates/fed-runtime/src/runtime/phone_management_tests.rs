@@ -15,13 +15,16 @@ mod phone_unpair_tests;
 
 const RESERVED: [&str; 6] = [READ, WATCH, RENAME, INTRODUCE, UNPAIR, LEAVE];
 
-const CALLERS: [(Option<DeviceClass>, bool, Option<&str>); 6] = [
+const CALLERS: [(Option<DeviceClass>, bool, Option<&str>); 7] = [
     (Some(DeviceClass::Computer), true, None),
     (Some(DeviceClass::App), true, None),
     (Some(DeviceClass::Sim), true, None),
     (None, false, None),
     (Some(DeviceClass::Phone), false, Some("production")),
-    // The durable roster leaves build_class unset for non-production builds.
+    // A development app cannot prove that the running app is a production build.
+    (Some(DeviceClass::Phone), false, None),
+    // Even a session with valid production proof needs the current pairing to
+    // be recorded as production in the roster.
     (Some(DeviceClass::Phone), true, None),
 ];
 
@@ -131,6 +134,32 @@ fn install_forwarder(peer: &mut ConsentPeer, body_limit: u64) {
     install_forwarder_with_bound(peer, body_limit, Duration::from_secs(30));
 }
 
+fn start_phone_wire(
+    peer: ConsentPeer,
+) -> (
+    ApprovalPeerRecorder,
+    CancellationToken,
+    tokio::task::JoinHandle<CloseReason>,
+) {
+    let ConsentPeer {
+        harness,
+        session,
+        events,
+        ..
+    } = peer;
+    let shutdown = session.shared.shutdown.clone();
+    let serving = harness.spawn_production_session(session, events);
+    (
+        ApprovalPeerRecorder {
+            harness,
+            seq: 0,
+            notices: VecDeque::new(),
+        },
+        shutdown,
+        serving,
+    )
+}
+
 fn install_forwarder_with_bound(peer: &mut ConsentPeer, body_limit: u64, bound: Duration) {
     let (out, output) = mpsc::channel(8);
     let dispatch = PeerDispatch::with_identity_provider(
@@ -181,12 +210,17 @@ async fn phone_management_call_checks_authority_before_params_even_with_a_profil
     for (class, proof, build) in CALLERS {
         let mut peer = phone_fixture(class, proof, build, true).await;
         for (i, name) in RESERVED.into_iter().enumerate() {
-            let reply = body(
-                &peer
-                    .call(i as u64 + 1, json!({"method":name,"params":[]}))
-                    .await,
-            );
-            assert_eq!(reply["code"], "fed_not_exposed", "{class:?} {name} {reply}");
+            for (offset, params) in [json!({}), json!([])].into_iter().enumerate() {
+                let frame = peer
+                    .call(
+                        (2 * i + offset + 1) as u64,
+                        json!({"method":name,"params":params}),
+                    )
+                    .await;
+                let reply = body(&frame);
+                assert_eq!(frame.kind, "error", "{class:?} {name} {reply}");
+                assert_eq!(reply["code"], "fed_not_exposed", "{class:?} {name} {reply}");
+            }
         }
         assert_eq!(peer.dispatch.dispatched_calls(), 0);
         peer.cleanup();
@@ -204,6 +238,11 @@ async fn phone_management_call_checks_authority_before_params_even_with_a_profil
             "fed_bad_request"
         );
     }
+    assert_eq!(
+        body(&peer.call(10, json!({"method": WATCH, "params": {}})).await)["code"],
+        "fed_not_exposed",
+        "a watch is not a unary call"
+    );
     peer.harness
         .admission
         .close_session_admission("test session fence");
@@ -261,22 +300,29 @@ async fn phone_management_catalog_is_derived_from_current_authority_not_the_prof
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter(|row| row["name"].as_str().is_some_and(phone_management::reserved))
+            .filter(|row| {
+                row["name"].as_str().is_some_and(|name| {
+                    name.starts_with("callosum.phone_")
+                        || name.starts_with("callosum.computer_page_")
+                })
+            })
             .cloned()
             .collect();
         let mut expected = if admitted {
             vec![
-                json!({"name":READ,"kind":"query"}),
-                json!({"name":RENAME,"kind":"mutation"}),
-                json!({"name":INTRODUCE,"kind":"mutation"}),
-                json!({"name":UNPAIR,"kind":"mutation"}),
-                json!({"name":LEAVE,"kind":"mutation"}),
+                json!({"name":"callosum.computer_page_read","kind":"query"}),
+                json!({"name":"callosum.phone_rename","kind":"mutation"}),
+                json!({"name":"callosum.phone_introduce","kind":"mutation"}),
+                json!({"name":"callosum.phone_unpair","kind":"mutation"}),
+                json!({"name":"callosum.phone_leave","kind":"mutation"}),
             ]
         } else {
             Vec::new()
         };
         if admitted && subscriptions {
-            expected.push(json!({"name":WATCH,"kind":"query","delivery":"watch"}));
+            expected.push(
+                json!({"name":"callosum.computer_page_watch","kind":"query","delivery":"watch"}),
+            );
         }
         assert_eq!(rows, expected, "{class:?} proof={proof} build={build:?}");
         peer.cleanup();
@@ -284,45 +330,50 @@ async fn phone_management_catalog_is_derived_from_current_authority_not_the_prof
 }
 
 #[tokio::test]
-async fn phone_management_subscribe_cannot_use_an_explicit_profile_or_the_unary_read() {
+async fn phone_management_subscribe_cannot_use_an_explicit_profile_or_a_unary_operation() {
     for (class, proof, build) in CALLERS {
         let mut peer = phone_fixture(class, proof, build, true).await;
-        for (id, params) in [(1, &b"{}"[..]), (2, &b"not json"[..])] {
-            subscribe_page(&peer, id, WATCH, params).await;
-            page_watch_refused(&mut peer, id, "fed_not_exposed").await;
+        for (i, op) in RESERVED.into_iter().enumerate() {
+            for (offset, params) in [b"{}".as_slice(), b"not json"].into_iter().enumerate() {
+                let id = (2 * i + offset + 1) as u64;
+                subscribe_page(&peer, id, op, params).await;
+                page_watch_refused(&mut peer, id, "fed_not_exposed").await;
+            }
         }
         peer.cleanup();
     }
 
     let mut peer = phone_fixture(Some(DeviceClass::Phone), true, Some("production"), true).await;
-    subscribe_page(&peer, 1, READ, b"{}").await;
-    page_watch_refused(&mut peer, 1, "fed_not_exposed").await;
+    for (id, op) in (1..).zip([READ, RENAME, INTRODUCE, UNPAIR, LEAVE]) {
+        subscribe_page(&peer, id, op, b"{}").await;
+        page_watch_refused(&mut peer, id, "fed_not_exposed").await;
+    }
     for (id, params) in [
-        (2, &b"not json"[..]),
-        (3, &b"[]"[..]),
-        (4, &b"{\"x\":1}"[..]),
+        (6, &b"not json"[..]),
+        (7, &b"[]"[..]),
+        (8, &b"{\"x\":1}"[..]),
     ] {
         subscribe_page(&peer, id, WATCH, params).await;
         page_watch_refused(&mut peer, id, "fed_bad_request").await;
     }
-    subscribe_page(&peer, 5, WATCH, b"{}").await;
-    page_watch_opened(&mut peer, 5).await;
+    subscribe_page(&peer, 9, WATCH, b"{}").await;
+    page_watch_opened(&mut peer, 9).await;
     assert_eq!(
-        page_watch_notice(&mut peer, 5).await["phone"],
+        page_watch_notice(&mut peer, 9).await["phone"],
         peer.harness.peer_fp
     );
-    peer.session.subscriptions.on_unsubscribe(5).await;
-    page_watch_ended(&mut peer, 5, "unsubscribed").await;
+    peer.session.subscriptions.on_unsubscribe(9).await;
+    page_watch_ended(&mut peer, 9, "unsubscribed").await;
 
     peer.harness.admission.lock_state().authority_generation += 1;
-    subscribe_page(&peer, 6, WATCH, b"not json").await;
-    page_watch_refused(&mut peer, 6, "fed_admission_fenced").await;
+    subscribe_page(&peer, 10, WATCH, b"not json").await;
+    page_watch_refused(&mut peer, 10, "fed_admission_fenced").await;
 
     peer.harness
         .admission
         .close_session_admission("test session fence");
-    subscribe_page(&peer, 7, WATCH, b"not json").await;
-    page_watch_refused(&mut peer, 7, "fed_session_closed").await;
+    subscribe_page(&peer, 11, WATCH, b"not json").await;
+    page_watch_refused(&mut peer, 11, "fed_session_closed").await;
     peer.cleanup();
 }
 

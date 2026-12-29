@@ -2,7 +2,7 @@ use super::{phone_rename_tests::submit, phone_rename_tests::terminal, *};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 
-fn request(page: &Value, target: PublicKey) -> Value {
+pub(super) fn request(page: &Value, target: PublicKey) -> Value {
     json!({
         "method": UNPAIR,
         "params": {
@@ -86,13 +86,8 @@ async fn refuse(f: &mut PageFixture, request: Value, code: &str) -> OutboundCall
     reply
 }
 
-fn journal(peer: &ConsentPeer) -> Vec<u8> {
-    std::fs::read(
-        peer.harness
-            .root
-            .join(crate::store::ROSTER_RETIREMENTS_JOURNAL),
-    )
-    .unwrap()
+fn journal(harness: &Harness) -> Vec<u8> {
+    std::fs::read(harness.root.join(crate::store::ROSTER_RETIREMENTS_JOURNAL)).unwrap()
 }
 
 pub(super) fn save_device(peer: &ConsentPeer, key: PublicKey, name: &str) {
@@ -133,7 +128,7 @@ async fn phone_management_unpair_reclassifies_and_replays_ledger_outcomes() {
          VALUES (?1, ?2, 0, 0, 1)",
         rusqlite::params![target.to_hex(), i64::try_from(generation).unwrap()],
     ).unwrap();
-    let before = journal(&f.peer);
+    let before = journal(&f.peer.harness);
     let refused = refuse(&mut f, unsigned.clone(), "approval_required").await;
     let refused_seq = f.seq;
     assert_eq!(f.peer.call(refused_seq, unsigned).await.body, refused.body);
@@ -146,17 +141,26 @@ async fn phone_management_unpair_reclassifies_and_replays_ledger_outcomes() {
     assert!(!row(&checked, target).unwrap()["connected"]
         .as_bool()
         .unwrap());
-    assert_eq!(journal(&f.peer), before);
+    assert_eq!(journal(&f.peer.harness), before);
 
     let mut wrong_target = signed.clone();
     wrong_target["params"]["fingerprint"] = json!(ordinary.fingerprint());
     wrong_target["params"]["pairing_id"] = row(&published, ordinary).unwrap()["pairing_id"].clone();
     refuse(&mut f, wrong_target, "approval_invalid").await;
     let mut invalid = signed.clone();
-    invalid["params"]["approval"]["signature_b64url"] = json!("private-invalid-proof");
-    refuse(&mut f, invalid, "approval_invalid").await;
+    for bad_bytes in [
+        "private invalid proof".to_owned(),
+        URL_SAFE_NO_PAD.encode(b"not DER"),
+    ] {
+        invalid["params"]["approval"]["signature_b64url"] = json!(bad_bytes);
+        refuse(&mut f, invalid.clone(), "approval_invalid").await;
+    }
     let invalid_seq = f.seq;
-    assert_eq!(journal(&f.peer), before);
+    for issued_at in [now - 120_001, now + 60_000] {
+        let bad_time = self::signed(&published, target, &signer, issued_at);
+        refuse(&mut f, bad_time, "approval_invalid").await;
+    }
+    assert_eq!(journal(&f.peer.harness), before);
     let path = f.peer.harness.root.join("store.db");
     assert!(crate::store::device_configuration_cli_read(&path)
         .unwrap()
@@ -164,31 +168,42 @@ async fn phone_management_unpair_reclassifies_and_replays_ledger_outcomes() {
         .iter()
         .any(|device| device.public_key == target));
 
-    f.seq += 1;
-    let committed_seq = f.seq;
-    let committed = f.peer.call(committed_seq, signed.clone()).await;
-    assert_eq!(committed.kind, "response", "{}", body(&committed));
-    assert_eq!(body(&committed), json!({}));
-    let after_commit = journal(&f.peer);
+    let committed_seq = f.seq + 1;
+    let dispatch = Arc::clone(&f.peer.dispatch);
+    let (mut wire, shutdown, serving) = start_phone_wire(f.peer);
+    let committed = wire
+        .call_at(committed_seq, true, signed.clone(), CallFrameKind::Response)
+        .await;
+    assert_eq!(exchange_reply(&committed), json!({}));
+    let after_commit = journal(&wire.harness);
     assert_ne!(after_commit, before);
     assert_eq!(
-        f.peer.call(committed_seq, signed).await.body,
-        committed.body
+        wire.call_at(committed_seq, true, signed, CallFrameKind::Response)
+            .await,
+        committed
     );
-    assert_eq!(journal(&f.peer), after_commit);
-    assert!(f.peer.harness.store.roster_entry(target).unwrap().is_none());
+    assert_eq!(journal(&wire.harness), after_commit);
+    assert!(wire.harness.store.roster_entry(target).unwrap().is_none());
     assert!(!crate::store::device_configuration_cli_read(&path)
         .unwrap()
         .devices
         .iter()
         .any(|device| device.public_key == target));
-    assert!(f
-        .peer
+    assert!(wire
         .harness
         .store
         .unpaired_device_candidates()
         .contains(&target));
-    let readback = f.read().await;
+    let readback = exchange_reply(
+        &wire
+            .call_at(
+                committed_seq + 1,
+                false,
+                read_request(json!({})),
+                CallFrameKind::Response,
+            )
+            .await,
+    );
     assert!(row(&readback, target).is_none());
     assert!(row(&readback, ordinary).is_some());
 
@@ -198,10 +213,11 @@ async fn phone_management_unpair_reclassifies_and_replays_ledger_outcomes() {
         (invalid_seq, "approval_invalid"),
         (committed_seq, "response"),
     ] {
-        let allowed = rows
+        let mut admissions = rows
             .iter()
-            .find(|row| row.seq == seq && row.decision == "allowed")
-            .unwrap();
+            .filter(|row| row.seq == seq && row.decision == "allowed");
+        let allowed = admissions.next().unwrap();
+        assert!(admissions.next().is_none(), "effect {seq} dispatched twice");
         assert_eq!(allowed.tool, UNPAIR);
         assert_eq!(allowed.peer_fingerprint, caller.fingerprint());
         let detail = allowed.detail.as_deref().unwrap();
@@ -223,8 +239,13 @@ async fn phone_management_unpair_reclassifies_and_replays_ledger_outcomes() {
             .unwrap_or_default()
             .contains("private"));
     }
-    assert_eq!(f.peer.dispatch.dispatched_calls(), 0);
-    f.peer.cleanup();
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    shutdown.cancel();
+    timeout(Duration::from_secs(30), serving)
+        .await
+        .unwrap()
+        .unwrap();
+    wire.harness.cleanup();
 }
 
 #[tokio::test]
@@ -234,7 +255,7 @@ async fn phone_management_unpair_rejects_malformed_params_but_allows_unsigned_or
     let (target, _) = add_device(&f.peer, DeviceClass::Sim);
     let page = f.read().await;
     let valid = request(&page, target);
-    let before = journal(&f.peer);
+    let before = journal(&f.peer.harness);
     let mut extra = valid.clone();
     extra["params"]["extra"] = json!(1);
     refuse(&mut f, extra, "fed_bad_request").await;
@@ -255,14 +276,14 @@ async fn phone_management_unpair_rejects_malformed_params_but_allows_unsigned_or
         refuse(&mut f, malformed, "fed_bad_request").await;
     }
     refuse(&mut f, request(&page, caller), "not_available").await;
-    assert_eq!(journal(&f.peer), before);
+    assert_eq!(journal(&f.peer.harness), before);
 
     let db = db(&f.peer);
     hold_restored(&db, target);
     refuse(&mut f, valid.clone(), "pairing_changed").await;
     assert!(f.peer.harness.store.roster_entry(target).unwrap().is_some());
     assert!(row(&f.read().await, target).is_none());
-    assert_eq!(journal(&f.peer), before);
+    assert_eq!(journal(&f.peer.harness), before);
     db.execute(
         "DELETE FROM trust_restore_unconfirmed WHERE peer_pubkey_hex = ?1",
         [target.to_hex()],

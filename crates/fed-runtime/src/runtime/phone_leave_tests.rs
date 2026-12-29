@@ -19,6 +19,7 @@ fn request(pairing_id: &str) -> Value {
 async fn leave_request(f: &mut PageFixture) -> Value {
     let caller = f.peer.harness.peer_public;
     let page = f.read().await;
+    assert_eq!(page["can"]["leave"], "yes");
     request(row(&page, caller).unwrap()["pairing_id"].as_str().unwrap())
 }
 
@@ -161,6 +162,8 @@ async fn phone_management_leave_commits_and_settles_before_the_wire_goodbye() {
         .roster
         .publish(key, shared.store.roster_entry(key).unwrap().unwrap());
     let (settlement_wait, resume) = held_phase(&f.peer, FaultPoint::AfterTerminalBeforeSettle);
+    let profile = shared.local_pairing.get().unwrap().profile_writes();
+    let guard = profile.lock_owned().await;
     let ConsentPeer {
         harness,
         session,
@@ -182,9 +185,36 @@ async fn phone_management_leave_commits_and_settles_before_the_wire_goodbye() {
         None,
         30_000,
     );
-    origin
-        .send(&encode_frame(&header, valid.to_string().as_bytes()).unwrap())
-        .await;
+    let packet = encode_frame(&header, valid.to_string().as_bytes()).unwrap();
+    origin.send(&packet).await;
+    timeout(WAIT, async {
+        while stored_state(&origin.harness, &retirement).as_deref() != Some("admitted") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // A duplicate packet arrives while the admitted leave is waiting for the
+    // profile lock. It must not be admitted as a second retirement.
+    origin.send(&packet).await;
+    let duplicate = receive(&mut origin.harness, |header| {
+        matches!(header, FedHeader::CallFrame { effect, last: true, .. } if effect == &retirement)
+    })
+    .await;
+    assert!(matches!(
+        duplicate.header,
+        FedHeader::CallFrame {
+            kind: CallFrameKind::Error,
+            ..
+        }
+    ));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&duplicate.body).unwrap()["code"],
+        "fed_seq_fenced"
+    );
+    assert!(shared.store.roster_entry(key).unwrap().is_some());
+    drop(guard);
     timeout(WAIT, settlement_wait).await.unwrap().unwrap();
 
     assert!(shared.store.roster_entry(key).unwrap().is_none());
@@ -224,10 +254,14 @@ async fn phone_management_leave_commits_and_settles_before_the_wire_goodbye() {
     assert!(shared.roster.entry(key).is_none());
 
     let rows = crate::store::audit_cli_rows(&origin.harness.root.join("store.db")).unwrap();
-    let allowed = rows
+    let mut admissions = rows
         .iter()
-        .find(|row| row.seq == retirement.seq && row.decision == "allowed")
-        .unwrap();
+        .filter(|row| row.seq == retirement.seq && row.decision == "allowed");
+    let allowed = admissions.next().unwrap();
+    assert!(
+        admissions.next().is_none(),
+        "duplicate leave was dispatched"
+    );
     assert_eq!(allowed.tool, LEAVE);
     assert_eq!(allowed.peer_fingerprint, key.fingerprint());
     assert_eq!(
@@ -401,10 +435,13 @@ async fn phone_management_leave_cannot_retire_before_promotion() {
         let peer = Arc::clone(&f.peer.session.peer);
         let call_task = tokio::spawn(async move { forwarder.on_call(&peer, inbound).await });
         timeout(WAIT, before_admission).await.unwrap().unwrap();
-        tokio::time::pause();
-        let code = ended.end(&f.peer.forwarder, &effect).await;
+        // Let the real call timer expire while the blocking admission is
+        // parked; a paused clock cannot auto-advance past that worker.
+        let code = match ended {
+            CallEnded::Deadline => "fed_deadline",
+            _ => ended.end(&f.peer.forwarder, &effect).await,
+        };
         assert_eq!(body(&terminal(&mut f).await)["code"], code);
-        tokio::time::resume();
         resume.send(()).unwrap();
         timeout(WAIT, call_task).await.unwrap().unwrap();
         assert!(store.roster_entry(key).unwrap().is_some());
@@ -545,12 +582,26 @@ async fn phone_management_leave_repair_cannot_replay_or_retire_the_new_pairing()
     };
 
     let mut f = PageFixture::new().await;
-    let request = leave_request(&mut f).await;
     let key = f.peer.harness.peer_public;
+    let (unsigned_target, _) = add_device(&f.peer, DeviceClass::Sim);
+    let (signed_target, _) = add_device(&f.peer, DeviceClass::Sim);
+    let signer = p256::ecdsa::SigningKey::from_slice(&[21; 32]).unwrap();
+    let public = signer.verifying_key().to_encoded_point(false);
+    f.register_key(public.as_bytes());
+    let old_page = f.read().await;
+    let old_pairing = row(&old_page, key).unwrap()["pairing_id"].as_str().unwrap();
+    let leave = request(old_pairing);
+    let unsigned = phone_unpair_tests::request(&old_page, unsigned_target);
+    let issued_at = old_page["served_at_ms"].as_i64().unwrap();
+    let signed = phone_unpair_tests::signed(&old_page, signed_target, &signer, issued_at);
+
+    // The retirement sequence is the high-water mark. Leave a gap below it
+    // with calls that were composed but never reached this computer.
+    f.seq = 20;
     let shared = Arc::clone(&f.peer.session.shared);
     let _old_transport = register_transport(&f.peer, f.peer.harness.handle.clone());
     let (settlement_wait, resume) = held_phase(&f.peer, FaultPoint::AfterTerminalBeforeSettle);
-    let retirement = submit_leave(&mut f, &request, 30_000).await;
+    let retirement = submit_leave(&mut f, &leave, 30_000).await;
     timeout(WAIT, settlement_wait).await.unwrap().unwrap();
     assert!(shared.store.roster_entry(key).unwrap().is_none());
     assert_eq!(
@@ -609,13 +660,76 @@ async fn phone_management_leave_repair_cannot_replay_or_retire_the_new_pairing()
     f.peer.session.handle = replacement.clone();
     install_forwarder(&mut f.peer, 4096);
     let _new_transport = register_transport(&f.peer, replacement.clone());
+    // Register the same public key for the new pairing; a rejected signature
+    // must not be explained by a missing key or a changed target pairing.
+    f.register_key(public.as_bytes());
     // Dropping the old reply after the replacement is established must not
     // close the replacement or turn its first call into a recorded success.
     drop(old_output);
-    let duplicate = f.peer.call(retirement.seq, request.clone()).await;
+    let duplicate = f.peer.call(retirement.seq, leave.clone()).await;
     assert_eq!(body(&duplicate)["code"], "fed_outcome_expired");
-    let fresh = f.peer.call(retirement.seq + 1, request).await;
+    let malformed = json!({"method": UNPAIR, "params": []});
+    for (seq, pending) in [(2, unsigned.clone()), (3, malformed.clone())] {
+        assert_eq!(stored_state(&f.peer.harness, &effect(seq)), None);
+        let expired = f.peer.call(seq, pending).await;
+        assert_eq!(
+            (expired.kind, &body(&expired)["code"]),
+            ("error", &json!("fed_outcome_expired"))
+        );
+        assert_eq!(stored_state(&f.peer.harness, &effect(seq)), None);
+    }
+    assert!(shared
+        .store
+        .roster_entry(unsigned_target)
+        .unwrap()
+        .is_some());
+
+    let fresh = f.peer.call(retirement.seq + 1, leave).await;
     assert_eq!(body(&fresh)["code"], "pairing_changed");
+    let response = f.peer.call(retirement.seq + 2, malformed).await;
+    assert_eq!(body(&response)["code"], "fed_bad_request");
+
+    let response = f.peer.call(retirement.seq + 3, signed).await;
+    assert_eq!(body(&response)["code"], "approval_invalid");
+    assert!(shared.store.roster_entry(signed_target).unwrap().is_some());
+
+    f.seq = retirement.seq + 3;
+    let new_page = f.read().await;
+    assert_ne!(row(&new_page, key).unwrap()["pairing_id"], old_pairing);
+    assert_eq!(
+        row(&new_page, unsigned_target).unwrap()["pairing_id"],
+        unsigned["params"]["pairing_id"]
+    );
+    assert_eq!(
+        row(&new_page, signed_target).unwrap()["pairing_id"],
+        row(&old_page, signed_target).unwrap()["pairing_id"]
+    );
+    let signed_control = phone_unpair_tests::signed(&new_page, signed_target, &signer, issued_at);
+    let response = f.peer.call(f.seq + 1, signed_control).await;
+    assert_eq!((response.kind, body(&response)), ("response", json!({})));
+    assert!(shared.store.roster_entry(signed_target).unwrap().is_none());
+
+    // The old unsigned payload binds only the target. An ID in a new
+    // incarnation can reach the mutation even below the retirement sequence.
+    let new_incarnation = EffectRef {
+        incarnation: "7c1e5b0a-3f2d-4e8a-9b6c-1d2e3f4a5b6c".into(),
+        seq: 2,
+    };
+    f.peer
+        .forwarder
+        .on_call(
+            &f.peer.session.peer,
+            call(&f.peer, new_incarnation.clone(), &unsigned, 30_000),
+        )
+        .await;
+    let response = terminal(&mut f).await;
+    assert_eq!(response.effect, new_incarnation);
+    assert_eq!((response.kind, body(&response)), ("response", json!({})));
+    assert!(shared
+        .store
+        .roster_entry(unsigned_target)
+        .unwrap()
+        .is_none());
     assert!(shared.store.roster_entry(key).unwrap().is_some());
     assert!(!replacement.is_closed());
     f.peer.cleanup();

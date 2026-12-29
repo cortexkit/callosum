@@ -156,15 +156,20 @@ async fn phone_management_rename_uses_the_serving_ledger_and_audits_safe_identit
             "seq {seq}"
         );
     }
-    let (frame, ()) = tokio::join!(
-        f.peer.call(8, valid.clone()),
+    let dispatch = Arc::clone(&f.peer.dispatch);
+    let (mut wire, shutdown, serving) = start_phone_wire(f.peer);
+    let (first, ()) = tokio::join!(
+        wire.call_at(8, true, valid.clone(), CallFrameKind::Response),
         account_rename(&server, NAME, Some("200 OK"))
     );
-    assert_eq!(frame.kind, "response");
-    assert_eq!(body(&frame), json!({}));
-    assert_eq!(f.peer.call(8, valid.clone()).await.body, frame.body);
+    assert_eq!(exchange_reply(&first), json!({}));
     assert_eq!(
-        body(&f.peer.call(6, valid.clone()).await)["code"],
+        wire.call_at(8, true, valid.clone(), CallFrameKind::Response)
+            .await,
+        first
+    );
+    assert_eq!(
+        exchange_reply(&wire.call_at(6, true, valid, CallFrameKind::Error).await)["code"],
         "fed_bad_request"
     );
     assert!(
@@ -195,8 +200,10 @@ async fn phone_management_rename_uses_the_serving_ledger_and_audits_safe_identit
         let settled = rows.iter().find(|row| row.decision == "settled").unwrap();
         assert_eq!(settled.outcome.as_deref(), Some(outcome));
     }
-    assert_eq!(f.peer.dispatch.dispatched_calls(), 0);
-    f.peer.cleanup();
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    shutdown.cancel();
+    timeout(WAIT, serving).await.unwrap().unwrap();
+    wire.harness.cleanup();
 }
 
 #[tokio::test]

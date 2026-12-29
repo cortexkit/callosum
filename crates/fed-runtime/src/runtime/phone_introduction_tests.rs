@@ -227,6 +227,7 @@ async fn phone_management_introduction_and_page_agree_before_asking() {
 
     assert_eq!(f.history_len(), 0);
     hold_vault(&conn, b, a);
+    let (ordinary, _) = add_device(&f.page.peer, DeviceClass::Sim);
     let page = f.page.read().await;
     assert_eq!(page["can"]["rename"], "not_signed_in");
     assert_eq!(page["missing_links"][0]["can"]["introduce"], "yes");
@@ -245,6 +246,41 @@ async fn phone_management_introduction_and_page_agree_before_asking() {
         "waiting"
     );
     f.refuse(17, valid.clone(), "not_available").await;
+
+    let rename = f
+        .page
+        .peer
+        .call(18, json!({"method": RENAME, "params": {"name": "Studio"}}))
+        .await;
+    assert_eq!(rename.kind, "error");
+    assert_eq!(body(&rename)["code"], "not_available");
+    assert_eq!(body(&rename)["message"], "this computer is not signed in");
+    assert_eq!(row(&page, ordinary).unwrap()["can"]["unpair"], "yes");
+    let unsigned = phone_unpair_tests::request(&page, ordinary);
+    let removed = f.page.peer.call(19, unsigned).await;
+    assert_eq!((removed.kind, body(&removed)), ("response", json!({})));
+    let page = f.page.read().await;
+    assert!(row(&page, ordinary).is_none());
+    let self_row = row(&page, caller).unwrap();
+    assert_eq!(self_row["can"]["unpair"], "self");
+    f.refuse(
+        20,
+        phone_unpair_tests::request(&page, caller),
+        "not_available",
+    )
+    .await;
+    assert_eq!(page["can"]["leave"], "yes");
+    let leave = json!({"method": LEAVE, "params": {"pairing_id": self_row["pairing_id"]}});
+    let departed = f.page.peer.call(21, leave).await;
+    assert_eq!((departed.kind, body(&departed)), ("response", json!({})));
+    assert!(f
+        .page
+        .peer
+        .harness
+        .store
+        .roster_entry(caller)
+        .unwrap()
+        .is_none());
 
     let rows = crate::store::audit_cli_rows(&path).unwrap();
     for (seq, outcome) in [
@@ -485,6 +521,10 @@ async fn phone_management_introduction_originating_session_can_answer_at_in_flig
     service.accept_owned_route().await;
     service.relay_question(keys).await;
     let (corr, question) = service.question().await;
+    let duplicate = origin
+        .call_at(1, true, request.clone(), CallFrameKind::Error)
+        .await;
+    assert_eq!(exchange_reply(&duplicate)["code"], "fed_seq_fenced");
     let read = origin
         .call_at(2, false, read_request(json!({})), CallFrameKind::Error)
         .await;
@@ -520,6 +560,10 @@ async fn phone_management_introduction_originating_session_can_answer_at_in_flig
         }
     ));
     assert_eq!(terminal.body, b"{}");
+    let duplicate = origin
+        .call_at(1, true, request, CallFrameKind::Response)
+        .await;
+    assert_eq!(duplicate["reply"], "{}");
     assert_eq!(
         origin
             .harness

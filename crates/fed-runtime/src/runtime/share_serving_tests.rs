@@ -905,6 +905,94 @@ async fn share_exposure_checks_body_method_and_share_profile_then_fences_again()
 }
 
 #[tokio::test]
+async fn share_serving_cannot_use_the_phone_management_catalog_calls_or_subscriptions() {
+    let operations = [
+        "callosum.computer_page_read",
+        "callosum.computer_page_watch",
+        "callosum.phone_rename",
+        "callosum.phone_introduce",
+        "callosum.phone_unpair",
+        "callosum.phone_leave",
+    ];
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    let expose: Arc<[_]> = operations
+        .map(|name| ExposeEntry::Operation {
+            module: "callosum".into(),
+            operation: name.into(),
+        })
+        .into();
+    {
+        let mut state = h.admission.lock_state();
+        state.static_expose = expose.clone();
+        state.share_operations = expose;
+    }
+    let catalog = sender_local_catalog(
+        2,
+        vec![sender_local_module(
+            "callosum".into(),
+            Vec::new(),
+            operations.map(str::to_owned).to_vec(),
+        )],
+    );
+    context
+        .shared
+        .catalog_tx
+        .send_replace(Some(Ok(Arc::new(catalog))));
+
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    // The local catalog names all six methods, but share readiness and the
+    // results below must arrive with no catalog frames of their own.
+    for (i, method) in operations.into_iter().enumerate() {
+        let params = if i % 2 == 0 {
+            serde_json::json!([])
+        } else {
+            serde_json::json!({})
+        };
+        let body = serde_json::json!({"method": method, "params": params});
+        phone
+            .send(
+                &share_call_header(&share_id(i as u64 + 1), "callosum").unwrap(),
+                body.to_string().as_bytes(),
+            )
+            .await;
+        error(&phone.next().await, "fed_not_exposed", true);
+    }
+    drop(phone);
+
+    for op in operations {
+        let mut phone = Phone::open_with_features(
+            &context,
+            &h.phone_keypair,
+            false,
+            Some("share"),
+            &HelloAnnouncement::default(),
+            &[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1],
+        )
+        .await;
+        phone.ready().await;
+        let header = fed_core::frame::subscription_header(&FedHeader::Subscribe {
+            id: 1,
+            module: "callosum".into(),
+            op: op.into(),
+        })
+        .unwrap();
+        // Share has no subscription protocol, even if the client announces
+        // support. An ordinary subscription frame closes the connection.
+        phone.send(&header, b"{}").await;
+        let closed = phone.next().await;
+        assert!(
+            matches!(&closed.header, FedHeader::Bye { code, .. } if code == "fed_protocol_violation"),
+            "{op}: {closed:?}"
+        );
+    }
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test]
 async fn share_calls_retry_until_device_access_choices_load() {
     let mut harness = Harness::new(&[]).await;
     let (context, session, _events, dispatch) = context(&mut harness);
