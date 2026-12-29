@@ -1851,7 +1851,7 @@ For ledgered calls (§8.8), cancel/deadline arms never abandon a dispatch that m
 
 ### 8.7 In-flight limits
 
-`max_in_flight` bounds concurrent serving **execution** per peer — the count of
+`max_in_flight` bounds ordinary concurrent serving **execution** per peer — the count of
 fed-owned local dispatches the serving side is actively running for that peer, not
 merely admission decisions. Precisely:
 
@@ -1865,6 +1865,13 @@ merely admission decisions. Precisely:
   its bound. A pure serving dispatch still running after a rotation close also
   keeps its permit until its own terminal or deadline (§9). Rotation detaches
   wire delivery without cancelling that dispatch (see §3.5, §9).
+- **Answering a phone introduction.** A phone can answer the confirmation that
+  its own `callosum.phone_introduce` is waiting for. While such a dispatch holds
+  an ordinary permit, the serving side reserves one additional place per peer
+  across sessions for an otherwise admissible `callosum.presence_answer` query
+  when the ordinary budget is full. The phone may send this answer without
+  waiting for the introduction to finish, even with `max_in_flight` of 1.
+  No other query or change can use this place. All checks on the answer still apply.
 - **Slot acquisition sits at a fixed point in the §8.8 admission order:** after the
   zero-dispatch checks (dedup-replay, expired-floor, fence, quota, exposure,
   body/surface validation) and before the durable `admitted` row write and

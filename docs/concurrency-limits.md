@@ -4,6 +4,11 @@ Callosum terminates federation sessions with paired peers and forwards admitted 
 
 ## Serving-side admission
 
+When a phone introduction occupies the last ordinary place, the phone can
+still answer the question it caused. One extra place per peer across sessions
+accepts only `callosum.presence_answer` while a phone introduction holds an
+ordinary permit and the budget is full ([fed-wire §8.7](fed-wire.md)).
+
 | Name | Value | Definition | Bounds | On limit |
 |---|---|---|---|---|
 | `DEFAULT_MAX_IN_FLIGHT`; profile `max_in_flight` | 64 by default; valid 1–4096 | `crates/fed-core/src/profile.rs` `DEFAULT_MAX_IN_FLIGHT`, `MIN_MAX_IN_FLIGHT`, `MAX_MAX_IN_FLIGHT`, `Profile::parse` | Per-peer serving execution budget, advertised in our hello (`crates/fed-runtime/src/runtime/dial.rs` `ConnectionManager::prepare_session`); the peer's hello `max_in_flight` is separately recorded for calls we send outward (`crates/fed-core/src/session.rs` `NegotiatedSession`). | No execution slot: call error `fed_busy` (`crates/fed-runtime/src/forwarder.rs` `ExecutionBudget::try_acquire`; ledgered path `crates/fed-runtime/src/ledger.rs` `LedgerAdmission::admit_ledgered`). Invalid hello: close with `fed_limits_unsupported` (`crates/fed-core/src/frame.rs` `HelloHeader::validate_ranges`). |
