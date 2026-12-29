@@ -614,14 +614,43 @@ fn retire_roster_entry(
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| StoreError::Backend(format!("begin roster retirement: {error}")))?;
+    let (outcome, renamed) = retire_roster_entry_tx(
+        &transaction,
+        &mut journal,
+        store_dir,
+        peer_pubkey_hex,
+        expected_roster_version,
+        legacy_peer_is_configured,
+        mark,
+    )?;
+    transaction
+        .commit()
+        .map_err(|error| StoreError::Backend(format!("commit roster retirement: {error}")))?;
+    if renamed {
+        instance::name_only_current(&mut conn, store_dir);
+    }
+    Ok(outcome)
+}
+
+/// Stage a retirement in the caller's transaction and write its journal line.
+/// The caller must hold the journal lock until the transaction is resolved.
+pub(super) fn retire_roster_entry_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    journal: &mut File,
+    store_dir: &Path,
+    peer_pubkey_hex: &str,
+    expected_roster_version: Option<i64>,
+    legacy_peer_is_configured: bool,
+    mark: bool,
+) -> Result<(RosterRetirementOutcome, bool), StoreError> {
     let store_error =
         |error: rusqlite::Error| StoreError::Backend(format!("update paired device: {error}"));
     let remove_device = expected_roster_version.is_none();
     let (removed, still_configured) =
-        if table_exists(&transaction, "paired_devices").map_err(store_error)? {
+        if table_exists(transaction, "paired_devices").map_err(store_error)? {
             if remove_device {
                 let removed =
-                    delete_saved_device_tx(&transaction, peer_pubkey_hex).map_err(store_error)?;
+                    delete_saved_device_tx(transaction, peer_pubkey_hex).map_err(store_error)?;
                 (removed, false)
             } else {
                 (
@@ -652,7 +681,7 @@ fn retire_roster_entry(
             // journaled like a roster retirement, before the commit; otherwise a
             // restore from an older backup brings the device back. A key with no
             // roster row has no roster version to record, so it records 0.
-            append_retirement_tx(&transaction, &mut journal, peer_pubkey_hex, 0)?;
+            append_retirement_tx(transaction, journal, peer_pubkey_hex, 0)?;
             RosterRetirementOutcome::Retired
         }
         None => RosterRetirementOutcome::NoSuchRow,
@@ -669,14 +698,14 @@ fn retire_roster_entry(
             } else if still_configured {
                 RosterRetirementOutcome::StillConfigured
             } else {
-                if mark && is_computer_row(&transaction, peer_pubkey_hex).map_err(store_error)? {
-                    super::introduce::mark_tx(&transaction, peer_pubkey_hex, now_unix_ms())
+                if mark && is_computer_row(transaction, peer_pubkey_hex).map_err(store_error)? {
+                    super::introduce::mark_tx(transaction, peer_pubkey_hex, now_unix_ms())
                         .map_err(store_error)?;
                 }
                 let now = now_unix_ms();
-                super::unpaired_devices::remember_tx(&transaction, peer_pubkey_hex, now, now)
+                super::unpaired_devices::remember_tx(transaction, peer_pubkey_hex, now, now)
                     .map_err(store_error)?;
-                delete_roster_row_tx(&transaction, Some(&mut journal), peer_pubkey_hex, expected)?;
+                delete_roster_row_tx(transaction, Some(journal), peer_pubkey_hex, expected)?;
                 RosterRetirementOutcome::Retired
             }
         }
@@ -686,18 +715,12 @@ fn retire_roster_entry(
     // `forget_answers_conn`.
     let mut renamed = false;
     if outcome == RosterRetirementOutcome::Retired {
-        forget_ledgers_tx(&transaction, peer_pubkey_hex)?;
+        forget_ledgers_tx(transaction, peer_pubkey_hex)?;
         // A copy of the store from before this moment doesn't know the unpairing.
-        renamed = instance::renew_tx(&transaction, store_dir, instance::Renewal::Unpaired)
+        renamed = instance::renew_tx(transaction, store_dir, instance::Renewal::Unpaired)
             .map_err(store_error)?;
     }
-    transaction
-        .commit()
-        .map_err(|error| StoreError::Backend(format!("commit roster retirement: {error}")))?;
-    if renamed {
-        instance::name_only_current(&mut conn, store_dir);
-    }
-    Ok(outcome)
+    Ok((outcome, renamed))
 }
 
 /// Drop the saved device of a pairing that ends. Returns whether there was one.

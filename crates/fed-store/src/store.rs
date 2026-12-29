@@ -90,6 +90,12 @@ pub use phone_management::{
     PhoneManagementDevice, PhoneManagementSnapshot,
 };
 
+#[path = "store/phone_retirement.rs"]
+mod phone_retirement;
+pub use phone_retirement::{
+    phone_unpair_approval_statement, PhoneRetirementError, PhoneUnpairApproval,
+};
+
 #[path = "store/sharing.rs"]
 mod sharing;
 pub use sharing::{SharingApprovals, SharingWrite};

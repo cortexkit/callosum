@@ -1413,7 +1413,7 @@ pub(super) fn lock_roster_retirement_journal(store_dir: &Path) -> Result<File, S
     lock_roster_retirement_journal_file(store_dir)
 }
 
-fn lock_roster_retirement_journal_file(store_dir: &Path) -> Result<File, StoreError> {
+pub(super) fn lock_roster_retirement_journal_file(store_dir: &Path) -> Result<File, StoreError> {
     let journal_path = store_dir.join(ROSTER_RETIREMENTS_JOURNAL);
     // Windows LockFileEx needs GENERIC_READ or GENERIC_WRITE; append-only
     // handles have neither. Read access is also needed to import the journal
