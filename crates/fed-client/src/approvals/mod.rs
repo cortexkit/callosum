@@ -9,7 +9,7 @@
 //! If no usable answer to a signed request comes back, exactly the same request is sent once
 //! more, about a second later. The service returns the stored answer to it, so nothing counts
 //! twice and nobody is asked twice. Without an answer to the repeat either, the result is
-//! [`Outcome::Unconfirmed`], [`OwnRemoval::Unconfirmed`] or
+//! [`Outcome::Unconfirmed`], [`OtherRemoval::Unconfirmed`], [`OwnRemoval::Unconfirmed`] or
 //! [`ApprovalError::RegistrationUnconfirmed`].
 //!
 //! The order is: [`ApprovalClient::register_key`] once for each enrollment of the phone, then
@@ -20,14 +20,16 @@
 //! happens by itself when its time comes, unless a device of either account stops it with
 //! [`Answer::Cancel`].
 //!
-//! [`ApprovalClient::remove_this_device`] takes the device itself off the account, for an app's
-//! "Sign out". It needs no card and no valid device token, and it also works for a device that
-//! has no approval key.
+//! [`ApprovalClient::prepare_other_removal`] previews removing a computer without a card.
+//! [`ApprovalClient::prepare_own_removal`] previews taking this device off the account, for an
+//! app's "Sign out". It needs no card and no device token, and works without an approval key.
 
 mod error;
 mod http;
+mod other_removal;
 mod own_removal;
 mod patience;
+mod removal;
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
@@ -56,7 +58,12 @@ pub use fed_core::rdv::{
         EnrollmentView, MergeView, PairMachine, PhoneRegistration, PredecessorView, RemovalView,
     },
 };
-pub use own_removal::{ApprovalKey, OwnRemoval};
+pub use other_removal::{
+    OtherRemoval, OtherRemovalResult, OtherRemovalTarget, PreparedOtherRemoval, RemovalEntry,
+    RemovalRoster, RemovalScope,
+};
+pub use own_removal::{ApprovalKey, OwnRemoval, PreparedOwnRemoval};
+pub use removal::LastApproverWarning;
 
 use crate::{account_deletion::required_nullable, control::wire::decode_device_token_claims};
 use http::{Http, Reply, Route, SignedFailure};
@@ -272,6 +279,7 @@ pub struct ApprovalClient {
     http: Http,
     device: PublicKey,
     clock: Arc<dyn SleepClock>,
+    removal_client: Arc<()>,
 }
 
 impl ApprovalClient {
@@ -289,6 +297,7 @@ impl ApprovalClient {
             http: Http::new(config)?,
             device,
             clock,
+            removal_client: Arc::new(()),
         })
     }
 
@@ -897,10 +906,18 @@ fn action(card: &Card, answer: Answer) -> Result<&'static str, ApprovalError> {
 
 fn sign_with_device(signer: &dyn CloudSigner, line: &Transcript) -> Result<String, ApprovalError> {
     let key = signer.public_key().map_err(|_| ApprovalError::DeviceKey)?;
+    sign_with_device_key(signer, &key, line)
+}
+
+fn sign_with_device_key(
+    signer: &dyn CloudSigner,
+    key: &[u8; 32],
+    line: &Transcript,
+) -> Result<String, ApprovalError> {
     let signature = signer
         .sign(line.as_bytes())
         .map_err(|_| ApprovalError::DeviceKey)?;
-    line.verify_ed25519(&key, &signature)
+    line.verify_ed25519(key, &signature)
         .map_err(|_| ApprovalError::DeviceKey)?;
     Ok(hex::encode(signature))
 }

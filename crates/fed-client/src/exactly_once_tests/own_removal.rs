@@ -1,7 +1,7 @@
 //! A device's removal of itself, with the service's recorded route for a phone's approval key.
 //! The same route for the device key differs only in the key id and the line's tag.
 
-use cortexkit_fed_client::approvals::{ApprovalKey, OwnRemoval};
+use cortexkit_fed_client::approvals::{ApprovalKey, LastApproverWarning, OwnRemoval};
 use fed_core::{
     identity::ProviderError,
     rdv::approval_wire::{fingerprint_code, RemovalChallenge},
@@ -253,6 +253,112 @@ async fn approvals_own_removal_sends_the_recorded_requests_without_a_token() {
     }
 }
 
+/// Only public data are needed from the companion key when an approval key signs.
+struct RecordedCompanion([u8; 32]);
+
+impl CloudSigner for RecordedCompanion {
+    fn public_key(&self) -> Result<[u8; 32], ProviderError> {
+        Ok(self.0)
+    }
+
+    fn sign(&self, _: &[u8]) -> Result<[u8; 64], ProviderError> {
+        panic!("the registered approval key must sign")
+    }
+}
+
+#[tokio::test]
+async fn approvals_own_removal_warned_recording_requires_review_before_signing() {
+    let recording = removal_recording("last approver: phone self challenge");
+    let body = members(text(&recording["reply"], "body"));
+    let device_id = text(&body, "target_device_id");
+    let account = text(&body, "account");
+    let service = Service::new().await;
+    service.set(CHALLENGE, [recorded_removal_reply(&recording)]);
+    let client =
+        ApprovalClient::new(&service.config, PublicKey::from_hex(device_id).unwrap()).unwrap();
+    let person = Person::new();
+    let registration = PhoneRegistration {
+        account: account.into(),
+        lifecycle_generation: text(&body, "lifecycle_generation").into(),
+        device_id: device_id.into(),
+        approval_generation: text(&body, "actor_approval_generation").into(),
+        phone_key_id: text(&body, "actor_key_id").into(),
+        p256_pubkey_hex: person.public().to_hex(),
+    };
+    let approval = ApprovalKey {
+        registration: &registration,
+        signer: &person,
+    };
+    let companion = RecordedCompanion(
+        hex::decode(text(&body, "ed25519_pubkey_hex"))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+
+    let result = guarded(client.remove_this_device(account, &companion, Some(approval))).await;
+    assert_eq!(result, Err(ApprovalError::RemovalReviewRequired));
+    assert_eq!(person.asked(), 0);
+    let request = service.take_requests();
+    assert_eq!(request.len(), 1);
+    assert_eq!(request[0].0, CHALLENGE);
+    assert_eq!(
+        members(&request[0].1),
+        members(text(&recording["request"], "body"))
+    );
+
+    let prepared = guarded(client.prepare_own_removal(account, &companion, Some(&registration)))
+        .await
+        .unwrap();
+    assert_eq!(
+        prepared.last_approver_warning(),
+        LastApproverWarning::Warned
+    );
+    assert_eq!(prepared.device_id(), device_id);
+    assert_eq!(prepared.account(), account);
+    assert_eq!(prepared.expires_at_ms(), 1_924_779_900_000);
+    assert_eq!(person.asked(), 0);
+    // The warning recording stops at prepare. Build a matching success from the recorded
+    // self-removal reply for Connected Devices, substituting the warned phone's identity.
+    let mut decided = members(text(
+        &removal_recording("Connected Devices: self removal")["reply"],
+        "body",
+    ));
+    for field in [
+        "removal_id",
+        "target_device_id",
+        "target_approval_fingerprint",
+        "ed25519_pubkey_hex",
+        "x25519_pubkey_hex",
+    ] {
+        decided["removal"][field] = body[field].clone();
+    }
+    decided["removal"]["platform"] = json!("ios");
+    service.set(REMOVE, [ok(decided)]);
+    let result = guarded(client.confirm_own_removal(&companion, Some(approval), prepared)).await;
+    assert_eq!(result, Ok(OwnRemoval::Removed));
+    assert_eq!(person.asked(), 1);
+    let sent = service.take_requests();
+    assert_eq!(sent[0], request[0]);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].0, REMOVE);
+    let proof = members(&sent[1].1);
+    assert_eq!(proof["challenge_id"], body["challenge_id"]);
+    person
+        .public()
+        .verify(
+            text(&body, "transcript").as_bytes(),
+            &text(&proof, "signature").parse().unwrap(),
+        )
+        .unwrap();
+    assert!(service
+        .heads
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|head| !head.contains("authorization:")));
+}
+
 /// One changed member at a time, with the recorded line and with the line that belongs to the
 /// changed member, so that comparing the line alone wouldn't notice.
 #[tokio::test]
@@ -417,6 +523,23 @@ async fn approvals_own_removal_signs_again_only_with_the_device_key() {
         assert_eq!(last["challenge_id"], OTHER_ID);
         let expected = CloudSigner::sign(&recorded_device().signer, line(&fresh).as_bytes());
         assert_eq!(last["signature"], hex::encode(expected.unwrap()));
+
+        let service = prepared(Key::Device, [over.clone(), ok(stored("removed"))]).await;
+        service.set(
+            CHALLENGE,
+            [
+                first.clone(),
+                Reply::Answer {
+                    status: 200,
+                    headers: "ck-last-approver: true\r\n".into(),
+                    body: fresh.to_string(),
+                },
+            ],
+        );
+        let run = remove(&service, Key::Device).await;
+        assert_eq!(run.result, Err(ApprovalError::RemovalReviewRequired));
+        assert_eq!(run.signed(Key::Device), 1);
+        assert_eq!(service.posts(), [CHALLENGE, REMOVE, CHALLENGE]);
 
         // The second round has no third one.
         let service = prepared(Key::Device, [over.clone()]).await;
