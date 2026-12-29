@@ -141,7 +141,7 @@ impl Rig {
                 || now,
                 |tx, now| {
                     self.request(proof)
-                        .authorize(tx, self.f.store.incarnation(), now)
+                        .authorize(tx, self.f.store.incarnation(), now, || true)
                 },
                 || (),
             )
@@ -281,7 +281,7 @@ fn phone_retirement_unpair_checks_exact_pairings_then_class_key_and_proof() {
             .store
             .retire_phone_pairing(
                 || NOW,
-                |tx, now| old_proof.authorize(tx, rig.f.store.incarnation(), now),
+                |tx, now| old_proof.authorize(tx, rig.f.store.incarnation(), now, || true),
                 || (),
             )
             .map(|(key, ())| key)
@@ -373,6 +373,9 @@ fn phone_retirement_ordinary_target_checks_supplied_proof_but_needs_no_key() {
         )
     };
     rig.refuses("not_available", || request(caller, true));
+    let unknown = key(199);
+    rig.refuses("pairing_changed", || request(unknown, true));
+    rig.refuses("not_available", || request(unknown, false));
     rig.refuses("not_available", || request(target, false));
     assert_eq!(request(target, true).unwrap(), target);
 }
@@ -403,7 +406,7 @@ fn phone_retirement_ages_proof_only_at_the_locked_authorization_instant() {
                         assert_retirement_locks(path, dir);
                         tick.load(Ordering::SeqCst)
                     },
-                    |tx, now| request.authorize(tx, store.incarnation(), now),
+                    |tx, now| request.authorize(tx, store.incarnation(), now, || true),
                     || (),
                 )
             });
@@ -424,7 +427,7 @@ fn phone_retirement_ages_proof_only_at_the_locked_authorization_instant() {
             },
             |tx, now| {
                 rig.request(Some(&expires))
-                    .authorize(tx, store.incarnation(), now)
+                    .authorize(tx, store.incarnation(), now, || true)
             },
             || tick.set(NOW + 1),
         )

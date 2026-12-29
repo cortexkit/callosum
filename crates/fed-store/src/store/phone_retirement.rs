@@ -127,9 +127,13 @@ impl Unpair<'_> {
         tx: &Connection,
         incarnation: &str,
         now: u64,
+        caller_allowed: impl FnOnce() -> bool,
     ) -> Result<PublicKey, PhoneRetirementError> {
         use PhoneRetirementError::*;
         check_caller(tx, incarnation, self.caller, self.expected_counter)?;
+        if !caller_allowed() {
+            return Err(NotAvailable);
+        }
 
         let target = target_key(tx, self.target)?;
         let target = current_device_conn(tx, incarnation, target)
@@ -201,7 +205,7 @@ fn authorize_leave(
 impl FedStore {
     /// Retire the other device selected by fingerprint and pairing ID. The local
     /// computer key and admitted phone's key and counter come from authenticated state.
-    /// Sample the runtime removal fence after any journal and database waits.
+    /// Check for a pending removal of the caller before revealing anything about the target.
     /// The callback must not wait for a lock or re-enter the store.
     pub fn guarded_phone_unpair(
         &self,
@@ -222,13 +226,7 @@ impl FedStore {
         };
         self.retire_phone_pairing(
             super::now_unix_ms,
-            |tx, now| {
-                let target = unpair.authorize(tx, self.incarnation(), now)?;
-                if !caller_allowed() {
-                    return Err(PhoneRetirementError::NotAvailable);
-                }
-                Ok(target)
-            },
+            |tx, now| unpair.authorize(tx, self.incarnation(), now, caller_allowed),
             || (),
         )
         .map(|(target, ())| target)
