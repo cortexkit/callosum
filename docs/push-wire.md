@@ -4381,6 +4381,7 @@ it.
 | `callosum.enroll` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.login` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.rename` | Direct caller (`ck`, trusted desktop app) | Never federated |
+| `callosum.self_removal_preview` | Direct caller (`ck`); checks only this computer's removal before asking for its code, without signing or deciding it | Never federated |
 | `callosum.device_remove` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.device_removal_cancel` | Direct caller (`ck` terminal app, desktop app, `ck` commands); operator confirmation | Never federated |
 | `callosum.withdraw` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |

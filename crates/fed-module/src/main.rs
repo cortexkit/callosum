@@ -651,6 +651,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
+                    name: secret_ops::SELF_REMOVAL_PREVIEW.to_string(),
+                    description: Some("Checks whether removing this computer needs a last-approver warning; direct operator only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
                     name: secret_ops::REMOVE.to_string(),
                     description: Some("Removes the confirmed device using daemon-owned keys; direct operator only.".into()),
                     kind: ManagementOperationKind::Mutate,
@@ -3177,6 +3182,7 @@ impl ModuleHandler for FedModuleHandler {
             secret_ops::ENROLL
             | secret_ops::LOGIN
             | RENAME_OPERATION
+            | secret_ops::SELF_REMOVAL_PREVIEW
             | secret_ops::REMOVE
             | secret_ops::WITHDRAW
             | pair_join::MATERIAL
@@ -4601,6 +4607,7 @@ mod tests {
             (REMOTE_PROVIDERS_WATCH_OPERATION, WATCH),
             (secret_ops::ENROLL, "mutate"),
             (secret_ops::LOGIN, "mutate"),
+            (secret_ops::SELF_REMOVAL_PREVIEW, "query"),
             (secret_ops::REMOVE, "mutate"),
             (secret_ops::REMOVAL_CANCEL, "mutate"),
             (secret_ops::WITHDRAW, "mutate"),

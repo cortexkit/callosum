@@ -8,7 +8,8 @@ use fed_core::rdv::{approval_wire::*, device_approval::Transcript};
 use fed_core::time::card_time_utc;
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use std::io::BufRead as _;
+#[cfg(any(test, feature = "fault-hooks"))]
+use std::io::{BufRead as _, Write as _};
 use std::{io::Read, sync::Arc, time::Duration};
 
 #[derive(Debug)]
@@ -65,9 +66,14 @@ const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 const FIRST_ANSWER_LIMIT: Duration = Duration::from_secs(15);
 const REPEAT_AFTER: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1_000 });
 const REPEAT_LIMIT: Duration = Duration::from_secs(14);
+const SELF_CHALLENGE: &str = "v1/device/removals/self/challenge";
+const CONFIRM_SELF_AGAIN: &str =
+    "Run the remove command again to review this computer's removal and retype its code.";
 
 pub(crate) struct Reply<T> {
     pub(crate) value: T,
+    // Missing metadata does not tell us whether another approver remains.
+    last_approver_warning: bool,
 }
 pub(crate) struct Http {
     client: Client,
@@ -149,6 +155,12 @@ impl Http {
             }
         })?;
         let status = response.status();
+        let last_approver_warning = path == SELF_CHALLENGE
+            && status.is_success()
+            && response
+                .headers()
+                .get("ck-last-approver")
+                .is_some_and(|header| header.as_bytes() == b"true");
         let retry = response
             .headers()
             .get(reqwest::header::RETRY_AFTER)
@@ -192,6 +204,7 @@ impl Http {
         }
         Ok(Reply {
             value: serde_json::from_value(value).map_err(invalid)?,
+            last_approver_warning,
         })
     }
 }
@@ -317,6 +330,7 @@ fn show_removal(v: &RemovalView) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "fault-hooks"))]
 fn retype(expected: &str, mut input: impl std::io::BufRead) -> Result<(), Failure> {
     print!("Retype the 12-digit code shown on the target device (not its name): ");
     std::io::stdout().flush().map_err(invalid)?;
@@ -611,29 +625,42 @@ pub(crate) fn removal_list(http: &Http, token: &str) -> Result<Vec<Value>, Failu
     }
 }
 
+fn check_self_challenge(
+    http: &Http,
+    account: &str,
+    target: &ConfirmedTarget,
+) -> Result<(String, Transcript, bool), Failure> {
+    let reply: Reply<RemovalChallenge> = http.request(
+        SELF_CHALLENGE,
+        None,
+        Some(&json!({"account":account,"target_roster":"rendezvous","target_device_id":target.id,"actor_key_id":"-","kind":"revoke"})),
+    )?;
+    let c = reply.value;
+    let transcript = c
+        .build_self(account, &target.id, &target.ed25519)
+        .map_err(invalid)?;
+    Ok((c.challenge_id, transcript, reply.last_approver_warning))
+}
+
 /// `None` means that the service has stored the removal without finishing it.
 fn self_revoke(
     http: &Http,
     device: &DeviceKeypair,
     account: &str,
-    input: impl std::io::BufRead,
+    target: &ConfirmedTarget,
+    warning_acknowledged: bool,
 ) -> Result<Option<RemovalView>, Failure> {
-    let own_id = device.public().to_hex();
-    let own_ed = device
-        .require_cloud_signing_key()
-        .map_err(invalid)?
-        .public_key_hex();
-    let (_, code) =
-        fingerprint_code("rendezvous", &own_id, &own_ed, Some(&own_id)).map_err(invalid)?;
-    println!("Remove this computer — {own_id}\n  Code: {code}");
-    retype(&code, input)?;
     for attempt in 0..2 {
-        let c: RemovalChallenge = http.request("v1/device/removals/self/challenge", None, Some(&json!({"account":account,"target_roster":"rendezvous","target_device_id":own_id,"actor_key_id":"-","kind":"revoke"})))?.value;
-        let transcript = c.build_self(account, &own_id, &own_ed).map_err(invalid)?;
+        let (challenge_id, transcript, warns) = check_self_challenge(http, account, target)?;
+        if warns && !warning_acknowledged {
+            return Err(invalid(format!(
+                "A last-approver warning needs confirmation. {CONFIRM_SELF_AGAIN}"
+            )));
+        }
         let result: Result<Reply<RemovalResult>, _> = http.request_signed(
             "v1/device/removals/self",
             None,
-            &json!({"challenge_id":c.challenge_id,"signature":sign(device, &transcript)?}),
+            &json!({"challenge_id":challenge_id,"signature":sign(device, &transcript)?}),
             true,
         );
         match result {
@@ -711,6 +738,11 @@ pub(crate) fn validate_daemon_removal(
     params: &crate::secret_ops::RemovalParams,
     cancel: bool,
 ) -> Result<(), CliError> {
+    let preview_account = params.self_removal_preview_account.as_deref();
+    let acknowledged_account = params.acknowledged_last_approver_account.as_deref();
+    if acknowledged_account.is_some() && acknowledged_account != preview_account {
+        return Err(cli_error(CONFIRM_SELF_AGAIN));
+    }
     let code = params.code.replace('-', "");
     if code.len() != 12 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(cli_error(
@@ -724,6 +756,7 @@ pub(crate) fn validate_daemon_removal(
             || params.confirmed.is_some()
             || params.rotate_token
             || params.account_token.is_some()
+            || preview_account.is_some()
         {
             return Err(cli_error(
                 "a pending removal cannot change its target or authorization",
@@ -758,6 +791,11 @@ pub(crate) fn validate_daemon_removal(
             })?
             .public_key_hex()
     } else {
+        if preview_account.is_some() {
+            return Err(cli_error(
+                "only self-removal can use a self-removal preview",
+            ));
+        }
         if params.account_token.as_deref().is_none_or(str::is_empty) {
             return Err(cli_error("other-computer removal requires --account-file"));
         }
@@ -790,6 +828,34 @@ pub(crate) fn validate_daemon_removal(
         ));
     }
     Ok(())
+}
+
+pub(crate) fn preview_self_removal(
+    context: &crate::secret_ops::Context,
+    target: ConfirmedTarget,
+) -> Result<crate::secret_ops::SelfRemovalPreview, CliError> {
+    let device = context.secrets.keypair();
+    let token = context.secrets.token().map_err(cli_error)?;
+    let (account, public) = removal_identity(context, &token)?;
+    let ed25519 = device
+        .require_cloud_signing_key()
+        .map_err(cli_error)?
+        .public_key_hex();
+    let (fingerprint, _) =
+        fingerprint_code("rendezvous", &public, &ed25519, Some(&public)).map_err(cli_error)?;
+    if target.id != public || target.ed25519 != ed25519 || target.fingerprint != fingerprint {
+        return Err(cli_error(
+            "self-removal preview requires this computer's exact public keys",
+        ));
+    }
+    let http = Http::new(&context.control_url).map_err(cli_error)?;
+    let (_, _, last_approver_warning) =
+        check_self_challenge(&http, &account, &target).map_err(removal_error)?;
+    Ok(crate::secret_ops::SelfRemovalPreview {
+        account,
+        target,
+        last_approver_warning,
+    })
 }
 
 fn removal_identity(
@@ -875,9 +941,24 @@ pub(crate) fn daemon_remove(
     let token = context.secrets.token().map_err(cli_error)?;
     let (account, public) = removal_identity(context, &token)?;
     let http = Http::new(&context.control_url).map_err(cli_error)?;
-    let input = std::io::Cursor::new(format!("{}\n", params.code));
     let view = if params.target.as_deref() == Some(public.as_str()) {
-        let view = self_revoke(&http, &device, &account, input).map_err(removal_error)?;
+        if params
+            .self_removal_preview_account
+            .as_deref()
+            .is_some_and(|preview| preview != account)
+        {
+            return Err(cli_error(format!(
+                "This computer's account changed. {CONFIRM_SELF_AGAIN}"
+            )));
+        }
+        let view = self_revoke(
+            &http,
+            &device,
+            &account,
+            params.confirmed.as_ref().expect("validated target"),
+            params.acknowledged_last_approver_account.is_some(),
+        )
+        .map_err(removal_error)?;
         let Some(view) = view else {
             // The caller looks once more whether the removal is finished.
             return Ok(json!({"state":"retiring"}));
