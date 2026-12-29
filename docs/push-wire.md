@@ -2437,9 +2437,10 @@ programs:
 | `thalamus-harness` | `harness.status` | query | lists the third-party harnesses that are installed |
 | `thalamus-harness` | `harness.install` | mutate | installs a version that CortexKit has tested and signed; the module asks for the person's confirmation |
 
-These operations are offered only to paired
-phones whose current session proved a release build, and only when the daemon
-has verified the spawn for that exact module and its catalog lists the operations
+Paired phones must prove a release build on the current session. A separately
+paired Alfonso Desktop app can only call `harness.status` from this list, not
+install or remove a program. For both, the daemon must have verified the spawn
+for that exact module and its catalog must list the operations
 with the expected kinds and delivery. Each has a per-device off switch and uses
 the daemon's declaration digest for the same dispatch checks as a module's own
 declarations.

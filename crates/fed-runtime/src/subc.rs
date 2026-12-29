@@ -525,11 +525,14 @@ fn add_reviewed_phone_operations(entry: &CatalogEntry, declarations: &mut PhoneO
             .filter(|op| op.name == name)
             .map(|op| &op.kind);
         if kinds.next() == Some(&expected_kind) && kinds.all(|kind| *kind == expected_kind) {
-            declarations
+            let audiences = &mut declarations
                 .entry((PhoneOperationSurface::Management, name.to_owned()))
                 .or_default()
-                .audiences
-                .insert(PhoneAudience::Phone);
+                .audiences;
+            audiences.insert(PhoneAudience::Phone);
+            if entry.module_id == "thalamus-harness" && name == "harness.status" {
+                audiences.insert(PhoneAudience::App);
+            }
         }
     }
 }
@@ -7339,10 +7342,18 @@ pub(crate) mod tests {
         };
         operations[1].kind = ManagementOperationKind::Query;
 
+        let mut status_as_change = running.clone();
+        let ProviderRole::ManagementSurface { operations, .. } = &mut status_as_change.roles[0]
+        else {
+            unreachable!();
+        };
+        operations[0].kind = ManagementOperationKind::Mutate;
+
         for (entry, expected) in [
             (&running, &["harness.install", "harness.status"][..]),
             (&unverified, &[][..]),
             (&install_as_query, &["harness.status"][..]),
+            (&status_as_change, &["harness.install"][..]),
         ] {
             let mut declarations = PhoneOperations::new();
             add_reviewed_phone_operations(entry, &mut declarations);
@@ -7352,7 +7363,11 @@ pub(crate) mod tests {
                     .iter()
                     .map(|name| (
                         (PhoneOperationSurface::Management, (*name).to_owned()),
-                        operation_for([PhoneAudience::Phone]),
+                        if *name == "harness.status" {
+                            operation_for([PhoneAudience::Phone, PhoneAudience::App])
+                        } else {
+                            operation_for([PhoneAudience::Phone])
+                        },
                     ))
                     .collect(),
             );
