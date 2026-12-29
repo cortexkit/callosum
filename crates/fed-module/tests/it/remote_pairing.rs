@@ -1,6 +1,6 @@
 use crate::common::{
     binary_cache::ckdev_binary, ckdev_callosum, conformance_peer::ConformancePeer, rig_profile,
-    seed_computer_roster, start_daemon_in_with_env, unique_temp_dir, wait_for_callosum_listener,
+    seed_computer_roster, start_installed_daemon, unique_temp_dir, wait_for_callosum_listener,
     DaemonRig,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -180,10 +180,10 @@ pub(super) async fn start_computer_configured(
     let operator_events = rig.join("operator-events");
     assert!(modules.get("callosum").is_none());
     modules["callosum"] = json!({"program":ckdev_callosum(),"test_fixture":fixture,"reserved":true,"reserved_prefixes":["fed:"]});
-    let daemon = start_daemon_in_with_env(
+    // Both the approval key list and the terminal policy need the service's settings store.
+    let daemon = start_installed_daemon(
         binary,
         rig,
-        None,
         json!({"version":1,"storage":{"backend":"sqlite"},"modules":modules}),
         WAIT,
         &[
