@@ -1031,7 +1031,12 @@ fn insert_trust_tables(
     transaction: &rusqlite::Transaction<'_>,
     prepared: &BTreeMap<String, Vec<Vec<rusqlite::types::Value>>>,
 ) -> rusqlite::Result<()> {
+    let skip_hub_joined = hub_local::blocks_joined_restore(transaction)?;
     for spec in TRUST_TABLES {
+        // Old membership doesn't show that a peer aligned with this role.
+        if spec.name == "hub_joined" && skip_hub_joined {
+            continue;
+        }
         let placeholders = (1..=spec.columns.len())
             .map(|index| format!("?{index}"))
             .collect::<Vec<_>>()
@@ -1612,6 +1617,8 @@ fn verify_trust_import(
     retired_keys: &BTreeSet<String>,
 ) -> Result<(), StoreError> {
     let connection = open_read_only_store(store_path)?;
+    let skip_hub_joined = hub_local::blocks_joined_restore(&connection)
+        .map_err(|error| trust_error(format!("read post-import hub role: {error}")))?;
     for spec in TRUST_TABLES {
         let actual: i64 = if spec.name == "fed_migration_markers" {
             connection.query_row(
@@ -1636,6 +1643,8 @@ fn verify_trust_import(
         })?;
         let expected = if spec.name == "fed_migration_markers" {
             imported_marker_count(document)
+        } else if spec.name == "hub_joined" && skip_hub_joined {
+            0
         } else if matches!(
             spec.name,
             // Replaying a retirement deletes the roster row and its dependent rows.

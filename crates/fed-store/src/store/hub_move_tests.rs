@@ -54,19 +54,44 @@ fn hub_move_key_is_single_and_ends_with_its_choice() {
     assert_eq!(pending(), None);
 }
 
-/// A program without the table can go on with a store that has a key in it.
+/// A daemon that doesn't know about move keys can ignore a key for a timed hold.
 #[test]
-fn hub_move_key_stays_on_this_computer_and_bothers_no_older_program() {
-    let f = Fixture::new();
-    let plan = f.store.hub_move_plan(f.local.public(), None).unwrap();
-    f.store.hub_move_begin(&plan, KEY).unwrap();
-    let conn = rusqlite::Connection::open(&f.path).unwrap();
+fn hub_move_timed_key_migration_remains_harmless() {
+    let dir = TestDir::new("hub-move-timed-schema");
+    let path = dir.join("store.db");
+    let sqlite = open_sqlite(&trust_store_descriptor(&path)).unwrap();
     let steps = MIGRATIONS.partition_point(|step| step.version < HUB_MOVE_PENDING_SCHEMA);
     let harmless = HARMLESS.partition_point(|step| step.version < HUB_MOVE_PENDING_SCHEMA);
     let older = MarkedChain::new(&MIGRATIONS[..steps], &HARMLESS[..harmless]);
-    assert!(older.check(&conn, "fed").unwrap().can_serve());
+    let timed = MarkedChain::new(&MIGRATIONS[..steps + 1], &HARMLESS[..harmless + 1]);
+    sqlite.migrate_marked("fed", timed).unwrap();
+    sqlite
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO hub_move_pending (singleton, request_key) VALUES (1, ?1)",
+                [KEY],
+            )?;
+            assert!(older.check(conn, "fed").unwrap().can_serve());
+            Ok(())
+        })
+        .unwrap();
+    drop(sqlite);
+    let store = FedStore::open(&trust_store_descriptor(&path)).unwrap();
+    assert_eq!(store.hub_move_pending().unwrap().as_deref(), Some(KEY));
+    assert_eq!(
+        store
+            .store
+            .with_conn(|conn| conn.query_row(
+                "SELECT target_admission, target_machine_id FROM hub_move_pending",
+                [],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
+            ))
+            .unwrap(),
+        (false, None)
+    );
     assert!(!TRUST_TABLES
         .iter()
         .any(|table| table.name == "hub_move_pending"));
-    assert!(EPHEMERAL_TABLES.contains(&"hub_move_pending"));
+    assert!(DERIVED_TABLES.contains(&"hub_move_pending"));
+    assert!(!EPHEMERAL_TABLES.contains(&"hub_move_pending"));
 }

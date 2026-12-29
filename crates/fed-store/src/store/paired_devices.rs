@@ -10,6 +10,11 @@ pub(in crate::store) fn undo_paired_device_schema_fixture(
         "DROP TRIGGER direct_phone_pairing_roster_delete;
          DROP TRIGGER direct_phone_pairing_roster_change;
          DROP TABLE direct_phone_pairings;
+         DROP TABLE hub_local_pin;
+         DROP TABLE hub_detachment;
+         DROP TABLE hub_leave_intent;
+         DROP TABLE hub_local_state;
+         DROP TABLE hub_move_binding;
          DROP TABLE hub_move_pending;
          DROP TABLE unpaired_devices;
          DROP TRIGGER unpaired_computers_roster_delete;

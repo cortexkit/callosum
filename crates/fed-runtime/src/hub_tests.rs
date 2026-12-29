@@ -9,6 +9,14 @@ use fed_core::{
 const A: &str = "11111111111111111111111111111111";
 const B: &str = "22222222222222222222222222222222";
 
+#[test]
+fn hub_leave_activation_has_explicit_test_inputs() {
+    assert_eq!(
+        [false, true].map(|enabled| HubLeaveActivation::for_test(enabled).enabled()),
+        [false, true]
+    );
+}
+
 fn announcement(fingerprint: &str, generation: u64, set_by: &str) -> HubAnnouncement {
     HubAnnouncement {
         choice: HubChoice {
@@ -991,7 +999,7 @@ async fn hub_only_if_lone_is_idempotent_even_after_pairing() {
 }
 
 #[tokio::test]
-async fn hub_only_if_lone_refuses_a_hub_choice_or_computer_without_prompting() {
+async fn hub_only_if_lone_refuses_a_hub_choice_computer_or_move_without_prompting() {
     let f = InventoryFixture::new("hub-only-if-lone-existing-choice", peer());
     for fingerprint in [Some(A), None] {
         f.shared.store.hub_set(fingerprint, B, None).unwrap();
@@ -1008,6 +1016,25 @@ async fn hub_only_if_lone_refuses_a_hub_choice_or_computer_without_prompting() {
         "fed_hub_confirmation_required"
     );
     assert!(f.shared.store.hub_read().unwrap().is_none());
+
+    let f = InventoryFixture::new("hub-only-if-lone-pending-move", peer());
+    let store = &f.shared.store;
+    let plan = store
+        .hub_move_plan(f.shared.keypair.public(), None)
+        .unwrap();
+    let key = "1234567890abcdef1234567890abcdef";
+    assert_eq!(
+        store.hub_move_begin(&plan, key).unwrap(),
+        crate::store::HubMoveWrite::Done
+    );
+    assert_eq!(
+        code(set_self_only_if_lone(&f).await),
+        "fed_hub_confirmation_required"
+    );
+    assert_hub_self_requires_confirmation(&f).await;
+    assert_eq!(store.hub_move_pending().unwrap().as_deref(), Some(key));
+    store.hub_move_forget(key).unwrap();
+    assert_hub_set_succeeded(set_self_only_if_lone(&f).await);
 }
 
 #[tokio::test]

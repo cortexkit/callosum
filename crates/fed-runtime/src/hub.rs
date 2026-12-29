@@ -10,6 +10,24 @@ use subc_protocol::Principal;
 /// The capability for `after_pairing` in `callosum.hub_set`.
 pub const HUB_SET_AFTER_PAIRING_CAPABILITY: &str = "hub-set-after-pairing/v1";
 
+/// Don't create durable leave or admission state until upgrade and undo tests
+/// prove a rollback cannot discard it.
+pub const HUB_LEAVE_ACTIVATION: HubLeaveActivation = HubLeaveActivation(false);
+
+#[derive(Clone, Copy)]
+pub struct HubLeaveActivation(bool);
+
+impl HubLeaveActivation {
+    pub const fn enabled(self) -> bool {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn for_test(enabled: bool) -> Self {
+        Self(enabled)
+    }
+}
+
 /// The hub computer sees its own choice before ck-bus has published a pin:
 /// ck-bus sets up the hub only after it reads `source: "self"`, and the pin
 /// exists only after that setup. So a self choice without a pin omits

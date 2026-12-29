@@ -27,15 +27,41 @@ pub(super) fn read(conn: &rusqlite::Connection) -> rusqlite::Result<Option<HubAn
     ).optional()
 }
 
-/// Read the stored choice without needing either a live hub or a running service.
+/// Read the effective choice without needing either a live hub or a running service.
 pub fn hub_cli_chosen_fingerprint(path: &Path) -> Result<Option<String>, StoreError> {
     let conn = pairing_cli::open_daemon_migrated_store_read_only(path)?;
-    if !table_has_column(&conn, "hub", "fingerprint")? {
+    let snapshot = conn.unchecked_transaction().map_err(hub_cli_read_error)?;
+    if !table_has_column(&snapshot, "hub", "fingerprint")? {
         return Ok(None);
     }
-    read(&conn)
-        .map(|hub| hub.and_then(|hub| hub.choice.fingerprint))
-        .map_err(|error| StoreError::Backend(format!("read chosen hub: {error}")))
+    if !table_exists(&snapshot, "hub_local_state").map_err(hub_cli_read_error)? {
+        return read(&snapshot)
+            .map(|hub| hub.and_then(|hub| hub.choice.fingerprint))
+            .map_err(hub_cli_read_error);
+    }
+    hub_local::read_effective(&snapshot, || {
+        snapshot.query_row(
+            "SELECT public_key_hex FROM fed_identity WHERE id = 0",
+            [],
+            |row| {
+                let hex: String = row.get(0)?;
+                let key = PublicKey::from_hex(&hex).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+                Ok(key.fingerprint())
+            },
+        )
+    })
+    .map(|role| role.fingerprint().map(str::to_owned))
+    .map_err(hub_cli_read_error)
+}
+
+fn hub_cli_read_error(error: rusqlite::Error) -> StoreError {
+    StoreError::Backend(format!("read chosen hub: {error}"))
 }
 
 /// Another choice than the stored one starts as not made with `after_pairing`.
@@ -61,9 +87,13 @@ fn unconfirmed_self_choice(
 ) -> rusqlite::Result<UnconfirmedSelfChoice> {
     // Count all computer rows, not just peers that can currently receive a hub update.
     let (already_self, first_choice): (bool, bool) = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM hub WHERE kind = 'computer' AND fingerprint = ?1),
+        "SELECT EXISTS(SELECT 1 FROM hub_detachment)
+                    OR EXISTS(SELECT 1 FROM hub WHERE kind = 'computer' AND fingerprint = ?1),
                 NOT EXISTS(SELECT 1 FROM hub)
-                AND NOT EXISTS(SELECT 1 FROM roster WHERE device_class = ?2)",
+                AND NOT EXISTS(SELECT 1 FROM roster WHERE device_class = ?2)
+                AND NOT EXISTS(SELECT 1 FROM hub_leave_intent)
+                AND NOT EXISTS(SELECT 1 FROM hub_move_pending)
+                AND NOT EXISTS(SELECT 1 FROM hub_move_binding)",
         [own, DeviceClass::Computer.as_str()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -89,20 +119,42 @@ pub(super) fn may_be_hub(
     )
 }
 
-/// Write the next choice, made on this computer, over `old`. If the count is used
-/// up, it goes on from [`RESTARTED_GENERATION`]. No other write lowers the number.
+/// Write the next choice made on this computer, counting from the higher of
+/// `old` and the private generation floor. If the count is used up, restart it.
 pub(super) fn choose(
     conn: &rusqlite::Connection,
     old: Option<HubAnnouncement>,
     fingerprint: Option<&str>,
     set_by: &str,
 ) -> rusqlite::Result<()> {
-    let generation = old
-        .as_ref()
-        .map_or(0, |hub| hub.choice.generation)
-        .checked_add(1)
-        .filter(|v| i64::try_from(*v).is_ok())
-        .unwrap_or(RESTARTED_GENERATION);
+    let stored_generation = old.as_ref().map_or(0, |hub| hub.choice.generation);
+    let (floor, suppressed): (Option<u64>, bool) = conn.query_row(
+        "SELECT generation_floor, outbound_suppressed FROM hub_local_state WHERE singleton = 1",
+        [],
+        |row| Ok((sql_optional_unsigned(row, 0)?, row.get(1)?)),
+    )?;
+    let next = stored_generation.max(floor.unwrap_or(0)).checked_add(1);
+    let generation = match next.filter(|v| i64::try_from(*v).is_ok()) {
+        Some(generation) => generation,
+        None => {
+            if floor.is_some() {
+                conn.execute(
+                    "UPDATE hub_local_state SET generation_floor = ?1 WHERE singleton = 1",
+                    [sql_integer(RESTARTED_GENERATION)?],
+                )?;
+            }
+            RESTARTED_GENERATION
+        }
+    };
+    if suppressed
+        && (fingerprint.is_none()
+            || old
+                .as_ref()
+                .and_then(|hub| hub.choice.fingerprint.as_deref())
+                != fingerprint)
+    {
+        conn.execute("DELETE FROM hub_joined", [])?;
+    }
     let pin = old
         .filter(|hub| hub.choice.fingerprint.as_deref() == fingerprint)
         .and_then(|hub| hub.pin);
@@ -391,18 +443,7 @@ impl FedStore {
             if outcome != UnconfirmedSelfChoice::FirstChoice {
                 return Ok(outcome);
             }
-            write(
-                &tx,
-                &HubAnnouncement {
-                    choice: HubChoice {
-                        kind: "computer".into(),
-                        fingerprint: Some(own.into()),
-                        generation: 1,
-                        set_by: own.into(),
-                    },
-                    pin: None,
-                },
-            )?;
+            choose(&tx, None, Some(own), own)?;
             tx.commit()?;
             Ok(outcome)
         })?;

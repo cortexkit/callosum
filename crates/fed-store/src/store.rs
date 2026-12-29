@@ -95,6 +95,10 @@ pub use device_access::{DeviceAccessChoices, DeviceAccessEdit, DeviceAccessWrite
 mod hub;
 pub use hub::hub_cli_chosen_fingerprint;
 
+#[path = "store/hub_local.rs"]
+mod hub_local;
+pub use hub_local::{DetachedHubRole, EffectiveHubChoice, EffectiveHubRole, PendingHubLeave};
+
 #[path = "store/hub_move.rs"]
 mod hub_move;
 pub use hub_move::{HubMovePlan, HubMoveWrite};
@@ -205,6 +209,7 @@ const SAME_KEY_REPLACEMENT_SCHEMA: u32 = 119;
 const UNPAIRED_DEVICES_SCHEMA: u32 = 120;
 const DIRECT_PHONE_PAIRINGS_SCHEMA: u32 = 121;
 const HUB_MOVE_PENDING_SCHEMA: u32 = 122;
+const HUB_LOCAL_STATE_SCHEMA: u32 = 123;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -594,15 +599,19 @@ const DERIVED_TABLES: &[&str] = &[
     // Whether this computer was replaced belongs to this computer alone. A trust
     // import brings another computer's pairings, and must neither carry nor clear it.
     "replacements",
+    // These records describe this computer's role and holds on its own ENTO.
+    "hub_local_state",
+    "hub_leave_intent",
+    "hub_detachment",
+    "hub_local_pin",
+    "hub_move_pending",
+    "hub_move_binding",
 ];
 
 const EPHEMERAL_TABLES: &[&str] = &[
     // Learned from paired computers again after a trust import.
     "hub",
     "hub_peer_choices",
-    // The request key of one unfinished move of the main computer names a hold on
-    // Fonso moves that exists only on this computer.
-    "hub_move_pending",
     // Catalogs are local observations, not pairing authority restored by import.
     "peer_catalogs",
     "federated_scope_epochs",
