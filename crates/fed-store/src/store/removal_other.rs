@@ -359,6 +359,21 @@ impl FedStore {
         })
     }
 
+    /// Record a departure discovered on restart before the runtime resumes any
+    /// work. The runtime holds the lock for the current credential through commit.
+    pub fn removal_other_reconcile_identity(
+        &self,
+        sign_in: &RemovalOtherSignIn,
+        actor: &RemovalOtherKeys,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| {
+            note_leaving(tx, now_ms, |operation| {
+                operation.sign_in != *sign_in || operation.claim.actor != *actor
+            })
+        })
+    }
+
     /// Accept only a validated start reply, under the host's credential lock.
     /// After rechecking the target in SQLite, acquire the live snapshot guard
     /// described by [`Self::removal_other_write_with_snapshot`].

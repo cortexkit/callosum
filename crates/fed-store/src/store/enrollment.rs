@@ -205,7 +205,9 @@ impl FedStore {
                 super::shared_permissions::end_by_sign_in(tx, account.map(|(_, value)| value))?;
             super::removal_other::note_sign_in(
                 tx,
-                account.and_then(|(_, value)| value.as_str()),
+                account
+                    .and_then(|(_, value)| value.as_str())
+                    .filter(|id| !id.is_empty()),
                 identity,
                 now_unix_ms(),
             )?;

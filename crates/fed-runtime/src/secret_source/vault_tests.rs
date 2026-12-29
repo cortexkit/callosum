@@ -1,5 +1,9 @@
 use super::vault::{Item, Vault, VaultError, DEVICE_TOKEN, IDENTITY};
 use super::*;
+
+#[path = "removal_other_tests.rs"]
+mod removal_other_tests;
+
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicBool, Ordering},
