@@ -1,8 +1,8 @@
 //! Replay the phone-facing worker recordings, plus offline faults the recordings don't cover.
 
 use cortexkit_fed_client::approvals::{
-    ApprovalKey, LastApproverWarning, OtherRemoval, OtherRemovalTarget, PreparedOtherRemoval,
-    RemovalRoster, RemovalScope,
+    ApprovalKey, LastApproverWarning, OtherRemoval, OtherRemovalRetry, OtherRemovalTarget,
+    PreparedOtherRemoval, RemovalRoster, RemovalScope,
 };
 use fed_core::rdv::message::RegistryRow;
 
@@ -12,6 +12,27 @@ const CHALLENGE: &str = "/v1/device/removals/other/challenge";
 const DECIDE: &str = "/v1/device/removals/other";
 const PAIR: (&str, &str) = ("phone (off): challenge", "phone (off): decide");
 const DESKTOP: (&str, &str) = ("phone: desktop app challenge", "phone: desktop app removal");
+const CHALLENGE_EXPIRED: ApprovalError = ApprovalError::Refused(Refusal {
+    code: "challenge_expired",
+    status: 409,
+    retry_after_s: None,
+});
+
+fn expired_reply() -> Reply {
+    answer(409, json!({"error": "challenge_expired"}))
+}
+
+fn unconfirmed(outcome: OtherRemoval, expected: ApprovalError) -> OtherRemovalRetry {
+    let OtherRemoval::Unconfirmed {
+        cause,
+        retry: Some(retry),
+    } = outcome
+    else {
+        panic!("expected a retry handle, got {outcome:?}");
+    };
+    assert_eq!(cause, expected);
+    retry
+}
 
 fn parse(body: &Value) -> Value {
     serde_json::from_str(text(body, "body")).unwrap()
@@ -355,15 +376,15 @@ async fn approvals_other_removal_checks_local_target_registration_and_review_bud
             prepared,
         ))
         .await;
-        assert_eq!(result, Err(expected));
+        assert_eq!(result.err(), Some(expected));
     }
 
     // A 300-second review expires even when the response had no Date.
     let prepared = sample.prepare(&client).await;
     clock.sleep_for(Duration::from_secs(300));
     assert_eq!(
-        sample.confirm(&client, prepared, &person).await,
-        Err(ApprovalError::TooLate)
+        sample.confirm(&client, prepared, &person).await.err(),
+        Some(ApprovalError::TooLate)
     );
     *service.date.lock().unwrap() = Some("Wed, 18 May 2033 03:33:19 GMT");
     let result =
@@ -455,8 +476,8 @@ async fn approvals_other_removal_never_confirms_an_inconsistent_signed_reply() {
     let person = Person::new();
     let prepared = sample.prepare(&client).await;
     assert_eq!(
-        sample.confirm(&client, prepared, &person).await,
-        Err(changed_error)
+        sample.confirm(&client, prepared, &person).await.err(),
+        Some(changed_error)
     );
     sample.assert_wire(&service, 1, &person);
 
@@ -476,27 +497,188 @@ async fn approvals_other_removal_never_confirms_an_inconsistent_signed_reply() {
         [reversed, truncated, other_platform, undecided, desktop].map(|invalid| async {
             let service = Service::new().await;
             service.set(CHALLENGE, [recorded_removal_reply(&sample.challenge)]);
-            service.set(
-                DECIDE,
-                [
-                    ok(invalid),
-                    answer(409, json!({"error": "challenge_expired"})),
-                ],
-            );
+            service.set(DECIDE, [ok(invalid), expired_reply()]);
             let client = sample.client(&service);
             let person = Person::new();
             let prepared = sample.prepare(&client).await;
-            let expired = ApprovalError::Refused(Refusal {
-                code: "challenge_expired",
-                status: 409,
-                retry_after_s: None,
-            });
-            assert_eq!(
-                sample.confirm(&client, prepared, &person).await,
-                Ok(OtherRemoval::Unconfirmed { cause: expired })
+            let _retry = unconfirmed(
+                sample.confirm(&client, prepared, &person).await.unwrap(),
+                CHALLENGE_EXPIRED,
             );
             sample.assert_wire(&service, 2, &person);
         }),
     )
     .await;
+}
+
+#[tokio::test]
+async fn approvals_other_removal_retries_identical_signed_decision_only_on_request() {
+    let sample = Sample::new(PAIR);
+    let service = Service::new().await;
+    service.set(CHALLENGE, [recorded_removal_reply(&sample.challenge)]);
+    service.set(DECIDE, [Reply::Lost, expired_reply()]);
+    let client = sample.client(&service);
+    let person = Person::new();
+    let prepared = sample.prepare(&client).await;
+    let reviewed = prepared.entries().to_vec();
+    let outcome = sample.confirm(&client, prepared, &person).await.unwrap();
+    // Even challenge_expired can't settle a removal whose first answer was lost.
+    let logged = format!("{outcome:?}");
+    let mut retry = unconfirmed(outcome, CHALLENGE_EXPIRED);
+    let signed = service.seen.lock().unwrap()[1].clone();
+    let proof: Value = serde_json::from_str(&signed.1).unwrap();
+    for private in [
+        sample.token.as_str(),
+        sample.key.p256_pubkey_hex.as_str(),
+        text(&proof, "signature"),
+        text(&proof, "challenge_id"),
+    ] {
+        assert!(!logged.contains(private));
+    }
+    assert_eq!(format!("{retry:?}"), "OtherRemovalRetry(..)");
+    sample.assert_wire(&service, 2, &person);
+
+    let wrong_origin = Service::new().await;
+    let renewed = token_in(&sample.key.account, &sample.key.device_id);
+    assert_ne!(renewed, sample.token);
+    let wrong_account = token_in(ACCOUNT, &sample.key.device_id);
+    let wrong_device = token_in(&sample.key.account, PHONE);
+    let other_client = sample.client(&service);
+    let other_origin_client = sample.client(&wrong_origin);
+    let mut changed_generation = sample.key.clone();
+    changed_generation.approval_generation = "2".into();
+    let mut changed_key = sample.key.clone();
+    changed_key.phone_key_id = ID.into();
+    for (client, token, key, expected) in [
+        (
+            &other_client,
+            renewed.as_str(),
+            &sample.key,
+            ApprovalError::OtherRemovalRetryMismatch,
+        ),
+        (
+            &other_origin_client,
+            renewed.as_str(),
+            &sample.key,
+            ApprovalError::OtherRemovalRetryMismatch,
+        ),
+        (
+            &client,
+            renewed.as_str(),
+            &changed_generation,
+            ApprovalError::OtherRemovalRetryMismatch,
+        ),
+        (
+            &client,
+            renewed.as_str(),
+            &changed_key,
+            ApprovalError::OtherRemovalRetryMismatch,
+        ),
+        (
+            &client,
+            wrong_account.as_str(),
+            &sample.key,
+            ApprovalError::AccountMismatch,
+        ),
+        (
+            &client,
+            wrong_device.as_str(),
+            &sample.key,
+            ApprovalError::WrongCredential,
+        ),
+        (
+            &client,
+            "not-a-token",
+            &sample.key,
+            ApprovalError::WrongCredential,
+        ),
+    ] {
+        retry = unconfirmed(
+            guarded(client.retry_other_removal(token, key, retry)).await,
+            expected,
+        );
+        assert!(service.take_requests().is_empty());
+        assert!(wrong_origin.take_requests().is_empty());
+    }
+
+    let mut mismatched = parse(&sample.signed["reply"]);
+    mismatched["entries"][1]["device_id"] = json!(ID);
+    for (reply, expected) in [
+        (Reply::Lost, ApprovalError::Transport),
+        (expired_reply(), CHALLENGE_EXPIRED),
+        (ok("not-json"), ApprovalError::InvalidReply),
+        (ok(mismatched), ApprovalError::InvalidReply),
+        (answer(401, REVOKED), ApprovalError::RenewToken),
+    ] {
+        service.set(DECIDE, [reply]);
+        retry = unconfirmed(
+            guarded(client.retry_other_removal(&sample.token, &sample.key, retry)).await,
+            expected,
+        );
+        assert_eq!(
+            service.take_requests().as_slice(),
+            std::slice::from_ref(&signed)
+        );
+    }
+
+    service.set(DECIDE, [recorded_removal_reply(&sample.signed)]);
+    let outcome = guarded(client.retry_other_removal(&renewed, &sample.key, retry)).await;
+    let OtherRemoval::Removed(result) = outcome else {
+        panic!("the matching stored decision must settle the removal: {outcome:?}");
+    };
+    assert_eq!(result.entries, reviewed);
+    assert_eq!(service.take_requests(), [signed]);
+    let heads = service.heads.lock().unwrap();
+    let auth = format!("authorization: bearer {}\r\n", renewed.to_ascii_lowercase());
+    assert!(heads.last().unwrap().contains(&auth));
+    let old_auth = format!(
+        "authorization: bearer {}\r\n",
+        sample.token.to_ascii_lowercase()
+    );
+    assert!(!heads.last().unwrap().contains(&old_auth));
+    assert_eq!(person.asked(), 1);
+}
+
+#[tokio::test]
+async fn approvals_other_removal_retry_expires_on_the_sleep_clock_without_extension() {
+    let sample = Sample::new(PAIR);
+    let service = Service::new().await;
+    service.set(CHALLENGE, [recorded_removal_reply(&sample.challenge)]);
+    service.set(DECIDE, [Reply::Lost, expired_reply()]);
+    let clock = Arc::new(HandClock::default());
+    let device = PublicKey::from_hex(&sample.key.device_id).unwrap();
+    let client = ApprovalClient::with_clock(&service.config, device, clock.clone()).unwrap();
+    let signing_delay = Duration::from_secs(25);
+    let in_signer = clock.clone();
+    let person = Person::returning(move |signature| {
+        // The hardware can finish signing before the app gets the signature back.
+        in_signer.sleep_for(signing_delay);
+        Ok(signature.to_der().as_bytes().to_vec())
+    });
+    let prepared = sample.prepare(&client).await;
+    let retry = unconfirmed(
+        sample.confirm(&client, prepared, &person).await.unwrap(),
+        CHALLENGE_EXPIRED,
+    );
+
+    let step = Duration::from_millis(1);
+    clock.sleep_for(Duration::from_secs(86_400) - signing_delay - step);
+    let retry = unconfirmed(
+        guarded(client.retry_other_removal(&sample.token, &sample.key, retry)).await,
+        CHALLENGE_EXPIRED,
+    );
+    sample.assert_wire(&service, 3, &person);
+
+    service.set(DECIDE, [recorded_removal_reply(&sample.signed)]);
+    clock.sleep_for(step);
+    let expired = guarded(client.retry_other_removal(&sample.token, &sample.key, retry)).await;
+    assert!(matches!(
+        expired,
+        OtherRemoval::Unconfirmed {
+            cause: ApprovalError::OtherRemovalRetryExpired,
+            retry: None,
+        }
+    ));
+    assert!(service.take_requests().is_empty());
+    assert_eq!(person.asked(), 1);
 }

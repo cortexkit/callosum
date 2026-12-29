@@ -27,6 +27,7 @@ const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 const FIRST_ANSWER_LIMIT: Duration = Duration::from_secs(15);
 const REPEAT_AFTER: Duration = Duration::from_secs(1);
 const REPEAT_LIMIT: Duration = Duration::from_secs(14);
+const OTHER_REMOVAL_PATH: &str = "/v1/device/removals/other";
 // Fifty cards of about 1.3 KiB, each with a name of up to 256 bytes that JSON may escape.
 const MAX_REPLY_BYTES: usize = 256 * 1024;
 
@@ -351,6 +352,44 @@ impl Http {
         .await
     }
 
+    pub(super) async fn post_other_removal<T: DeserializeOwned, R>(
+        &self,
+        bearer: &str,
+        body: &[u8],
+        within_window: impl Fn() -> bool,
+        accept: impl Fn(T) -> Result<R, ApprovalError>,
+    ) -> Result<R, SignedFailure> {
+        let request = self
+            .other_removal_request(bearer, body)
+            .map_err(SignedFailure::NotCounted)?;
+        self.send_signed_within(Route::OtherRemoval, request, within_window, |answer| {
+            accept(answer?)
+        })
+        .await
+    }
+
+    /// An app-requested retry sends the saved body once, without the automatic repeat used
+    /// during confirmation.
+    pub(super) async fn retry_other_removal<T: DeserializeOwned>(
+        &self,
+        bearer: &str,
+        body: &[u8],
+    ) -> Result<T, ApprovalError> {
+        let request = self.other_removal_request(bearer, body)?;
+        Ok(self.send(Route::OtherRemoval, request).await?.value)
+    }
+
+    fn other_removal_request(&self, bearer: &str, body: &[u8]) -> Result<Request, ApprovalError> {
+        let url = self.url(OTHER_REMOVAL_PATH)?;
+        build(
+            self.client
+                .post(url)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.to_vec()),
+            bearer,
+        )
+    }
+
     /// Ask for the challenge of this device's own removal. It takes no device token, so an
     /// expired one doesn't matter. The route is fixed here so that no other one can be called
     /// without a token by mistake.
@@ -385,11 +424,21 @@ impl Http {
         .await
     }
 
-    /// `read` turns each of the at most two answers into the result, or into why there is none.
     async fn send_signed<T: DeserializeOwned, R>(
         &self,
         route: Route,
         request: Request,
+        read: impl Fn(Result<T, ApprovalError>) -> Result<R, ApprovalError>,
+    ) -> Result<R, SignedFailure> {
+        self.send_signed_within(route, request, || true, read).await
+    }
+
+    /// `read` turns each of the at most two answers into the result, or into why there is none.
+    async fn send_signed_within<T: DeserializeOwned, R>(
+        &self,
+        route: Route,
+        request: Request,
+        within_window: impl Fn() -> bool,
         read: impl Fn(Result<T, ApprovalError>) -> Result<R, ApprovalError>,
     ) -> Result<R, SignedFailure> {
         let read = &read;
@@ -407,12 +456,15 @@ impl Http {
             Err(error) => return Err(SignedFailure::NotCounted(error)),
         };
         sleep(REPEAT_AFTER).await;
-        // A stored-removal refusal or an inconsistent direct-removal reply cannot be
-        // turned into a definite non-decision by a subsequent refusal.
-        let stored = matches!(&first, ApprovalError::Refused(refusal) if refusal.code == "removal_conflict")
-            || (route == Route::OtherRemoval && first == ApprovalError::InvalidReply);
+        if !within_window() {
+            return Err(SignedFailure::MayHaveCounted(first));
+        }
+        // A refusal after an uncertain direct removal (or after a stored-removal refusal)
+        // does not establish that the earlier request changed nothing.
+        let still_uncertain = matches!(&first, ApprovalError::Refused(refusal) if refusal.code == "removal_conflict")
+            || route == Route::OtherRemoval;
         attempt(same, REPEAT_LIMIT).await.map_err(|error| {
-            if settles_the_first(route, &error) && !stored {
+            if settles_the_first(route, &error) && !still_uncertain {
                 SignedFailure::NotCounted(error)
             } else {
                 SignedFailure::MayHaveCounted(error)

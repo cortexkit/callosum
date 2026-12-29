@@ -55,6 +55,10 @@ pub enum ApprovalError {
     RemovalIsSelf,
     /// The client or saved key does not match the prepared removal. Prepare and review again.
     PreparedRemovalMismatch,
+    /// The original client or saved registration is required to retry this signed removal.
+    OtherRemovalRetryMismatch,
+    /// The signed removal may have counted, but it is too old to retry.
+    OtherRemovalRetryExpired,
     /// This removal warns about the last approver. Nothing was signed; use the reviewed flow.
     RemovalReviewRequired,
     /// The service no longer takes this device token, because it expired or was revoked. Renew
@@ -109,6 +113,8 @@ impl fmt::Display for ApprovalError {
             Self::UnsupportedRemovalTarget => "a phone cannot directly remove another phone",
             Self::RemovalIsSelf => "use the own-removal flow for this device",
             Self::PreparedRemovalMismatch => "the prepared removal belongs to another client or key",
+            Self::OtherRemovalRetryMismatch => "the signed removal belongs to another client or key",
+            Self::OtherRemovalRetryExpired => "the signed removal is too old to retry",
             Self::RemovalReviewRequired => {
                 "this may remove the last approver; review with prepare_own_removal and confirm_own_removal"
             }
