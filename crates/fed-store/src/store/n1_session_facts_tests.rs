@@ -697,6 +697,85 @@ mod tests {
         );
     }
 
+    #[test]
+    fn hub_detached_only_forgets_a_verified_computers_current_pairing() {
+        let temp = temp_dir("hub-detached-pairing");
+        let (store, path) = open_store(&temp.path);
+        let peer = new_key();
+        pair_computer(&path, peer, None);
+        let pairing = store.roster_ceremony_counter(peer).unwrap().unwrap();
+        let marker = HelloAnnouncement {
+            hub_detached: true,
+            ..Default::default()
+        };
+        let conflict = peer.fingerprint();
+        let sql = rusqlite::Connection::open(&path).unwrap();
+        let seed = || {
+            sql.execute("INSERT INTO hub_joined VALUES (?1)", [peer.to_hex()])
+                .unwrap();
+            sql.execute(
+                "INSERT INTO hub_peer_choices VALUES (?1, ?2)",
+                [&peer.to_hex(), &conflict],
+            )
+            .unwrap();
+        };
+        let assert_rows = |present| {
+            assert_eq!(store.hub_joined().unwrap().contains(&peer), present);
+            assert_eq!(
+                sql.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM hub_peer_choices WHERE peer_key_hex = ?1)",
+                    [peer.to_hex()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap(),
+                present
+            );
+        };
+        let record = |captured| {
+            store
+                .record_session_facts(peer, captured, &marker, now_ms())
+                .unwrap()
+        };
+        seed();
+        assert_eq!(
+            record(pairing - 1),
+            SessionFactsOutcome::Skipped(SessionFactsSkip::CeremonySinceCapture)
+        );
+        assert_rows(true);
+
+        let set_class = |class: &str| {
+            sql.execute(
+                "UPDATE roster SET device_class = ?1 WHERE peer_pubkey_hex = ?2",
+                [class, &peer.to_hex()],
+            )
+            .unwrap();
+        };
+        set_class("phone");
+        assert_eq!(record(pairing), applied(&[]));
+        assert_rows(true);
+        set_class("computer");
+        assert_eq!(record(pairing), applied(&[]));
+        assert_rows(false);
+
+        store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Pending, 0))
+            .unwrap();
+        let pairing = store.roster_ceremony_counter(peer).unwrap().unwrap();
+        seed();
+        assert_eq!(
+            record(pairing),
+            SessionFactsOutcome::Skipped(SessionFactsSkip::NotVerified)
+        );
+        assert_rows(true);
+        assert_eq!(
+            store
+                .record_session_facts(new_key(), pairing, &marker, now_ms())
+                .unwrap(),
+            SessionFactsOutcome::Skipped(SessionFactsSkip::RowAbsent)
+        );
+        assert_rows(true);
+    }
+
     fn announce_fleet_key(store: &FedStore, peer: PublicKey, public: &str, version: u64, at: u64) {
         let announced = announcing(Some(record(&[(FLEET_RECORD_KIND, public, version)])));
         let counter = store.roster_ceremony_counter(peer).unwrap().unwrap();

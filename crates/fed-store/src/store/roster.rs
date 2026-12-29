@@ -980,7 +980,7 @@ impl FedStore {
                 }
             }
             let hub = if entry.device_class == Some(DeviceClass::Computer) {
-                super::hub::merge(tx, peer, announced.hub.as_ref())?
+                super::hub::record_announcement(tx, peer, announced)?
             } else {
                 super::hub::HubMerge::default()
             };
