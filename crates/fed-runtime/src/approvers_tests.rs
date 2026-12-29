@@ -403,7 +403,14 @@ fn phones(devices: &[(PublicKey, &'static str, Option<u8>)]) -> Here {
 fn phone_key(device: PublicKey, pairing: &str, n: u8) -> ApproverKey {
     let (alg, bytes) = wire_key(&key(n)).unwrap();
     let (hex, pairing) = (device.to_hex(), pairing.to_owned());
-    ApproverKey::paired(ApproverKind::Phone, alg, bytes, hex, pairing, None)
+    ApproverKey::paired(
+        ApproverKind::Phone,
+        alg,
+        bytes,
+        hex,
+        pairing,
+        Some("Phone".into()),
+    )
 }
 
 fn own_key(kind: ApproverKind, n: u8) -> ApproverKey {
@@ -494,6 +501,21 @@ async fn retrying_the_first_takeover_cannot_adopt_a_new_registration() {
         rig.offer(&phone_key(phone, "p:1", 2)).await,
         Ok(ListedState::Waits)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_registration_uses_the_local_name_even_when_the_request_has_none() {
+    let phone = peer();
+    let rig = Rig::new(phones(&[(phone, "p:1", Some(1))])).with_list(Vec::new(), &[phone]);
+    let mut device = phone_key(phone, "p:1", 1);
+    for name in [None, Some("Other".into())] {
+        device.name = name;
+        rig.offer(&device).await.unwrap();
+        assert_eq!(
+            rig.service.offers().last().unwrap().name.as_deref(),
+            Some("Phone")
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
