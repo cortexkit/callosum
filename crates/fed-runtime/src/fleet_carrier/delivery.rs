@@ -958,6 +958,15 @@ impl FleetCarrier {
                 {
                     return Ok(false);
                 }
+                if carrier.recovery_mode == super::RecoveryMode::Reader {
+                    // A reader may answer a fresh question for an already settled
+                    // debt, but must not settle an open debt.
+                    return Ok(carrier
+                        .checked_debt_questions(&fence, &lease)?
+                        .and_then(|mut questions| questions.remove(&module).flatten())
+                        .as_ref()
+                        == Some(&candidate));
+                }
                 carrier
                     .store
                     .permission_recovery_settle_debt(&lease.id, &module, &candidate)
@@ -1009,7 +1018,10 @@ impl FleetCarrier {
             return Ok(None);
         }
         self.store
-            .permission_recovery_debt_questions(&lease.id)
+            .permission_recovery_debt_questions(
+                &lease.id,
+                self.recovery_mode == super::RecoveryMode::Active,
+            )
             .map_err(|error| error.to_string())
     }
 
@@ -1043,13 +1055,14 @@ impl FleetCarrier {
     pub(super) async fn try_caught_up_for_test(self: &Arc<Self>, through: Option<u64>) -> bool {
         let lease = self.active().unwrap();
         let guard = self.guards.borrow().values().next().unwrap().clone();
+        let resyncs = Arc::new(self.resyncs.lock().unwrap().clone());
         let link = self
             .bucket
             .as_ref()
             .and_then(|bucket| bucket.link(&lease.id));
         let start = CutStart {
             footing: self.read_footing(link).await.unwrap(),
-            resyncs: Arc::default(),
+            resyncs,
             offline_told: Arc::default(),
             debt_questions: Arc::default(),
             revision: self.cut_requested.subscribe(),

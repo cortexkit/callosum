@@ -11,6 +11,8 @@ mod protocol;
 mod publish;
 mod reading;
 mod recovery_ack;
+mod recovery_mode;
+mod recovery_request;
 mod recovery_status;
 mod returned_card;
 #[cfg(test)]
@@ -45,6 +47,8 @@ pub use management::{
 };
 pub(crate) use membership::ENTORHINAL_MODULE;
 pub use recovery_ack::GuardRoute;
+pub use recovery_mode::RecoveryMode;
+pub use recovery_request::{RECOVERY_HOLD, RECOVERY_OVERRIDE, RECOVERY_PREVIEW, RECOVERY_START};
 pub use recovery_status::{
     RecoveryActivity, RecoveryReceiptStatus, RecoveryStatusCut, RecoveryStatusFacts,
     RecoveryWitnessStatus,
@@ -493,6 +497,7 @@ pub struct FleetCarrier {
     /// The newest name that each guard gave to a question for all its records,
     /// with the process that asked.
     resyncs: Mutex<BTreeMap<String, GuardResync>>,
+    recovery_mode: RecoveryMode,
     recovery_books: Mutex<recovery_ack::Books>,
     recovery_run: uuid::Uuid,
     recovery_status: Mutex<recovery_status::Snapshots>,
@@ -541,6 +546,7 @@ impl FleetCarrier {
         entorhinal_catalog: watch::Receiver<Option<Value>>,
         daemon: subc_client_rs::ModuleHandle,
         approvals: Arc<dyn crate::config_consent::ModuleService>,
+        recovery_mode: RecoveryMode,
     ) -> Arc<Self> {
         let hub = dispatch
             .bus_consumer()
@@ -575,6 +581,7 @@ impl FleetCarrier {
             returned_card: returned_card::ReturnedCard::new(approvals),
             broken_reads: Mutex::default(),
             resyncs: Mutex::default(),
+            recovery_mode,
             recovery_books: Mutex::default(),
             recovery_run: uuid::Uuid::new_v4(),
             recovery_status: Mutex::default(),

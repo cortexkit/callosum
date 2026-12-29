@@ -161,9 +161,11 @@ impl FedStore {
     }
 
     /// Read before opening the bucket watch so its snapshot follows the question.
+    /// Keep a reader's open debts in the map, but withhold their questions.
     pub fn permission_recovery_debt_questions(
         &self,
         fleet: &str,
+        include_open: bool,
     ) -> Result<Option<DebtQuestions>, StoreError> {
         self.store.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -172,10 +174,11 @@ impl FedStore {
             }
             let questions = {
                 let mut stmt = tx.prepare_cached(
-                    "SELECT module_id, book_incarnation, book_spawn, newest_question
+                    "SELECT module_id, book_incarnation, book_spawn,
+                            CASE WHEN ?2 OR state = 'settled' THEN newest_question END
                        FROM permission_recovery_debts WHERE fleet_id = ?1",
                 )?;
-                let rows = stmt.query_map([fleet], |row| {
+                let rows = stmt.query_map(params![fleet, include_open], |row| {
                     let question = match row.get::<_, Option<String>>(3)? {
                         Some(name) => Some(DebtQuestion {
                             incarnation: row.get(1)?,

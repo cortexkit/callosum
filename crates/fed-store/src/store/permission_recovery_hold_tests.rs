@@ -49,25 +49,30 @@ fn recovery_debt_remembers_the_book_and_last_sixty_four_names_across_reopen() {
     assert!(matches!(ask("prior-1"), DebtResync::Refused));
     assert!(matches!(ask("prior-64"), DebtResync::Refused));
     assert!(matches!(ask("prior-0"), DebtResync::NewQuestion));
-    let question = || {
+    let question = |include_open| {
         store
-            .permission_recovery_debt_questions(A)
+            .permission_recovery_debt_questions(A, include_open)
             .unwrap()
             .unwrap()
             .remove(guard.module)
             .unwrap()
-            .unwrap()
     };
-    let evicted = question();
+    assert_eq!(
+        question(false),
+        None,
+        "reader must withhold the open debt's question"
+    );
+    let evicted = question(true).unwrap();
     assert!(matches!(ask("next"), DebtResync::NewQuestion));
     assert!(matches!(ask("next"), DebtResync::Repeat));
     assert!(!store
         .permission_recovery_settle_debt(A, guard.module, &evicted)
         .unwrap());
     assert!(store
-        .permission_recovery_settle_debt(A, guard.module, &question())
+        .permission_recovery_settle_debt(A, guard.module, &question(true).unwrap())
         .unwrap());
     assert!(matches!(ask("another"), DebtResync::NewQuestion));
+    assert_eq!(question(false).unwrap().name, "another");
     store.set_shared_membership_for_test(B).unwrap();
     assert!(matches!(ask("before-next-book"), DebtResync::Refused));
     assert!(store.permission_recovery_debt_book(A, B, &guard).unwrap());

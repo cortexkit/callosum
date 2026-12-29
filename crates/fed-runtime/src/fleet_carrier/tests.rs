@@ -504,7 +504,19 @@ impl Fixture {
 
     /// Open the store in `dir`, as a restart does if one is already there.
     fn in_dir(dir: TestDir, fleet: &str, machine: &str, issuer: &str) -> Self {
+        Self::in_dir_with_recovery_build(dir, fleet, machine, issuer, RecoveryMode::Reader)
+    }
+
+    fn in_dir_with_recovery_build(
+        dir: TestDir,
+        fleet: &str,
+        machine: &str,
+        issuer: &str,
+        build: RecoveryMode,
+    ) -> Self {
         let store = Arc::new(FedStore::open(&store_in(&dir)).unwrap());
+        let recovery_mode =
+            RecoveryMode::from_origin(build, store.permission_recovery_reader_mode().ok());
         let (sender, calls) = mpsc::unbounded_channel();
         let guard = Guard {
             module: issuer.into(),
@@ -552,6 +564,7 @@ impl Fixture {
             returned_card: Default::default(),
             broken_reads: Mutex::default(),
             resyncs: Mutex::default(),
+            recovery_mode,
             recovery_books: Mutex::default(),
             recovery_run: uuid::Uuid::new_v4(),
             recovery_status: Mutex::default(),

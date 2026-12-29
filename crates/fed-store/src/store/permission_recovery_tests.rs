@@ -54,15 +54,6 @@ fn skipped_removal_blockers_require_exact_or_verified_record_evidence() {
     let dir = TestDir::new("recovery-skips");
     let descriptor = trust_store_descriptor(&dir.join("store.db"));
     let store = FedStore::open(&descriptor).unwrap();
-    with_write_transaction(&store, |tx| {
-        seed_incident(tx, INCIDENT_A, FLEET_A, HUB_A, "active")?;
-        tx.execute(
-            "INSERT INTO permission_recovery_holds VALUES (?1, 'hold-a', 'membership-a')",
-            [FLEET_A],
-        )?;
-        Ok(())
-    })
-    .unwrap();
 
     let keys: Vec<_> = (0..256).map(|n| format!("revoke.{n:032x}")).collect();
     let mut filled: Vec<_> = keys
@@ -127,6 +118,16 @@ fn skipped_removal_blockers_require_exact_or_verified_record_evidence() {
     drop(store);
 
     let store = FedStore::open(&descriptor).unwrap();
+    // A later hold must see unresolved removals skipped before the incident existed.
+    with_write_transaction(&store, |tx| {
+        seed_incident(tx, INCIDENT_A, FLEET_A, HUB_A, "active")?;
+        tx.execute(
+            "INSERT INTO permission_recovery_holds VALUES (?1, 'hold-a', 'membership-a')",
+            [FLEET_A],
+        )?;
+        Ok(())
+    })
+    .unwrap();
     let assert_blockers = |keys: &[&str]| {
         with_write_transaction(&store, |tx| {
             let blockers = skipped_removal_blockers(tx, FLEET_A)?;

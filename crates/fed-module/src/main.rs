@@ -548,6 +548,10 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 fleet_operation(fleet_carrier::STATUS, "Read fleet record status.", ManagementOperationKind::Query),
                 fleet_operation(fleet_carrier::STATUS_WATCH, "Watch fleet record status.", ManagementOperationKind::Query),
                 fleet_operation(fleet_carrier::RECOVERY_STATUS, "Read a shared permissions recovery incident.", ManagementOperationKind::Query),
+                fleet_operation(fleet_carrier::RECOVERY_HOLD, "Register a shared permissions recovery hold.", ManagementOperationKind::Mutate),
+                fleet_operation(fleet_carrier::RECOVERY_START, "Register a shared permissions recovery start.", ManagementOperationKind::Mutate),
+                fleet_operation(fleet_carrier::RECOVERY_PREVIEW, "Read the local recovery override preview.", ManagementOperationKind::Query),
+                fleet_operation(fleet_carrier::RECOVERY_OVERRIDE, "Request a local recovery override.", ManagementOperationKind::Mutate),
                 fleet_operation(fleet_carrier::COMPUTERS_READ, "Read which shared settings the CortexKit service of each computer in the account can read.", ManagementOperationKind::Query),
                 ManagementOperation {
                     name: ACCOUNT_READ_OPERATION.to_string(),
@@ -1475,6 +1479,12 @@ async fn run_module(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&rendezvous_runtime));
     if let Some(machine_id) = handle.machine_id() {
+        let recovery_store = store.clone();
+        let recovery_mode = run_blocking("permission recovery mode", move || {
+            fleet_carrier::RecoveryMode::for_store(&recovery_store)
+        })
+        .await
+        .unwrap_or(fleet_carrier::RecoveryMode::Reader);
         let carrier = fleet_carrier::FleetCarrier::connected(
             store.clone(),
             machine_id.as_str().into(),
@@ -1486,6 +1496,7 @@ async fn run_module(
             shared.catalog.entorhinal_registration(),
             handle.clone(),
             approvals,
+            recovery_mode,
         );
         let _ = handler_state.fleet_carrier.set(carrier.clone());
         tokio::spawn(carrier.run(shutdown.clone()));
@@ -2654,6 +2665,10 @@ impl ModuleHandler for FedModuleHandler {
             | fleet_carrier::STATUS
             | fleet_carrier::STATUS_WATCH
             | fleet_carrier::RECOVERY_STATUS
+            | fleet_carrier::RECOVERY_HOLD
+            | fleet_carrier::RECOVERY_START
+            | fleet_carrier::RECOVERY_PREVIEW
+            | fleet_carrier::RECOVERY_OVERRIDE
             | fleet_carrier::COMPUTERS_READ => {
                 fleet_carrier::handle_registered(
                     self.state.fleet_carrier.get(),
@@ -4485,6 +4500,11 @@ mod tests {
         }
         let provides = &wire["capabilities"]["provides"];
         assert_eq!(provides, &json!(expected));
+        assert!(!provides
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry == "permission-recovery/v1"));
         assert_eq!(
             provides
                 .as_array()
@@ -4576,6 +4596,10 @@ mod tests {
             (REPLACEMENT_READ_OPERATION, "query"),
             (REPLACEMENT_WATCH_OPERATION, WATCH),
             (REPLACEMENT_KEEP_OPERATION, "mutate"),
+            (fleet_carrier::RECOVERY_HOLD, "mutate"),
+            (fleet_carrier::RECOVERY_START, "mutate"),
+            (fleet_carrier::RECOVERY_PREVIEW, "query"),
+            (fleet_carrier::RECOVERY_OVERRIDE, "mutate"),
             (PAIRING_COMPUTER_OPEN_OPERATION, "mutate"),
             (PAIRING_COMPUTER_WATCH_OPERATION, WATCH),
             (PAIRING_COMPUTER_CONFIRM_OPERATION, "mutate"),

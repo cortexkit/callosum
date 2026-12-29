@@ -43,8 +43,16 @@ impl GuardRoute {
     }
 
     pub(super) fn check(&self, guard: &Guard) -> Result<MutexGuard<'_, bool>, Error> {
+        let open = self.check_caller(&guard.module)?;
+        if self.pin != guard.pin {
+            return Err(Error::denied());
+        }
+        Ok(open)
+    }
+
+    pub(super) fn check_caller(&self, module: &str) -> Result<MutexGuard<'_, bool>, Error> {
         let open = self.open.lock().map_err(|_| Error::denied())?;
-        if !*open || self.module != guard.module || self.pin != guard.pin {
+        if !*open || self.module != module {
             return Err(Error::denied());
         }
         Ok(open)

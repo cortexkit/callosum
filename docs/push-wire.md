@@ -4370,6 +4370,10 @@ it.
 | `callosum.fleet_record_status_watch` | nonce-verified `fleet-guard/v1` module, reserved:cingulate or direct caller; a guard sees only records it issued | Never federated |
 | `callosum.fleet_computers_read` | Direct caller (desktop app, `ck` terminal app) | Never federated |
 | `callosum.permission_recovery_status` | reserved:entorhinal or direct caller | Never federated |
+| `callosum.permission_recovery_hold` | registered reserved:entorhinal | Never federated |
+| `callosum.permission_recovery_start` | registered reserved:entorhinal | Never federated |
+| `callosum.permission_recovery_preview` | direct caller | Never federated |
+| `callosum.permission_recovery_override` | direct caller | Never federated |
 | `callosum.account_read` | Any local caller (including the local management client) | Never federated |
 | `callosum.account_pin_read` | `reserved:ckbus` only | Never federated |
 | `callosum.hub_read` | `reserved:ckbus` only | Never federated |
@@ -5665,9 +5669,13 @@ the registration that was sent the release book, up to 64 earlier question names
 the newest qualifying question. It can resume that question after a restart on the same
 registration. For each qualifying question it reads a fresh hub snapshot after the question and
 successfully delivers the guard's records again to that registration. Neither an earlier
-delivery nor a delayed `fleet_report` stands in for a new delivery. The first successful
-reply for the current question settles the debt, but all subsequent questions for that
-guard in that fleet still require their own online pass, including in reader mode.
+delivery nor a delayed `fleet_report` stands in for a new delivery. In active mode the
+first successful reply for the current question settles the debt. In reader mode an
+open debt gets no `fleet.records_caught_up`, even with the hub online. If you go back
+to the reader with an open debt, shared permissions stay paused for that guard in
+that fleet until the newer version is installed again and the guard catches up.
+After the debt is settled, subsequent questions for that guard in that fleet still
+require their own online pass, including in reader mode.
 After recovery the guard needs the hub to catch up: the person's choice to use shared
 permissions [after returning to the account](#when-caught-up-comes-after-a-removal)
 does not lift this rule when the hub is unavailable.
@@ -5904,6 +5912,57 @@ wrapper.
 
   [Generated acknowledgment requests and replies](../crates/fed-module/tests/fixtures/permission-recovery-hold-ack-v1/)
   are available for independent replay.
+
+### Permission recovery reader rollout
+
+Ship the reader first, across all participating modules. The Connected Devices reader
+does not advertise local `permission-recovery/v1` or peer `permission-recovery-v1`.
+It loads saved holds by fleet, sends them in the authoritative key book, accepts the
+matching guard acknowledgment, and serves local status, but it does not release a
+hold. It remembers skipped removals even without an incident. Changing or leaving a
+fleet does not discard its recovery state, retained removals or queued requests to
+publish a witness's signed completion notice.
+
+The hold schema migration is not harmless. Undo across it restores the pre-update
+store, which cannot preserve a hold. An older version cannot open the new store.
+The supported undo target for an activating version is the reader, or an activating
+version running in reader mode. The activating version adds no further migration of
+this kind.
+
+The store records the version that installed the hold schema and whether the store
+already existed. If an activating version installs that schema on an existing store,
+it stays in reader mode. A later update can activate because the prior version can
+already read the schema; undo to that prior version returns to reader mode. An
+activating version that creates a fresh store can participate at once. If Connected
+Devices cannot read the schema's origin, it stays in reader mode. A witness in
+reader mode cannot publish the signed receipt for its frozen permission inventory.
+While that witness is online, other computers cannot use the override just because
+its receipt is missing.
+
+Before public activation, confirm that every installation has a compatible undo
+target and can participate. Verify the configured guard set and installed versions
+in the fleet census, exercise rollback and old-guard behavior, and complete the
+joint trial with compatible guards, including deliveries of removals for other
+computers.
+
+#### Recovery requests in the reader
+
+| Local operation | Params |
+| --- | --- |
+| `callosum.permission_recovery_hold` | `incident_id`, `fleet_id`, `hub_id`, `origin` |
+| `callosum.permission_recovery_start` | the hold fields plus `recovery_id` and `witnesses` (sorted unique machine IDs) |
+| `callosum.permission_recovery_preview` | `incident_id` |
+| `callosum.permission_recovery_override` | `incident_id`, `preview_digest` |
+
+The incident, fleet and machine IDs (including `origin`) are 32 lowercase hex
+digits; hub and recovery IDs and the preview digest are 64. Hold and start require a
+daemon-attested local `reserved:entorhinal` caller; preview and override require a
+Direct caller. None is federated. The reader checks the caller first
+(`fed_not_authorized`), then the request shape (`fed_bad_request`). An authorized,
+well-formed request returns `recovery_not_ready` and changes nothing, even when it
+retries a hold that is already stored.
+[Generated reader requests and replies](../crates/fed-module/tests/fixtures/permission-recovery-reader-v1/)
+are available for independent replay; they are not evidence of interoperation.
 
 ### Read a local permission recovery incident
 

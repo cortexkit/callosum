@@ -8,6 +8,9 @@ use crate::subc::VAULT_MODULE_ID;
 use subc_protocol::FrameType;
 use tokio::sync::oneshot;
 
+#[path = "recovery_reader_tests.rs"]
+mod recovery_reader_tests;
+
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const C: &str = "cccccccccccccccccccccccccccccccc";
@@ -498,7 +501,7 @@ async fn recovery_debt_only_admits_questions_after_a_checked_release_book() {
     assert!(fixture
         .carrier
         .store
-        .permission_recovery_debt_questions(A)
+        .permission_recovery_debt_questions(A, true)
         .unwrap()
         .is_none());
 }
@@ -584,8 +587,18 @@ async fn report_revoke(fixture: &Fixture, guard: &Guard, record: &Record, seq: u
 
 #[tokio::test]
 async fn recovery_debt_resumes_the_stored_question_and_replays_even_after_a_late_report() {
-    for repeat in [false, true] {
-        let mut fixture = Fixture::new();
+    for (repeat, settled_build) in [
+        (false, RecoveryMode::Active),
+        (true, RecoveryMode::Active),
+        (true, RecoveryMode::Reader),
+    ] {
+        let mut fixture = Fixture::in_dir_with_recovery_build(
+            TestDir::new("active-recovery-debt"),
+            FLEET,
+            SELF,
+            ISSUER,
+            RecoveryMode::Active,
+        );
         let key = p256::ecdsa::SigningKey::from_slice(&[42; 32]).unwrap();
         let point = key.verifying_key().to_encoded_point(false);
         fixture
@@ -650,7 +663,8 @@ async fn recovery_debt_resumes_the_stored_question_and_replays_even_after_a_late
             old_carrier.strong_count() == 0
         })
         .await;
-        let mut restarted = Fixture::in_dir(dir, FLEET, SELF, ISSUER);
+        let mut restarted =
+            Fixture::in_dir_with_recovery_build(dir, FLEET, SELF, ISSUER, RecoveryMode::Active);
         let scripted = Arc::new(ReplayGuard::default());
         let carrier = Arc::get_mut(&mut restarted.carrier).unwrap();
         carrier.caller = scripted.clone();
@@ -694,6 +708,28 @@ async fn recovery_debt_resumes_the_stored_question_and_replays_even_after_a_late
         assert!(!scripted.resumed.load(std::sync::atomic::Ordering::SeqCst));
         drive.abort();
         assert!(drive.await.unwrap_err().is_cancelled());
+        rpc.module.shutdown().await;
+
+        let Fixture {
+            _dir: dir,
+            carrier,
+            bucket,
+            ..
+        } = restarted;
+        let old_carrier = Arc::downgrade(&carrier);
+        drop(carrier);
+        wait_for_replay("the activating carrier releases its store lease", || {
+            old_carrier.strong_count() == 0
+        })
+        .await;
+        let mut restarted =
+            Fixture::in_dir_with_recovery_build(dir, FLEET, SELF, ISSUER, settled_build);
+        assert_eq!(restarted.carrier.recovery_mode, settled_build);
+        assert_eq!(debt_state(&restarted), "settled");
+        let carrier = Arc::get_mut(&mut restarted.carrier).unwrap();
+        carrier.caller = scripted.clone();
+        carrier.bucket = Some(bucket.clone());
+        restarted.bucket = bucket;
 
         let successor = register_module(&restarted, ISSUER, 2);
         let mut rpc =
@@ -737,6 +773,9 @@ async fn recovery_debt_resumes_the_stored_question_and_replays_even_after_a_late
         );
         drive.abort();
         assert!(drive.await.unwrap_err().is_cancelled());
+        recovery_reader_tests::take_offline_return(&restarted);
+        assert!(!restarted.carrier.try_caught_up_for_test(None).await);
+        assert_eq!(scripted.events.lock().unwrap().len(), 4);
         rpc.module.shutdown().await;
     }
 }

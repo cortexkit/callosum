@@ -1,0 +1,231 @@
+{
+  "cases": [
+    {
+      "caller": "reserved:entorhinal",
+      "error": {
+        "code": "recovery_not_ready",
+        "message": "shared permissions recovery is not available"
+      },
+      "name": "hold",
+      "request": {
+        "method": "callosum.permission_recovery_hold",
+        "params": {
+          "fleet_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hub_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "incident_id": "cccccccccccccccccccccccccccccccc",
+          "origin": "0000000000000000000000000000000b"
+        }
+      }
+    },
+    {
+      "caller": "reserved:entorhinal",
+      "error": {
+        "code": "recovery_not_ready",
+        "message": "shared permissions recovery is not available"
+      },
+      "name": "start",
+      "request": {
+        "method": "callosum.permission_recovery_start",
+        "params": {
+          "fleet_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hub_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "incident_id": "cccccccccccccccccccccccccccccccc",
+          "origin": "0000000000000000000000000000000b",
+          "recovery_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "witnesses": [
+            "0000000000000000000000000000000a",
+            "0000000000000000000000000000000b"
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:entorhinal",
+      "error": {
+        "code": "recovery_not_ready",
+        "message": "shared permissions recovery is not available"
+      },
+      "name": "retried_hold",
+      "request": {
+        "method": "callosum.permission_recovery_hold",
+        "params": {
+          "fleet_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hub_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "origin": "0000000000000000000000000000000b"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "error": {
+        "code": "recovery_not_ready",
+        "message": "shared permissions recovery is not available"
+      },
+      "name": "preview",
+      "request": {
+        "method": "callosum.permission_recovery_preview",
+        "params": {
+          "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "error": {
+        "code": "recovery_not_ready",
+        "message": "shared permissions recovery is not available"
+      },
+      "name": "override",
+      "request": {
+        "method": "callosum.permission_recovery_override",
+        "params": {
+          "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "preview_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "the caller is not authorized for this fleet operation"
+      },
+      "name": "direct_hold",
+      "request": {
+        "method": "callosum.permission_recovery_hold",
+        "params": {
+          "fleet_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hub_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "incident_id": "cccccccccccccccccccccccccccccccc",
+          "origin": "0000000000000000000000000000000b"
+        }
+      }
+    },
+    {
+      "caller": "reserved:test-guard",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "the caller is not authorized for this fleet operation"
+      },
+      "name": "other_reserved_start",
+      "request": {
+        "method": "callosum.permission_recovery_start",
+        "params": {
+          "fleet_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hub_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "incident_id": "cccccccccccccccccccccccccccccccc",
+          "origin": "0000000000000000000000000000000b",
+          "recovery_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "witnesses": [
+            "0000000000000000000000000000000a",
+            "0000000000000000000000000000000b"
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:entorhinal",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "the caller is not authorized for this fleet operation"
+      },
+      "name": "unattested_entorhinal",
+      "request": {
+        "method": "callosum.permission_recovery_hold",
+        "params": {
+          "fleet_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hub_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "incident_id": "cccccccccccccccccccccccccccccccc",
+          "origin": "0000000000000000000000000000000b"
+        }
+      }
+    },
+    {
+      "caller": "reserved:entorhinal",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "the caller is not authorized for this fleet operation"
+      },
+      "name": "reserved_preview",
+      "request": {
+        "method": "callosum.permission_recovery_preview",
+        "params": {
+          "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "caller": "reserved:test-guard",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "the caller is not authorized for this fleet operation"
+      },
+      "name": "reserved_override",
+      "request": {
+        "method": "callosum.permission_recovery_override",
+        "params": {
+          "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "preview_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      }
+    },
+    {
+      "caller": "reserved:entorhinal",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "origin must be 32 lowercase hex digits"
+      },
+      "name": "invalid_origin",
+      "request": {
+        "method": "callosum.permission_recovery_hold",
+        "params": {
+          "fleet_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hub_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "incident_id": "cccccccccccccccccccccccccccccccc",
+          "origin": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "the caller is not authorized for this fleet operation"
+      },
+      "name": "caller_before_shape",
+      "request": {
+        "method": "callosum.permission_recovery_hold",
+        "params": {
+          "fleet_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hub_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "incident_id": "cccccccccccccccccccccccccccccccc",
+          "origin": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      }
+    },
+    {
+      "caller": "reserved:entorhinal",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "witnesses must be sorted, unique machine ids"
+      },
+      "name": "unsorted_witnesses",
+      "request": {
+        "method": "callosum.permission_recovery_start",
+        "params": {
+          "fleet_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hub_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "incident_id": "cccccccccccccccccccccccccccccccc",
+          "origin": "0000000000000000000000000000000b",
+          "recovery_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "witnesses": [
+            "0000000000000000000000000000000b",
+            "0000000000000000000000000000000a"
+          ]
+        }
+      }
+    }
+  ],
+  "version": 1
+}

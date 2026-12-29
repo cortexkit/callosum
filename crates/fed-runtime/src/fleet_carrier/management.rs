@@ -237,6 +237,15 @@ async fn handle_request(
             .await
             .map(Some);
     }
+    if matches!(
+        method,
+        super::RECOVERY_HOLD
+            | super::RECOVERY_START
+            | super::RECOVERY_PREVIEW
+            | super::RECOVERY_OVERRIDE
+    ) {
+        return super::recovery_request::refuse(caller, route, method, request);
+    }
     if matches!(method, STATUS | STATUS_WATCH) {
         let reader = match caller {
             Some(Principal::Direct) => StatusReader::All,
