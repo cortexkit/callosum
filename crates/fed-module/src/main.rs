@@ -166,16 +166,13 @@ fn main() -> ExitCode {
     // subcommand accepts it and subc always passes it — so its presence is a
     // safe serve-vs-CLI discriminator.
     if is_probe("--causes") {
-        print!(
-            "{}",
-            fed_core::causes::CAUSES
-                .to_list_with_phrases(fed_core::phrases::PHRASES)
-                .to_json()
-        );
-        return ExitCode::SUCCESS;
+        let json = fed_core::causes::CAUSES
+            .to_list_with_phrases(fed_core::phrases::PHRASES)
+            .to_json();
+        return print_probe(Ok(json));
     }
     if is_probe("--manifest") {
-        return print_manifest_probe();
+        return print_probe(manifest_probe_output().map(|json| format!("{json}\n")));
     }
     if parse_subc_arg().is_none() {
         return cli::run_from_env();
@@ -4038,17 +4035,15 @@ fn manifest_probe_output() -> Result<String, String> {
         .map_err(|error| format!("manifest serialization failed: {error}"))
 }
 
-/// Print the registration manifest on stdout and exit 0. Serialization cannot
-/// fail for a manifest the builder produced, but a failure still exits
-/// nonzero rather than printing nothing with success.
-fn print_manifest_probe() -> ExitCode {
-    match manifest_probe_output() {
-        Ok(json) => {
-            println!("{json}");
-            ExitCode::SUCCESS
-        }
+/// A probe succeeds only if its whole machine-readable document was delivered.
+fn print_probe(document: Result<String, String>) -> ExitCode {
+    match document.and_then(|json| {
+        cortexkit_cli_output::write_all(json.as_bytes())
+            .map_err(|error| format!("output failed: {error}"))
+    }) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("ck-callosum: {error}");
+            cortexkit_cli_output::errln!("ck-callosum: {error}");
             ExitCode::FAILURE
         }
     }

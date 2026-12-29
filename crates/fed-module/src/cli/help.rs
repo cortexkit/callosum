@@ -1,6 +1,9 @@
 use std::ffi::OsString;
+use std::io::Write;
 
-use super::CliError;
+use cortexkit_cli_output::Report;
+
+use super::{output_error, CliError};
 
 pub(super) struct Help {
     path: &'static str,
@@ -39,20 +42,20 @@ impl Help {
         )
     }
 
-    pub(super) fn print(&self) {
-        println!("usage: {}{}", self.command(), self.body);
-        println!("\n  --help, -h              Show this help.");
+    pub(super) fn print(&self, writer: impl Write) -> Result<(), CliError> {
+        let mut output = Report::new(writer);
+        writeln!(output, "usage: {}{}", self.command(), self.body).map_err(output_error)?;
+        writeln!(output, "\n  --help, -h              Show this help.").map_err(output_error)?;
         if self.supports_json() {
-            if matches!(self.path, "hub set" | "hub clear" | "peer access") {
-                println!("  --json                  Print the reply as JSON.");
-            } else if self.path == "devices list" {
-                println!("  --json                  Print JSON instead of the text listing.");
-            } else if self.path == "unpair" {
-                println!("  --json                  Print JSON instead of text (does not skip confirmation).");
-            } else {
-                println!("  --json                  Print JSON (already the default).");
-            }
+            let description = match self.path {
+                "hub set" | "hub clear" | "peer access" => "Print the reply as JSON.",
+                "devices list" => "Print JSON instead of the text listing.",
+                "unpair" => "Print JSON instead of text (does not skip confirmation).",
+                _ => "Print JSON (already the default).",
+            };
+            writeln!(output, "  --json                  {description}").map_err(output_error)?;
         }
+        output.flush().map_err(output_error)
     }
 
     pub(super) fn hint(&self, mut error: CliError) -> CliError {

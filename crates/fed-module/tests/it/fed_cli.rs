@@ -824,6 +824,88 @@ fn devices_names_the_missing_sign_in_instead_of_printing_nothing() {
     assert!(text.contains("ck account login --pair"), "{text}");
 }
 
+#[test]
+fn stdout_closed_before_the_command_preserves_the_output_contract() {
+    let dir = TempDir::new("closed-cli-output");
+    let store = dir.path.join("store.db");
+    initialize_store(&store);
+    let store = store.to_str().unwrap();
+    for args in [
+        &["devices", "--store", store][..],
+        &["devices", "list", "--help"],
+        &["-h"],
+        &["doctor", "--help"],
+        &["--version"],
+        &["-V"],
+    ] {
+        let output = run_with_closed_stdout(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
+    for flag in ["--ck-domain", "--manifest", "--causes"] {
+        assert_closed_stdout_fails(&[flag]);
+    }
+    let doctor_manifest = ["doctor", "manifest"];
+    run_ok(&doctor_manifest);
+    let output = run_with_closed_stdout(&doctor_manifest);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+
+    // The join notice prints before the removed-device lookup fails.
+    rusqlite::Connection::open(store)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO rdv_join_notices VALUES ('notice', 'peer', 'New device', 'linux', '1', NULL);
+             ALTER TABLE paired_devices RENAME TO unavailable_devices;",
+        )
+        .unwrap();
+    let args = ["devices", "--store", store];
+    let ordinary = run(&args);
+    let closed = run_with_closed_stdout(&args);
+    assert_eq!(ordinary.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&ordinary.stdout).contains("New device"),
+        "{ordinary:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&ordinary.stderr).contains("read removed devices"),
+        "{ordinary:?}"
+    );
+    assert_eq!(closed.status, ordinary.status);
+    assert_eq!(closed.stderr, ordinary.stderr);
+}
+
+fn run_with_closed_stdout(args: &[&str]) -> std::process::Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    cli_command().args(args).stdout(writer).output().unwrap()
+}
+
+fn assert_closed_stdout_fails(args: &[&str]) {
+    let output = run_with_closed_stdout(args);
+    assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("output failed"),
+        "{args:?}: {output:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stdout_non_pipe_errors_still_fail_a_report() {
+    for args in [&["--help"][..], &["--version"], &["--ck-domain"]] {
+        let output = cli_command()
+            .args(args)
+            .stdout(OpenOptions::new().write(true).open("/dev/full").unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("No space left"),
+            "{args:?}: {output:?}"
+        );
+    }
+}
+
 /// A CLI invocation whose data home is a directory that does not exist, so the
 /// child never reads the real `~/.local/share` (where the daemon's machine-id
 /// file lives on a developer machine). Tests that need a machine id override
@@ -3251,7 +3333,7 @@ fn fed_cli_roster_lists_and_retires_a_pinned_unconfigured_peer() {
     let temp = TempDir::new("roster");
     let local_key = temp.path.join("local.key");
     let store_path = temp.path.join("store.db");
-    let (_local_pub, _) = keygen(&local_key);
+    let (_, fingerprint) = keygen(&local_key);
     let (configured_peer_hex, _) = keygen(&temp.path.join("configured-peer.key"));
     let (retired_peer_hex, _) = keygen(&temp.path.join("retired-peer.key"));
     seed_cli_identity(&store_path, &local_key);
@@ -3286,6 +3368,12 @@ fn fed_cli_roster_lists_and_retires_a_pinned_unconfigured_peer() {
         "peer_pubkey_hex={configured_peer_hex} provenance=local_verified roster_version={} profile_peer=yes",
         configured.roster_version
     )));
+    let path = store_path.to_str().unwrap();
+    assert_closed_stdout_fails(&["roster", "list", "--store", path]);
+    let fingerprint_args = ["fingerprint", "--store", path];
+    let output = run_ok(&fingerprint_args);
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), fingerprint);
+    assert_closed_stdout_fails(&fingerprint_args);
 
     let configured_version = configured.roster_version.to_string();
     let still_configured = run_with_store(

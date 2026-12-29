@@ -22,6 +22,7 @@ fn print_reply(mut output: impl Write, reply: &Value) -> Result<(), CliError> {
         "{}",
         serde_json::to_string_pretty(reply).expect("local reply")
     )
+    .and_then(|_| output.flush())
     .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))
 }
 
@@ -511,6 +512,7 @@ pub(super) fn say_account_key_stays(mut output: impl Write) -> Result<(), CliErr
         "This doesn't take out its account key. If you haven't done that yet: \
          `ck account devices list`, then `ck account devices remove <key ID>`."
     )
+    .and_then(|_| output.flush())
     .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))
 }
 

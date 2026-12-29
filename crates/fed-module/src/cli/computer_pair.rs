@@ -713,6 +713,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         verify_you::before_a_code(&ops, EXIT_UNVERIFIED, &mut output).await?;
         let mut answers = TypedLines::terminal();
         let paired = pair_computer(&ops, &wanted, allow, &mut answers, &mut output).await?;
+        output.flush().map_err(output_error)?;
         if paired {
             Ok(())
         } else {
@@ -762,6 +763,7 @@ pub(crate) async fn set_share(
             output,
             "Nothing changed: {name} ({short}) sharing {module}/{share} is already {state}."
         )
+        .and_then(|_| output.flush())
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("output failed: {error}")))?;
         return Ok(());
     }
@@ -772,6 +774,7 @@ pub(crate) async fn set_share(
         output,
         "{name} ({short}) sharing {module}/{share} is now {state}."
     )
+    .and_then(|_| output.flush())
     .map_err(|error| CliError::new(EXIT_FAILURE, format!("output failed: {error}")))?;
     Ok(())
 }
@@ -1088,11 +1091,12 @@ async fn run_hub_with_ops(
     } else {
         let (reply, lines) = hub_show(&reply.value);
         for line in lines {
-            eprintln!("{line}");
+            errln!("{line}");
         }
         serde_json::to_string_pretty(&reply).expect("hub inventory reply")
     };
     writeln!(output, "{shown}")
+        .and_then(|_| output.flush())
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("output failed: {error}")))
 }
 

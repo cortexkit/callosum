@@ -221,11 +221,11 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
             let notice: Value = serde_json::from_slice(&event).map_err(failure)?;
             match notice["state"].as_str() {
                 Some("open") => {}
-                Some("foreign_attempt") => eprintln!("{}", CONSUMED),
+                Some("foreign_attempt") => errln!("{CONSUMED}"),
                 Some("claimed") => {
-                    println!("{}", claimed_line(&notice));
+                    write_stdout(format_args!("{}\n", claimed_line(&notice)))?;
                     if let Some(line) = already_paired_line(&notice) {
-                        println!("{line}");
+                        write_stdout(format_args!("{line}\n"))?;
                     }
                     return answer_claim(
                         watch.events(),
@@ -277,16 +277,16 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
             // then the question would stay on the terminal.
             verify_you::finish();
             if cancelled? {
-                println!("\nCancelled. No device was paired.");
+                write_stdout(format_args!("\nCancelled. No device was paired.\n"))?;
             } else {
                 return Err(failure("window already ended"));
             }
             return Ok(());
         }
     };
-    println!("{success}");
+    write_stdout(format_args!("{success}\n"))?;
     if let Some(proof) = proof {
-        println!("{proof}");
+        write_stdout(format_args!("{proof}\n"))?;
     }
     Ok(())
 }
@@ -351,6 +351,7 @@ where
     let qr = qrcode::QrCode::new(text.as_bytes()).map_err(failure)?;
     let picture = render_qr(&qr);
     writeln!(output, "Scan on your phone, or paste the text below on that device. This code expires in five minutes.\n{picture}\n{text}\n{REACH}")
+        .and_then(|_| output.flush())
         .map_err(failure)?;
     Ok(opened)
 }
@@ -385,7 +386,7 @@ where
                     let event = event.ok_or_else(|| failure("pairing watch ended"))?;
                     let notice: Value = serde_json::from_slice(&event).map_err(failure)?;
                     match notice["state"].as_str() {
-                        Some("foreign_attempt") => eprintln!("{CONSUMED}"),
+                        Some("foreign_attempt") => errln!("{CONSUMED}"),
                         Some("granted") => return Ok(None),
                         Some("expired" | "declined") => return Err(failure("window ended; no change made")),
                         _ => return Err(failure("unexpected watch response")),

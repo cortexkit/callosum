@@ -121,7 +121,7 @@ fn accept_new_key() -> Result<Value, subc_protocol::ErrorBody> {
         let retried = params.get("confirm").is_some();
         params = json!({});
         if retried && body.code == crate::trust_confirmation::STALE {
-            eprintln!("The requested change no longer matches the confirmation; starting over.");
+            errln!("The requested change no longer matches the confirmation; starting over.");
             continue;
         }
         if retried || body.code != crate::trust_confirmation::TYPED_REQUIRED {
@@ -185,14 +185,18 @@ fn finish(
 ) -> Result<(), CliError> {
     let write_failed = |error: std::io::Error| CliError::new(EXIT_UNAVAILABLE, error.to_string());
     match reply {
-        Ok(value) => writeln!(output, "{value}").map_err(write_failed),
+        Ok(value) => writeln!(output, "{value}")
+            .and_then(|_| output.flush())
+            .map_err(write_failed),
         Err(body) => {
             let exit = join_step_exit_for(&body.code);
             let mut error = json!({"code": body.code, "message": body.message});
             if let Some(detail) = &body.detail {
                 error["detail"] = detail.clone();
             }
-            writeln!(output, "{}", json!({ "error": error })).map_err(write_failed)?;
+            writeln!(output, "{}", json!({ "error": error }))
+                .and_then(|_| output.flush())
+                .map_err(write_failed)?;
             Err(CliError::new(exit, body.message))
         }
     }

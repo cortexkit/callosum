@@ -264,11 +264,14 @@ pub(super) async fn execute_in(
                 "{}",
                 serde_json::to_string_pretty(&reply).expect("approval JSON")
             )
-            .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+            .and_then(|_| output.flush())
+            .map_err(output_error)?;
         } else {
+            let mut output = Report::new(output);
             write_approvals_text(&mut output, approvals, unreadable_count(&reply))?;
-            writeln!(output).map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+            writeln!(output).map_err(output_error)?;
             write_account_devices_text(&mut output, &account)?;
+            output.flush().map_err(output_error)?;
         }
         return Ok(());
     };
@@ -300,6 +303,7 @@ pub(super) async fn execute_in(
         "{}",
         serde_json::to_string_pretty(card).expect("approval card")
     )
+    .and_then(|_| output.flush())
     .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
     let kind = card["kind"].as_str().unwrap_or("");
     let is_join_cancel = kind == "join" && decision.as_str() == "cancel";
@@ -334,6 +338,7 @@ pub(super) async fn execute_in(
             "{}",
             serde_json::to_string_pretty(&reply).expect("approval result")
         )
+        .and_then(|_| output.flush())
         .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
         return Ok(());
     }
@@ -405,7 +410,7 @@ pub(super) async fn execute_in(
     if removes_a_computer {
         super::secret_ops::say_account_key_stays(&mut output)?;
     }
-    Ok(())
+    output.flush().map_err(output_error)
 }
 
 pub(super) fn run(args: &[OsString], json: bool) -> Result<(), CliError> {
@@ -809,6 +814,27 @@ mod tests {
             json!(other.public().fingerprint())
         );
         assert_eq!(other_row["this_computer"], json!(false));
+
+        for json in [false, true] {
+            let ops = Ops {
+                calls: Mutex::new(vec![]),
+            };
+            let args = ["list".into(), "--store".into(), f.path.as_os_str().into()];
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let result = execute(&ops, &args, json, &b""[..], writer).await;
+            assert_eq!(
+                ops.calls.into_inner().unwrap()[0].0,
+                crate::device_approvals::READ
+            );
+            if json {
+                let error = result.unwrap_err();
+                assert_eq!(error.exit_code, EXIT_FAILURE);
+                assert!(error.message.contains("output failed"), "{error:?}");
+            } else {
+                result.expect("the human list succeeds even if the reader closed before output");
+            }
+        }
     }
 
     #[tokio::test]

@@ -31,6 +31,7 @@ async fn keep_as_new_with_ops(ops: &impl PairOps, output: &mut impl Write) -> Re
             output,
             "Nothing to do: Connected Devices doesn't know that this computer was replaced."
         )
+        .and_then(|_| output.flush())
         .map_err(output_error)?;
         return Ok(());
     }
@@ -41,8 +42,9 @@ async fn keep_as_new_with_ops(ops: &impl PairOps, output: &mut impl Write) -> Re
         )
     })?;
     if row["state"] == "kept" {
-        writeln!(output, "This computer is already kept as a new one.").map_err(output_error)?;
-        return Ok(());
+        return writeln!(output, "This computer is already kept as a new one.")
+            .and_then(|_| output.flush())
+            .map_err(output_error);
     }
 
     let reply = ops
@@ -57,8 +59,8 @@ async fn keep_as_new_with_ops(ops: &impl PairOps, output: &mut impl Write) -> Re
             output,
             "This computer is kept as a new one. If it isn't in your account any more, run ck account login --pair."
         )
-        .map_err(output_error)?;
-        Ok(())
+        .and_then(|_| output.flush())
+        .map_err(output_error)
     } else {
         Err(CliError::new(
             EXIT_FAILURE,

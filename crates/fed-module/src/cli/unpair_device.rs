@@ -186,6 +186,9 @@ async fn unpair_with_ops(
     if let Some(notice) = added_devices_notice(&added) {
         writeln!(notices, "{notice}").map_err(write_error)?;
     }
+    if options.yes {
+        notices.flush().map_err(write_error)?;
+    }
     if !options.yes {
         write!(notices, "Type yes to unpair: ")
             .and_then(|_| notices.flush())
@@ -258,7 +261,7 @@ async fn unpair_with_ops(
         }
         .map_err(write_error)?;
     }
-    Ok(())
+    output.flush().map_err(write_error)
 }
 
 #[cfg(test)]
