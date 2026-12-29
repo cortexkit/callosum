@@ -97,7 +97,10 @@ pub use hub::hub_cli_chosen_fingerprint;
 
 #[path = "store/hub_local.rs"]
 mod hub_local;
-pub use hub_local::{DetachedHubRole, EffectiveHubChoice, EffectiveHubRole, PendingHubLeave};
+pub use hub_local::{
+    DetachedHubRole, EffectiveHubChoice, EffectiveHubRole, HubHelloAttempt, HubHelloAttempts,
+    HubHelloSnapshot, PendingHubLeave,
+};
 
 #[path = "store/hub_move.rs"]
 mod hub_move;
@@ -1834,6 +1837,7 @@ pub struct FedStore {
     /// Held by whoever uses the one pending key in `hub_move_pending`, from before the
     /// key is saved until it is gone or given up, so nobody cancels a running move.
     pub hub_move_turn: tokio::sync::Mutex<()>,
+    hub_hello_revision: std::sync::Mutex<u64>,
     #[cfg(any(test, feature = "fault-hooks"))]
     pub remote_pair_grant_busy: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     store: SqliteStore,

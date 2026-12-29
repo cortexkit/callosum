@@ -474,7 +474,11 @@ impl FedStore {
                 rusqlite::params![peer.to_hex()],
             )?;
             super::consent_key::voucher_after(&transaction, &hex, before)?;
-            transaction.commit()
+            if hub_local::hello_role_state(&transaction)?.1 {
+                self.commit_hub_hello(transaction)
+            } else {
+                transaction.commit()
+            }
         })?;
         self.management_signals.pairing_changed();
         Ok(())
@@ -792,12 +796,14 @@ impl FedStore {
         &self,
         peer: PublicKey,
         captured_ceremony_counter: i64,
+        hub_attempt: HubHelloAttempt,
         announced: &HelloAnnouncement,
         now_ms: u64,
     ) -> Result<SessionFactsOutcome, StoreError> {
         self.record_session_facts_with_barrier(
             peer,
             captured_ceremony_counter,
+            hub_attempt,
             announced,
             now_ms,
             || {},
@@ -814,6 +820,7 @@ impl FedStore {
         &self,
         peer: PublicKey,
         captured_ceremony_counter: i64,
+        hub_attempt: HubHelloAttempt,
         announced: &HelloAnnouncement,
         now_ms: u64,
         before_transaction: F,
@@ -821,22 +828,31 @@ impl FedStore {
         before_transaction();
         let peer_hex = peer.to_hex();
         let now_ms = i64::try_from(now_ms).unwrap_or(i64::MAX);
-        let (outcome, facts_changed) = with_write_transaction(self, |tx| {
+        let (outcome, facts_changed) = with_hello_sensitive_write_transaction(self, |tx| {
             let Some(entry) = roster_entry_conn(tx, &peer_hex)? else {
                 return Ok((
-                    SessionFactsOutcome::Skipped(SessionFactsSkip::RowAbsent),
+                    (
+                        SessionFactsOutcome::Skipped(SessionFactsSkip::RowAbsent),
+                        false,
+                    ),
                     false,
                 ));
             };
             if !entry.effective_verified() {
                 return Ok((
-                    SessionFactsOutcome::Skipped(SessionFactsSkip::NotVerified),
+                    (
+                        SessionFactsOutcome::Skipped(SessionFactsSkip::NotVerified),
+                        false,
+                    ),
                     false,
                 ));
             }
             if rdv_is_tombstoned_conn(tx, &peer_hex)? {
                 return Ok((
-                    SessionFactsOutcome::Skipped(SessionFactsSkip::Tombstoned),
+                    (
+                        SessionFactsOutcome::Skipped(SessionFactsSkip::Tombstoned),
+                        false,
+                    ),
                     false,
                 ));
             }
@@ -847,7 +863,10 @@ impl FedStore {
             )?;
             if ceremony_counter != captured_ceremony_counter {
                 return Ok((
-                    SessionFactsOutcome::Skipped(SessionFactsSkip::CeremonySinceCapture),
+                    (
+                        SessionFactsOutcome::Skipped(SessionFactsSkip::CeremonySinceCapture),
+                        false,
+                    ),
                     false,
                 ));
             }
@@ -979,20 +998,34 @@ impl FedStore {
                     )?;
                 }
             }
-            let hub = if entry.device_class == Some(DeviceClass::Computer) {
-                super::hub::record_announcement(tx, peer, announced)?
+            let (hub, alignment_changed) = if entry.device_class == Some(DeviceClass::Computer) {
+                let (revision, suppressed) = hub_local::hello_role_state(tx)?;
+                if revision != hub_attempt.role_revision
+                    || (suppressed && hub_attempt.pairing != Some(ceremony_counter))
+                {
+                    (hub::HubMerge::default(), false)
+                } else {
+                    let was_aligned = suppressed && hub_local::peer_aligned(tx, &peer_hex)?;
+                    let hub = hub::record_announcement(tx, peer, announced)?;
+                    let changed =
+                        suppressed && hub_local::peer_aligned(tx, &peer_hex)? != was_aligned;
+                    (hub, changed)
+                }
             } else {
-                super::hub::HubMerge::default()
+                (hub::HubMerge::default(), false)
             };
             Ok((
-                SessionFactsOutcome::Applied {
-                    name_conflict,
-                    keys: outcomes,
-                    hub_changed: hub.stored,
-                    hub_announcement_changed: hub.announced,
-                    remote_hub_change: hub.remote_hub_change,
-                },
-                facts_changed || fleet_key_learned,
+                (
+                    SessionFactsOutcome::Applied {
+                        name_conflict,
+                        keys: outcomes,
+                        hub_changed: hub.stored,
+                        hub_announcement_changed: hub.announced,
+                        remote_hub_change: hub.remote_hub_change,
+                    },
+                    facts_changed || fleet_key_learned,
+                ),
+                hub.announced || alignment_changed,
             ))
         })?;
         if facts_changed {

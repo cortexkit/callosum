@@ -582,6 +582,7 @@ pub fn rdv_cli_retire_roster_entry(
         Some(version),
         peer_is_configured,
         true,
+        None,
     )
 }
 
@@ -589,16 +590,23 @@ pub fn rdv_cli_unpair_device(
     path: &Path,
     peer: PublicKey,
 ) -> Result<RosterRetirementOutcome, StoreError> {
-    retire_roster_entry(path, &peer.to_hex(), None, false, true)
+    retire_roster_entry(path, &peer.to_hex(), None, false, true, None)
 }
 
 /// End a pairing that this computer itself found to be wrong. Unlike
 /// [`rdv_cli_unpair_device`] it leaves no mark, because no person decided it.
 pub(crate) fn unpair_device_unmarked(
-    path: &Path,
+    store: &FedStore,
     peer: PublicKey,
 ) -> Result<RosterRetirementOutcome, StoreError> {
-    retire_roster_entry(path, &peer.to_hex(), None, false, false)
+    retire_roster_entry(
+        &store.database_path,
+        &peer.to_hex(),
+        None,
+        false,
+        false,
+        Some(store),
+    )
 }
 
 fn retire_roster_entry(
@@ -607,6 +615,7 @@ fn retire_roster_entry(
     expected_roster_version: Option<i64>,
     legacy_peer_is_configured: bool,
     mark: bool,
+    live_store: Option<&FedStore>,
 ) -> Result<RosterRetirementOutcome, StoreError> {
     let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut journal = lock_roster_retirement_journal(store_dir)?;
@@ -691,9 +700,18 @@ fn retire_roster_entry(
         renamed = instance::renew_tx(&transaction, store_dir, instance::Renewal::Unpaired)
             .map_err(store_error)?;
     }
-    transaction
-        .commit()
-        .map_err(|error| StoreError::Backend(format!("commit roster retirement: {error}")))?;
+    let commit = match live_store {
+        Some(store)
+            if outcome == RosterRetirementOutcome::Retired
+                && hub_local::hello_role_state(&transaction)
+                    .map_err(store_error)?
+                    .1 =>
+        {
+            store.commit_hub_hello(transaction)
+        }
+        _ => transaction.commit(),
+    };
+    commit.map_err(|error| StoreError::Backend(format!("commit roster retirement: {error}")))?;
     if renamed {
         instance::name_only_current(&mut conn, store_dir);
     }

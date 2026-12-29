@@ -62,10 +62,11 @@ async fn connect_peer(runtime: &RendezvousRuntime, phone: &DeviceKeypair) -> Act
     );
     let accepted = runtime.router.inner.senders.lock().unwrap()[&phone.public()].clone();
     accepted
-        .send((
+        .send(RawConnection::accepted_tcp(
             Box::new(local),
             local_noise.unwrap(),
             RemoteEndpoint::Unknown,
+            TEST_HUB_ATTEMPT,
         ))
         .await
         .unwrap();

@@ -110,6 +110,10 @@ impl Fixture {
             .record_session_facts(
                 self.peer,
                 counter,
+                fed_store::store::HubHelloAttempt {
+                    role_revision: 0,
+                    pairing: Some(counter),
+                },
                 &HelloAnnouncement {
                     key_record: Some(record),
                     ..Default::default()

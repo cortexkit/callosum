@@ -391,6 +391,7 @@
             respond(&mut b, std::sync::Arc::new(remote.clone()), &pinned),
         );
         let raw = RawConnection {
+            hub_attempt: TEST_HUB_ATTEMPT,
             stream: Box::new(a),
             noise: local_noise.unwrap(),
             local_attempt_id: None,
@@ -551,6 +552,10 @@
                 .record_session_facts(
                     remote.public(),
                     1,
+                    fed_store::store::HubHelloAttempt {
+                        role_revision: 0,
+                        pairing: Some(1),
+                    },
                     &announce(None, Some(record.clone()), None),
                     unix_now_ms(),
                 )
@@ -710,6 +715,7 @@
             respond(&mut b, std::sync::Arc::new(remote.clone()), &pinned),
         );
         let raw = RawConnection {
+            hub_attempt: TEST_HUB_ATTEMPT,
             stream: Box::new(a),
             noise: local_noise.unwrap(),
             local_attempt_id: None,
@@ -1433,6 +1439,10 @@
             .record_session_facts(
                 peer,
                 1,
+                fed_store::store::HubHelloAttempt {
+                    role_revision: 0,
+                    pairing: Some(1),
+                },
                 &announce(None, Some(record(1, "aabb")), None),
                 unix_now_ms(),
             )
@@ -1452,6 +1462,10 @@
                 .record_session_facts(
                     peer,
                     2,
+                    fed_store::store::HubHelloAttempt {
+                        role_revision: 0,
+                        pairing: Some(2),
+                    },
                     &announce(None, Some(record(2, "ccdd")), None),
                     unix_now_ms(),
                 )
@@ -1668,6 +1682,10 @@
             .record_session_facts(
                 peer,
                 captured,
+                fed_store::store::HubHelloAttempt {
+                    role_revision: 0,
+                    pairing: Some(captured),
+                },
                 &announce(Some(ID_X), Some(record(1, "b2b2")), None),
                 unix_now_ms(),
             )
@@ -1808,6 +1826,7 @@
             respond(&mut stream_b, std::sync::Arc::new(key_b.clone()), &pinned),
         );
         let raw = |stream: tokio::io::DuplexStream, noise: NoiseSession| RawConnection {
+            hub_attempt: TEST_HUB_ATTEMPT,
             stream: Box::new(stream),
             noise,
             local_attempt_id: None,

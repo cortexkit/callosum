@@ -28,6 +28,7 @@ async fn conflicting_hub_hello_does_not_rotate_sessions_or_latch_the_peer_pin() 
         node.shared.profile.peer_by_key(&remote).unwrap(),
         &node.admission(remote),
         store.roster_ceremony_counter(remote).unwrap(),
+        store.hub_hello_attempt(remote).unwrap(),
         &HelloAnnouncement {
             hub: Some(HubAnnouncement {
                 choice: HubChoice {
@@ -121,6 +122,7 @@ async fn a_pin_only_change_on_a_non_hub_wakes_the_watch_without_rotating_session
             node.shared.profile.peer_by_key(&remote).unwrap(),
             &node.admission(remote),
             store.roster_ceremony_counter(remote).unwrap(),
+            store.hub_hello_attempt(remote).unwrap(),
             announced,
         )
     };

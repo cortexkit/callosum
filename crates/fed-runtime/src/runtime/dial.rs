@@ -38,6 +38,10 @@ impl DialLegs {
             .as_deref()
             .expect("direct candidate has an address");
         let attempt_id = mint_connection_attempt_id();
+        let Some(hub_attempt) = hub_sessions::capture_hub_attempt(&self.store, self.peer_key).await
+        else {
+            return (index, Ok(None));
+        };
         let connected = connect_direct_candidate(
             self.keypair.clone(),
             self.peer_key,
@@ -63,6 +67,7 @@ impl DialLegs {
                     source: candidate.source,
                     carrier: CarrierKind::Tcp,
                     remote_endpoint,
+                    hub_attempt,
                 }))
             }
             Err(DialError::NotAdmitted) => Err(DialError::NotAdmitted),
@@ -438,6 +443,7 @@ impl RawConnection {
         stream: BoxedSessionStream,
         noise: NoiseSession,
         remote_endpoint: RemoteEndpoint,
+        hub_attempt: HubHelloAttempt,
     ) -> Self {
         Self {
             stream,
@@ -446,6 +452,7 @@ impl RawConnection {
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
             remote_endpoint,
+            hub_attempt,
         }
     }
 }
@@ -1200,12 +1207,8 @@ impl ConnectionManager {
                         dormant = Some(self.enter_dormant(current_negotiated));
                     }
                 }
-                ActiveEvent::Accepted((stream, noise, remote_endpoint)) => {
-                    self.start_preparation(RawConnection::accepted_tcp(
-                        stream,
-                        noise,
-                        remote_endpoint,
-                    ));
+                ActiveEvent::Accepted(raw) => {
+                    self.start_preparation(raw);
                 }
                 ActiveEvent::AcceptedClosed => {
                     const REASON: &str = "accepted connection channel closed";
@@ -1554,9 +1557,7 @@ impl ConnectionManager {
                 Some(raw) => raw,
                 None => return self.sleep_dormant_after_failed_dial(dormant).await,
             },
-            DialWait::Accepted((stream, noise, remote_endpoint)) => {
-                RawConnection::accepted_tcp(stream, noise, remote_endpoint)
-            }
+            DialWait::Accepted(raw) => raw,
             DialWait::Control(command) => {
                 return self.apply_control_to_dormant(command, dormant).await
             }
@@ -1596,8 +1597,7 @@ impl ConnectionManager {
                 }
                 accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
                     match accepted {
-                        Some((stream, noise, remote_endpoint)) => {
-                            let raw = RawConnection::accepted_tcp(stream, noise, remote_endpoint);
+                        Some(raw) => {
                             self.start_dormant_preparation(dormant, raw).await
                         }
                         None => DormantTransition::Remain(dormant),
@@ -1671,8 +1671,7 @@ impl ConnectionManager {
                 () = tokio::time::sleep_until(until) => DormantTransition::Remain(dormant),
                 accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
                     match accepted {
-                        Some((stream, noise, remote_endpoint)) => {
-                            let raw = RawConnection::accepted_tcp(stream, noise, remote_endpoint);
+                        Some(raw) => {
                             self.start_dormant_preparation(dormant, raw).await
                         }
                         None => DormantTransition::Remain(dormant),
@@ -2021,14 +2020,10 @@ impl ConnectionManager {
                         }
                     }
                     accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
-                        let Some((stream, noise, remote_endpoint)) = accepted else {
+                        let Some(raw) = accepted else {
                             continue;
                         };
-                        return DialAttempt::Connected(Box::new(RawConnection::accepted_tcp(
-                            stream,
-                            noise,
-                            remote_endpoint,
-                        )));
+                        return DialAttempt::Connected(Box::new(raw));
                     }
                     command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                         let Some(command) = command else {
@@ -2121,12 +2116,8 @@ impl ConnectionManager {
                     };
                 }
                 accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
-                    if let Some((stream, noise, remote_endpoint)) = accepted {
-                        return DialAttempt::Connected(Box::new(RawConnection::accepted_tcp(
-                            stream,
-                            noise,
-                            remote_endpoint,
-                        )));
+                    if let Some(raw) = accepted {
+                        return DialAttempt::Connected(Box::new(raw));
                     }
                 }
                 command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
@@ -2417,6 +2408,7 @@ impl ConnectionManager {
         admission: Option<&Arc<PeerAdmission>>,
         diagnostics: &mut crate::rdv_relay::RelayDiagnostics,
     ) -> Option<RawConnection> {
+        let hub_attempt = hub_sessions::capture_hub_attempt(store, peer_key).await?;
         diagnostics.started(&ticket, tokio::time::Instant::now());
         if let Some(admission) = admission {
             if !Self::dial_admitted_async(store, peer_key, admission).await {
@@ -2449,6 +2441,7 @@ impl ConnectionManager {
                     source,
                     carrier: CarrierKind::RelayWs,
                     remote_endpoint: RemoteEndpoint::Relay,
+                    hub_attempt,
                 })
             }
             Ok(None) => {
@@ -2488,7 +2481,11 @@ impl ConnectionManager {
             self.peer().public_key,
             Some((&session.handle, &session.negotiated, session.carrier)),
         );
-        *active = Some(session);
+        self.runtime
+            .shared
+            .health
+            .hub_sessions
+            .install(self.peer().public_key, active, session);
         self.runtime.shared.register_active_peer(self.peer());
     }
 
@@ -2498,7 +2495,12 @@ impl ConnectionManager {
         &self,
         active: &mut Option<ActivePeerSession>,
     ) -> Option<ActivePeerSession> {
-        let session = active.take();
+        let session = self
+            .runtime
+            .shared
+            .health
+            .hub_sessions
+            .take(self.peer().public_key, active);
         if session.is_some() {
             self.runtime.shared.unregister_active_peer(self.peer());
             self.runtime
@@ -3081,6 +3083,7 @@ impl ConnectionManager {
             notices,
             carrier,
             negotiated: negotiated.clone(),
+            hub_pairing: prepared.hub_pairing,
         };
 
         let recovery_owner = self.link.recovery_owner();
@@ -3960,8 +3963,8 @@ impl ConnectionManager {
                     }
                 }
                 accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
-                    if let Some((stream, noise, remote_endpoint)) = accepted {
-                        return DialAttempt::Connected(Box::new(RawConnection::accepted_tcp(stream, noise, remote_endpoint)));
+                    if let Some(raw) = accepted {
+                        return DialAttempt::Connected(Box::new(raw));
                     }
                 }
                 command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {

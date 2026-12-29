@@ -31,6 +31,62 @@ pub struct PendingHubLeave {
     pub own_hub_id: String,
 }
 
+/// Durable hub facts captured before starting Noise, not before reading hello.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HubHelloAttempt {
+    pub role_revision: u64,
+    pub pairing: Option<i64>,
+}
+
+/// An accepting transport does not know which peer it is starting Noise with.
+pub struct HubHelloAttempts {
+    role_revision: u64,
+    pairings: BTreeMap<String, i64>,
+}
+
+impl HubHelloAttempts {
+    pub fn for_peer(&self, peer: PublicKey) -> HubHelloAttempt {
+        HubHelloAttempt {
+            role_revision: self.role_revision,
+            pairing: self.pairings.get(&peer.to_hex()).copied(),
+        }
+    }
+}
+
+/// All of the store inputs to one peer's outgoing hub announcement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubHelloSnapshot {
+    pub role: EffectiveHubRole,
+    pub pairing: Option<i64>,
+    pub outbound_suppressed: bool,
+    pub aligned: bool,
+}
+
+pub(super) fn hello_role_state(conn: &rusqlite::Connection) -> rusqlite::Result<(u64, bool)> {
+    conn.query_row(
+        "SELECT role_revision, outbound_suppressed FROM hub_local_state WHERE singleton = 1",
+        [],
+        |r| Ok((sql_unsigned(r, 0)?, r.get(1)?)),
+    )
+}
+
+fn pairing(conn: &rusqlite::Connection, peer_hex: &str) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
+        [peer_hex],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+pub(super) fn peer_aligned(conn: &rusqlite::Connection, peer_hex: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM hub_joined WHERE peer_key_hex = ?1)",
+        [peer_hex],
+        |r| r.get(0),
+    )
+}
+
 impl EffectiveHubRole {
     pub fn fingerprint(&self) -> Option<&str> {
         match &self.choice {
@@ -124,6 +180,82 @@ pub(super) fn blocks_joined_restore(conn: &rusqlite::Connection) -> rusqlite::Re
 }
 
 impl FedStore {
+    pub fn hub_hello_attempt(&self, peer: PublicKey) -> Result<HubHelloAttempt, StoreError> {
+        self.store.with_conn(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            Ok(HubHelloAttempt {
+                role_revision: hello_role_state(&snapshot)?.0,
+                pairing: pairing(&snapshot, &peer.to_hex())?,
+            })
+        })
+    }
+
+    pub fn hub_hello_attempts(&self) -> Result<HubHelloAttempts, StoreError> {
+        self.store.with_conn(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            let role_revision = hello_role_state(&snapshot)?.0;
+            let pairings = snapshot
+                .prepare_cached(
+                    "SELECT peer_pubkey_hex, ceremony_counter FROM roster WHERE device_class = 'computer'",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(HubHelloAttempts { role_revision, pairings })
+        })
+    }
+
+    pub fn hub_hello_snapshot(
+        &self,
+        own: &str,
+        peer: PublicKey,
+    ) -> Result<HubHelloSnapshot, StoreError> {
+        self.store.with_conn(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            let role = read_effective(&snapshot, || Ok(own.to_owned()))?;
+            let peer_hex = peer.to_hex();
+            let (outbound_suppressed, aligned) = snapshot.query_row(
+                "SELECT outbound_suppressed,
+                        EXISTS (SELECT 1 FROM hub_joined WHERE peer_key_hex = ?1)
+                 FROM hub_local_state WHERE singleton = 1",
+                [&peer_hex],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok(HubHelloSnapshot {
+                role,
+                pairing: pairing(&snapshot, &peer_hex)?,
+                outbound_suppressed,
+                aligned,
+            })
+        })
+    }
+
+    /// Sample before beginning the repeated store read. Failure must stop the hello.
+    pub fn hub_hello_revision(&self) -> Option<u64> {
+        self.hub_hello_revision.lock().ok().map(|r| *r)
+    }
+
+    /// Poll the stream before its first accepted hello byte. The poll must not
+    /// access the store: a committing writer can be waiting for this lock.
+    pub fn if_hub_hello_revision<T>(&self, expected: u64, poll: impl FnOnce() -> T) -> Option<T> {
+        let revision = self.hub_hello_revision.lock().ok()?;
+        (*revision == expected).then(poll)
+    }
+
+    /// Commit a write that changed what a hello could say. Lock order is the
+    /// immediate SQLite transaction, then any session guard, then this lock.
+    /// A failed commit can have landed, so invalidate the revision on error too.
+    pub(super) fn commit_hub_hello(&self, tx: rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+        let mut revision = self.hub_hello_revision.lock().map_err(|_| {
+            domain_error(StoreDomain::Rendezvous, "hub hello revision lock poisoned")
+        })?;
+        let next = revision
+            .checked_add(1)
+            .ok_or_else(|| domain_error(StoreDomain::Rendezvous, "hub hello revision exhausted"))?;
+        let result = tx.commit();
+        *revision = next;
+        result
+    }
+
     pub fn hub_effective_role(&self, own: &str) -> Result<EffectiveHubRole, StoreError> {
         #[cfg(any(test, feature = "fault-hooks"))]
         self.fault_hooks.check(crate::store::FaultPoint::HubRead);

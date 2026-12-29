@@ -254,7 +254,7 @@ fn a_wrong_machine_id_ends_the_pairing_without_a_mark() {
         refused(Refused::Changed)
     );
     assert_eq!(
-        unpair_device_unmarked(&rig.fixture.path, c).unwrap(),
+        unpair_device_unmarked(store, c).unwrap(),
         RosterRetirementOutcome::Retired
     );
     assert!(!rig.paired(c) && !rig.marked(c));

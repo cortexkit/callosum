@@ -168,6 +168,7 @@ impl Phone {
         }
         hello["max_in_flight"] = serde_json::json!(1);
         let raw = RawConnection {
+            hub_attempt: TEST_HUB_ATTEMPT,
             stream: server,
             noise: server_noise.unwrap(),
             local_attempt_id: None,
@@ -218,6 +219,7 @@ impl Phone {
         );
         let mut noise = noise.unwrap();
         let raw = RawConnection {
+            hub_attempt: TEST_HUB_ATTEMPT,
             stream: Box::new(server),
             noise: server_noise.unwrap(),
             local_attempt_id: None,

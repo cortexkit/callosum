@@ -1251,7 +1251,7 @@ impl FedStore {
     ) -> Result<Commit, StoreError> {
         let mut journal = lock_roster_retirement_journal(self.data_dir())?;
         let mut renamed = false;
-        let commit = with_write_transaction(self, |tx| {
+        let commit = with_hello_pairing_transaction(self, |tx| {
             // The 30 days are judged after the locks were taken.
             let now = now.max(now_unix_ms());
             let only = |state| Commit {
@@ -1464,7 +1464,7 @@ impl FedStore {
     /// End a pairing whose computer turned out to be another one than the one
     /// that was introduced.
     pub fn end_introduced_pairing(&self, peer: PublicKey) -> Result<(), StoreError> {
-        unpair_device_unmarked(&self.database_path, peer).map(|_| ())
+        unpair_device_unmarked(self, peer).map(|_| ())
     }
 
     /// Whether the pairing with `peer` came through an introduction and the

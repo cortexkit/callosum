@@ -1336,6 +1336,149 @@ async fn active_registry_tracks_ordinary_dormant_tombstone_replacement_and_shutd
 }
 #[cfg(test)]
 #[tokio::test]
+async fn hub_session_capture_checks_installed_pairing_and_driver_after_sqlite_lock() {
+    let (root, shared) = catalog_test_shared("hub-session-lock", Vec::new());
+    let manager = registry_test_manager(Arc::clone(&shared));
+    let peer = manager.peer().public_key;
+    let sessions = &shared.health.hub_sessions;
+    let (mut original, original_peer) = active_tcp_session(1_000).await;
+    original.hub_pairing = Some(7);
+    original.negotiated.peer_announcement.hub_detached = true;
+    let mut active = None;
+    manager.install_active_session(&mut active, original);
+    let expected = sessions.read(peer, Some(7)).unwrap();
+    assert!(expected.detached);
+    assert!(expected.hub.is_none());
+    assert!(sessions.read(peer, Some(8)).is_none());
+    assert!(sessions.lock_current(peer, Some(8), &expected).is_none());
+
+    let path = root.join("write-lock.db");
+    let mut sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch("CREATE TABLE writes (value INTEGER)")
+        .unwrap();
+    let held = sqlite
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    type BusyBarrier = (oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
+    thread_local! {
+        static BUSY: std::cell::RefCell<Option<BusyBarrier>> = const { std::cell::RefCell::new(None) };
+    }
+    let (waiting_tx, waiting) = oneshot::channel();
+    let (unlock, unblocked) = std::sync::mpsc::channel();
+    let (before_check_tx, before_check) = oneshot::channel();
+    let (check, checked) = std::sync::mpsc::channel();
+    let waiting_writer = {
+        let shared = Arc::clone(&shared);
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut connection = rusqlite::Connection::open(path).unwrap();
+            BUSY.with(|busy| busy.replace(Some((waiting_tx, unblocked))));
+            connection
+                .busy_handler(Some(|_| {
+                    BUSY.with(|busy| {
+                        let Some((waiting, unblocked)) = busy.take() else {
+                            return false;
+                        };
+                        waiting.send(()).unwrap();
+                        unblocked.recv_timeout(Duration::from_secs(30)).is_ok()
+                    })
+                }))
+                .unwrap();
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            before_check_tx.send(()).unwrap();
+            checked.recv_timeout(Duration::from_secs(30)).unwrap();
+            let Some(_session) = shared
+                .health
+                .hub_sessions
+                .lock_current(peer, Some(7), &expected)
+            else {
+                return false;
+            };
+            tx.execute("INSERT INTO writes VALUES (1)", []).unwrap();
+            tx.commit().unwrap();
+            true
+        })
+    };
+    timeout(Duration::from_secs(30), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    // Both changes must proceed while the writer is inside SQLite's busy handler.
+    let original = manager.take_active_session(&mut active).unwrap();
+    assert!(sessions.read(peer, Some(7)).is_none());
+    let (mut replacement, replacement_peer) = active_tcp_session(1_000).await;
+    replacement.hub_pairing = Some(7);
+    replacement.negotiated.peer_announcement = original.negotiated.peer_announcement.clone();
+    manager.install_active_session(&mut active, replacement);
+    finish_test_active(original, original_peer, DUPLICATE_SESSION_BYE).await;
+    held.rollback().unwrap();
+    unlock.send(()).unwrap();
+    timeout(Duration::from_secs(30), before_check)
+        .await
+        .unwrap()
+        .unwrap();
+    check.send(()).unwrap();
+    assert!(
+        !waiting_writer.await.unwrap(),
+        "an identical hello from a new session cannot authorize the write"
+    );
+
+    let expected = sessions.read(peer, Some(7)).unwrap();
+    let (checked_tx, checked) = oneshot::channel();
+    let (commit, ready) = std::sync::mpsc::channel();
+    let successful_writer = {
+        let shared = Arc::clone(&shared);
+        let path = path.clone();
+        let expected = expected.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut connection = rusqlite::Connection::open(path).unwrap();
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let _session = shared
+                .health
+                .hub_sessions
+                .lock_current(peer, Some(7), &expected)
+                .unwrap();
+            checked_tx.send(()).unwrap();
+            ready.recv_timeout(Duration::from_secs(30)).unwrap();
+            tx.execute("INSERT INTO writes VALUES (2)", []).unwrap();
+            tx.commit().unwrap();
+        })
+    };
+    timeout(Duration::from_secs(30), checked)
+        .await
+        .unwrap()
+        .unwrap();
+    let replacement = active.as_mut().unwrap();
+    replacement.handle.bye("closed_after_check").await.unwrap();
+    (&mut replacement.task).await.unwrap();
+    replacement_peer.await.unwrap();
+    assert!(replacement.handle.is_closed());
+    commit.send(()).unwrap();
+    successful_writer.await.unwrap();
+    assert!(
+        sessions.lock_current(peer, Some(7), &expected).is_none(),
+        "a driver already closed at the check stops the next commit"
+    );
+    assert_eq!(
+        sqlite
+            .query_row("SELECT sum(value) FROM writes", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    manager.take_active_session(&mut active);
+    drop(sqlite);
+    drop(manager);
+    drop(shared);
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn mutation_guard_state_is_authority_owned_across_external_close() {
     fn effect(seq: u64) -> EffectRef {
         EffectRef {
@@ -1900,7 +2043,10 @@ impl Harness {
                 drop(store);
                 rusqlite::Connection::open(root.join("store.db"))
                     .unwrap()
-                    .execute("UPDATE fed_identity SET incarnation = ?1 WHERE id = 0", [incarnation])
+                    .execute(
+                        "UPDATE fed_identity SET incarnation = ?1 WHERE id = 0",
+                        [incarnation],
+                    )
                     .unwrap();
                 store = FedStore::open(&desc).unwrap();
                 key
@@ -2047,11 +2193,18 @@ impl Harness {
 
     fn register_access_catalog(&self, session: &PeerSession, local: &LocalCatalog) {
         if self.store.roster_entry(self.peer_public).unwrap().is_none() {
-            let entry = self.admission.roster_entry().expect("test peer has a roster entry");
+            let entry = self
+                .admission
+                .roster_entry()
+                .expect("test peer has a roster entry");
             self.commit_access_fixture_roster(entry);
         }
         session.shared.sharing.install_access_catalog(local);
-        session.shared.sharing.register(&self.store, self.peer_public, &self.admission).unwrap();
+        session
+            .shared
+            .sharing
+            .register(&self.store, self.peer_public, &self.admission)
+            .unwrap();
     }
 
     fn commit_access_fixture_roster(&self, entry: RosterEntry) -> RosterEntry {
@@ -2060,8 +2213,13 @@ impl Harness {
         if let Some(class) = class {
             // Roster commits preserve the class; it is recorded separately by pairing.
             crate::store::roster_cli_set_class(
-                &self.root.join("store.db"), self.peer_public, stored.roster_version, None, class.as_str(),
-            ).unwrap();
+                &self.root.join("store.db"),
+                self.peer_public,
+                stored.roster_version,
+                None,
+                class.as_str(),
+            )
+            .unwrap();
         }
         self.store.roster_entry(self.peer_public).unwrap().unwrap()
     }

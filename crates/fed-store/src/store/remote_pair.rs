@@ -847,7 +847,7 @@ impl FedStore {
         let mut without_hold = false;
         #[cfg(any(test, feature = "fault-hooks"))]
         let _busy_probe = GrantBusyProbe::arm(self.remote_pair_grant_busy.lock().unwrap().take());
-        let outcome = with_maybe_write_transaction(self, |tx| {
+        let outcome = with_maybe_hello_pairing_transaction(self, |tx| {
             let now = fed_core::time::now_ms();
             let live = || {
                 !grant.cancelled.is_cancelled()

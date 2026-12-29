@@ -32,7 +32,12 @@
             .unwrap();
 
         assert!(accepted_tx
-            .send((stream, noise, RemoteEndpoint::Unknown))
+            .send(RawConnection::accepted_tcp(
+                stream,
+                noise,
+                RemoteEndpoint::Unknown,
+                TEST_HUB_ATTEMPT
+            ))
             .await
             .is_ok());
         let (mut manager, raw) = timeout(Duration::from_secs(30), backoff)
@@ -328,6 +333,7 @@
             let _ = session.await;
         });
         let raw = RawConnection {
+            hub_attempt: TEST_HUB_ATTEMPT,
             stream: Box::new(local_stream),
             noise: local_noise.unwrap(),
             local_attempt_id: None,
@@ -501,6 +507,7 @@
             demand_gate: manager.link.enter_dormant(deadline, 1),
         };
         let raw = RawConnection {
+            hub_attempt: TEST_HUB_ATTEMPT,
             stream: Box::new(stream),
             noise,
             local_attempt_id: None,
@@ -651,6 +658,7 @@
             demand_gate,
         };
         let prepared = PreparedSession {
+            hub_pairing: None,
             limits: None,
             settled_hello_log: None,
             remote_pairing_generation: None,
@@ -826,6 +834,7 @@
         incumbent.negotiated = negotiated.clone();
 
         let prepared = PreparedSession {
+            hub_pairing: None,
             limits: None,
             settled_hello_log: None,
             remote_pairing_generation: None,

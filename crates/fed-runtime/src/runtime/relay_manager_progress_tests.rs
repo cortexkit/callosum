@@ -129,7 +129,12 @@ mod relay_manager_progress {
             .unwrap();
             fixture
                 .accepted_tx
-                .send((Box::new(stream), noise, RemoteEndpoint::Unknown))
+                .send(RawConnection::accepted_tcp(
+                    Box::new(stream),
+                    noise,
+                    RemoteEndpoint::Unknown,
+                    TEST_HUB_ATTEMPT,
+                ))
                 .await
                 .unwrap();
         };
@@ -546,7 +551,12 @@ mod relay_manager_progress {
             .unwrap();
             fixture
                 .accepted_tx
-                .send((Box::new(stream), noise, RemoteEndpoint::Unknown))
+                .send(RawConnection::accepted_tcp(
+                    Box::new(stream),
+                    noise,
+                    RemoteEndpoint::Unknown,
+                    TEST_HUB_ATTEMPT,
+                ))
                 .await
                 .unwrap();
         }
@@ -679,8 +689,9 @@ mod relay_manager_progress {
         let (entered_tx, entered_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         manager.set_before_hello_wait(entered_tx, release_rx);
-        let (stream, noise, _) = manager.runtime.accepted_rx.recv().await.unwrap();
+        let RawConnection { stream, noise, .. } = manager.runtime.accepted_rx.recv().await.unwrap();
         manager.start_preparation(RawConnection {
+            hub_attempt: TEST_HUB_ATTEMPT,
             stream,
             noise,
             local_attempt_id: None,
@@ -718,8 +729,9 @@ mod relay_manager_progress {
             admission: Arc::clone(&manager.runtime.admission),
         };
         let mut wire = unanswered_hello(&fixture, false).await;
-        let (stream, noise, _) = manager.runtime.accepted_rx.recv().await.unwrap();
+        let RawConnection { stream, noise, .. } = manager.runtime.accepted_rx.recv().await.unwrap();
         manager.start_preparation(RawConnection {
+            hub_attempt: TEST_HUB_ATTEMPT,
             stream,
             noise,
             local_attempt_id: None,
@@ -755,8 +767,9 @@ mod relay_manager_progress {
             admission: Arc::clone(&manager.runtime.admission),
         };
         let mut wire = unanswered_hello(&fixture, false).await;
-        let (stream, noise, _) = manager.runtime.accepted_rx.recv().await.unwrap();
+        let RawConnection { stream, noise, .. } = manager.runtime.accepted_rx.recv().await.unwrap();
         manager.start_preparation(RawConnection {
+            hub_attempt: TEST_HUB_ATTEMPT,
             stream,
             noise,
             local_attempt_id: None,
@@ -860,8 +873,9 @@ mod relay_manager_progress {
         let (fixture, mut manager) = idle_fixture();
         let preparation_count = Arc::clone(&manager.test_preparation_count);
         let mut stalled = unanswered_hello(&fixture, false).await;
-        let (stream, noise, _) = manager.runtime.accepted_rx.recv().await.unwrap();
+        let RawConnection { stream, noise, .. } = manager.runtime.accepted_rx.recv().await.unwrap();
         manager.start_preparation(RawConnection {
+            hub_attempt: TEST_HUB_ATTEMPT,
             stream,
             noise,
             local_attempt_id: None,
@@ -1288,7 +1302,12 @@ mod relay_manager_progress {
                 .unwrap();
                 fixture
                     .accepted_tx
-                    .send((Box::new(stream), noise, RemoteEndpoint::Unknown))
+                    .send(RawConnection::accepted_tcp(
+                        Box::new(stream),
+                        noise,
+                        RemoteEndpoint::Unknown,
+                        TEST_HUB_ATTEMPT,
+                    ))
                     .await
                     .unwrap();
             };
