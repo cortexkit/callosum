@@ -67,8 +67,8 @@ struct Told {
 #[derive(Default)]
 struct Live {
     told: HashMap<PublicKey, Told>,
-    /// The computers that each computer is paired with, as it said last.
-    links: HashMap<PublicKey, Vec<Fingerprint>>,
+    /// What each computer last said about its links, under its pairing here.
+    links: HashMap<PublicKey, LinkReport>,
     /// The first such list under each pairing, by the pairing's generation: the
     /// computers that the other one had when this pairing was made.
     first_links: HashMap<(PublicKey, u64), Vec<Fingerprint>>,
@@ -78,6 +78,12 @@ struct Live {
     owed: HashMap<ReceivedId, State>,
     question: Option<(ReceivedId, CancellationToken)>,
     ask_after: HashMap<ReceivedId, Instant>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LinkReport {
+    generation: u64,
+    computers: Vec<Fingerprint>,
 }
 
 /// How the person at this computer is asked.
@@ -413,25 +419,36 @@ fn refusal(made: &Made) -> Option<(&'static str, PublicKey)> {
     both.first().map(|(reason, key)| (reason.as_str(), *key))
 }
 
-pub(crate) fn missing_links(
-    computers: &[PublicKey],
+fn missing_links(
+    computers: &[(PublicKey, u64)],
     made: &[Made],
-    links: &HashMap<PublicKey, Vec<Fingerprint>>,
-    reach: impl Fn(PublicKey) -> Reach,
+    links: &HashMap<PublicKey, LinkReport>,
+    current_pairings_only: bool,
+    reach: impl Fn(PublicKey, u64) -> Reach,
 ) -> Vec<MissingLink> {
     let mut missing = Vec::new();
-    for (n, left) in computers.iter().enumerate() {
-        for right in &computers[n + 1..] {
-            let says = |from: &PublicKey, other: &PublicKey| {
-                Some(links.get(from)?.contains(&fingerprint_bytes(*other)))
+    for (n, &(left, left_generation)) in computers.iter().enumerate() {
+        for &(right, right_generation) in &computers[n + 1..] {
+            let says = |from, generation, other| {
+                let report = links.get(&from)?;
+                (report.generation == generation)
+                    .then(|| report.computers.contains(&fingerprint_bytes(other)))
             };
-            let said = [says(left, right), says(right, left)];
+            let said = [
+                says(left, left_generation, right),
+                says(right, right_generation, left),
+            ];
             // One that lacks the other is enough: a pairing needs both.
             let apart = said.contains(&Some(false));
             let paired = !apart && said.contains(&Some(true));
             let newest = made.iter().find(|made| {
-                (made.left.key, made.right.key) == (*left, *right)
-                    || (made.left.key, made.right.key) == (*right, *left)
+                let matches = |side: &MadeSide, key, generation| {
+                    side.key == key && (!current_pairings_only || side.generation == generation)
+                };
+                (matches(&made.left, left, left_generation)
+                    && matches(&made.right, right, right_generation))
+                    || (matches(&made.left, right, right_generation)
+                        && matches(&made.right, left, left_generation))
             });
             let link = |state, reason, waiting_for, on: Option<PublicKey>| MissingLink {
                 left: left.fingerprint(),
@@ -444,7 +461,16 @@ pub(crate) fn missing_links(
             match newest {
                 _ if paired => {}
                 Some(made) if made.ended.is_none() => {
-                    let (word, on) = waiting_for(made, &reach);
+                    let (word, on) = waiting_for(made, |key| {
+                        reach(
+                            key,
+                            if key == left {
+                                left_generation
+                            } else {
+                                right_generation
+                            },
+                        )
+                    });
                     missing.push(link("waiting", None, Some(word), Some(on)));
                 }
                 Some(made) if made.ended == Some(MadeEnd::Refused) => {
@@ -802,7 +828,20 @@ impl RemotePairHub {
                     live.first_links
                         .entry((control.key, control.generation))
                         .or_insert_with(|| links.clone());
-                    live.links.insert(control.key, links.clone()) != Some(links)
+                    let report = LinkReport {
+                        generation: control.generation,
+                        computers: links,
+                    };
+                    // A frame still being handled on the old pairing must not
+                    // overwrite the new pairing's report.
+                    if live.links.get(&control.key).is_some_and(|previous| {
+                        previous.generation > report.generation || *previous == report
+                    }) {
+                        false
+                    } else {
+                        live.links.insert(control.key, report);
+                        true
+                    }
                 };
                 if changed {
                     self.store.management_signals.introductions_changed();
@@ -1109,24 +1148,53 @@ impl RemotePairHub {
         &self,
         connected: impl Fn(PublicKey) -> bool,
     ) -> Result<Vec<MissingLink>, cortexkit_store::StoreError> {
-        let computers: Vec<_> = self
-            .store
-            .introduction_links()?
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect();
+        self.missing_links_for(None, |key, _| connected(key))
+    }
+
+    /// For phone reads and introduction checks, pass the current devices from
+    /// the phone management snapshot. This keeps both link ends in that snapshot
+    /// and ignores history from other pairings. `None` is for the local inventory,
+    /// which also shows past refusals between the same keys.
+    pub(crate) fn missing_links_for(
+        &self,
+        snapshot_devices: Option<&[crate::store::PhoneManagementDevice]>,
+        connected: impl Fn(PublicKey, u64) -> bool,
+    ) -> Result<Vec<MissingLink>, cortexkit_store::StoreError> {
+        let current_pairings_only = snapshot_devices.is_some();
+        let computers = match snapshot_devices {
+            Some(devices) => {
+                let mut computers: Vec<_> = devices
+                    .iter()
+                    .map(|device| &device.pairing)
+                    .filter(|pairing| pairing.class == Some(crate::roster::DeviceClass::Computer))
+                    .map(|pairing| (pairing.key, pairing.ceremony_counter))
+                    .collect();
+                computers.sort_unstable_by_key(|(key, _)| *key.as_bytes());
+                computers.dedup_by_key(|(key, _)| *key);
+                computers
+            }
+            None => self.store.introduction_links()?,
+        };
         let made = self.store.introductions_made(fed_core::time::now_ms())?;
         let ready = self.introduction_controls();
         let links = self.introductions.lock().links.clone();
-        Ok(missing_links(&computers, &made, &links, |key| {
-            if ready.contains_key(&key) {
-                Reach::Ready
-            } else if connected(key) {
-                Reach::Older
-            } else {
-                Reach::Away
-            }
-        }))
+        Ok(missing_links(
+            &computers,
+            &made,
+            &links,
+            current_pairings_only,
+            |key, generation| {
+                if ready.get(&key).is_some_and(|control| {
+                    !current_pairings_only || control.generation == generation
+                }) {
+                    Reach::Ready
+                } else if connected(key, generation) {
+                    Reach::Older
+                } else {
+                    Reach::Away
+                }
+            },
+        ))
     }
 }
 

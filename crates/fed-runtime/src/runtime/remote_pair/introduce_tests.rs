@@ -1227,6 +1227,124 @@ mod vectors {
         }
     }
 
+    async fn link_reports_and_history_follow_their_pairings(a: &Node, b: &Node, c: &Node) {
+        let phone = key(0x71);
+        a.rig.sql(
+            "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch,
+                                 device_class, ceremony_counter, build_class)
+             VALUES (?1, 'local_verified', 1, '0', 'phone', 7, 'production')",
+            &[&phone.to_hex()],
+        );
+        let store = a.rig.store();
+        let phone_links = || {
+            let snapshot = store.phone_management_snapshot(phone, 7).unwrap();
+            assert_eq!(snapshot.caller, crate::store::CurrentPhoneStatus::Current);
+            a.hub
+                .missing_links_for(Some(&snapshot.devices), |_, _| false)
+                .unwrap()
+        };
+        let control = |from: &Node| crate::lock_poison::lock(&a.hub.controls)[&from.key()].clone();
+        let apart = || IntroduceFrame::Links(vec![fingerprint_bytes(a.key())]);
+
+        for (from, other, machine_id) in [(b, c, machine(0xb0)), (c, b, machine(0xc0))] {
+            a.rig.sql("DELETE FROM introductions_made", &[]);
+            a.hub.introductions.lock().links.clear();
+            let old = control(from);
+            assert!(a.hub.introduction_frame(&old, apart()).await);
+            let missing = phone_links();
+            assert_eq!(missing.len(), 1, "only the computers can be link ends");
+            assert_eq!(missing[0].state, "not_paired");
+            assert_eq!(a.missing(), missing);
+
+            let hex = from.key().to_hex();
+            a.rig.sql(
+                "INSERT INTO remote_pair_grants (peer_pubkey_hex, pairing_generation, confirmer, vault_held)
+                 VALUES (?1, ?2, ?3, 1)",
+                &[&hex, &(old.generation as i64), &other.key().to_hex()],
+            );
+            assert_eq!(
+                store.remote_pair_vault_hold(from.key()).unwrap(),
+                Some(old.generation)
+            );
+            assert_eq!(phone_links(), missing, "a vault hold does not affect links");
+            a.rig.sql(
+                "INSERT INTO trust_restore_unconfirmed VALUES (?1, 0)",
+                &[&hex],
+            );
+            assert!(
+                phone_links().is_empty(),
+                "a restore-held computer is not an end"
+            );
+            a.rig.sql("DELETE FROM trust_restore_unconfirmed", &[]);
+            assert_eq!(phone_links(), missing, "same report after the hold lifts");
+
+            let now = fed_core::time::now_ms();
+            let made = store
+                .introduction_make(from.key(), other.key(), now)
+                .unwrap()
+                .unwrap();
+            store
+                .introduction_report(
+                    from.key(),
+                    old.generation,
+                    made.id,
+                    State::Refused(Refused::Declined),
+                    now,
+                )
+                .unwrap();
+            let refused = phone_links();
+            assert_eq!(refused[0].state, "refused");
+            a.rig.unpair(from.key());
+            assert!(
+                phone_links().is_empty(),
+                "an unpaired computer is not an end"
+            );
+            let new_generation =
+                a.rig
+                    .pair_by_code(from.key(), &machine_id, PairingAllows::default());
+            assert!(new_generation > old.generation);
+            // Pairing by code starts another introduction automatically. Keep
+            // only the previous refusal to check whether the phone still sees it.
+            a.rig.sql(
+                "DELETE FROM introductions_made WHERE introduction_id <> ?1",
+                &[&hex::encode(made.id)],
+            );
+            assert!(
+                phone_links().is_empty(),
+                "no current report or refusal after re-pair"
+            );
+            assert_eq!(a.missing(), refused, "local inventory keeps prior refusals");
+
+            a.rig.sql("DELETE FROM introductions_made", &[]);
+            assert!(
+                a.missing().is_empty(),
+                "an old report alone is not a missing link"
+            );
+            let _new_session = connect(a, from).await;
+            let current = control(from);
+            assert_eq!(current.generation, new_generation);
+            assert!(a.hub.introduction_frame(&current, apart()).await);
+            assert_eq!(
+                phone_links(),
+                missing,
+                "same report under the new pairing counts"
+            );
+            assert!(
+                a.hub
+                    .introduction_frame(
+                        &old,
+                        IntroduceFrame::Links(vec![fingerprint_bytes(other.key())])
+                    )
+                    .await
+            );
+            assert_eq!(
+                phone_links(),
+                missing,
+                "an old frame cannot replace a current report"
+            );
+        }
+    }
+
     async fn operation_cases() -> Vec<Value> {
         let mut cases = Vec::new();
         let mut nodes = star(true, true);
@@ -1322,12 +1440,16 @@ mod vectors {
         // They were never introduced, or it is long ago, and both say that
         // they aren't paired with each other.
         a.rig.sql("DELETE FROM introductions_made", &[]);
-        {
-            let mut live = a.hub.introductions.lock();
-            for (from, _) in [(b, c), (c, b)] {
-                live.links
-                    .insert(from.key(), vec![fingerprint_bytes(a.key())]);
-            }
+        for from in [b, c] {
+            let control = crate::lock_poison::lock(&a.hub.controls)[&from.key()].clone();
+            assert!(
+                a.hub
+                    .introduction_frame(
+                        &control,
+                        IntroduceFrame::Links(vec![fingerprint_bytes(a.key())])
+                    )
+                    .await
+            );
         }
         cases.push(
             devices_case(
@@ -1338,14 +1460,15 @@ mod vectors {
             )
             .await,
         );
-        {
-            let mut live = a.hub.introductions.lock();
-            for (from, other) in [(b, c), (c, b)] {
-                live.links
-                    .get_mut(&from.key())
-                    .unwrap()
-                    .push(fingerprint_bytes(other.key()));
-            }
+        for (from, other) in [(b, c), (c, b)] {
+            let control = crate::lock_poison::lock(&a.hub.controls)[&from.key()].clone();
+            let mut links = vec![fingerprint_bytes(a.key()), fingerprint_bytes(other.key())];
+            links.sort_unstable();
+            assert!(
+                a.hub
+                    .introduction_frame(&control, IntroduceFrame::Links(links))
+                    .await
+            );
         }
         cases.push(devices_case("no_missing_link", a, no_answer, None).await);
 
@@ -1481,6 +1604,7 @@ mod vectors {
                     "params": {"window_id": 4_294_967_297_i64}},
                 "notice": notice}));
         }
+        link_reports_and_history_follow_their_pairings(a, b, c).await;
         cases
     }
 
