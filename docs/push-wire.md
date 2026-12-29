@@ -3501,8 +3501,8 @@ lowercase hex characters gets `fed_bad_request` with `detail.reason:
 
 Health: being replaced is not a fault. While the current row has `state:
 "replaced"` and nothing else is wrong, health is `ok` with the summary `This
-computer was replaced by another of your computers on 26 December. Its Fonsos work
-there now. To keep this one as a new computer, run ck callosum keep-as-new.` The
+computer was replaced by another of your computers on 26 December. Keep using
+the other computer. Keeping this one as new can delete Fonsos and chats here.` The
 date is the day and month of `at_ms` in UTC. The sentence doesn't name the other
 computer, because a person can copy it into a public report. Any fault has its own
 status and summary, as on every other computer. When the row is `kept`, the

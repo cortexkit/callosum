@@ -1356,7 +1356,7 @@ async fn a_replaced_computer_signs_out_stores_the_row_and_reports_healthy() {
     assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
     assert_eq!(
         summary.as_deref(),
-        Some("This computer was replaced by another of your computers on 26 December. Its Fonsos work there now. To keep this one as a new computer, run ck callosum keep-as-new.")
+        Some("This computer was replaced by another of your computers on 26 December. Keep using the other computer. Keeping this one as new can delete Fonsos and chats here.")
     );
     assert_eq!(metrics["account"], "device_removed");
 

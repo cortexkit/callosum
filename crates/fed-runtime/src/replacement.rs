@@ -238,8 +238,8 @@ pub(crate) fn health_summary(row: &Replacement) -> Option<String> {
     (row.state == ReplacementState::Replaced).then(|| {
         let (day, month) = day_and_month(row.at_ms);
         format!(
-            "This computer was replaced by another of your computers on {day} {month}. Its Fonsos \
-             work there now. To keep this one as a new computer, run ck callosum keep-as-new."
+            "This computer was replaced by another of your computers on {day} {month}. Keep using \
+             the other computer. Keeping this one as new can delete Fonsos and chats here."
         )
     })
 }

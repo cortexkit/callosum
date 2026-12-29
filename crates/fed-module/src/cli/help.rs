@@ -317,7 +317,8 @@ The CortexKit service asks you to verify it's you."),
         ("keep-as-new", _) => ("keep-as-new", "
 
 Keep this computer as a new one when another computer of your account replaced it.
-The Fonsos and sign-ins that the new computer took over stay there.
+Warning: This can permanently delete Fonsos and their chats on this computer.
+Keep using the other computer instead.
 The CortexKit service asks you to verify it's you."),
         ("devices", "ack") => ("devices ack", " <fingerprint> [--store <store-path>]
 
@@ -436,7 +437,7 @@ More commands:
   enroll        Add this computer to your account from saved sign-in files.
   fingerprint   Show this computer's fingerprint.
   join          Used by ck account when it adds this computer to your account.
-  keep-as-new   Keep this computer as a new one after another computer replaced it.
+  keep-as-new   Keep a replaced computer as new. This can delete Fonsos and chats.
   login         Repair this computer's sign-in with a device token you already have.
   peer          Give a paired device another permission group.
   remote-pair   Add a phone or Alfonso to another of your computers from here.

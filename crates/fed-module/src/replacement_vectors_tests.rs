@@ -261,7 +261,7 @@ async fn replacement_dispatch_end_to_end_callers_prompts_watch_and_health() {
     assert_eq!(report.status, HealthStatus::Ok);
     assert_eq!(
         report.summary.as_deref(),
-        Some("This computer was replaced by another of your computers on 26 December. Its Fonsos work there now. To keep this one as a new computer, run ck callosum keep-as-new.")
+        Some("This computer was replaced by another of your computers on 26 December. Keep using the other computer. Keeping this one as new can delete Fonsos and chats here.")
     );
 
     // Watch opens on its own module handle sharing the state: its first notice
