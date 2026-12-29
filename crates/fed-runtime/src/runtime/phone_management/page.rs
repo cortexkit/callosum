@@ -129,10 +129,7 @@ impl PhoneManagement {
         let own_is_usable = !snapshot.own_tombstoned
             && !tombstones.contains(&own)
             && !shared.local_membership.gate().hard_fenced;
-        let main_choice = snapshot
-            .choice
-            .as_ref()
-            .and_then(|choice| choice.fingerprint.as_deref());
+        let main_choice = snapshot.role.fingerprint();
         let mut main = main_choice
             .filter(|choice| *choice == computer.fingerprint && own_is_usable)
             .map(|_| computer.clone());

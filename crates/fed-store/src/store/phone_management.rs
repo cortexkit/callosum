@@ -148,13 +148,13 @@ pub(super) fn approval_capability_conn(
     }
 }
 
-/// Local facts for one page. The choice is the recorded one; the runtime
-/// shows it only when the chosen computer is still usable.
+/// Local facts for one page. A detached computer uses its own hub, not the
+/// shared hub choice it retains for the other computers.
 pub struct PhonePageSnapshot {
     pub management: PhoneManagementSnapshot,
     pub own_name: Option<String>,
     pub own_tombstoned: bool,
-    pub choice: Option<fed_core::frame::HubChoice>,
+    pub role: EffectiveHubRole,
     pub made: Vec<introduce::Made>,
 }
 
@@ -174,7 +174,7 @@ impl FedStore {
                 own_name: super::rendezvous::own_registry_name_conn(conn, own)?
                     .map(|name| fed_core::pairing::display_safe(&name)),
                 own_tombstoned: rdv_is_tombstoned_conn(conn, &own.to_hex())?,
-                choice: super::hub::read(conn)?.map(|hub| hub.choice),
+                role: super::hub_local::read_effective(conn, || Ok(own.fingerprint()))?,
                 made: introduce::introductions_made_conn(conn, now)?,
             })
         })

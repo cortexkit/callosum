@@ -992,7 +992,30 @@ fn guarded_phone_introduction_pins_pairings_and_rejects_competing_work() {
         page.management,
         store.phone_management_snapshot(caller.0, caller.1).unwrap()
     );
-    assert_eq!(page.choice, store.hub_read().unwrap().map(|hub| hub.choice));
+    assert_eq!(
+        page.role.choice,
+        EffectiveHubChoice::Shared(store.hub_read().unwrap())
+    );
+    store.store.with_conn(|conn| conn.execute(
+        "INSERT INTO hub_detachment (singleton, previous_generation, finalized) VALUES (1, '007', 1)",
+        [],
+    )).unwrap();
+    let own = rig.fixture.local.public();
+    let detached = store
+        .phone_page_snapshot(own, caller.0, caller.1, now)
+        .unwrap();
+    assert_eq!(
+        detached.role.fingerprint(),
+        Some(own.fingerprint().as_str())
+    );
+    assert!(matches!(
+        detached.role.choice,
+        EffectiveHubChoice::Detached(_)
+    ));
+    store
+        .store
+        .with_conn(|conn| conn.execute("DELETE FROM hub_detachment", []))
+        .unwrap();
     assert!(!page.own_tombstoned);
     assert!(page.own_name.is_none());
     store
