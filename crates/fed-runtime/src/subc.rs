@@ -3233,9 +3233,38 @@ fn module_watch_end(closed: Result<(), CallError>) -> crate::subscription::Modul
 }
 
 impl ConsumerDispatchShared {
+    pub(crate) async fn call_management_pinned(
+        &self,
+        module: &str,
+        pin: RouteTargetPin,
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, CallError> {
+        self.call_pinned_management_surface(module, own_key_bind_identity(), pin, body, deadline)
+            .await
+    }
+
     pub(crate) async fn call_fleet_guard(
         &self,
         module: &str,
+        pin: RouteTargetPin,
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, CallError> {
+        self.call_pinned_management_surface(
+            module,
+            fleet_guard_bind_identity(module),
+            pin,
+            body,
+            deadline,
+        )
+        .await
+    }
+
+    async fn call_pinned_management_surface(
+        &self,
+        module: &str,
+        identity: BindIdentity,
         pin: RouteTargetPin,
         body: Vec<u8>,
         deadline: Duration,
@@ -3251,7 +3280,7 @@ impl ConsumerDispatchShared {
                 RouteTarget::ManagementSurface {
                     module_id: module.into(),
                 },
-                fleet_guard_bind_identity(module),
+                identity,
                 pin,
                 body,
                 CallOptions {

@@ -2,7 +2,6 @@
 //! key of the hold on Fonso moves that protects it until it is saved.
 
 use super::*;
-use fed_core::frame::HubChoice;
 
 /// The recorded choice and the wanted computer, as they were when the question was
 /// put together. A write goes through only if both are still the same.
@@ -10,7 +9,7 @@ use fed_core::frame::HubChoice;
 pub struct HubMovePlan {
     own: PublicKey,
     peer: Option<PublicKey>,
-    choice: Option<HubChoice>,
+    role: EffectiveHubRole,
     target: Target,
 }
 
@@ -24,8 +23,8 @@ struct Target {
 }
 
 impl HubMovePlan {
-    pub fn choice(&self) -> Option<&HubChoice> {
-        self.choice.as_ref()
+    pub fn role(&self) -> &EffectiveHubRole {
+        &self.role
     }
 
     pub fn target_name(&self) -> Option<&str> {
@@ -37,14 +36,19 @@ impl HubMovePlan {
     }
 
     /// Why the plan doesn't hold any more, if it doesn't.
-    fn overtaken(&self, conn: &rusqlite::Connection) -> rusqlite::Result<Option<HubMoveWrite>> {
-        let choice = hub::read(conn)?.map(|hub| hub.choice);
-        if choice != self.choice {
+    fn overtaken(&self, tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<Option<HubMoveWrite>> {
+        let role = hub_local::read_effective(tx, || Ok(self.own.fingerprint()))?;
+        if !role.same_choice(&self.role) {
             return Ok(Some(HubMoveWrite::ChoiceChanged(
-                choice.and_then(|choice| choice.fingerprint),
+                role.fingerprint().map(str::to_owned),
             )));
         }
-        let target = target(conn, self.own, self.peer)?;
+        // This writer makes a new shared choice. A detached computer must
+        // adopt a choice from its target instead.
+        if matches!(role.choice, EffectiveHubChoice::Detached(_)) {
+            return Ok(Some(HubMoveWrite::Detached));
+        }
+        let target = target(tx, self.own, self.peer)?;
         Ok(
             if !target.eligible || target.pairing != self.target.pairing {
                 Some(HubMoveWrite::TargetChanged)
@@ -63,6 +67,7 @@ pub enum HubMoveWrite {
     /// Another choice was recorded meanwhile, even if it names the same computer
     /// again. Holds the computer that it names, if any.
     ChoiceChanged(Option<String>),
+    Detached,
     TargetChanged,
     NameChanged,
     HoldEnded,
@@ -107,7 +112,7 @@ impl FedStore {
             Ok(HubMovePlan {
                 own,
                 peer,
-                choice: hub::read(&snapshot)?.map(|hub| hub.choice),
+                role: hub_local::read_effective(&snapshot, || Ok(own.fingerprint()))?,
                 target: target(&snapshot, own, peer)?,
             })
         })
@@ -144,12 +149,12 @@ impl FedStore {
     ) -> Result<HubMoveWrite, StoreError> {
         let written = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            if let Some(overtaken) = plan.overtaken(&tx)? {
+                return Ok(overtaken);
+            }
             // Read the clock only here, because waiting for the transaction takes time.
             if sql_integer(fed_core::time::now_ms())? >= hold_until_ms {
                 return Ok(HubMoveWrite::HoldEnded);
-            }
-            if let Some(overtaken) = plan.overtaken(&tx)? {
-                return Ok(overtaken);
             }
             let pending = tx.execute(
                 "DELETE FROM hub_move_pending WHERE request_key = ?1",

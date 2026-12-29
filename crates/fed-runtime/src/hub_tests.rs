@@ -2246,6 +2246,164 @@ async fn hub_failed_identity_read_keeps_pin_but_explicit_null_withdraws_and_rota
     );
 }
 
+#[tokio::test]
+async fn hub_detached_readers_and_pin_refresh_use_the_private_role() {
+    use crate::store::{ConnectedHub, HubOwner};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct PausedPin {
+        sent: Notify,
+        reply: Notify,
+    }
+    #[async_trait::async_trait]
+    impl crate::subc::LocalManagementCall for PausedPin {
+        async fn call_management(
+            &self,
+            module: &str,
+            body: Vec<u8>,
+            deadline: std::time::Duration,
+        ) -> Result<Vec<u8>, String> {
+            self.sent.notify_one();
+            self.reply.notified().await;
+            crate::subc::LocalManagementCall::call_management(
+                &CkbusFake(Ok(pin().to_wire())),
+                module,
+                body,
+                deadline,
+            )
+            .await
+        }
+    }
+
+    let remote = peer();
+    let f = crate::sharing::tests::setup(remote);
+    let own_key = f.shared.keypair.public();
+    let own = own_key.fingerprint();
+    let remote_fp = remote.fingerprint();
+    let store = &f.shared.store;
+    let mut hub = announcement(&remote_fp, 3, &remote_fp);
+    let remote_pin = HubPin {
+        spki_sha256: "cd".repeat(32),
+        ..pin()
+    };
+    hub.pin = Some(remote_pin.clone());
+    receive(&f, remote, hub);
+    let retained = store.hub_read().unwrap();
+    assert_eq!(f.runtime.hub_read().unwrap()["hub"]["source"], "peer");
+    let db = f.store_root.as_ref().unwrap().join("store.db");
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    sql.execute(
+        "UPDATE fed_identity SET public_key_hex = ?1",
+        [own_key.to_hex()],
+    )
+    .unwrap();
+    sql.execute(
+        "INSERT INTO hub_peer_choices (peer_key_hex, fingerprint) VALUES (?1, ?2)",
+        [remote.to_hex(), remote_fp.clone()],
+    )
+    .unwrap();
+    assert!(f.runtime.devices_read().unwrap()["devices"][0]
+        .get("hub_conflict")
+        .is_none());
+    assert_eq!(
+        store.hub_for_shared_permissions().unwrap(),
+        Some(HubOwner::Another(remote))
+    );
+    assert_eq!(
+        store
+            .shared_standing(Some(&remote_pin.spki_sha256))
+            .unwrap()
+            .hub,
+        ConnectedHub::Another
+    );
+
+    let detach = "INSERT INTO hub_detachment (singleton, previous_generation, finalized)
+                  VALUES (1, '007', 1)";
+    sql.execute(detach, []).unwrap();
+    let unpinned = json!({"hub": {"source": "self", "fingerprint": own, "generation": "007", "candidates": []}});
+    assert_eq!(f.runtime.hub_read().unwrap(), unpinned);
+    assert_eq!(
+        f.runtime.devices_read().unwrap()["devices"][0]["hub_conflict"]["their_hub_fingerprint"],
+        remote_fp
+    );
+    assert_eq!(
+        store.hub_for_shared_permissions().unwrap(),
+        Some(HubOwner::ThisComputer)
+    );
+    assert_eq!(
+        store
+            .shared_standing(Some(&remote_pin.spki_sha256))
+            .unwrap()
+            .hub,
+        ConnectedHub::Unknown
+    );
+
+    reregister_ckbus(&f, 1);
+    for replace_bus in [true, false] {
+        let client = Arc::new(PausedPin::default());
+        let refresh = tokio::spawn({
+            let (shared, client) = (f.shared.clone(), client.clone());
+            async move { crate::runtime::refresh_hub_identity(&shared, client.as_ref()).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), client.sent.notified())
+            .await
+            .unwrap();
+        if replace_bus {
+            reregister_ckbus(&f, 2);
+        } else {
+            sql.execute("DELETE FROM hub_detachment", []).unwrap();
+            sql.execute(detach, []).unwrap();
+        }
+        client.reply.notify_one();
+        refresh.await.unwrap().unwrap();
+        assert_eq!(
+            f.runtime.hub_read().unwrap(),
+            unpinned,
+            "stale read: replace_bus = {replace_bus}"
+        );
+    }
+
+    let (events, mut rows) = tokio::sync::mpsc::unbounded_channel();
+    let ended = tokio_util::sync::CancellationToken::new();
+    let watch = tokio::spawn({
+        let (runtime, ended) = (f.runtime.clone(), ended.clone());
+        async move {
+            serve(
+                Some(runtime),
+                Some(&Principal::Reserved {
+                    module_id: "ckbus".into(),
+                }),
+                &json!({"params": {}}),
+                move |body| {
+                    let sent = events
+                        .send(serde_json::from_slice::<Value>(&body).unwrap())
+                        .is_ok();
+                    async move { sent }
+                },
+                ended.cancelled_owned(),
+                crate::devices_watch::SIGNALLED_BACKSTOP,
+            )
+            .await
+        }
+    });
+    assert_eq!(next_hub_event(&mut rows).await, unpinned);
+    crate::runtime::refresh_hub_identity(&f.shared, &CkbusFake(Ok(pin().to_wire())))
+        .await
+        .unwrap();
+    let mut pinned = unpinned;
+    pinned["hub"]["spki_sha256"] = json!(pin().spki_sha256);
+    assert_eq!(next_hub_event(&mut rows).await, pinned);
+    assert_eq!(f.runtime.devices_read().unwrap()["hub"], pinned["hub"]);
+    assert_eq!(
+        store.shared_standing(Some(&pin().spki_sha256)).unwrap().hub,
+        ConnectedHub::Own
+    );
+    assert_eq!(store.hub_read().unwrap(), retained);
+    ended.cancel();
+    assert!(matches!(watch.await.unwrap(), HandlerOutcome::Streamed));
+}
+
 #[test]
 fn self_choice_without_pin_is_projected_but_a_peer_choice_is_not() {
     // ck-bus sets up the hub only after it reads `source: "self"`, and its pin

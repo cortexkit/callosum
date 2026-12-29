@@ -16,13 +16,13 @@ use super::*;
 use crate::{
     cause_reply::refused,
     fleet_carrier::ENTORHINAL_MODULE,
-    store::{HubMovePlan, HubMoveWrite},
+    store::{EffectiveHubChoice, EffectiveHubRole, HubMovePlan, HubMoveWrite},
     subc::LocalManagementCallError,
     trust_confirmation::Question,
 };
 use fed_core::{
     causes::{internal_fault, not_in_account, not_paired, part_not_answering, Started},
-    frame::{valid_machine_id, HubChoice},
+    frame::valid_machine_id,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -70,16 +70,28 @@ impl MoveHolds for LocalHolds {
     }
 }
 
-/// Names the recorded choice of `computer`, so a caller can say which one it saw. The
-/// count in it tells two choices of the same main computer apart.
-pub(crate) fn shown_main(computer: &str, choice: Option<&HubChoice>) -> String {
-    let choice = json!({
+/// Names the effective choice the caller saw, including a leave and rejoin that
+/// restores the same shared choice.
+pub(crate) fn shown_main(computer: &str, role: &EffectiveHubRole) -> String {
+    let (kind, generation, set_by) = match &role.choice {
+        EffectiveHubChoice::Shared(Some(hub)) => (
+            hub.choice.kind.as_str(),
+            hub.choice.generation.to_string(),
+            Some(hub.choice.set_by.as_str()),
+        ),
+        EffectiveHubChoice::Shared(None) => ("absent", "0".into(), None),
+        EffectiveHubChoice::Detached(hub) => ("computer", hub.generation.clone(), None),
+    };
+    let mut choice = json!({
         "computer": computer,
-        "kind": choice.map_or("absent", |choice| choice.kind.as_str()),
-        "fingerprint": choice.and_then(|choice| choice.fingerprint.as_deref()),
-        "generation": choice.map_or(0, |choice| choice.generation).to_string(),
-        "set_by": choice.map(|choice| choice.set_by.as_str()),
+        "kind": kind,
+        "fingerprint": role.fingerprint(),
+        "generation": generation,
+        "set_by": set_by,
     });
+    if role.role_revision != 0 {
+        choice["role_revision"] = json!(role.role_revision.to_string());
+    }
     let canonical = serde_jcs::to_vec(&choice).expect("strings and nulls serialize");
     hex::encode(Sha256::digest(canonical))
 }
@@ -103,6 +115,13 @@ fn choice_changed(fingerprint: Option<String>) -> HandlerOutcome {
         },
         None => plain(code, message),
     }
+}
+
+fn rejoin_unavailable() -> HandlerOutcome {
+    plain(
+        "hub_leave_unavailable",
+        "Update Connected Devices before using another computer's hub.",
+    )
 }
 
 /// A failure in this module that certainly left the choice of the main computer unchanged.
@@ -134,6 +153,7 @@ fn unknown() -> HandlerOutcome {
 fn overtaken(write: HubMoveWrite, target: Option<fed_core::causes::Value>) -> HandlerOutcome {
     match write {
         HubMoveWrite::ChoiceChanged(fingerprint) => choice_changed(fingerprint),
+        HubMoveWrite::Detached => rejoin_unavailable(),
         HubMoveWrite::TargetChanged => match target {
             Some(target) => pairing_changed(target),
             None => outside_account(),
@@ -171,11 +191,10 @@ pub async fn read(
         return plain("fed_not_ready", "the main computer is not ready");
     };
     let read = crate::blocking::run_blocking("main computer choice read", move || {
-        let choice = runtime.shared.store.hub_read()?.map(|hub| hub.choice);
-        let mut reply =
-            json!({"shown_main": shown_main(&runtime.own_fingerprint(), choice.as_ref())});
-        // The recorded choice, also when that computer can't be used from here.
-        if let Some(fingerprint) = choice.and_then(|choice| choice.fingerprint) {
+        let role = runtime.hub_role()?;
+        let mut reply = json!({"shown_main": shown_main(&runtime.own_fingerprint(), &role)});
+        // The effective choice, also when that computer can't be used from here.
+        if let Some(fingerprint) = role.fingerprint() {
             reply["fingerprint"] = json!(fingerprint);
         }
         Ok::<_, StoreError>(reply)
@@ -286,23 +305,25 @@ impl RendezvousRuntime {
     fn hub_move_lookup(&self, request: Request) -> Result<Option<Wanted>, HandlerOutcome> {
         let own = self.shared.keypair.public();
         let store = &self.shared.store;
-        let choice = store
-            .hub_read()
-            .map_err(|_| unreadable())?
-            .map(|hub| hub.choice);
+        let role = self.hub_role().map_err(|_| unreadable())?;
         // Before the target, because whoever saw another choice has to look again anyway.
-        if shown_main(&own.fingerprint(), choice.as_ref()) != request.shown_main {
-            return Err(choice_changed(choice.and_then(|choice| choice.fingerprint)));
+        if shown_main(&own.fingerprint(), &role) != request.shown_main {
+            return Err(choice_changed(role.fingerprint().map(str::to_owned)));
         }
         let wanted = request.fingerprint.unwrap_or_else(|| own.fingerprint());
+        if matches!(role.choice, EffectiveHubChoice::Detached(_)) {
+            return if role.fingerprint() == Some(&wanted) {
+                Ok(None)
+            } else {
+                Err(rejoin_unavailable())
+            };
+        }
         let target = self.hub_target(Some(wanted.clone()))?;
         let plan = store
             .hub_move_plan(own, target.peer_key())
             .map_err(|_| unreadable())?;
-        if plan.choice() != choice.as_ref() {
-            return Err(choice_changed(
-                plan.choice().and_then(|choice| choice.fingerprint.clone()),
-            ));
+        if !plan.role().same_choice(&role) {
+            return Err(choice_changed(plan.role().fingerprint().map(str::to_owned)));
         }
         if !plan.target_is_eligible() {
             return Err(match target.cause_target() {
@@ -314,7 +335,7 @@ impl RendezvousRuntime {
                 None => outside_account(),
             });
         }
-        if choice.and_then(|choice| choice.fingerprint).as_ref() == Some(&wanted) {
+        if role.fingerprint() == Some(&wanted) {
             return Ok(None);
         }
         let name = plan.target_name().unwrap_or(&target.name).to_owned();

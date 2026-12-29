@@ -3,7 +3,7 @@ use crate::hub::{AfterPairingChoice, UnconfirmedSelfChoice, AFTER_PAIRING_LIFETI
 use fed_core::frame::{HubAnnouncement, HubChoice, HubPin};
 
 pub struct HubInventory {
-    pub hub: Option<HubAnnouncement>,
+    pub role: EffectiveHubRole,
     pub conflicts: BTreeMap<String, String>,
 }
 
@@ -359,15 +359,13 @@ impl FedStore {
             .collect())
     }
 
-    pub fn hub_inventory(&self) -> Result<HubInventory, StoreError> {
+    pub fn hub_inventory(&self, own: &str) -> Result<HubInventory, StoreError> {
         #[cfg(any(test, feature = "fault-hooks"))]
         self.fault_hooks.check(crate::store::FaultPoint::HubRead);
         self.store.with_conn(|conn| {
             let snapshot = conn.unchecked_transaction()?;
-            let hub = read(&snapshot)?;
-            let conflicts = if let Some(fingerprint) =
-                hub.as_ref().and_then(|hub| hub.choice.fingerprint.as_deref())
-            {
+            let role = hub_local::read_effective(&snapshot, || Ok(own.to_owned()))?;
+            let conflicts = if let Some(fingerprint) = role.fingerprint() {
                 let mut statement = snapshot.prepare_cached(
                     "SELECT choices.peer_key_hex, choices.fingerprint FROM hub_peer_choices choices
                      JOIN roster ON roster.peer_pubkey_hex = choices.peer_key_hex
@@ -384,7 +382,7 @@ impl FedStore {
                 BTreeMap::new()
             };
             snapshot.commit()?;
-            Ok(HubInventory { hub, conflicts })
+            Ok(HubInventory { role, conflicts })
         })
     }
 
@@ -559,17 +557,52 @@ impl FedStore {
         Ok(outcome)
     }
 
+    #[cfg(any(test, feature = "fault-hooks"))]
     pub fn hub_update_local_pin(&self, own: &str, pin: Option<HubPin>) -> Result<bool, StoreError> {
+        let role = self.hub_effective_role(own)?;
+        self.hub_publish_local_pin(own, &role, pin, || Some(()))
+    }
+
+    /// Publish for the role which requested the pin, keeping the caller's
+    /// registration guard alive through the commit.
+    pub fn hub_publish_local_pin<G>(
+        &self,
+        own: &str,
+        expected: &EffectiveHubRole,
+        pin: Option<HubPin>,
+        guard_registration: impl FnOnce() -> Option<G>,
+    ) -> Result<bool, StoreError> {
         let changed = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            let Some(mut hub) = read(&tx)? else {
-                return Ok(false);
-            };
-            if hub.choice.fingerprint.as_deref() != Some(own) || hub.pin == pin {
+            let role = hub_local::read_effective(&tx, || Ok(own.to_owned()))?;
+            if !role.same_choice(expected)
+                || role.fingerprint() != Some(own)
+                || role.pin() == pin.as_ref()
+            {
                 return Ok(false);
             }
-            hub.pin = pin;
-            write(&tx, &hub)?;
+            let Some(_registration) = guard_registration() else {
+                return Ok(false);
+            };
+            match role.choice {
+                EffectiveHubChoice::Detached(_) => {
+                    if let Some(pin) = pin {
+                        tx.execute(
+                            "INSERT INTO hub_local_pin (singleton, spki_sha256, leaf_port)
+                             VALUES (1, ?1, ?2) ON CONFLICT(singleton) DO UPDATE SET
+                             spki_sha256 = excluded.spki_sha256, leaf_port = excluded.leaf_port",
+                            rusqlite::params![pin.spki_sha256, pin.leaf_port],
+                        )?;
+                    } else {
+                        tx.execute("DELETE FROM hub_local_pin", [])?;
+                    }
+                }
+                EffectiveHubChoice::Shared(Some(mut hub)) => {
+                    hub.pin = pin;
+                    write(&tx, &hub)?;
+                }
+                EffectiveHubChoice::Shared(None) => return Ok(false),
+            }
             tx.commit()?;
             Ok(true)
         })?;

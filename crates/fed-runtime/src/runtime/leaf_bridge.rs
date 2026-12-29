@@ -556,21 +556,22 @@ fn bridge_hello_params(shared: &Shared) -> HelloParams {
 /// How long a bridge admission waits for the stored hub row before refusing.
 const HUB_ROW_READ_BOUND: Duration = Duration::from_secs(5);
 
-/// The stored hub choice, read on the blocking pool so a slow store never
+/// The effective hub role, read on the blocking pool so a slow store never
 /// holds an async worker. A read that fails, or takes longer than
 /// [`HUB_ROW_READ_BOUND`], counts as no hub, which refuses the bridge.
 async fn stored_hub(
     shared: &Shared,
     preparation: Option<Arc<ReversePreparation>>,
-) -> Option<fed_core::frame::HubAnnouncement> {
+) -> Option<crate::store::EffectiveHubRole> {
     let store = Arc::clone(&shared.store);
+    let own = shared.keypair.public().fingerprint();
     let read = run_blocking("leaf bridge hub row", move || {
         // Timing out the await does not cancel queued or running store work.
         let _preparation = preparation;
-        store.hub_read()
+        store.hub_effective_role(&own)
     });
     match tokio::time::timeout(HUB_ROW_READ_BOUND, read).await {
-        Ok(Ok(Ok(hub))) => hub,
+        Ok(Ok(Ok(hub))) => Some(hub),
         _ => None,
     }
 }
@@ -585,35 +586,28 @@ fn paired_bridge_peer(admission: &PeerAdmission) -> bool {
 
 /// Whether this computer may carry a bridge for `peer` as the hub computer,
 /// and its leaf port if so: the peer is a verified, currently paired computer
-/// admitted for sessions, this computer (`own`) is the hub its stored hub
-/// choice `hub` names, and it knows its leaf port.
+/// admitted for sessions, this computer (`own`) is the shared hub, and it
+/// knows its leaf port. A detached hub is for this computer alone.
 fn hub_admission(
     admission: &PeerAdmission,
     own: &str,
-    hub: Option<&fed_core::frame::HubAnnouncement>,
+    role: Option<&crate::store::EffectiveHubRole>,
 ) -> Result<u16, &'static str> {
     if !paired_bridge_peer(admission) {
         return Err(BYE_BRIDGE_UNAVAILABLE);
     }
-    match hub {
-        Some(hub)
-            if hub.choice.kind == "computer" && hub.choice.fingerprint.as_deref() == Some(own) =>
-        {
-            hub.pin
-                .as_ref()
-                .map(|pin| pin.leaf_port)
-                .ok_or(BYE_BRIDGE_UNAVAILABLE)
-        }
-        _ => Err(BYE_BRIDGE_UNAVAILABLE),
-    }
+    role.filter(|role| {
+        matches!(&role.choice, crate::store::EffectiveHubChoice::Shared(_))
+            && role.fingerprint() == Some(own)
+    })
+    .and_then(|role| role.pin())
+    .map(|pin| pin.leaf_port)
+    .ok_or(BYE_BRIDGE_UNAVAILABLE)
 }
 
-/// Whether `peer` is the hub this computer's stored hub choice `hub` names.
-fn peer_is_hub(hub: Option<&fed_core::frame::HubAnnouncement>, peer: PublicKey) -> bool {
-    hub.is_some_and(|hub| {
-        hub.choice.kind == "computer"
-            && hub.choice.fingerprint.as_deref() == Some(peer.fingerprint().as_str())
-    })
+/// Whether `peer` is the hub this computer uses.
+fn peer_is_hub(role: Option<&crate::store::EffectiveHubRole>, peer: PublicKey) -> bool {
+    role.and_then(|role| role.fingerprint()) == Some(peer.fingerprint().as_str())
 }
 
 /// A bridge's session has no line of its own about its hellos, unlike an
@@ -722,13 +716,16 @@ const HUB_PORT_READ: Duration = Duration::from_secs(2);
 /// doesn't announce that. A connection to the old port could even succeed there.
 /// Without an answer it is `known`, the port that ck-bus named last.
 async fn current_leaf_port(shared: &Arc<Shared>, known: u16) -> Option<u16> {
-    let ckbus: Arc<dyn crate::subc::LocalManagementCall> = shared.dispatch.clone();
+    #[cfg(not(test))]
+    let ckbus: Option<Arc<dyn crate::subc::LocalManagementCall>> = None;
     #[cfg(test)]
-    let ckbus = crate::lock_poison::lock(&shared.leaf_bridges.test_ckbus)
-        .clone()
-        .unwrap_or(ckbus);
-    let Ok(Ok(pin)) =
-        tokio::time::timeout(HUB_PORT_READ, super::hub::read_hub_identity(ckbus.as_ref())).await
+    let ckbus = crate::lock_poison::lock(&shared.leaf_bridges.test_ckbus).clone();
+    let Ok(Ok((request, pin))) = tokio::time::timeout(HUB_PORT_READ, async {
+        let request = super::hub::HubPinRead::capture(shared).await?;
+        let pin = request.read(shared, ckbus.as_deref()).await?;
+        Ok::<_, String>((request, pin))
+    })
+    .await
     else {
         return Some(known);
     };
@@ -742,7 +739,7 @@ async fn current_leaf_port(shared: &Arc<Shared>, known: u16) -> Option<u16> {
     // refuse it until they hear of it.
     let shared = Arc::clone(shared);
     tokio::spawn(async move {
-        if let Err(error) = super::hub::publish_hub_pin(&shared, pin).await {
+        if let Err(error) = request.publish(&shared, pin).await {
             tracing::warn!(target: "runtime", %error, "could not store the port and key of this computer's hub");
         }
     });

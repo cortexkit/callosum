@@ -1,7 +1,7 @@
 //! Local hub discovery and account-wide hub choice.
 use crate::runtime::RendezvousRuntime;
 pub(crate) use fed_base::hub::{AfterPairingChoice, UnconfirmedSelfChoice};
-use fed_core::frame::{valid_machine_id, HubAnnouncement};
+use fed_core::frame::{valid_machine_id, HubAnnouncement, HubPin};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
@@ -40,18 +40,32 @@ impl HubLeaveActivation {
 pub fn read_body(hub: &HubAnnouncement, is_self: bool) -> Value {
     match (&hub.choice.fingerprint, &hub.pin) {
         (Some(fingerprint), pin) if hub.choice.kind == "computer" && (pin.is_some() || is_self) => {
-            let mut body = json!({
-                "source": if is_self { "self" } else { "peer" }, "fingerprint": fingerprint,
-                "generation": hub.choice.generation.to_string(),
-                "candidates": [],
-            });
-            if let Some(pin) = pin {
-                body["spki_sha256"] = json!(pin.spki_sha256);
-            }
-            json!({ "hub": body })
+            role_body(
+                fingerprint,
+                &hub.choice.generation.to_string(),
+                pin.as_ref(),
+                is_self,
+            )
         }
         _ => json!({"hub": null}),
     }
+}
+
+pub(crate) fn role_body(
+    fingerprint: &str,
+    generation: &str,
+    pin: Option<&HubPin>,
+    is_self: bool,
+) -> Value {
+    let mut body = json!({
+        "source": if is_self { "self" } else { "peer" }, "fingerprint": fingerprint,
+        "generation": generation,
+        "candidates": [],
+    });
+    if let Some(pin) = pin {
+        body["spki_sha256"] = json!(pin.spki_sha256);
+    }
+    json!({ "hub": body })
 }
 
 pub(crate) fn authorize(caller: Option<&Principal>, direct: bool) -> Result<(), HandlerOutcome> {
@@ -89,8 +103,12 @@ pub(crate) async fn read_reply(
 ) -> Result<Value, HandlerOutcome> {
     let runtime = runtime
         .ok_or_else(|| crate::sharing::error("fed_not_ready", "hub inventory is not ready"))?;
-    match crate::blocking::run_blocking("hub read", move || runtime.hub_read()).await {
-        Ok(Ok(body)) => Ok(body),
+    match crate::blocking::run_blocking("hub read", move || runtime.hub_legacy_bus_read()).await {
+        Ok(Ok(Some(body))) => Ok(body),
+        Ok(Ok(None)) => Err(crate::sharing::error(
+            "fed_not_ready",
+            "hub inventory is not ready",
+        )),
         _ => Err(crate::cause_reply::refused(
             "fed_target_unavailable",
             "could not read hub inventory",

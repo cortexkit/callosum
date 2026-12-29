@@ -78,6 +78,7 @@ fn hub_local_role_migrates_projects_and_survives_restart() {
         choice: EffectiveHubChoice::Shared(shared.clone()),
     };
     assert_eq!(store.hub_effective_role(&own).unwrap(), unchanged);
+    let before_leave = store.hub_move_plan(own_key, None).unwrap();
     store
         .store
         .with_conn(|conn| {
@@ -137,21 +138,21 @@ fn hub_local_role_migrates_projects_and_survives_restart() {
         spki_sha256: "cc".repeat(32),
         leaf_port: 8433,
     };
-    store
-        .store
-        .with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO hub_local_pin VALUES (1, ?1, ?2)",
-                rusqlite::params![pin.spki_sha256, pin.leaf_port],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    assert!(store.hub_update_local_pin(&own, Some(pin.clone())).unwrap());
     detached.pin = Some(pin);
     assert_eq!(store.hub_effective_role(&own).unwrap(), role(&detached));
     drop(store);
 
     let store = FedStore::open(&desc).unwrap();
+    assert_eq!(store.hub_effective_role(&own).unwrap(), role(&detached));
+    let rotated = HubPin {
+        spki_sha256: "dd".repeat(32),
+        leaf_port: 8434,
+    };
+    assert!(store
+        .hub_update_local_pin(&own, Some(rotated.clone()))
+        .unwrap());
+    detached.pin = Some(rotated);
     assert_eq!(store.hub_effective_role(&own).unwrap(), role(&detached));
     store.store.with_conn(finalize).unwrap();
     assert_older_daemon_refuses(true); // Finalized, still detached.
@@ -184,6 +185,15 @@ fn hub_local_role_migrates_projects_and_survives_restart() {
             role_revision: 2,
             ..unchanged
         }
+    );
+    assert_eq!(
+        store.hub_move_begin(&before_leave, REQUEST).unwrap(),
+        HubMoveWrite::ChoiceChanged(Some(REMOTE.into()))
+    );
+    let fresh = store.hub_move_plan(own_key, None).unwrap();
+    assert_eq!(
+        store.hub_move_begin(&fresh, REQUEST).unwrap(),
+        HubMoveWrite::Done
     );
 }
 

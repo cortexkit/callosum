@@ -1,6 +1,7 @@
 use super::*;
 use crate::hub::UnconfirmedSelfChoice;
-use fed_core::frame::{HubAnnouncement, HubPin};
+use crate::store::{EffectiveHubChoice, EffectiveHubRole};
+use fed_core::frame::HubPin;
 use serde_json::{json, Value};
 
 const HUB_PIN_RETRY_INTERVAL: Duration = Duration::from_secs(60);
@@ -59,18 +60,12 @@ pub(super) enum Committed {
     Refused(subc_client_rs::HandlerOutcome),
 }
 
-pub async fn read_hub_identity(
-    client: &dyn crate::subc::LocalManagementCall,
-) -> Result<Option<HubPin>, String> {
-    let body = client
-        .call_management(
-            "ckbus",
-            br#"{"method":"ckbus.hub_identity_read","params":{}}"#.to_vec(),
-            Duration::from_secs(10),
-        )
-        .await?;
+const HUB_IDENTITY_REQUEST: &[u8] = br#"{"method":"ckbus.hub_identity_read","params":{}}"#;
+const HUB_IDENTITY_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn decode_hub_identity(body: &[u8]) -> Result<Option<HubPin>, String> {
     let mut value: Value =
-        serde_json::from_slice(&body).map_err(|_| "ckbus hub identity reply is not JSON")?;
+        serde_json::from_slice(body).map_err(|_| "ckbus hub identity reply is not JSON")?;
     // ckbus answers management calls inside a `{"result": ...}` envelope; a
     // bare body is accepted too.
     if let Some(result) = value
@@ -88,52 +83,124 @@ pub async fn read_hub_identity(
         .ok_or_else(|| "ckbus hub identity reply is not {spki_sha256, leaf_port}".into())
 }
 
+#[cfg(test)]
+pub(crate) async fn read_hub_identity(
+    client: &dyn crate::subc::LocalManagementCall,
+) -> Result<Option<HubPin>, String> {
+    let body = client
+        .call_management("ckbus", HUB_IDENTITY_REQUEST.to_vec(), HUB_IDENTITY_TIMEOUT)
+        .await?;
+    decode_hub_identity(&body)
+}
+
+pub(super) struct HubPinRead {
+    role: EffectiveHubRole,
+    registration: Option<subc_control::RouteTargetPin>,
+}
+
+impl HubPinRead {
+    fn new(shared: &Shared, role: EffectiveHubRole) -> Self {
+        Self {
+            role,
+            registration: ckbus_target_pin(&shared.catalog_tx.borrow()),
+        }
+    }
+
+    pub(super) async fn capture(shared: &Shared) -> Result<Self, String> {
+        read_pin_role(shared)
+            .await
+            .map(|role| Self::new(shared, role))
+    }
+
+    pub(super) async fn read(
+        &self,
+        shared: &Shared,
+        _test_client: Option<&dyn crate::subc::LocalManagementCall>,
+    ) -> Result<Option<HubPin>, String> {
+        #[cfg(test)]
+        if let Some(client) = _test_client {
+            return read_hub_identity(client).await;
+        }
+        let registration = self
+            .registration
+            .clone()
+            .ok_or("ckbus registration is not ready")?;
+        let body = shared
+            .dispatch
+            .call_management_pinned(
+                "ckbus",
+                registration,
+                HUB_IDENTITY_REQUEST.to_vec(),
+                HUB_IDENTITY_TIMEOUT,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        decode_hub_identity(&body)
+    }
+
+    /// Failed reads never replace a known pin, but an explicit null withdraws it.
+    pub(super) async fn publish(self, shared: &Shared, pin: Option<HubPin>) -> Result<(), String> {
+        let is_shared = matches!(&self.role.choice, EffectiveHubChoice::Shared(_));
+        let store = Arc::clone(&shared.store);
+        let own = shared.keypair.public().fingerprint();
+        let catalog = shared.catalog_tx.clone();
+        let changed = crate::blocking::run_blocking("local hub pin publication", move || {
+            store.hub_publish_local_pin(&own, &self.role, pin, || {
+                let live = catalog.borrow();
+                (ckbus_target_pin(&live) == self.registration).then_some(live)
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+        if changed && is_shared {
+            shared.health.own_record_sessions().record_changed();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn refresh_hub_identity(
     shared: &Shared,
     client: &dyn crate::subc::LocalManagementCall,
 ) -> Result<(), String> {
-    // Failed reads never replace a known authority. Explicit hub:null is a
-    // successful read and therefore withdraws the stored pin.
-    let pin = read_hub_identity(client).await?;
-    publish_hub_pin(shared, pin).await
+    let read = HubPinRead::capture(shared).await?;
+    let pin = read.read(shared, Some(client)).await?;
+    read.publish(shared, pin).await
 }
 
-/// Store the pin that ck-bus named for its own hub, and tell every connected
-/// computer if it is another one than before.
-pub(super) async fn publish_hub_pin(shared: &Shared, pin: Option<HubPin>) -> Result<(), String> {
+async fn read_pin_role(shared: &Shared) -> Result<EffectiveHubRole, String> {
     let store = Arc::clone(&shared.store);
     let own = shared.keypair.public().fingerprint();
-    let changed = crate::blocking::run_blocking("local hub pin publication", move || {
-        store.hub_update_local_pin(&own, pin)
+    crate::blocking::run_blocking("local hub pin state", move || {
+        store.hub_effective_role(&own)
     })
     .await
     .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())?;
-    if changed {
-        shared.health.own_record_sessions().record_changed();
-    }
-    Ok(())
+    .map_err(|error| error.to_string())
 }
 
 /// Store commits wake the refresh when a local choice or a peer's hello changes
 /// the hub. Retry if a read fails or a self-hub pin is missing.
 pub fn spawn_hub_pin_refresh(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
-    let client: Arc<dyn crate::subc::LocalManagementCall> = shared.dispatch.clone();
-    tokio::spawn(run_hub_pin_refresh(shared, client))
-}
-
-pub(crate) async fn run_hub_pin_refresh(
-    shared: Arc<Shared>,
-    client: Arc<dyn crate::subc::LocalManagementCall>,
-) {
-    run_hub_pin_refresh_with_idle(shared, client, || {}).await;
+    tokio::spawn(run_hub_pin_refresh_loop(shared, None, || {}))
 }
 
 /// The idle observer lets tests wait until the initial store read has finished
 /// before committing a choice, rather than racing startup against that commit.
+#[cfg(test)]
 pub(crate) async fn run_hub_pin_refresh_with_idle(
     shared: Arc<Shared>,
     client: Arc<dyn crate::subc::LocalManagementCall>,
+    before_wait: impl FnMut(),
+) {
+    run_hub_pin_refresh_loop(shared, Some(client), before_wait).await;
+}
+
+async fn run_hub_pin_refresh_loop(
+    shared: Arc<Shared>,
+    test_client: Option<Arc<dyn crate::subc::LocalManagementCall>>,
     mut before_wait: impl FnMut(),
 ) {
     let mut catalog = shared.catalog_tx.subscribe();
@@ -158,20 +225,20 @@ pub(crate) async fn run_hub_pin_refresh_with_idle(
         // Mark revisions seen before reading: a commit racing the read must
         // remain an unseen wake and cannot leave the task asleep on stale state.
         hub_updates.borrow_and_update();
-        let store = Arc::clone(&shared.store);
-        let hub =
-            crate::blocking::run_blocking("local hub pin state", move || store.hub_read()).await;
-        let (hub, state_retry_at) = match hub {
-            Ok(Ok(hub)) => (hub, None),
-            _ => (
+        let (role, state_retry_at) = match read_pin_role(&shared).await {
+            Ok(role) => (Some(role), None),
+            Err(_) => (
                 None,
                 Some(tokio::time::Instant::now() + HUB_PIN_RETRY_INTERVAL),
             ),
         };
-        let choice = hub.as_ref().map(|hub| hub.choice.clone());
-        let is_self = choice.as_ref().and_then(|c| c.fingerprint.as_deref()) == Some(own.as_str());
-        let missing = hub.as_ref().is_none_or(|hub| hub.pin.is_none());
-        let chosen_anew = choice_known && choice != previous_choice;
+        let is_self = role.as_ref().and_then(EffectiveHubRole::fingerprint) == Some(own.as_str());
+        let missing = role.as_ref().and_then(EffectiveHubRole::pin).is_none();
+        let choice_changed = match (&role, &previous_choice) {
+            (Some(current), Some(previous)) => !current.same_choice(previous),
+            _ => true,
+        };
+        let chosen_anew = choice_known && choice_changed;
         if is_self && (ckbus_reregistered || chosen_anew) {
             fast_retry = Some(0);
         } else if !missing && !unconfirmed {
@@ -180,12 +247,16 @@ pub(crate) async fn run_hub_pin_refresh_with_idle(
         }
         if is_self
             && (catalog_changed
-                || choice != previous_choice
+                || choice_changed
                 || ((missing || unconfirmed) && tokio::time::Instant::now() >= next_read))
         {
+            let request = HubPinRead::new(&shared, role.as_ref().expect("self role").clone());
             let read = tokio::select! {
                 () = shared.shutdown.cancelled() => return,
-                read = refresh_hub_identity(&shared, client.as_ref()) => read,
+                read = async {
+                    let pin = request.read(&shared, test_client.as_deref()).await?;
+                    request.publish(&shared, pin).await
+                } => read,
             };
             unconfirmed = read.is_err();
             // Log each new failure reason once, and the recovery, so a reply the
@@ -216,7 +287,7 @@ pub(crate) async fn run_hub_pin_refresh_with_idle(
         }
         // A failed state read cannot consume a pending catalog or choice change.
         if state_retry_at.is_none() {
-            previous_choice = choice;
+            previous_choice = role;
             choice_known = true;
             catalog_changed = false;
             ckbus_reregistered = false;
@@ -241,6 +312,10 @@ pub(crate) async fn run_hub_pin_refresh_with_idle(
     }
 }
 
+fn ckbus_target_pin(catalog: &CatalogWatchValue) -> Option<subc_control::RouteTargetPin> {
+    catalog.as_ref()?.as_ref().ok()?.target_pin("ckbus")
+}
+
 fn ckbus_registration(catalog: &CatalogWatchValue) -> Option<crate::subc::ModulePhoneDeclaration> {
     // The observation includes registration identity for every module, even
     // modules that declare no phone operations, so restarts wake the read too.
@@ -258,7 +333,37 @@ impl RendezvousRuntime {
     pub fn hub_read(&self) -> Result<Value, StoreError> {
         #[cfg(test)]
         self.count_inventory_read();
-        self.hub_projection(self.shared.store.hub_read()?.as_ref(), false)
+        self.hub_projection(&self.hub_role()?, false)
+    }
+
+    pub(crate) fn hub_role(&self) -> Result<EffectiveHubRole, StoreError> {
+        self.shared
+            .store
+            .hub_effective_role(&self.own_fingerprint())
+    }
+
+    pub(crate) fn hub_legacy_bus_read(&self) -> Result<Option<Value>, StoreError> {
+        #[cfg(test)]
+        self.count_inventory_read();
+        let role = self.hub_role()?;
+        if let EffectiveHubChoice::Detached(hub) = &role.choice {
+            // A legacy bus cannot safely resume a pending detachment.
+            if hub.pending_leave.is_some() {
+                return Ok(None);
+            }
+            if !self.can_project_own_hub()? {
+                return Ok(Some(json!({"hub": null})));
+            }
+        }
+        self.hub_projection(&role, false).map(Some)
+    }
+
+    fn can_project_own_hub(&self) -> Result<bool, StoreError> {
+        let own = self.shared.keypair.public();
+        Ok(
+            !self.router.transiently_tombstoned(own)
+                && !self.shared.store.rdv_is_tombstoned(own)?,
+        )
     }
 
     pub(crate) fn hub_account_display_name(
@@ -277,21 +382,27 @@ impl RendezvousRuntime {
 
     pub(super) fn hub_projection(
         &self,
-        hub: Option<&HubAnnouncement>,
+        role: &EffectiveHubRole,
         include_unpaired: bool,
     ) -> Result<Value, StoreError> {
-        let Some(hub) = hub else {
-            return Ok(json!({"hub": null}));
+        let hub = match &role.choice {
+            EffectiveHubChoice::Detached(hub) => {
+                return Ok(crate::hub::role_body(
+                    &hub.fingerprint,
+                    &hub.generation,
+                    hub.pin.as_ref(),
+                    true,
+                ));
+            }
+            EffectiveHubChoice::Shared(Some(hub)) => hub,
+            EffectiveHubChoice::Shared(None) => return Ok(json!({"hub": null})),
         };
         let Some(fingerprint) = hub.choice.fingerprint.as_deref() else {
             return Ok(json!({"hub": null}));
         };
-        let own = self.shared.keypair.public();
-        let is_self = fingerprint == own.fingerprint();
+        let is_self = fingerprint == self.own_fingerprint();
         if is_self {
-            if !self.router.transiently_tombstoned(own)
-                && !self.shared.store.rdv_is_tombstoned(own)?
-            {
+            if self.can_project_own_hub()? {
                 return Ok(crate::hub::read_body(hub, true));
             }
             return Ok(json!({"hub": null}));

@@ -5278,14 +5278,15 @@ first. A Connected Devices that serves it has `hub-move/v1` in its manifest's
 `capabilities.provides`. That doesn't say whether Agents and Projects can hold moves
 back at this moment; `hub_move_unavailable` does. `callosum.hub_set` is unchanged.
 
-`callosum.hub_move_read {}` returns the recorded choice, also if that computer can't
+`callosum.hub_move_read {}` returns this computer's effective choice, also if that computer can't
 be used from here, and also while Agents and Projects isn't running:
 
 ```json
 {"shown_main":"<64 hex>","fingerprint":"0123456789abcdef0123456789abcdef"}
 ```
 
-`fingerprint` is absent without a choice and after a cleared one. `shown_main` names
+`fingerprint` is absent without a choice and after a cleared one. While detached,
+the effective choice is this computer, not the retained shared choice. `shown_main` names
 exactly this choice. Callers pass it back and don't take it apart. It is the lowercase
 hexadecimal SHA-256 of the RFC 8785 JSON of
 
@@ -5293,10 +5294,22 @@ hexadecimal SHA-256 of the RFC 8785 JSON of
 {"computer":"<own fingerprint>","fingerprint":"<fingerprint or null>","generation":"<decimal>","kind":"computer","set_by":"<fingerprint or null>"}
 ```
 
-`kind` is the one of the recorded choice, `none` for a cleared one. Without any choice
-it is `absent`, with generation `"0"` and both fingerprints `null`. The same main computer
-chosen again has another `shown_main`. It differs between computers, so never compare
-the values of two of them.
+`kind` is the one of the shared choice, `none` for a cleared one. Without any choice
+it is `absent`, with generation `"0"` and `fingerprint` and `set_by` both `null`.
+While detached, `kind` is `computer`, `fingerprint` equals `computer`, `generation`
+is the saved local generation verbatim, and `set_by` is `null`. A private role revision
+advances on leave and rejoin. Include it as `role_revision` in decimal text unless it
+is zero. A rejoin to the identical shared choice has a different token. The token
+also differs between computers, so never compare the values of two of them.
+
+For `computer` `11111111111111111111111111111111`, a shared choice of
+`22222222222222222222222222222222` at generation `"3"` set by that same computer gives:
+
+| State | `generation` | `role_revision` | `shown_main` |
+| --- | --- | --- | --- |
+| Before leaving | `"3"` | omitted | `6553b1c4ab10e6c090677daaafe8d60a2e44fc2c8861cc1e0726e2af75858db1` |
+| Detached with a saved generation of `"007"` | `"007"` | `"1"` | `3e6e07b8d7d295a8ebee683a23f124f650548121f1365caa8f0641a6eeb0d6b4` |
+| Rejoined to the identical shared choice | `"3"` | `"2"` | `d6fd66d89266338ed6a08c14732d720e512d53678af8df74e2d5dfac40706efd` |
 
 `callosum.hub_move` takes exactly two members: `shown_main`, and either
 `"self":true` or `"fingerprint":"<32 hex>"` for a currently paired computer. The

@@ -1,7 +1,7 @@
 use super::*;
 use crate::devices_read::fixture::InventoryFixture;
 use crate::roster::{DeviceClass, LocalTrust, RosterEntry};
-use fed_core::frame::HubAnnouncement;
+use fed_core::frame::{HubAnnouncement, HubChoice};
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 
@@ -189,7 +189,7 @@ impl Rig {
     }
 
     fn shown(&self) -> String {
-        shown_main(&self.own(), self.choice().as_ref())
+        shown_main(&self.own(), &self.f.runtime.hub_role().unwrap())
     }
 
     fn to_self(&self) -> Value {
@@ -261,6 +261,14 @@ fn hub_move_reference_covers_every_member_of_the_choice() {
     };
     let set_by = "22222222222222222222222222222222";
     let chosen = choice("computer", Some(OTHER), 3, set_by);
+    let shared = |choice: Option<&HubChoice>, role_revision| EffectiveHubRole {
+        role_revision,
+        choice: EffectiveHubChoice::Shared(
+            choice
+                .cloned()
+                .map(|choice| HubAnnouncement { choice, pin: None }),
+        ),
+    };
     for (canonical, choice) in [
         (
             format!(
@@ -282,22 +290,49 @@ fn hub_move_reference_covers_every_member_of_the_choice() {
         ),
     ] {
         assert_eq!(
-            shown_main(OTHER, choice),
+            shown_main(OTHER, &shared(choice, 0)),
             hex::encode(Sha256::digest(canonical.as_bytes()))
         );
     }
     let mut seen = std::collections::BTreeSet::from([
-        shown_main(OTHER, Some(&chosen)),
-        shown_main(set_by, Some(&chosen)),
+        shown_main(OTHER, &shared(Some(&chosen), 0)),
+        shown_main(set_by, &shared(Some(&chosen), 0)),
     ]);
     for other in [
         choice("computer", Some(set_by), 3, set_by),
         choice("computer", Some(OTHER), 4, set_by),
         choice("computer", Some(OTHER), 3, OTHER),
     ] {
-        seen.insert(shown_main(OTHER, Some(&other)));
+        seen.insert(shown_main(OTHER, &shared(Some(&other), 0)));
     }
     assert_eq!(seen.len(), 5);
+
+    let remote = choice("computer", Some(set_by), 3, set_by);
+    let detached = EffectiveHubRole {
+        role_revision: 1,
+        choice: EffectiveHubChoice::Detached(crate::store::DetachedHubRole {
+            fingerprint: OTHER.into(),
+            generation: "007".into(),
+            pin: None,
+            pending_leave: None,
+        }),
+    };
+    for (role, expected) in [
+        (
+            shared(Some(&remote), 0),
+            "6553b1c4ab10e6c090677daaafe8d60a2e44fc2c8861cc1e0726e2af75858db1",
+        ),
+        (
+            detached,
+            "3e6e07b8d7d295a8ebee683a23f124f650548121f1365caa8f0641a6eeb0d6b4",
+        ),
+        (
+            shared(Some(&remote), 2),
+            "d6fd66d89266338ed6a08c14732d720e512d53678af8df74e2d5dfac40706efd",
+        ),
+    ] {
+        assert_eq!(shown_main(OTHER, &role), expected);
+    }
 }
 
 #[tokio::test]
@@ -418,6 +453,7 @@ async fn hub_move_refuses_whatever_changed_during_the_question_or_the_hold() {
     enum Change {
         Other,
         SameAgain,
+        LeftAndRejoined,
         Cleared,
         PairedAgain,
         Unpaired,
@@ -427,6 +463,7 @@ async fn hub_move_refuses_whatever_changed_during_the_question_or_the_hold() {
     for change in [
         Change::Other,
         Change::SameAgain,
+        Change::LeftAndRejoined,
         Change::Cleared,
         Change::PairedAgain,
         Change::Unpaired,
@@ -442,6 +479,7 @@ async fn hub_move_refuses_whatever_changed_during_the_question_or_the_hold() {
                 Change::OwnRenamed => rig.to_self(),
                 _ => rig.to_peer(),
             };
+            let shown_before = params.clone();
             let changing = Arc::downgrade(&rig);
             let apply = move || {
                 let rig = changing.upgrade().unwrap();
@@ -451,6 +489,11 @@ async fn hub_move_refuses_whatever_changed_during_the_question_or_the_hold() {
                         rig.choose(Some(OTHER));
                         rig.choose(Some(original));
                     }
+                    Change::LeftAndRejoined => rig.sql(
+                        "BEGIN; INSERT INTO hub_detachment (singleton, previous_generation, finalized)
+                         VALUES (1, '007', 1); COMMIT;
+                         DELETE FROM hub_detachment;",
+                    ),
                     Change::Cleared => rig.choose(None),
                     // Only the store knows yet, so its transaction has to notice.
                     Change::PairedAgain => {
@@ -482,7 +525,9 @@ async fn hub_move_refuses_whatever_changed_during_the_question_or_the_hold() {
             let (code, detail) = error(outcome);
             let expected = match change {
                 Change::Other => ("hub_choice_changed", json!({ "fingerprint": OTHER })),
-                Change::SameAgain => ("hub_choice_changed", json!({ "fingerprint": original })),
+                Change::SameAgain | Change::LeftAndRejoined => {
+                    ("hub_choice_changed", json!({ "fingerprint": original }))
+                }
                 Change::Cleared => ("hub_choice_changed", Value::Null),
                 Change::PairedAgain | Change::Unpaired => ("fed_not_paired", detail.clone()),
                 Change::PeerRenamed | Change::OwnRenamed => ("fed_target_unavailable", Value::Null),
@@ -506,6 +551,51 @@ async fn hub_move_refuses_whatever_changed_during_the_question_or_the_hold() {
             let now = rig.choice().unwrap();
             assert_ne!(now.fingerprint, Some(rig.peer.fingerprint()), "{context}");
             assert_ne!(now.fingerprint, Some(rig.own()), "{context}");
+            if matches!(change, Change::LeftAndRejoined) {
+                assert_eq!(
+                    error(rig.yes(shown_before.clone()).await),
+                    (
+                        "hub_choice_changed".into(),
+                        json!({"fingerprint": original})
+                    )
+                );
+                rig.sql(
+                    "INSERT INTO hub_detachment (singleton, previous_generation, finalized)
+                     VALUES (1, '007', 1)",
+                );
+                let reply = read(
+                    Some(rig.f.runtime.clone()),
+                    Some(&Principal::Direct),
+                    &json!({"params": {}}),
+                )
+                .await;
+                let HandlerOutcome::Response(body) = reply else {
+                    panic!("{reply:?}")
+                };
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).unwrap(),
+                    json!({"fingerprint": rig.own(), "shown_main": rig.shown()})
+                );
+                assert_eq!(
+                    error(rig.yes(shown_before).await),
+                    (
+                        "hub_choice_changed".into(),
+                        json!({"fingerprint": rig.own()})
+                    )
+                );
+                assert_done(
+                    rig.ask(rig.to_self(), |_| async {
+                        panic!("no question while detached and selecting this computer")
+                    })
+                    .await,
+                );
+                assert_eq!(
+                    error(rig.yes(rig.to_peer()).await).0,
+                    "hub_leave_unavailable"
+                );
+                rig.sql("DELETE FROM hub_detachment");
+                assert_done(rig.yes(rig.to_peer()).await);
+            }
         }
     }
 }

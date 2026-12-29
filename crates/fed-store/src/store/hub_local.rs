@@ -38,12 +38,33 @@ impl EffectiveHubRole {
             EffectiveHubChoice::Detached(hub) => Some(&hub.fingerprint),
         }
     }
+
+    pub fn pin(&self) -> Option<&HubPin> {
+        match &self.choice {
+            EffectiveHubChoice::Shared(hub) => hub.as_ref()?.pin.as_ref(),
+            EffectiveHubChoice::Detached(hub) => hub.pin.as_ref(),
+        }
+    }
+
+    /// Compare the identity of the choice, not its pin or leave acknowledgment.
+    pub fn same_choice(&self, other: &Self) -> bool {
+        self.role_revision == other.role_revision
+            && match (&self.choice, &other.choice) {
+                (EffectiveHubChoice::Shared(a), EffectiveHubChoice::Shared(b)) => {
+                    a.as_ref().map(|hub| &hub.choice) == b.as_ref().map(|hub| &hub.choice)
+                }
+                (EffectiveHubChoice::Detached(a), EffectiveHubChoice::Detached(b)) => {
+                    a.fingerprint == b.fingerprint && a.generation == b.generation
+                }
+                _ => false,
+            }
+    }
 }
 
 /// Read under one transaction so the revision, choice and pin can't come from
 /// different roles. Only a detached role needs the caller's own fingerprint.
 pub(super) fn read_effective(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     own: impl FnOnce() -> rusqlite::Result<String>,
 ) -> rusqlite::Result<EffectiveHubRole> {
     let (role_revision, detached) = tx.query_row(
