@@ -527,9 +527,9 @@ fn read_admission(answer: Result<Vec<u8>, LocalManagementCallError>, now_ms: i64
         }
         "request_key_reused" => "This change was already ended. Try again.",
         _ => {
-            tracing::warn!(target: "runtime", code, "Agents and Projects didn't confirm a hold on Fonso moves");
-            // It turned the request itself away. It would do the same with the
-            // cancellation, and the key could never be settled.
+            tracing::warn!(target: "runtime", error = %code, "Agents and Projects didn't confirm a hold on Fonso moves");
+            // These codes turn the request itself away, so there is no hold. A
+            // cancellation would be turned away, too, and never settle the key.
             return if matches!(
                 code,
                 "write_not_permitted" | "caller_forbidden" | "invalid_request" | "invalid_params"
@@ -579,7 +579,7 @@ async fn cancel_pending(store: &Arc<FedStore>, holds: &dyn MoveHolds) -> bool {
     let answer = holds.call(hold_call("hub.cancel_move", &key)).await;
     if !settles(&answer) {
         let code = answer.err().and_then(|error| error.code);
-        tracing::warn!(target: "runtime", ?code,
+        tracing::warn!(target: "runtime", error = %code.as_deref().unwrap_or("no usable answer"),
             "could not end the hold of an unfinished main computer change; trying again later");
         return false;
     }
