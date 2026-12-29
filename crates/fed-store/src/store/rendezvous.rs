@@ -485,18 +485,7 @@ impl FedStore {
     pub fn rdv_own_registry_name(&self, own: PublicKey) -> Result<Option<String>, StoreError> {
         self.store.with_conn(|conn| {
             let snapshot = conn.unchecked_transaction()?;
-            if !super::pairing::bound(&snapshot)? {
-                return Ok(None);
-            }
-            snapshot
-                .query_row(
-                    "SELECT name FROM rdv_own_registry_name
-                     WHERE own_pubkey_hex = ?1
-                       AND binding = (SELECT binding FROM qr_account_snapshot WHERE id = 1)",
-                    rusqlite::params![own.to_hex()],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
+            own_registry_name_conn(&snapshot, own)
         })
     }
 
@@ -2532,6 +2521,24 @@ impl FedStore {
             )
         })
     }
+}
+
+/// [`FedStore::rdv_own_registry_name`] on a caller's connection.
+pub(super) fn own_registry_name_conn(
+    conn: &rusqlite::Connection,
+    own: PublicKey,
+) -> rusqlite::Result<Option<String>> {
+    if !super::pairing::bound(conn)? {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT name FROM rdv_own_registry_name
+         WHERE own_pubkey_hex = ?1
+           AND binding = (SELECT binding FROM qr_account_snapshot WHERE id = 1)",
+        rusqlite::params![own.to_hex()],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
 }
 
 /// [`FedStore::rdv_is_tombstoned`] on a caller's connection, so a transaction

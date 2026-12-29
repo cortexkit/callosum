@@ -87,7 +87,7 @@ pub use introduce::fixture as introduce_test_support;
 mod phone_management;
 pub use phone_management::{
     ApprovalCapability, CurrentDevicePairing, CurrentPhoneStatus, PhoneApprovalKeyStatus,
-    PhoneManagementDevice, PhoneManagementSnapshot,
+    PhoneManagementDevice, PhoneManagementSnapshot, PhonePageSnapshot,
 };
 
 #[path = "store/phone_retirement.rs"]

@@ -539,16 +539,8 @@ impl FedStore {
     /// Every introduction that this computer makes or made within the last 30
     /// days, the newest first.
     pub fn introductions_made(&self, now: u64) -> Result<Vec<Made>, StoreError> {
-        self.store.with_conn(|conn| {
-            conn.prepare_cached(concat!(
-                "SELECT ",
-                made_columns!(),
-                " FROM introductions_made WHERE created_ms > ?1
-                  ORDER BY created_ms DESC, rowid DESC"
-            ))?
-            .query_map([sql_integer(now.saturating_sub(LIFETIME_MS))?], made_row)?
-            .collect()
-        })
+        self.store
+            .with_conn(|conn| introductions_made_conn(conn, now))
     }
 
     /// The machine ids of all computers whose pairing works, as bound at the
@@ -683,6 +675,20 @@ impl FedStore {
         }
         Ok(())
     }
+}
+
+pub(super) fn introductions_made_conn(
+    conn: &rusqlite::Connection,
+    now: u64,
+) -> rusqlite::Result<Vec<Made>> {
+    conn.prepare_cached(concat!(
+        "SELECT ",
+        made_columns!(),
+        " FROM introductions_made WHERE created_ms > ?1
+          ORDER BY created_ms DESC, rowid DESC"
+    ))?
+    .query_map([sql_integer(now.saturating_sub(LIFETIME_MS))?], made_row)?
+    .collect()
 }
 
 fn running_conn(

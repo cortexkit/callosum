@@ -148,7 +148,38 @@ pub(super) fn approval_capability_conn(
     }
 }
 
+/// Local facts for one page. The choice is the recorded one; the runtime
+/// shows it only when the chosen computer is still usable.
+pub struct PhonePageSnapshot {
+    pub management: PhoneManagementSnapshot,
+    pub own_name: Option<String>,
+    pub own_tombstoned: bool,
+    pub choice: Option<fed_core::frame::HubChoice>,
+    pub made: Vec<introduce::Made>,
+}
+
 impl FedStore {
+    pub fn phone_page_snapshot(
+        &self,
+        own: PublicKey,
+        caller: PublicKey,
+        expected_counter: u64,
+        now: u64,
+    ) -> Result<PhonePageSnapshot, StoreError> {
+        // A re-pair can change membership, the hub and introduction history
+        // together. Do not fetch any of them on a second connection.
+        self.store.with_read(|conn| {
+            Ok(PhonePageSnapshot {
+                management: self.phone_management_conn(conn, caller, expected_counter)?,
+                own_name: super::rendezvous::own_registry_name_conn(conn, own)?
+                    .map(|name| fed_core::pairing::display_safe(&name)),
+                own_tombstoned: rdv_is_tombstoned_conn(conn, &own.to_hex())?,
+                choice: super::hub::read(conn)?.map(|hub| hub.choice),
+                made: introduce::introductions_made_conn(conn, now)?,
+            })
+        })
+    }
+
     pub fn current_phone(
         &self,
         caller: PublicKey,
@@ -166,43 +197,50 @@ impl FedStore {
         caller: PublicKey,
         expected_counter: u64,
     ) -> Result<PhoneManagementSnapshot, StoreError> {
+        self.store
+            .with_read(|conn| self.phone_management_conn(conn, caller, expected_counter))
+    }
+
+    fn phone_management_conn(
+        &self,
+        conn: &rusqlite::Connection,
+        caller: PublicKey,
+        expected_counter: u64,
+    ) -> rusqlite::Result<PhoneManagementSnapshot> {
         let incarnation = self.incarnation();
-        self.store.with_read(|conn| {
-            let status = current_phone_conn(conn, incarnation, caller, expected_counter)?;
-            let caller_approval_key = (status == CurrentPhoneStatus::Current).then(|| {
-                let pairing = consent_key::pairing_id(incarnation, expected_counter);
-                match consent_key::strong_phone_key_conn(conn, &caller.to_hex(), &pairing) {
-                    Ok(Some(_)) => PhoneApprovalKeyStatus::Registered,
-                    Ok(None) => PhoneApprovalKeyStatus::Missing,
-                    Err(_) => PhoneApprovalKeyStatus::Unreadable,
-                }
-            });
-            let mut devices = Vec::new();
-            for (key, entry) in roster::roster_entries_conn(conn)? {
-                let Some(pairing) = current_device_from_entry(conn, incarnation, key, &entry)?
-                else {
-                    continue;
-                };
-                let approval = approval_capability_conn(conn, incarnation, &pairing);
-                let introduction_eligible = match pairing.class {
-                    Some(DeviceClass::Computer) => introduce::working_computer(conn, key)
-                        .map(|working| working.is_some_and(|working| working.machine_id.is_some()))
-                        .ok(),
-                    Some(_) => Some(false),
-                    None => None,
-                };
-                devices.push(PhoneManagementDevice {
-                    pairing,
-                    name: paired_devices::paired_device_name_conn(conn, key)?,
-                    approval,
-                    introduction_eligible,
-                });
+        let status = current_phone_conn(conn, incarnation, caller, expected_counter)?;
+        let caller_approval_key = (status == CurrentPhoneStatus::Current).then(|| {
+            let pairing = consent_key::pairing_id(incarnation, expected_counter);
+            match consent_key::strong_phone_key_conn(conn, &caller.to_hex(), &pairing) {
+                Ok(Some(_)) => PhoneApprovalKeyStatus::Registered,
+                Ok(None) => PhoneApprovalKeyStatus::Missing,
+                Err(_) => PhoneApprovalKeyStatus::Unreadable,
             }
-            Ok(PhoneManagementSnapshot {
-                caller: status,
-                caller_approval_key,
-                devices,
-            })
+        });
+        let mut devices = Vec::new();
+        for (key, entry) in roster::roster_entries_conn(conn)? {
+            let Some(pairing) = current_device_from_entry(conn, incarnation, key, &entry)? else {
+                continue;
+            };
+            let approval = approval_capability_conn(conn, incarnation, &pairing);
+            let introduction_eligible = match pairing.class {
+                Some(DeviceClass::Computer) => introduce::working_computer(conn, key)
+                    .map(|working| working.is_some_and(|working| working.machine_id.is_some()))
+                    .ok(),
+                Some(_) => Some(false),
+                None => None,
+            };
+            devices.push(PhoneManagementDevice {
+                pairing,
+                name: paired_devices::paired_device_name_conn(conn, key)?,
+                approval,
+                introduction_eligible,
+            });
+        }
+        Ok(PhoneManagementSnapshot {
+            caller: status,
+            caller_approval_key,
+            devices,
         })
     }
 }

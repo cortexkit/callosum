@@ -975,6 +975,17 @@ fn guarded_phone_introduction_pins_pairings_and_rejects_competing_work() {
     assert_eq!((new.left.key, new.left.generation), left);
     assert_eq!((new.right.key, new.right.generation), right);
     assert_eq!(rows(), std::slice::from_ref(&new));
+    let page = store
+        .phone_page_snapshot(rig.fixture.local.public(), caller.0, caller.1, now)
+        .unwrap();
+    assert_eq!(page.made, std::slice::from_ref(&new));
+    assert_eq!(
+        page.management,
+        store.phone_management_snapshot(caller.0, caller.1).unwrap()
+    );
+    assert_eq!(page.choice, store.hub_read().unwrap().map(|hub| hub.choice));
+    assert!(!page.own_tombstoned);
+    assert!(page.own_name.is_none());
     store
         .introduction_report(b, left.1, new.id, refused(Refused::Declined), now)
         .unwrap();
