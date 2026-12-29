@@ -18,6 +18,7 @@ use super::{
 
 const CHALLENGE_PATH: &str = "/v1/device/removals/other/challenge";
 const DECIDE_PATH: &str = "/v1/device/removals/other";
+const MAX_RENDEZVOUS_ENTRIES: usize = 50;
 
 /// A selected computer's Connected Devices entry, bound to the account that listed it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,10 +78,10 @@ impl OtherRemovalTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemovalScope {
-    /// Only the selected connection. Another entry may still be on the account.
+    /// The selected rendezvous entry and any linked rendezvous entries, without a machine entry.
     Entry,
-    /// The service identified both halves of the computer. This is not a statement about
-    /// backup access or what other credentials the computer held.
+    /// The selected rendezvous entry, its machine entry, and any linked rendezvous entries.
+    /// This does not describe backup access or other credentials.
     Account,
 }
 
@@ -132,7 +133,8 @@ impl PreparedOtherRemoval {
         self.scope
     }
 
-    /// The selected Connected Devices entry comes first.
+    /// The selected Connected Devices entry comes first, followed by the machine entry for
+    /// account scope, then any additional rendezvous entries in device ID order.
     pub fn entries(&self) -> &[RemovalEntry] {
         &self.entries
     }
@@ -162,7 +164,7 @@ pub struct OtherRemovalResult {
 pub enum OtherRemoval {
     Removed(Box<OtherRemovalResult>),
     /// No reply settled whether the signed request counted. Refresh the device list before
-    /// deciding what to do next; a missing entry does not prove that both halves are gone.
+    /// deciding what to do next; one missing entry does not prove all reviewed entries are gone.
     Unconfirmed {
         cause: ApprovalError,
     },
@@ -208,7 +210,7 @@ impl ApprovalClient {
             )
             .await?;
         let line = check_other_challenge(&reply.value, registration, &target)?;
-        let (scope, entries) = entries_from_headers(&reply.removal_headers, &target)?;
+        let (scope, entries) = entries_from_headers(&reply.removal_headers, &target, &own_device)?;
         let warning = LastApproverWarning::read(&reply.removal_headers)?;
         let checked = ReviewedChallenge::new(self, reply.value, line, warning, reply.date_ms)?;
         Ok(PreparedOtherRemoval {
@@ -339,6 +341,7 @@ fn check_other_challenge(
 fn entries_from_headers(
     headers: &HeaderMap,
     target: &OtherRemovalTarget,
+    actor_device_id: &str,
 ) -> Result<(RemovalScope, Vec<RemovalEntry>), ApprovalError> {
     let invalid = ApprovalError::InvalidReply;
     let scope = match single_header(headers, "ck-removal-scope")? {
@@ -360,8 +363,6 @@ fn entries_from_headers(
         roster: RemovalRoster::Rendezvous,
         device_id: id.into(),
     }];
-    // A phone can remove a computer, not a second phone. For computers an account-wide
-    // result therefore needs the paired machine key; an unpaired entry is only entry scope.
     if scope == RemovalScope::Account {
         let Some(("machine", id)) = listed.next().and_then(|entry| entry.split_once(':')) else {
             return Err(invalid);
@@ -373,8 +374,27 @@ fn entries_from_headers(
             device_id: id.into(),
         });
     }
-    if listed.next().is_some() {
-        return Err(invalid);
+    // The target stays first even if a linked entry's ID sorts before it. Only the linked
+    // entries are sorted, so check separately that none repeats the target or names the actor.
+    let mut previous = None;
+    for (index, entry) in listed.enumerate() {
+        let Some(("rendezvous", id)) = entry.split_once(':') else {
+            return Err(invalid);
+        };
+        if index >= MAX_RENDEZVOUS_ENTRIES - 1
+            || id == target.device_id
+            || id == actor_device_id
+            || previous.is_some_and(|earlier| id <= earlier)
+        {
+            return Err(invalid);
+        }
+        id.parse::<wire::X25519PublicKey>()
+            .map_err(|_| ApprovalError::InvalidReply)?;
+        entries.push(RemovalEntry {
+            roster: RemovalRoster::Rendezvous,
+            device_id: id.into(),
+        });
+        previous = Some(id);
     }
     Ok((scope, entries))
 }

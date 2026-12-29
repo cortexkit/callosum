@@ -12,6 +12,8 @@ const CHALLENGE: &str = "/v1/device/removals/other/challenge";
 const DECIDE: &str = "/v1/device/removals/other";
 const PAIR: (&str, &str) = ("phone (off): challenge", "phone (off): decide");
 const DESKTOP: (&str, &str) = ("phone: desktop app challenge", "phone: desktop app removal");
+const HOST_MACHINE: &str = "01R0JWVT40GX5CK03A45C6M9CW";
+const HOSTED_APP: &str = "e5cde2019dc0b3e464d3d8e12952426e0acca21beabd1e499fb0265bd1e9614d";
 
 fn parse(body: &Value) -> Value {
     serde_json::from_str(text(body, "body")).unwrap()
@@ -41,9 +43,31 @@ struct Sample {
 
 impl Sample {
     fn new((challenge, signed): (&str, &str)) -> Self {
-        let challenge = removal_recording(challenge);
+        Self::from_recordings(removal_recording(challenge), removal_recording(signed))
+    }
+
+    fn hosted() -> Self {
+        let recordings: Value = serde_json::from_str(include_str!(
+            "../../../../test-vectors/device-host-v1/routes.json"
+        ))
+        .unwrap();
+        let case = |name: &str| {
+            recordings["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == name)
+                .unwrap_or_else(|| panic!("missing recording: {name}"))
+                .clone()
+        };
+        Self::from_recordings(
+            case("phone asks to remove the computer"),
+            case("phone removes the computer and its hosted app"),
+        )
+    }
+
+    fn from_recordings(challenge: Value, signed: Value) -> Self {
         let wire = parse(&challenge["reply"]);
-        let signed = removal_recording(signed);
         let row = registry_row(
             text(&wire, "target_device_id"),
             text(&wire, "ed25519_pubkey_hex"),
@@ -146,16 +170,31 @@ impl Sample {
 
 #[tokio::test]
 async fn approvals_other_removal_replays_phone_recordings() {
-    for (names, scope, lose_reply) in [
-        (PAIR, RemovalScope::Account, false),
+    let machine = "01R0JWVT40GXFS8PZKJ2D6G0YZ";
+    for (sample, scope, machine_id, linked_id, lose_reply) in [
         (
-            ("phone (enforced): challenge", "phone (enforced): decide"),
+            Sample::new(PAIR),
             RemovalScope::Account,
+            Some(machine),
+            None,
+            false,
+        ),
+        (
+            Sample::new(("phone (enforced): challenge", "phone (enforced): decide")),
+            RemovalScope::Account,
+            Some(machine),
+            None,
             true,
         ),
-        (DESKTOP, RemovalScope::Entry, false),
+        (Sample::new(DESKTOP), RemovalScope::Entry, None, None, false),
+        (
+            Sample::hosted(),
+            RemovalScope::Account,
+            Some(HOST_MACHINE),
+            Some(HOSTED_APP),
+            false,
+        ),
     ] {
-        let sample = Sample::new(names);
         let service = Service::new().await;
         service.set(CHALLENGE, [recorded_removal_reply(&sample.challenge)]);
         let reply = recorded_removal_reply(&sample.signed);
@@ -177,16 +216,16 @@ async fn approvals_other_removal_replays_phone_recordings() {
         assert_eq!(prepared.target(), &sample.target);
         assert_eq!(prepared.scope(), scope);
         let entries = prepared.entries().to_vec();
-        assert_eq!(entries[0].roster(), RemovalRoster::Rendezvous);
-        assert_eq!(entries[0].device_id(), sample.target.device_id());
-        match scope {
-            RemovalScope::Account => {
-                assert_eq!(entries.len(), 2);
-                assert_eq!(entries[1].roster(), RemovalRoster::Machine);
-                assert_eq!(entries[1].device_id(), "01R0JWVT40GXFS8PZKJ2D6G0YZ");
-            }
-            RemovalScope::Entry => assert_eq!(entries.len(), 1),
-        }
+        let mut expected = vec![(RemovalRoster::Rendezvous, sample.target.device_id())];
+        expected.extend(machine_id.map(|id| (RemovalRoster::Machine, id)));
+        expected.extend(linked_id.map(|id| (RemovalRoster::Rendezvous, id)));
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (entry.roster(), entry.device_id()))
+                .collect::<Vec<_>>(),
+            expected
+        );
         assert_eq!(service.posts(), [CHALLENGE]);
         assert_eq!(person.asked(), 0);
 
@@ -280,6 +319,136 @@ async fn approvals_other_removal_does_not_prepare_mismatched_target_or_metadata(
         sample.prepare(&client).await.last_approver_warning(),
         LastApproverWarning::Warned
     );
+
+    let target = format!("rendezvous:{}", sample.target.device_id());
+    let actor = format!("rendezvous:{}", sample.key.device_id);
+    let machine = format!("machine:{HOST_MACHINE}");
+    let first_id = "2a".repeat(32);
+    let second_id = "3b".repeat(32);
+    let first = format!("rendezvous:{first_id}");
+    let second = format!("rendezvous:{second_id}");
+    let preview = |scope: &str, entries: String| {
+        let mut reply = sample.challenge.clone();
+        reply["reply"]["headers"]["ck-removal-scope"] = json!(scope);
+        reply["reply"]["headers"]["ck-removal-entries"] = json!(entries);
+        service.set(CHALLENGE, [recorded_removal_reply(&reply)]);
+    };
+
+    preview("entry", format!("{target}, {first}, {second}"));
+    let prepared = sample.prepare(&client).await;
+    assert_eq!(prepared.scope(), RemovalScope::Entry);
+    assert_eq!(
+        prepared
+            .entries()
+            .iter()
+            .map(|entry| (entry.roster(), entry.device_id()))
+            .collect::<Vec<_>>(),
+        [
+            (RemovalRoster::Rendezvous, sample.target.device_id()),
+            (RemovalRoster::Rendezvous, &first_id),
+            (RemovalRoster::Rendezvous, &second_id),
+        ]
+    );
+    for (name, scope, rows) in [
+        (
+            "target not first",
+            "entry",
+            format!("{first}, {target}, {second}"),
+        ),
+        (
+            "linked IDs not sorted",
+            "entry",
+            format!("{target}, {second}, {first}"),
+        ),
+        (
+            "duplicate target",
+            "entry",
+            format!("{target}, {first}, {target}"),
+        ),
+        (
+            "duplicate linked ID",
+            "entry",
+            format!("{target}, {first}, {first}"),
+        ),
+        (
+            "actor included",
+            "entry",
+            format!("{target}, {first}, {actor}"),
+        ),
+        (
+            "machine in entry scope",
+            "entry",
+            format!("{target}, {machine}, {first}, {second}"),
+        ),
+        (
+            "account machine missing",
+            "account",
+            format!("{target}, {first}, {second}"),
+        ),
+        (
+            "account machine too late",
+            "account",
+            format!("{target}, {first}, {machine}, {second}"),
+        ),
+        (
+            "second machine",
+            "account",
+            format!("{target}, {machine}, {first}, {machine}"),
+        ),
+        (
+            "lowercase ULID",
+            "account",
+            format!("{target}, {}, {first}", machine.to_ascii_lowercase()),
+        ),
+        (
+            "uppercase rendezvous ID",
+            "entry",
+            format!(
+                "{target}, rendezvous:{}, {second}",
+                first_id.to_ascii_uppercase()
+            ),
+        ),
+        (
+            "short rendezvous ID",
+            "entry",
+            format!("{target}, rendezvous:2a, {second}"),
+        ),
+    ] {
+        preview(scope, rows);
+        let result = guarded(client.prepare_other_removal(
+            &sample.token,
+            &sample.key,
+            sample.target.clone(),
+        ))
+        .await;
+        assert_eq!(result.err(), Some(ApprovalError::InvalidReply), "{name}");
+    }
+
+    let linked: Vec<_> = (2..=51)
+        .map(|id| format!("rendezvous:{id:02x}{:062x}", 0))
+        .collect();
+    for (scope, prefix, machine_count) in [
+        ("entry", target.clone(), 0),
+        ("account", format!("{target}, {machine}"), 1),
+    ] {
+        preview(scope, format!("{prefix}, {}", linked[..49].join(", ")));
+        assert_eq!(
+            sample.prepare(&client).await.entries().len(),
+            50 + machine_count
+        );
+        preview(scope, format!("{prefix}, {}", linked.join(", ")));
+        let result = guarded(client.prepare_other_removal(
+            &sample.token,
+            &sample.key,
+            sample.target.clone(),
+        ))
+        .await;
+        assert_eq!(
+            result.err(),
+            Some(ApprovalError::InvalidReply),
+            "{scope} with 51 rendezvous entries"
+        );
+    }
     assert!(service.posts().iter().all(|path| path == CHALLENGE));
 }
 
@@ -437,43 +606,77 @@ async fn approvals_other_removal_reads_recorded_refusals() {
             [(CHALLENGE.into(), text(request, "body").into())]
         );
     }
+
+    service.set(CHALLENGE, [answer(409, json!({"error": "removal_self"}))]);
+    let client = sample.client(&service);
+    let result =
+        guarded(client.prepare_other_removal(&sample.token, &sample.key, sample.target.clone()))
+            .await;
+    assert_eq!(
+        result.err(),
+        Some(ApprovalError::Refused(Refusal {
+            code: "removal_self",
+            status: 409,
+            retry_after_s: None,
+        }))
+    );
+    assert_eq!(service.posts(), [CHALLENGE]);
 }
 
 #[tokio::test]
 async fn approvals_other_removal_never_confirms_an_inconsistent_signed_reply() {
-    let sample = Sample::new(PAIR);
+    let sample = Sample::hosted();
     let changed = recorded_removal_reply(&removal_recording("ck account: removal_changed"));
-    let changed_error = ApprovalError::Refused(Refusal {
-        code: "removal_changed",
-        status: 409,
-        retry_after_s: None,
-    });
     let service = Service::new().await;
     service.set(CHALLENGE, [recorded_removal_reply(&sample.challenge)]);
-    service.set(DECIDE, [changed]);
     let client = sample.client(&service);
-    let person = Person::new();
-    let prepared = sample.prepare(&client).await;
-    assert_eq!(
-        sample.confirm(&client, prepared, &person).await,
-        Err(changed_error)
-    );
-    sample.assert_wire(&service, 1, &person);
+    for (code, reply) in [
+        ("removal_changed", changed),
+        (
+            "removal_self",
+            answer(409, json!({"error": "removal_self"})),
+        ),
+    ] {
+        service.set(DECIDE, [reply]);
+        let person = Person::new();
+        let prepared = sample.prepare(&client).await;
+        assert_eq!(
+            sample.confirm(&client, prepared, &person).await,
+            Err(ApprovalError::Refused(Refusal {
+                code,
+                status: 409,
+                retry_after_s: None,
+            }))
+        );
+        sample.assert_wire(&service, 1, &person);
+    }
 
-    let paired = parse(&sample.signed["reply"]);
+    let hosted = parse(&sample.signed["reply"]);
     let desktop = parse(&Sample::new(DESKTOP).signed["reply"]);
-    let mut reversed = paired.clone();
+    let mut reversed = hosted.clone();
     reversed["entries"].as_array_mut().unwrap().reverse();
-    let mut truncated = paired.clone();
-    truncated["scope"] = desktop["scope"].clone();
-    truncated["entries"].as_array_mut().unwrap().pop();
-    let mut other_platform = paired.clone();
+    let mut missing_app = hosted.clone();
+    missing_app["entries"].as_array_mut().unwrap().pop();
+    let mut different_app = hosted.clone();
+    different_app["entries"][2]["device_id"] = json!("2a".repeat(32));
+    let mut different_scope = hosted.clone();
+    different_scope["scope"] = desktop["scope"].clone();
+    let mut other_platform = hosted.clone();
     other_platform["removal"]["platform"] = json!("ios");
-    let mut undecided = paired.clone();
+    let mut undecided = hosted;
     undecided["removal"]["state"] = json!("pending");
 
     join_all(
-        [reversed, truncated, other_platform, undecided, desktop].map(|invalid| async {
+        [
+            reversed,
+            missing_app,
+            different_app,
+            different_scope,
+            other_platform,
+            undecided,
+            desktop,
+        ]
+        .map(|invalid| async {
             let service = Service::new().await;
             service.set(CHALLENGE, [recorded_removal_reply(&sample.challenge)]);
             service.set(

@@ -1,0 +1,247 @@
+{
+  "format": "device-host-v1",
+  "test_only": "All names, keys and tokens are invented test material.",
+  "cases": [
+    {
+      "name": "host not yet in account",
+      "service": "rendezvous",
+      "request": {
+        "path": "/v1/device/host",
+        "method": "POST",
+        "headers": {
+          "CF-Connecting-IP": "192.0.2.46",
+          "Authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MDhITjlQVlAxMUQ3SjRaMjEiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZTVjZGUyMDE5ZGMwYjNlNDY0ZDNkOGUxMjk1MjQyNmUwYWNjYTIxYmVhYmQxZTQ5OWZiMDI2NWJkMWU5NjE0ZCJ9.7-H-x_SJDSa-V4X0vWziMSo_Da4mvmRRQ-mC93CbKGs",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"host_device_id\":\"cdefd8783a91b446640e2e1f95599db35e484a0071bd2182b3b60d0812c10c70\"}"
+      },
+      "reply": {
+        "status": 404,
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"host_not_found\"}"
+      }
+    },
+    {
+      "name": "phone cannot name a host",
+      "service": "rendezvous",
+      "request": {
+        "path": "/v1/device/host",
+        "method": "POST",
+        "headers": {
+          "CF-Connecting-IP": "192.0.2.46",
+          "Authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MDhITjlQVlAxMUQ3SjRaMjUiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZmZjOTUxYWE2ZjJmYTAzMDk2ZDFkMWI1Nzk3MzViMmY2Zjg0MDE5ZmUyZjYxN2FhNjVmZjNkNjg3MDVmMjUyNyJ9.5bVkc6bdTXb_pKa53wwyDlUP5sVvO1nTmunE8CMlcFA",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"host_device_id\":\"cdefd8783a91b446640e2e1f95599db35e484a0071bd2182b3b60d0812c10c70\"}"
+      },
+      "reply": {
+        "status": 403,
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"host_not_allowed\"}"
+      }
+    },
+    {
+      "name": "paired entry cannot name a host",
+      "service": "rendezvous",
+      "request": {
+        "path": "/v1/device/host",
+        "method": "POST",
+        "headers": {
+          "CF-Connecting-IP": "192.0.2.46",
+          "Authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MDhITjlQVlAxMUQ3SjRaMkgiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2RlZmQ4NzgzYTkxYjQ0NjY0MGUyZTFmOTU1OTlkYjM1ZTQ4NGEwMDcxYmQyMTgyYjNiNjBkMDgxMmMxMGM3MCJ9.I0KfvEgZjFPIQV9POfE46_ImIzZgNq3B-FnzRYrmWnM",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"host_device_id\":\"95f3c97784c7a161c9e9b1c334384f625f0b9f872424ecf49d20ca8fc674fe42\"}"
+      },
+      "reply": {
+        "status": 403,
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"host_not_allowed\"}"
+      }
+    },
+    {
+      "name": "app names its host with removals-other off",
+      "service": "rendezvous",
+      "request": {
+        "path": "/v1/device/host",
+        "method": "POST",
+        "headers": {
+          "CF-Connecting-IP": "192.0.2.46",
+          "Authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MDhITjlQVlAxMUQ3SjRaMjEiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZTVjZGUyMDE5ZGMwYjNlNDY0ZDNkOGUxMjk1MjQyNmUwYWNjYTIxYmVhYmQxZTQ5OWZiMDI2NWJkMWU5NjE0ZCJ9.7-H-x_SJDSa-V4X0vWziMSo_Da4mvmRRQ-mC93CbKGs",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"host_device_id\":\"cdefd8783a91b446640e2e1f95599db35e484a0071bd2182b3b60d0812c10c70\"}"
+      },
+      "reply": {
+        "status": 204,
+        "headers": {},
+        "body": ""
+      }
+    },
+    {
+      "name": "repeat the same statement",
+      "service": "rendezvous",
+      "request": {
+        "path": "/v1/device/host",
+        "method": "POST",
+        "headers": {
+          "CF-Connecting-IP": "192.0.2.46",
+          "Authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MDhITjlQVlAxMUQ3SjRaMjEiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZTVjZGUyMDE5ZGMwYjNlNDY0ZDNkOGUxMjk1MjQyNmUwYWNjYTIxYmVhYmQxZTQ5OWZiMDI2NWJkMWU5NjE0ZCJ9.7-H-x_SJDSa-V4X0vWziMSo_Da4mvmRRQ-mC93CbKGs",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"host_device_id\":\"cdefd8783a91b446640e2e1f95599db35e484a0071bd2182b3b60d0812c10c70\"}"
+      },
+      "reply": {
+        "status": 204,
+        "headers": {},
+        "body": ""
+      }
+    },
+    {
+      "name": "another living host is already set",
+      "service": "rendezvous",
+      "request": {
+        "path": "/v1/device/host",
+        "method": "POST",
+        "headers": {
+          "CF-Connecting-IP": "192.0.2.46",
+          "Authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MDhITjlQVlAxMUQ3SjRaMjEiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZTVjZGUyMDE5ZGMwYjNlNDY0ZDNkOGUxMjk1MjQyNmUwYWNjYTIxYmVhYmQxZTQ5OWZiMDI2NWJkMWU5NjE0ZCJ9.7-H-x_SJDSa-V4X0vWziMSo_Da4mvmRRQ-mC93CbKGs",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"host_device_id\":\"95f3c97784c7a161c9e9b1c334384f625f0b9f872424ecf49d20ca8fc674fe42\"}"
+      },
+      "reply": {
+        "status": 409,
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"host_already_set\"}"
+      }
+    },
+    {
+      "name": "phone asks to remove the computer",
+      "service": "rendezvous",
+      "request": {
+        "path": "/v1/device/removals/other/challenge",
+        "method": "POST",
+        "headers": {
+          "CF-Connecting-IP": "192.0.2.46",
+          "Authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MDhITjlQVlAxMUQ3SjRaMjUiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZmZjOTUxYWE2ZjJmYTAzMDk2ZDFkMWI1Nzk3MzViMmY2Zjg0MDE5ZmUyZjYxN2FhNjVmZjNkNjg3MDVmMjUyNyJ9.5bVkc6bdTXb_pKa53wwyDlUP5sVvO1nTmunE8CMlcFA",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"target_device_id\":\"cdefd8783a91b446640e2e1f95599db35e484a0071bd2182b3b60d0812c10c70\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "cache-control": "no-store",
+          "ck-removal-entries": "rendezvous:cdefd8783a91b446640e2e1f95599db35e484a0071bd2182b3b60d0812c10c70, machine:01R0JWVT40GX5CK03A45C6M9CW, rendezvous:e5cde2019dc0b3e464d3d8e12952426e0acca21beabd1e499fb0265bd1e9614d",
+          "ck-removal-scope": "account",
+          "content-type": "application/json"
+        },
+        "body": "{\"challenge_id\":\"01R0JWVT40H9SSG57HPV7YM0PZ\",\"nonce\":\"EWlGdw9zJpVVf7K7Qdet1NoWuQiiV9GFhYi3Flne7R4\",\"expires_at_ms\":\"1924779900000\",\"account\":\"01K00000000000000000000D02\",\"lifecycle_generation\":\"1\",\"removal_id\":\"01R0JWVT40J78Y03DTEASNXVGM\",\"removal_version\":\"1\",\"action\":\"authorize\",\"kind\":\"revoke\",\"target_roster\":\"rendezvous\",\"target_device_id\":\"cdefd8783a91b446640e2e1f95599db35e484a0071bd2182b3b60d0812c10c70\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"768d635edef879692f55872cb59b62163f7bf553a3977566b3fd700ffe5b2c32\",\"ed25519_pubkey_hex\":\"2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12\",\"x25519_pubkey_hex\":\"cdefd8783a91b446640e2e1f95599db35e484a0071bd2182b3b60d0812c10c70\",\"actor_roster\":\"rendezvous\",\"actor_device_id\":\"ffc951aa6f2fa03096d1d1b579735b2f6f84019fe2f617aa65ff3d68705f2527\",\"actor_approval_generation\":\"1\",\"actor_key_id\":\"01R0JWVT40FK4TB295V3RPG667\",\"transcript\":\"ck-phone-device-removal-authorize-v1|account.cortexkit.io|01K00000000000000000000D02|1|01R0JWVT40J78Y03DTEASNXVGM|1|revoke|rendezvous|cdefd8783a91b446640e2e1f95599db35e484a0071bd2182b3b60d0812c10c70|1|768d635edef879692f55872cb59b62163f7bf553a3977566b3fd700ffe5b2c32|rendezvous|ffc951aa6f2fa03096d1d1b579735b2f6f84019fe2f617aa65ff3d68705f2527|1|01R0JWVT40FK4TB295V3RPG667|01R0JWVT40H9SSG57HPV7YM0PZ|EWlGdw9zJpVVf7K7Qdet1NoWuQiiV9GFhYi3Flne7R4|1924779900000\"}"
+      }
+    },
+    {
+      "name": "phone removes the computer and its hosted app",
+      "service": "rendezvous",
+      "request": {
+        "path": "/v1/device/removals/other",
+        "method": "POST",
+        "headers": {
+          "CF-Connecting-IP": "192.0.2.46",
+          "Authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MDhITjlQVlAxMUQ3SjRaMjUiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZmZjOTUxYWE2ZjJmYTAzMDk2ZDFkMWI1Nzk3MzViMmY2Zjg0MDE5ZmUyZjYxN2FhNjVmZjNkNjg3MDVmMjUyNyJ9.5bVkc6bdTXb_pKa53wwyDlUP5sVvO1nTmunE8CMlcFA",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"challenge_id\":\"01R0JWVT40H9SSG57HPV7YM0PZ\",\"signature\":\"a133c1e2f9537d7f6a7c2d8b07c0648aea8f8c4b06bf5eb5a2a83498e33141f9403cdfd356c6d187bdddfed04b1485c9cc95561040130440824c4da508e856be\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json"
+        },
+        "body": "{\"removal\":{\"removal_id\":\"01R0JWVT40J78Y03DTEASNXVGM\",\"account\":\"01K00000000000000000000D02\",\"target_roster\":\"rendezvous\",\"target_device_id\":\"cdefd8783a91b446640e2e1f95599db35e484a0071bd2182b3b60d0812c10c70\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"768d635edef879692f55872cb59b62163f7bf553a3977566b3fd700ffe5b2c32\",\"ed25519_pubkey_hex\":\"2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12\",\"x25519_pubkey_hex\":\"cdefd8783a91b446640e2e1f95599db35e484a0071bd2182b3b60d0812c10c70\",\"kind\":\"revoke\",\"device_name\":\"Study computer\",\"platform\":\"macos\",\"signin_method\":\"github\",\"created_at_ms\":\"1924779600000\",\"execute_after_ms\":\"1924952400000\",\"state\":\"retiring\",\"state_version\":\"1\",\"automatic_hold\":null,\"owner_fenced\":false,\"external_cleanup_pending\":true},\"scope\":\"account\",\"entries\":[{\"roster\":\"rendezvous\",\"device_id\":\"cdefd8783a91b446640e2e1f95599db35e484a0071bd2182b3b60d0812c10c70\"},{\"roster\":\"machine\",\"device_id\":\"01R0JWVT40GX5CK03A45C6M9CW\"},{\"roster\":\"rendezvous\",\"device_id\":\"e5cde2019dc0b3e464d3d8e12952426e0acca21beabd1e499fb0265bd1e9614d\"}]}"
+      }
+    },
+    {
+      "name": "removed app token is refused",
+      "service": "rendezvous",
+      "request": {
+        "path": "/v1/device/host",
+        "method": "POST",
+        "headers": {
+          "CF-Connecting-IP": "192.0.2.46",
+          "Authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MDhITjlQVlAxMUQ3SjRaMjEiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZTVjZGUyMDE5ZGMwYjNlNDY0ZDNkOGUxMjk1MjQyNmUwYWNjYTIxYmVhYmQxZTQ5OWZiMDI2NWJkMWU5NjE0ZCJ9.7-H-x_SJDSa-V4X0vWziMSo_Da4mvmRRQ-mC93CbKGs",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"host_device_id\":\"95f3c97784c7a161c9e9b1c334384f625f0b9f872424ecf49d20ca8fc674fe42\"}"
+      },
+      "reply": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"revoked\",\"message\":\"device token revoked\"}"
+      }
+    },
+    {
+      "name": "host has been removed",
+      "service": "rendezvous",
+      "request": {
+        "path": "/v1/device/host",
+        "method": "POST",
+        "headers": {
+          "CF-Connecting-IP": "192.0.2.46",
+          "Authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MDhITjlQVlAxMUQ3SjRaMkEiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiOTVmM2M5Nzc4NGM3YTE2MWM5ZTliMWMzMzQzODRmNjI1ZjBiOWY4NzI0MjRlY2Y0OWQyMGNhOGZjNjc0ZmU0MiJ9.6iT56__RWqYkGdsSfPlAfCj78Z8q7ZYrWlZtFBlIEz0",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"host_device_id\":\"cdefd8783a91b446640e2e1f95599db35e484a0071bd2182b3b60d0812c10c70\"}"
+      },
+      "reply": {
+        "status": 404,
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"host_not_found\"}"
+      }
+    },
+    {
+      "name": "expired token is refused",
+      "service": "rendezvous",
+      "request": {
+        "path": "/v1/device/host",
+        "method": "POST",
+        "headers": {
+          "CF-Connecting-IP": "192.0.2.46",
+          "Authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDIiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MDhITjlQVlAxMUQ3SjRaMkEiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiOTVmM2M5Nzc4NGM3YTE2MWM5ZTliMWMzMzQzODRmNjI1ZjBiOWY4NzI0MjRlY2Y0OWQyMGNhOGZjNjc0ZmU0MiJ9.6iT56__RWqYkGdsSfPlAfCj78Z8q7ZYrWlZtFBlIEz0",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"host_device_id\":\"cdefd8783a91b446640e2e1f95599db35e484a0071bd2182b3b60d0812c10c70\"}"
+      },
+      "reply": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"device_token_expired\"}"
+      }
+    }
+  ],
+  "hosted_app_socket_close": {
+    "code": 4001,
+    "reason": "revoked"
+  },
+  "app_tombstones_for_phone": 1
+}
