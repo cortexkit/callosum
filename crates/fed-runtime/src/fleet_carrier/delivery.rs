@@ -20,7 +20,12 @@ use super::{
     settings::{DeliveryError, SettingsAttempt, SettingsSweep},
     Bucket, BucketEntry, FleetCarrier, FleetLease, Guard, GuardError, Guards, HubLink,
 };
-use crate::blocking::run_blocking;
+use crate::{
+    blocking::run_blocking,
+    store::{DebtQuestion, DebtQuestions},
+};
+
+type InventoryCut = (u64, Arc<Mutex<Inventory>>);
 
 /// The vault doesn't announce that this computer is in another fleet, so it's
 /// asked again and again. The pause starts at the first value and doubles up to
@@ -120,6 +125,19 @@ impl FleetCarrier {
         let mut fence = self.fence.lock().unwrap_or_else(|p| p.into_inner());
         let is_news = fence.answer.as_ref() != Some(&current);
         if is_news {
+            if let Err(error) = self
+                .store
+                .permission_recovery_retire_other_books(current.as_deref())
+            {
+                log_fleet_reset(error);
+                fence.answer = None;
+                fence.book_generation = fence.book_generation.wrapping_add(1);
+                if let Some(lease) = self.current.send_replace(None) {
+                    lease.cancelled.cancel();
+                }
+                self.signal();
+                return false;
+            }
             fence.book_generation = fence.book_generation.wrapping_add(1);
         }
         fence.answer = Some(current.clone());
@@ -138,7 +156,7 @@ impl FleetCarrier {
         let noted = self.note_group(current.as_deref());
         let fenced = self.store.fleet_drop_others(current.as_deref());
         if let Err(error) = &fenced {
-            tracing::warn!(target: "runtime", %error, "could not clear the old fleet's rows");
+            log_fleet_reset(error);
         } else {
             fence.generation = fence.generation.wrapping_add(1);
             self.current.send_replace(current.map(|id| FleetLease {
@@ -244,7 +262,9 @@ impl FleetCarrier {
                     .unwrap_or_else(|p| p.into_inner())
                     .clone();
                 let resyncs = Arc::new(resyncs);
+                let revision = requested.clone();
                 let run = async {
+                    let debt_questions = self.debt_questions(&lease).await.ok().flatten();
                     let link = self
                         .bucket
                         .as_ref()
@@ -267,6 +287,8 @@ impl FleetCarrier {
                         footing,
                         resyncs,
                         offline_told: offline_told.clone(),
+                        debt_questions: Arc::new(debt_questions.unwrap_or_default()),
+                        revision,
                     };
                     self.record_cut(&lease, &registrations, cut, inventory, start)
                         .await
@@ -383,13 +405,15 @@ impl FleetCarrier {
         lease: &FleetLease,
         guards: &Guards,
         cut: Option<super::BucketCut>,
-        inventory: (u64, Arc<Mutex<Inventory>>),
+        inventory: InventoryCut,
         start: CutStart,
     ) -> Result<(), String> {
         let CutStart {
             mut footing,
             resyncs,
             offline_told,
+            debt_questions,
+            revision,
         } = start;
         let hub_keys = cut
             .as_ref()
@@ -403,6 +427,20 @@ impl FleetCarrier {
             ),
         };
         let offline = through.is_none();
+        let replay = if !offline && footing.link.is_some() {
+            guards
+                .values()
+                .filter(|guard| {
+                    debt_questions
+                        .get(&guard.module)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|question| question.matches(&guard.debt_guard()))
+                })
+                .map(|guard| guard.module.clone())
+                .collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
+        };
         let mut updates = Vec::new();
         let mut lanes = BTreeMap::<String, GuardLane>::new();
         let mut showing = BTreeSet::new();
@@ -428,15 +466,21 @@ impl FleetCarrier {
             }
             // "Caught up" is sent only after a guard has answered all of the cut,
             // so this is the end of the catching up after a return.
-            if let Some(nonce) = footing.to_finish().filter(|_| {
-                !offline
-                    && all_told(guards, &lanes)
-                    && guards
-                        .values()
-                        .filter(|guard| guard.ready)
-                        .all(allows_ordinary)
-            }) {
-                if !self.finish_catching_up(lease, guards, nonce).await? {
+            if let Some(nonce) = footing
+                .to_finish()
+                .filter(|_| !offline && all_told(guards, &lanes))
+            {
+                if !self
+                    .finish_catching_up(
+                        lease,
+                        guards,
+                        nonce,
+                        &debt_questions,
+                        &revision,
+                        footing.link.clone(),
+                    )
+                    .await?
+                {
                     return Ok(());
                 }
                 footing.finished();
@@ -448,7 +492,7 @@ impl FleetCarrier {
                 .sweep_records(
                     lease,
                     guards,
-                    &inventory,
+                    (&inventory, &replay),
                     (loaded.take(), std::mem::take(&mut updates)),
                     settings.busy || lanes.values().any(|lane| lane.busy),
                     if offline {
@@ -460,7 +504,7 @@ impl FleetCarrier {
                     },
                 )
                 .await?;
-            let link = if offline {
+            let link = if offline || !replay.is_empty() {
                 self.bucket
                     .as_ref()
                     .and_then(|bucket| bucket.link(&lease.id))
@@ -482,7 +526,10 @@ impl FleetCarrier {
                 );
                 continue;
             }
-            if !footing.carries(&now) || (offline && (now.link.is_some() || !now.use_anyway())) {
+            if !footing.carries(&now)
+                || (offline && (now.link.is_some() || !now.use_anyway()))
+                || (!replay.is_empty() && footing.link != now.link)
+            {
                 return Ok(());
             }
             let removals = hub_keys
@@ -517,15 +564,29 @@ impl FleetCarrier {
                     continue;
                 }
                 let offered = offered.remove(&guard.module).unwrap_or_default();
+                let awaiting_replay = offered
+                    .iter()
+                    .any(|record| record.replay && !lane.freshly_delivered.contains(&record.hash));
                 let mut batch = lane.next_batch(offered);
                 if offline && batch.is_empty() {
                     batch = lane.next_batch(for_others.remove(&guard.module).unwrap_or_default());
                 }
                 let (carrier, lease) = (self.clone(), lease.clone());
                 let offline_key = offline.then(|| OfflineKey::new(guard, &resyncs));
+                let debt_question = debt_questions
+                    .get(&guard.module)
+                    .and_then(Option::as_ref)
+                    .filter(|_| {
+                        replay.contains(&guard.module)
+                            && debts
+                                .as_ref()
+                                .is_some_and(|debts| debts.contains(&guard.module))
+                            && footing.allows_recovery_caught_up(&now)
+                    });
                 if batch.is_empty()
+                    && !awaiting_replay
                     && tells_caught_up
-                    && allows_ordinary(guard)
+                    && (allows_ordinary(guard) || debt_question.is_some())
                     && !lane.caught_up
                     && !sweep.blocked.contains(&guard.module)
                     && offline_key.as_ref().is_none_or(|key| {
@@ -543,8 +604,16 @@ impl FleetCarrier {
                         footing: footing.clone(),
                         resyncs: resyncs.clone(),
                         offline_told: offline_told.clone(),
+                        debt_questions: debt_questions.clone(),
+                        revision: revision.clone(),
                     };
-                    let tell = carrier.tell_caught_up(lease, guard.clone(), through, start);
+                    let tell = carrier.tell_caught_up(
+                        lease,
+                        guard.clone(),
+                        through,
+                        start,
+                        debt_question.cloned(),
+                    );
                     if offline {
                         // A new guard or a question can start another pass while this call is in
                         // flight. Keep its result so that pass does not send the answer twice.
@@ -603,18 +672,25 @@ impl FleetCarrier {
                 next = changes.next() => updates.push(hub_keys.as_ref().expect("only a hub cut has changes").follow(next)?),
                 Some(done) = work.join_next() => {
                     match done.map_err(|error| error.to_string())?? {
-                        Done::Delivered { module, attempted, answered } => {
+                        Done::Delivered { module, attempted, freshly_delivered, answered } => {
                             let lane = lanes.entry(module).or_default();
                             let now = Instant::now();
                             lane.attempts.extend(attempted.into_iter().map(|hash| (hash, now)));
+                            lane.freshly_delivered.extend(freshly_delivered);
                             lane.finish(answered);
                             self.signal();
                         }
                         Done::CaughtUp { module, sent } => {
+                            let owes_replay = replay.contains(&module);
                             let lane = lanes.entry(module).or_default();
                             match sent {
                                 Some(sent) => lane.finish_caught_up(&sent),
-                                None => lane.busy = false,
+                                None => {
+                                    lane.busy = false;
+                                    if owes_replay {
+                                        lane.caught_up_pause.lengthen();
+                                    }
+                                }
                             }
                         }
                         Done::Settings(attempt, result) => settings.finish(attempt, result),
@@ -638,7 +714,7 @@ impl FleetCarrier {
         self: &Arc<Self>,
         lease: &FleetLease,
         guards: &Guards,
-        (cut, inventory): &(u64, Arc<Mutex<Inventory>>),
+        ((cut, inventory), replay): (&InventoryCut, &BTreeSet<String>),
         (loaded, updates): (Option<Vec<BucketEntry>>, Vec<BucketEntry>),
         delivering: bool,
         mode: SweepMode,
@@ -648,6 +724,7 @@ impl FleetCarrier {
         let guards = guards.clone();
         let cut = *cut;
         let inventory = inventory.clone();
+        let replay = replay.clone();
         run_blocking("check fleet records", move || {
             let book = carrier.book()?;
             let mut inventory = inventory.lock().unwrap_or_else(|p| p.into_inner());
@@ -681,7 +758,8 @@ impl FleetCarrier {
                 inventory.apply(entry);
             }
             inventory.set_delivering(delivering);
-            let sweep = carrier.sweep(&lease, &guards, &mut inventory, book)?;
+            let sweep =
+                carrier.sweep_with_replay(&lease, &guards, &mut inventory, book, &replay)?;
             if matches!(mode, SweepMode::ReturnCut) {
                 *carrier
                     .returned_card
@@ -704,6 +782,7 @@ impl FleetCarrier {
         batch: Vec<Delivery>,
     ) -> Result<Done, String> {
         let mut attempted = Vec::new();
+        let mut freshly_delivered = Vec::new();
         let mut answered = true;
         for delivery in batch {
             // Without a receipt, a report about the record is refused.
@@ -714,10 +793,15 @@ impl FleetCarrier {
                 .call(&delivery.guard, "fleet.record_deliver", params)
                 .await
             {
-                Ok(_) => self.stamp_delivery(&lease, &delivery).await?,
+                Ok(_) => {
+                    self.stamp_delivery(&lease, &delivery).await?;
+                    if delivery.replay {
+                        freshly_delivered.push(delivery.hash.clone());
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(target: "runtime", issuer = %module, %error, "a shared permission wasn't taken in; it's sent again later");
-                    if matches!(error, GuardError::Unanswered(_)) {
+                    if delivery.replay || matches!(error, GuardError::Unanswered(_)) {
                         answered = false;
                         break;
                     }
@@ -728,6 +812,7 @@ impl FleetCarrier {
         Ok(Done::Delivered {
             module,
             attempted,
+            freshly_delivered,
             answered,
         })
     }
@@ -738,6 +823,7 @@ impl FleetCarrier {
         guard: Guard,
         through: Option<u64>,
         start: CutStart,
+        debt_question: Option<DebtQuestion>,
     ) -> Result<Done, String> {
         let offline = through.is_none();
         let standing = self.store.management_signals.subscribe_shared_permissions();
@@ -757,6 +843,8 @@ impl FleetCarrier {
         let key = OfflineKey::new(&guard, &start.resyncs);
         if now.link != start.footing.link
             || !start.footing.allows_caught_up(&now)
+            || (debt_question.is_some()
+                && (offline || !start.footing.allows_recovery_caught_up(&now)))
             || (offline
                 && (!self.is_current(&lease)
                     || !now.use_anyway()
@@ -770,7 +858,11 @@ impl FleetCarrier {
         // The guard may adopt a new fleet while this call is in flight; naming
         // the cut's fleet lets it ignore a caught-up that belongs to the old one.
         let mut params = json!({"through":through.unwrap_or(0), "fleet_id":lease.id});
-        if let Some(name) = &key.request {
+        if let Some(name) = debt_question
+            .as_ref()
+            .map(|question| &question.name)
+            .or(key.request.as_ref())
+        {
             params["request"] = json!(name);
         }
         let offline_nonce = now.nonce().filter(|_| offline).map(str::to_owned);
@@ -787,10 +879,32 @@ impl FleetCarrier {
         let offline_told = start.offline_told.clone();
         let (nonce, question) = (offline_nonce.clone(), key.clone());
         let waker = std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
-        let send = run_blocking("start ordinary fleet catch-up reply", move || {
+        let revision = start.revision.clone();
+        let candidate = debt_question.clone();
+        let completion_guard = guard.clone();
+        let target = guard.clone();
+        let link = now.link.clone();
+        let send = run_blocking("start fleet catch-up reply", move || {
             let fence = carrier.fence.lock().ok()?;
-            let debts = carrier.checked_ordinary_catch_up_debts(&fence, &cut_lease)?;
-            if debts.contains(&guard.module)
+            let live = candidate.as_ref().map(|_| carrier.guards.borrow());
+            let current = if let Some(candidate) = &candidate {
+                link.is_some()
+                    && carrier.bucket.as_ref()?.link(&cut_lease.id) == link
+                    && !revision.has_changed().unwrap_or(true)
+                    && live.as_ref()?.get(&target.module) == Some(&target)
+                    && carrier
+                        .checked_debt_questions(&fence, &cut_lease)
+                        .ok()
+                        .flatten()?
+                        .get(&target.module)
+                        .and_then(Option::as_ref)
+                        == Some(candidate)
+            } else {
+                !carrier
+                    .checked_ordinary_catch_up_debts(&fence, &cut_lease)?
+                    .contains(&target.module)
+            };
+            if !current
                 || standing.has_changed().unwrap_or(true)
                 || (offline && !carrier.is_question_current(&guard, &question))
             {
@@ -814,7 +928,7 @@ impl FleetCarrier {
         let Some((send, first, mut standing)) = send else {
             return Ok(Done::CaughtUp { module, sent: None });
         };
-        let sent = match first {
+        let mut sent = match first {
             Poll::Ready(result) => Some(result),
             Poll::Pending => tokio::select! {
                 biased;
@@ -823,6 +937,38 @@ impl FleetCarrier {
                 result = send => Some(result),
             },
         };
+        if let Some(candidate) = debt_question.filter(|_| matches!(sent, Some(Ok(_)))) {
+            let lease = lease.clone();
+            let module = module.clone();
+            let revision = start.revision;
+            let carrier = self.clone();
+            let settled = run_blocking("settle fleet catch-up debt", move || {
+                let fence = carrier.fence.lock().map_err(|error| error.to_string())?;
+                let live = carrier.guards.borrow();
+                if carrier
+                    .bucket
+                    .as_ref()
+                    .and_then(|bucket| bucket.link(&lease.id))
+                    != now.link
+                    || standing.has_changed().unwrap_or(true)
+                    || revision.has_changed().unwrap_or(true)
+                    || live.get(&module) != Some(&completion_guard)
+                    || !carrier.is_current(&lease)
+                    || fence.answer.as_ref().and_then(Option::as_deref) != Some(&lease.id)
+                {
+                    return Ok(false);
+                }
+                carrier
+                    .store
+                    .permission_recovery_settle_debt(&lease.id, &module, &candidate)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+            if !settled {
+                sent = None;
+            }
+        }
         if let Some(nonce) = offline_nonce {
             let mut told = start.offline_told.lock().unwrap_or_else(|p| p.into_inner());
             if told.nonce == nonce && sent.as_ref().is_none_or(Result::is_err) {
@@ -837,6 +983,34 @@ impl FleetCarrier {
             module,
             sent: sent.map(|sent| sent.map(drop)),
         })
+    }
+
+    async fn debt_questions(
+        self: &Arc<Self>,
+        lease: &FleetLease,
+    ) -> Result<Option<DebtQuestions>, String> {
+        let (carrier, lease) = (self.clone(), lease.clone());
+        run_blocking("load recovery questions before fleet cut", move || {
+            let fence = carrier.fence.lock().map_err(|error| error.to_string())?;
+            carrier.checked_debt_questions(&fence, &lease)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    fn checked_debt_questions(
+        &self,
+        fence: &super::Fence,
+        lease: &FleetLease,
+    ) -> Result<Option<DebtQuestions>, String> {
+        if fence.answer.as_ref().and_then(Option::as_deref) != Some(&lease.id)
+            || !self.is_current(lease)
+        {
+            return Ok(None);
+        }
+        self.store
+            .permission_recovery_debt_questions(&lease.id)
+            .map_err(|error| error.to_string())
     }
 
     async fn ordinary_catch_up_debts(
@@ -877,13 +1051,15 @@ impl FleetCarrier {
             footing: self.read_footing(link).await.unwrap(),
             resyncs: Arc::default(),
             offline_told: Arc::default(),
+            debt_questions: Arc::default(),
+            revision: self.cut_requested.subscribe(),
         };
         if let Some(nonce) = start.footing.nonce() {
             start.offline_told.lock().unwrap().for_nonce(nonce);
         }
         matches!(
             self.clone()
-                .tell_caught_up(lease, guard, through, start)
+                .tell_caught_up(lease, guard, through, start, None)
                 .await
                 .unwrap(),
             Done::CaughtUp {
@@ -909,18 +1085,28 @@ impl FleetCarrier {
         lease: &FleetLease,
         guards: &Guards,
         nonce: String,
+        questions: &DebtQuestions,
+        revision: &tokio::sync::watch::Receiver<u64>,
+        link: Option<HubLink>,
     ) -> Result<bool, String> {
         let (carrier, lease, guards) = (self.clone(), lease.clone(), guards.clone());
-        run_blocking("end ordinary catching up", move || {
+        let (questions, revision) = (questions.clone(), revision.clone());
+        run_blocking("end fleet catching up", move || {
             let fence = carrier.fence.lock().map_err(|error| error.to_string())?;
             let live = carrier.guards.borrow();
-            let Some(debts) = carrier.checked_ordinary_catch_up_debts(&fence, &lease) else {
+            let Some(debts) = carrier.checked_debt_questions(&fence, &lease)? else {
                 return Ok(false);
             };
             if *live != guards
-                || live
-                    .values()
-                    .any(|guard| guard.ready && debts.contains(&guard.module))
+                || revision.has_changed().unwrap_or(true)
+                || carrier
+                    .bucket
+                    .as_ref()
+                    .and_then(|bucket| bucket.link(&lease.id))
+                    != link
+                || live.values().any(|guard| {
+                    guard.ready && debts.get(&guard.module) != questions.get(&guard.module)
+                })
             {
                 return Ok(false);
             }
@@ -1022,6 +1208,8 @@ struct CutStart {
     /// As in [`FleetCarrier::resyncs`].
     resyncs: Arc<BTreeMap<String, super::GuardResync>>,
     offline_told: Arc<Mutex<OfflineTold>>,
+    debt_questions: Arc<DebtQuestions>,
+    revision: tokio::sync::watch::Receiver<u64>,
 }
 
 enum SweepMode {
@@ -1077,6 +1265,8 @@ struct GuardLane {
     /// When each record was last handed over. A guard that took a record
     /// without reporting on it gets it again after a while.
     attempts: BTreeMap<String, Instant>,
+    /// Successful delivery replies in this pass, never inferred from reports.
+    freshly_delivered: BTreeSet<String>,
     pause: Pause,
     /// Holds back only the next caught-up. A guard that refuses one is there, so
     /// a new record goes out at once.
@@ -1117,6 +1307,9 @@ impl GuardLane {
     /// again with a deny it names, or right after it, and not only when its
     /// next turn comes.
     fn next_batch(&self, mut offered: Vec<Delivery>) -> Vec<Delivery> {
+        offered.retain(|delivery| {
+            delivery.ordinarily_due || !self.freshly_delivered.contains(&delivery.hash)
+        });
         let due: BTreeSet<_> = offered
             .iter()
             .filter(|delivery| {
@@ -1193,6 +1386,7 @@ enum Done {
     Delivered {
         module: String,
         attempted: Vec<String>,
+        freshly_delivered: Vec<String>,
         answered: bool,
     },
     CaughtUp {
@@ -1324,6 +1518,10 @@ impl Drop for HubKeys<'_> {
             .unwrap_or_else(|p| p.into_inner())
             .take();
     }
+}
+
+fn log_fleet_reset(error: impl std::fmt::Display) {
+    tracing::warn!(target: "runtime", %error, "could not clear the old fleet's rows");
 }
 
 fn log_records_watch_end(error: &str) {

@@ -299,6 +299,9 @@ pub(super) struct Delivery {
     kind: Kind,
     /// The record names only other computers, so no answer about it counts here.
     pub for_others: bool,
+    /// Deliver again even if the store already has a delivery and an answer.
+    pub replay: bool,
+    pub ordinarily_due: bool,
     /// For a lift, the containers of the denies it names, as far as they are
     /// here. The lift is due again once one of them is handed over.
     pub lifted: Vec<String>,
@@ -318,12 +321,24 @@ impl Delivery {
 
 impl FleetCarrier {
     /// Check what is new, then list what each guard still has to receive.
+    #[cfg(test)]
     pub(super) fn sweep(
         &self,
         lease: &FleetLease,
         guards: &Guards,
         inventory: &mut Inventory,
         book: FleetKeyBook,
+    ) -> Result<Sweep, String> {
+        self.sweep_with_replay(lease, guards, inventory, book, &BTreeSet::new())
+    }
+
+    pub(super) fn sweep_with_replay(
+        &self,
+        lease: &FleetLease,
+        guards: &Guards,
+        inventory: &mut Inventory,
+        book: FleetKeyBook,
+        replay: &BTreeSet<String>,
     ) -> Result<Sweep, String> {
         #[cfg(test)]
         self.sweeps.fetch_add(1, Ordering::SeqCst);
@@ -407,6 +422,8 @@ impl FleetCarrier {
                     record: record.canonical.clone(),
                     kind: record.kind,
                     for_others: checked.for_others,
+                    replay: false,
+                    ordinarily_due: true,
                     lifted: Vec::new(),
                 };
                 if checked.for_others {
@@ -447,8 +464,14 @@ impl FleetCarrier {
                     denies.insert((id.clone(), digest.clone()), slot.hash.clone());
                 }
                 let Some(guard) = ready else { continue };
-                if !answered || !delivered(guard) {
-                    sweep.deliveries.push(delivery(guard));
+                let ordinarily_due = !answered || !delivered(guard);
+                let replay = replay.contains(&guard.module);
+                if ordinarily_due || replay {
+                    sweep.deliveries.push(Delivery {
+                        ordinarily_due,
+                        replay,
+                        ..delivery(guard)
+                    });
                 }
             }
         }

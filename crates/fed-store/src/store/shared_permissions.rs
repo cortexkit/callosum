@@ -202,6 +202,9 @@ pub(super) fn write_membership(
     conn: &rusqlite::Connection,
     membership: &str,
 ) -> rusqlite::Result<()> {
+    if read_membership(conn)?.as_deref() != Some(membership) {
+        super::permission_recovery::invalidate_debt_books(conn, None)?;
+    }
     write_fields(conn, &[(SHARED_MEMBERSHIP, membership.into())])
 }
 

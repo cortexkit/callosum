@@ -5650,6 +5650,27 @@ tell whom it is for. Health says so with status `ok`. A record of any other unkn
 holds up nobody. A refused container counts here only if its form is the reason and there
 is no genuine record under the same key.
 
+#### Catching up after a permission recovery
+
+While a fleet is on hold, Connected Devices does not send `fleet.records_caught_up`.
+On release, ask a fresh, named `callosum.fleet_resync` without `hold` after receiving
+the authoritative key book without `hold`. A request sent during the hold or before
+that book was emitted does not qualify. An acknowledgment's request name is not a
+release question. Act only on a reply for your current fleet and current question, even
+if you return `{}` for a reply you ignore.
+
+Each released guard owes a fresh catch-up for that fleet. Connected Devices remembers
+the registration that was sent the release book, up to 64 earlier question names, and
+the newest qualifying question. It can resume that question after a restart on the same
+registration. For each qualifying question it reads a fresh hub snapshot after the question and
+successfully delivers the guard's records again to that registration. Neither an earlier
+delivery nor a delayed `fleet_report` stands in for a new delivery. The first successful
+reply for the current question settles the debt, but all subsequent questions for that
+guard in that fleet still require their own online pass, including in reader mode.
+After recovery the guard needs the hub to catch up: the person's choice to use shared
+permissions [after returning to the account](#when-caught-up-comes-after-a-removal)
+does not lift this rule when the hub is unavailable.
+
 ### Records for other computers
 
 A record that names only other computers has no effect here, so your guard doesn't get

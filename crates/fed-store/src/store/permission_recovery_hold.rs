@@ -241,6 +241,10 @@ fn outside_book() -> FleetBookPermissions {
     }
 }
 
+pub(super) fn has_hold(conn: &rusqlite::Connection, fleet: &str) -> rusqlite::Result<bool> {
+    Ok(load_hold(conn, Some(fleet))?.is_some())
+}
+
 fn load_hold(conn: &rusqlite::Connection, fleet: Option<&str>) -> rusqlite::Result<Option<Hold>> {
     let (active, token, membership): (bool, Option<String>, Option<String>) = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM permission_recovery_incidents WHERE fleet_id = ?1 AND phase = 'active'),
@@ -294,7 +298,9 @@ fn record_hold(
             },
         );
     }
-    load_hold(tx, Some(scope.fleet_id))?;
+    if load_hold(tx, Some(scope.fleet_id))?.is_none() {
+        super::permission_recovery_debt::begin_hold(tx, scope.fleet_id)?;
+    }
     tx.execute(
         "INSERT INTO permission_recovery_incidents (incident_id, fleet_id, hub_id, origin) VALUES (?1, ?2, ?3, ?4)",
         rusqlite::params![scope.incident_id, scope.fleet_id, scope.hub_id, scope.origin],

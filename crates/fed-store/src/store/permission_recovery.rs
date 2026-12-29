@@ -22,6 +22,11 @@
 
 use super::*;
 
+#[path = "permission_recovery_debt.rs"]
+mod permission_recovery_debt;
+pub(super) use permission_recovery_debt::invalidate_debt_books;
+pub use permission_recovery_debt::{DebtGuard, DebtQuestion, DebtQuestions, DebtResync};
+
 #[path = "permission_recovery_hold.rs"]
 mod hold;
 pub use hold::{

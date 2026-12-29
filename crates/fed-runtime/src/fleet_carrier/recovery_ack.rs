@@ -206,6 +206,18 @@ impl FleetCarrier {
         let live = self.guards.borrow();
         let _route = route.check(guard)?;
         let registration = live_registration(&live, guard).ok_or_else(Error::denied)?;
+        if waited.is_none() {
+            if let Some(fleet) = fence.answer.as_ref().and_then(Option::as_deref) {
+                self.store
+                    .permission_recovery_debt_resync(
+                        fleet,
+                        &guard.debt_guard(),
+                        Some(request),
+                        true,
+                    )
+                    .map_err(Error::backend)?;
+            }
+        }
         let book = self
             .checked_guard_book(&fence, &guard.module, registration, token)?
             .ok_or_else(Error::not_ready)?;

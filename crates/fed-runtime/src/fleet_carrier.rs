@@ -87,6 +87,14 @@ impl Guard {
     fn token(&self) -> String {
         format!("{}:{}", self.pin.incarnation, self.pin.spawn)
     }
+
+    fn debt_guard(&self) -> crate::store::DebtGuard<'_> {
+        crate::store::DebtGuard {
+            module: &self.module,
+            incarnation: &self.pin.incarnation,
+            spawn: self.pin.spawn,
+        }
+    }
 }
 
 pub type Guards = BTreeMap<String, Guard>;

@@ -1,9 +1,88 @@
 use super::*;
+use crate::store::{DebtGuard, DebtResync};
 use serde_json::json;
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const HOME: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+#[test]
+fn recovery_debt_remembers_the_book_and_last_sixty_four_names_across_reopen() {
+    let dir = TestDir::new("recovery-question-history");
+    let desc = trust_store_descriptor(&dir.join("store.db"));
+    let store = FedStore::open(&desc).unwrap();
+    let guard = DebtGuard {
+        module: "guard",
+        incarnation: "test-daemon",
+        spawn: 1,
+    };
+    store
+        .permission_recovery_record_hold(scope(A, A), Some(A))
+        .unwrap();
+    for index in 0..65 {
+        assert!(matches!(
+            store
+                .permission_recovery_debt_resync(A, &guard, Some(&format!("prior-{index}")), false)
+                .unwrap(),
+            DebtResync::Ordinary
+        ));
+    }
+    let membership = with_write_transaction(&store, |tx| {
+        tx.execute("UPDATE permission_recovery_incidents SET phase = 'complete' WHERE incident_id = ?1", [A])?;
+        assert!(refresh_hold_after_set_change(tx, A, Some(A))?);
+        tx.execute("INSERT INTO permission_recovery_debts (fleet_id, module_id, state) VALUES (?1, ?2, 'open')",
+            [A, guard.module])?;
+        Ok(read_membership(tx)?.unwrap())
+    }).unwrap();
+    assert!(!store.permission_recovery_debt_book(A, B, &guard).unwrap());
+    assert!(store
+        .permission_recovery_debt_book(A, &membership, &guard)
+        .unwrap());
+    drop(store);
+
+    let store = FedStore::open(&desc).unwrap();
+    let ask = |name| {
+        store
+            .permission_recovery_debt_resync(A, &guard, Some(name), false)
+            .unwrap()
+    };
+    assert!(matches!(ask("prior-1"), DebtResync::Refused));
+    assert!(matches!(ask("prior-64"), DebtResync::Refused));
+    assert!(matches!(ask("prior-0"), DebtResync::NewQuestion));
+    let question = || {
+        store
+            .permission_recovery_debt_questions(A)
+            .unwrap()
+            .unwrap()
+            .remove(guard.module)
+            .unwrap()
+            .unwrap()
+    };
+    let evicted = question();
+    assert!(matches!(ask("next"), DebtResync::NewQuestion));
+    assert!(matches!(ask("next"), DebtResync::Repeat));
+    assert!(!store
+        .permission_recovery_settle_debt(A, guard.module, &evicted)
+        .unwrap());
+    assert!(store
+        .permission_recovery_settle_debt(A, guard.module, &question())
+        .unwrap());
+    assert!(matches!(ask("another"), DebtResync::NewQuestion));
+    store.set_shared_membership_for_test(B).unwrap();
+    assert!(matches!(ask("before-next-book"), DebtResync::Refused));
+    assert!(store.permission_recovery_debt_book(A, B, &guard).unwrap());
+    assert!(matches!(ask("before-next-book"), DebtResync::Refused));
+    assert!(matches!(ask("after-next-book"), DebtResync::NewQuestion));
+    let state: String = store
+        .store
+        .with_read(|conn| {
+            conn.query_row("SELECT state FROM permission_recovery_debts", [], |row| {
+                row.get(0)
+            })
+        })
+        .unwrap();
+    assert_eq!(state, "settled");
+}
 
 fn scope<'a>(fleet_id: &'a str, incident_id: &'a str) -> RecoveryIncidentScope<'a> {
     RecoveryIncidentScope {

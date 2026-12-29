@@ -2,7 +2,7 @@ use std::{
     collections::BTreeSet,
     future::Future,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, Wake, Waker},
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     blocking::run_blocking,
-    store::{FleetDenyWrite, FleetReportWrite, QueuedDeny},
+    store::{DebtResync, FleetDenyWrite, FleetReportWrite, QueuedDeny},
 };
 
 pub const KEYBOOK_READ: &str = "callosum.fleet_keybook_read";
@@ -206,6 +206,15 @@ enum BookSend {
     Closed,
 }
 
+#[derive(Default)]
+struct BookWake(tokio::sync::Notify);
+
+impl Wake for BookWake {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
 const BOOK_SCOPE_FIELDS: [&str; 3] = ["fleet_id", "hold", "membership"];
 
 #[derive(Clone)]
@@ -301,7 +310,7 @@ async fn handle_request(
             let route = route.ok_or_else(Error::denied)?.clone();
             carrier.acknowledge_hold(guard, route, hold, name).await?;
         } else {
-            carrier.resync_guard(guard, name).await?;
+            carrier.resync_guard(guard, route.cloned(), name).await?;
         }
         return Ok(Some(json!({})));
     }
@@ -359,22 +368,72 @@ impl FleetCarrier {
     async fn resync_guard(
         self: &Arc<Self>,
         guard: Guard,
+        route: Option<GuardRoute>,
         name: Option<String>,
     ) -> Result<(), Error> {
-        let lease = self.active().ok_or_else(Error::not_ready)?;
         let carrier = self.clone();
         run_blocking("resync fleet guard", move || {
-            carrier.with_live(&lease, &guard, || {
+            let fence = carrier.fence.lock().map_err(|_| Error::not_ready())?;
+            let live = carrier.guards.borrow();
+            if live.get(&guard.module) != Some(&guard) {
+                return Err(Error::denied());
+            }
+            let fleet = fence
+                .answer
+                .as_ref()
+                .and_then(Option::as_deref)
+                .ok_or_else(Error::not_ready)?;
+            let _route = route
+                .as_ref()
+                .map(|route| route.check(&guard))
+                .transpose()?;
+            let resync = if _route.is_some() && guard.acknowledges_holds {
                 carrier
                     .store
-                    .fleet_resync_guard(&lease.id, &guard.module)
-                    .map_err(Error::backend)?;
-                // Clear the old answers before the new delivery pass can use this question.
-                carrier.name_resync(&guard, name);
-                carrier.recut();
-                carrier.signal();
-                Ok(())
-            })
+                    .permission_recovery_debt_resync(
+                        fleet,
+                        &guard.debt_guard(),
+                        name.as_deref(),
+                        false,
+                    )
+                    .map_err(Error::backend)?
+            } else {
+                // Legacy callers can still ask ordinary questions. They cannot
+                // establish the request name to answer after a recovery.
+                if carrier
+                    .store
+                    .ordinary_catch_up_debts(fleet)
+                    .map_err(Error::backend)?
+                    .is_some_and(|debts| debts.contains(&guard.module))
+                {
+                    return Err(Error::not_ready());
+                }
+                DebtResync::Ordinary
+            };
+            match resync {
+                DebtResync::Ordinary => {
+                    let lease = carrier
+                        .active()
+                        .filter(|lease| lease.id == fleet)
+                        .ok_or_else(Error::not_ready)?;
+                    carrier
+                        .store
+                        .fleet_resync_guard(&lease.id, &guard.module)
+                        .map_err(Error::backend)?;
+                }
+                DebtResync::NewQuestion => {}
+                DebtResync::Repeat => return Ok(()),
+                DebtResync::Refused => return Err(Error::not_ready()),
+                DebtResync::Unnamed => {
+                    carrier.recut();
+                    return Err(Error::not_ready());
+                }
+            }
+            // Clear the old answers before the new delivery pass can use this question.
+            carrier.name_resync(&guard, name);
+            carrier.recut();
+            carrier.signal();
+            Ok(())
         })
         .await
         .map_err(Error::backend)?
@@ -501,58 +560,77 @@ impl FleetCarrier {
             fields: BOOK_SCOPE_FIELDS.map(|field| book.0.get(field).cloned()),
             generation: book.1,
         };
-        let (carrier, reader, route) = (self.clone(), reader.clone(), route.cloned());
-        let check = (
-            carrier.clone(),
-            reader.clone(),
-            route.clone(),
-            stamp.clone(),
-        );
-        let waker = std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
-        let first = run_blocking("start current fleet key book emit", move || {
-            check.0.with_current_book(
-                &check.1,
-                check.2.as_ref(),
-                &check.3,
-                |fence, live, guard, scope| {
-                    let pending = match guard {
-                        Some(guard) => check.0.begin_guard_book(fence, live, guard, scope)?,
-                        None => None,
-                    };
-                    // Start the send in the same step as the check, not when the
-                    // async task next gets scheduled. Release all fences before
-                    // waiting on transport backpressure; the next poll can wake
-                    // the async task normally.
-                    let mut emit = Box::pin(emit);
-                    let first = emit.as_mut().poll(&mut Context::from_waker(&waker));
-                    Ok((pending, emit, first))
-                },
-            )
-        })
-        .await
-        .map_err(Error::backend)??;
-        let Some((pending, emit, first)) = first else {
-            return Ok(BookSend::Overtaken);
-        };
-        let sent = match first {
-            Poll::Ready(sent) => sent,
-            Poll::Pending => emit.await,
-        };
-        if !sent {
-            return Ok(BookSend::Closed);
-        }
-        let checked = run_blocking("finish current fleet key book emit", move || {
-            carrier.with_current_book(&reader, route.as_ref(), &stamp, |_, _, _, _| {
-                if let Some(pending) = pending {
-                    pending.sent();
-                }
-                Ok(())
+        let mut emit = Box::pin(emit);
+        let mut pending = None;
+        let wake = Arc::new(BookWake::default());
+        loop {
+            let (carrier, reader, route, stamp) =
+                (self.clone(), reader.clone(), route.cloned(), stamp.clone());
+            let waker = Waker::from(wake.clone());
+            let next = run_blocking("poll current fleet key book emit", move || {
+                carrier.with_current_book(
+                    &reader,
+                    route.as_ref(),
+                    &stamp,
+                    |fence, live, guard, scope| {
+                        if let Some(guard) = guard.filter(|_| pending.is_none()) {
+                            pending = carrier.begin_guard_book(fence, live, guard, scope)?;
+                        }
+                        // Finish the handoff and publish its marker before a resync
+                        // can obtain the fleet fence. A stalled transport releases
+                        // the fence and wakes us for another poll.
+                        let result = match emit.as_mut().poll(&mut Context::from_waker(&waker)) {
+                            Poll::Pending => None,
+                            Poll::Ready(false) => Some(BookSend::Closed),
+                            Poll::Ready(true) => Some(carrier.finish_book_emit(
+                                fence,
+                                guard,
+                                scope,
+                                pending.as_ref(),
+                            )?),
+                        };
+                        Ok((emit, pending, result))
+                    },
+                )
             })
-        })
-        .await
-        .map_err(Error::backend)??;
-        if checked.is_none() {
+            .await
+            .map_err(Error::backend)??;
+            match next {
+                None => return Ok(BookSend::Overtaken),
+                Some((_, _, Some(result))) => return Ok(result),
+                Some((next_emit, next_pending, None)) => {
+                    emit = next_emit;
+                    pending = next_pending;
+                    wake.0.notified().await;
+                }
+            }
+        }
+    }
+
+    fn finish_book_emit(
+        &self,
+        fence: &Fence,
+        guard: Option<&Guard>,
+        scope: &serde_json::Map<String, Value>,
+        pending: Option<&super::recovery_ack::BookEmit>,
+    ) -> Result<BookSend, Error> {
+        if self.book_scope(fence) != *scope {
             return Ok(BookSend::Overtaken);
+        }
+        if let Some(pending) = pending {
+            pending.sent();
+        } else if let (Some(guard), Some(fleet), Some(membership)) = (
+            guard.filter(|guard| guard.acknowledges_holds && !scope.contains_key("hold")),
+            scope.get("fleet_id").and_then(Value::as_str),
+            scope.get("membership").and_then(Value::as_str),
+        ) {
+            if !self
+                .store
+                .permission_recovery_debt_book(fleet, membership, &guard.debt_guard())
+                .map_err(Error::backend)?
+            {
+                return Ok(BookSend::Overtaken);
+            }
         }
         Ok(BookSend::Sent)
     }
