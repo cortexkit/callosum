@@ -32,8 +32,28 @@ struct HubPeer {
     cause_target: fed_core::causes::Value,
 }
 
+impl HubTarget {
+    /// The key of the wanted computer, or `None` for this one.
+    pub(super) fn peer_key(&self) -> Option<PublicKey> {
+        self.peer.as_ref().map(|peer| peer.key)
+    }
+
+    /// How a refusal names the wanted computer, or `None` for this one.
+    pub(super) fn cause_target(&self) -> Option<fed_core::causes::Value> {
+        self.peer.as_ref().map(|peer| peer.cause_target.clone())
+    }
+}
+
+pub(super) fn pairing_changed(target: fed_core::causes::Value) -> subc_client_rs::HandlerOutcome {
+    crate::cause_reply::refused(
+        "fed_not_paired",
+        "pairing changed during confirmation",
+        fed_core::causes::pairing_changed_meanwhile(target),
+    )
+}
+
 /// What a write of the hub choice did.
-enum Committed {
+pub(super) enum Committed {
     Changed,
     Unchanged,
     Refused(subc_client_rs::HandlerOutcome),
@@ -545,7 +565,7 @@ impl RendezvousRuntime {
 
     /// Run `write` in step with the target computer's other publications, and
     /// only if its pairing is still the one that `target` was read from.
-    async fn commit_target(
+    pub(super) async fn commit_target(
         &self,
         target: HubTarget,
         write: impl FnOnce(&FedStore, &str, Option<PublicKey>) -> Result<Committed, StoreError>
@@ -559,11 +579,7 @@ impl RendezvousRuntime {
                 .peer
                 .filter(|peer| runtime.shared.roster.entry(peer.key).as_ref() != Some(&peer.entry))
             {
-                return crate::cause_reply::refused(
-                    "fed_not_paired",
-                    "pairing changed during confirmation",
-                    fed_core::causes::pairing_changed_meanwhile(changed.cause_target),
-                );
+                return pairing_changed(changed.cause_target);
             }
             match write(&runtime.shared.store, &runtime.own_fingerprint(), peer) {
                 Ok(committed) => {

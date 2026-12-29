@@ -4370,6 +4370,8 @@ it.
 | `callosum.hub_read` | `reserved:ckbus` only | Never federated |
 | `callosum.hub_watch` | `reserved:ckbus` only | Never federated |
 | `callosum.hub_set` | Direct caller (desktop app, `ck`), with operator confirmation | Never federated |
+| `callosum.hub_move_read` | Direct caller (`ck`) | Never federated |
+| `callosum.hub_move` | Direct caller (`ck`), with operator confirmation | Never federated |
 | `callosum.leaf_bridge_open` | `reserved:ckbus` only | Never federated |
 | `callosum.peer_keys_read` | Any local caller; params ignored; vault-only key kinds, `class` and `pairing_id` only for `reserved:claustrum`; bus seal key only for `reserved:ckbus`, `reserved:claustrum` and `reserved:engram` | Never federated |
 | `callosum.peer_keys_watch` | Any local caller; same filtering as `callosum.peer_keys_read`; params ignored | Never federated |
@@ -5266,6 +5268,84 @@ connects to the hub, and waits up to 2 seconds for the answer. The hub announces
 pinned by this computer's verified enrollment, never a newly fetched key.
 Without enrollment it refuses `fed_not_ready`. All four operations above are
 local-only; other callers receive `fed_not_authorized` before params are parsed.
+
+### Changing the main computer while no Fonso moves: `hub-move/v1`
+
+`callosum.hub_set` only writes the choice. While Fonsos live on several computers,
+one that moves during the change could end up on neither side. `callosum.hub_move`
+therefore asks the local Agents and Projects (`entorhinal`) to hold Fonso moves back
+first. A Connected Devices that serves it has `hub-move/v1` in its manifest's
+`capabilities.provides`. That doesn't say whether Agents and Projects can hold moves
+back at this moment; `hub_move_unavailable` does. `callosum.hub_set` is unchanged.
+
+`callosum.hub_move_read {}` returns the recorded choice, also if that computer can't
+be used from here, and also while Agents and Projects isn't running:
+
+```json
+{"shown_main":"<64 hex>","fingerprint":"0123456789abcdef0123456789abcdef"}
+```
+
+`fingerprint` is absent without a choice and after a cleared one. `shown_main` names
+exactly this choice. Callers pass it back and don't take it apart. It is the lowercase
+hexadecimal SHA-256 of the RFC 8785 JSON of
+
+```json
+{"computer":"<own fingerprint>","fingerprint":"<fingerprint or null>","generation":"<decimal>","kind":"computer","set_by":"<fingerprint or null>"}
+```
+
+`kind` is the one of the recorded choice, `none` for a cleared one. Without any choice
+it is `absent`, with generation `"0"` and both fingerprints `null`. The same main computer
+chosen again has another `shown_main`. It differs between computers, so never compare
+the values of two of them.
+
+`callosum.hub_move` takes exactly two members: `shown_main`, and either
+`"self":true` or `"fingerprint":"<32 hex>"` for a currently paired computer. The
+steps are:
+
+1. If `shown_main` isn't the present choice, the answer is `hub_choice_changed`. If the
+   wanted computer is the main one already, it is `{}`, and nothing else happens.
+2. Agents and Projects must be running with `hub-move-callosum/v1`. Otherwise the
+   answer is `hub_move_unavailable`: nobody was asked, and nothing was started or
+   saved. Only then may a caller fall back to `callosum.hub_set`.
+3. The person is asked the same question as for `callosum.hub_set`. Only
+   `/devices/confirm_hub_change` set to `false` skips it. A lone computer, too, asks.
+4. Callosum saves a new random request key and calls
+   `hub.admit_move {"request_key":"<32 hex>"}`. It goes on only with
+   `{"result":{"admitted":true,"hold_until_ms":<ms>}}` and a time that isn't over yet.
+   It never extends the hold.
+5. One transaction checks that the choice, the pairing with the wanted computer, its
+   name and the hold are still what they were, writes the choice and deletes the key.
+
+`{}` means that the choice is recorded here. The other computers and the hub itself
+follow later.
+
+If the choice was certainly not written, Callosum ends its hold with
+`hub.cancel_move {"request_key":"<the same key>"}`, which answers
+`{"result":{"cleared":<bool>}}` and can't end a hold under another key. A key that is
+still saved after a restart belongs to a change that was cut off before step 5, and
+its hold is ended in the same way. If it isn't known whether the choice was written, the hold stays
+until it runs out. A change goes on if its caller goes away after the person's yes,
+and a second change waits for the first.
+
+A caller that gets no answer reads the present choice with `callosum.hub_move_read`.
+It never repeats the change by itself.
+
+| code | meaning |
+| --- | --- |
+| `hub_move_unavailable` | Agents and Projects can't hold Fonso moves back now. Nobody was asked and nothing was started |
+| `hub_choice_changed` | another choice was recorded since the read, maybe of the same computer; `detail.fingerprint` is the present main computer, absent if there is none |
+| `agent_move_open` | a Fonso is moving; wait until it has arrived |
+| `backfill_incomplete` | this computer hasn't received everything from the present hub yet |
+| `hub_move_held` | another change of the main computer isn't finished; `detail.hold_until_ms` is when its hold runs out, if known |
+| `request_key_reused` | Agents and Projects had ended this request already |
+| `fed_not_paired` | the wanted computer isn't a paired computer, or its pairing changed meanwhile |
+| `fed_not_ready` | Connected Devices is still starting, or this computer was removed from its account |
+| `fed_target_unavailable` | the store or Agents and Projects failed, the hold ran out, or the wanted computer has another name now. `started` in the [cause](#causes) is `no` if the choice is certainly unchanged and `unknown` if it may have been written. For another name there is no cause, and nothing changed |
+
+A missing confirmation is refused as for `callosum.hub_set`
+([Why a confirmation is missing](#why-a-confirmation-is-missing)). No other code or text of Agents and
+Projects is passed on. Samples:
+[`hub-move-v1`](../test-vectors/hub-move-v1/README.md).
 
 ### Leaf bridges: `callosum.leaf_bridge_open`
 
@@ -6498,3 +6578,4 @@ the test-vector set that publishes them.
 | `account-devices/v1` | Added the local direct-only `callosum.account_devices_read` query ([The account's devices](#the-accounts-devices-callosumaccount_devices_read), [samples](../test-vectors/account-devices-v1/README.md)). |
 | `cortexkit.causes/v1` | Added optional [causes](#causes) to local error replies and pairing results without changing the existing codes, messages or states. |
 | `restore-status-v1` | Added [restore status and to-do tasks](#restore-status-and-to-do-tasks) for release-proven phones and paired Alfonso apps. The state and snapshots come from the CortexKit service. |
+| `hub-move-v1`, `hub-move/v1` | Added `callosum.hub_move_read` and `callosum.hub_move` for direct callers: a change of the main computer that holds Fonso moves back until it is recorded ([contract](#changing-the-main-computer-while-no-fonso-moves-hub-movev1), [samples](../test-vectors/hub-move-v1/README.md)). `callosum.hub_set` is unchanged. |

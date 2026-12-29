@@ -104,6 +104,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.hub_read", "reserved:ckbus"),
         ("callosum.hub_watch", "reserved:ckbus"),
         ("callosum.hub_set", "direct caller"),
+        ("callosum.hub_move_read", "direct caller"),
+        ("callosum.hub_move", "direct caller"),
         ("callosum.leaf_bridge_open", "reserved:ckbus"),
         ("callosum.peer_keys_read", "any local caller"),
         ("callosum.peer_keys_watch", "any local caller"),
@@ -289,6 +291,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("hub::read(")
                 || body.contains("hub::watch(")
                 || body.contains("hub::set(")
+                || body.contains("hub_move::read(")
+                || body.contains("hub_move::handle(")
                 || body.contains("hub::account_pin_read(")
                 || body.contains("leaf_bridge::open(")
                 || body.contains("computer_pairing::handle_value(")
@@ -356,6 +360,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "HUB_READ_OPERATION" => "callosum.hub_read",
                 "HUB_WATCH_OPERATION" => "callosum.hub_watch",
                 "HUB_SET_OPERATION" => "callosum.hub_set",
+                "hub_move::READ" => "callosum.hub_move_read",
+                "hub_move::MOVE" => "callosum.hub_move",
                 "LEAF_BRIDGE_OPEN_OPERATION" => "callosum.leaf_bridge_open",
                 "PEER_KEYS_READ_OPERATION" => "callosum.peer_keys_read",
                 "PEER_KEYS_WATCH_OPERATION" => "callosum.peer_keys_watch",

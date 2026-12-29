@@ -40,6 +40,7 @@ use fed_module::rdv_control::{
 };
 use fed_module::rdv_relay::relay_control_channel;
 use fed_module::runtime::device_access;
+use fed_module::runtime::hub_move;
 #[cfg(test)]
 use fed_module::runtime::PeerKeys;
 use fed_module::runtime::{
@@ -431,6 +432,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         // Guards may read and watch the status of records they issued.
         "fleet-record-status-guards/v1".into(),
         fed_module::hub::HUB_SET_AFTER_PAIRING_CAPABILITY.into(),
+        hub_move::CAPABILITY.into(),
         PRESENCE_REQUEST_CAPABILITY.into(),
         ANY_DEVICE_PRESENCE_CAPABILITY.into(),
         // Whether this computer was replaced can be read and watched locally,
@@ -579,6 +581,16 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: HUB_SET_OPERATION.to_string(),
                     description: Some("Chooses or clears the hub with direct operator confirmation.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: hub_move::READ.into(),
+                    description: Some("Reads the recorded main computer and the reference that a change of it needs; direct caller only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: hub_move::MOVE.into(),
+                    description: Some("Changes the main computer with operator confirmation while Fonso moves are held back; direct caller only.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -1430,6 +1442,7 @@ async fn run_module(
     let _own_key_record_refresh =
         fed_module::runtime::spawn_own_key_record_refresh(Arc::clone(&shared));
     let hub_pin_refresh = fed_module::runtime::spawn_hub_pin_refresh(Arc::clone(&shared));
+    let hub_move_recovery = hub_move::spawn_hub_move_recovery(Arc::clone(&shared));
 
     let audit_retention_task = spawn_audit_retention_task(Arc::clone(&shared));
 
@@ -1691,6 +1704,7 @@ async fn run_module(
             ("catalog hub", catalog_hub_supervisor),
             ("audit retention", audit_retention_task),
             ("hub pin refresh", hub_pin_refresh),
+            ("main computer change recovery", hub_move_recovery),
             ("device removal publisher", device_removed_publisher),
             ("wake checks", wake_checks),
             ("copy report", copy_report),
@@ -2494,6 +2508,20 @@ impl ModuleHandler for FedModuleHandler {
                     );
                 };
                 fed_module::hub::set(runtime, caller.as_ref(), &request.value, handle, &ctx).await
+            }
+            hub_move::READ | hub_move::MOVE => {
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if request.method == hub_move::READ {
+                    hub_move::read(runtime, caller.as_ref(), &request.value).await
+                } else {
+                    let handle = self.state.module_handle.get();
+                    hub_move::handle(runtime, caller.as_ref(), &request.value, handle, &ctx).await
+                }
             }
             SHARING_SET_OPERATION => {
                 let runtime = self
@@ -4491,6 +4519,7 @@ mod tests {
             "fleet-computers-read/v1",
             "fleet-record-status-guards/v1",
             "hub-set-after-pairing/v1",
+            "hub-move/v1",
             "presence-request/v1",
             "presence-request-any/v1",
             "replacement/v1",
