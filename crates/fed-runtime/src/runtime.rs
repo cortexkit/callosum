@@ -1080,7 +1080,7 @@ const ACCEPT_DROP_LOG_LIMIT: usize = 256;
 /// and queued blocking jobs pile up without limit.
 const ACCEPT_ROUTING_LIMIT: usize = 64;
 
-type QueuedRemoval = (LocalTombstoneRecord, Option<String>);
+type QueuedRemoval = (LocalTombstoneRecord, Option<String>, Option<bool>);
 
 struct AcceptRouterInner {
     /// This computer's computer pairing windows (fed-wire §3.8). The

@@ -210,6 +210,7 @@ const UNPAIRED_DEVICES_SCHEMA: u32 = 120;
 const DIRECT_PHONE_PAIRINGS_SCHEMA: u32 = 121;
 const HUB_MOVE_PENDING_SCHEMA: u32 = 122;
 const HUB_LOCAL_STATE_SCHEMA: u32 = 123;
+const TOMBSTONE_SELF_SCHEMA: u32 = 124;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -392,6 +393,8 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
             "record_json",
             "created_ms",
             "supersession_generation",
+            "removal_binding",
+            "removal_self",
         ],
         order_by: "row_id",
     },
@@ -1909,6 +1912,8 @@ pub struct RemovedComputer {
     pub key: PublicKey,
     pub machine_id: String,
     pub removal: LocalTombstoneRecord,
+    /// What the signed account tombstone says about who requested the removal.
+    pub removal_self: Option<bool>,
 }
 
 pub struct PairedComputer {

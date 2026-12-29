@@ -187,7 +187,16 @@ where
     W::Error: fmt::Display,
 {
     let host = CallosumControl { shared, runtime };
-    probes::handle_signed_payload(ws, &host, shared.keypair.public(), true, state, payload).await
+    probes::handle_signed_payload(
+        ws,
+        &host,
+        shared.keypair.public(),
+        true,
+        state,
+        payload,
+        None,
+    )
+    .await
 }
 
 pub(super) async fn retry_pending_candidates<W>(

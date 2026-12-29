@@ -4750,7 +4750,32 @@ mod join_flow {
                 let server = Server::new(steps);
                 let h = harness_with_device(&server.url, Some(ed25519_hex(6)), device);
                 sign_in(&h, token);
+                let store = h.context.secrets.store();
+                store
+                    .record_machine_id(&subc_protocol::MachineId::from_bytes([0x11; 16]))
+                    .unwrap();
                 assert_eq!(remove_this_computer(&h).await["state"], "retiring");
+                assert!(store.rdv_tombstones(h.device.public()).unwrap().is_empty());
+                let request = json!({"method":crate::computers_read::OPERATION,"params":{}});
+                let engram = Principal::Reserved {
+                    module_id: "engram".into(),
+                };
+                let reply = crate::computers_read::handle_value(
+                    store,
+                    Some(&h.device),
+                    Some(&engram),
+                    &request,
+                    |_| None,
+                    None,
+                )
+                .await;
+                let subc_client_rs::HandlerOutcome::Response(bytes) = reply else {
+                    panic!("expected a computers_read reply: {reply:?}");
+                };
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&bytes).unwrap()["removed"],
+                    json!([])
+                );
                 assert_eq!(signed_out(&h), expected);
                 assert_eq!(h.context.secrets.token().is_ok(), !removed);
                 assert_eq!(server.finish(), 3);
