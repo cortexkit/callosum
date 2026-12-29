@@ -9,9 +9,11 @@ mod released_hello {
 
 #[tokio::test]
 async fn conflicting_hub_hello_does_not_rotate_sessions_or_latch_the_peer_pin() {
-    let remote = DeviceKeypair::generate().unwrap().public();
-    let node = node("held-hub-announcement", Some(ID_LOCAL), &[(remote, None)]);
+    let remote_keys = DeviceKeypair::generate().unwrap();
+    let remote = remote_keys.public();
+    let mut node = node("held-hub-announcement", Some(ID_LOCAL), &[(remote, None)]);
     node.set_class(remote, DeviceClass::Computer);
+    let manager = node.manager_for(remote);
     let store = &node.shared.store;
     node.runtime
         .publish_roster_entry_startup(remote, store.roster_entry(remote).unwrap().unwrap());
@@ -52,6 +54,40 @@ async fn conflicting_hub_hello_does_not_rotate_sessions_or_latch_the_peer_pin() 
         node.runtime.devices_read().unwrap()["devices"][0]["hub_conflict"],
         serde_json::json!({"their_hub_fingerprint": their_hub, "their_hub_name": "p0"})
     );
+
+    let mut header: Value = serde_json::from_slice(&fed_core::session::encode_hello(
+        &remote_params(),
+        &HelloAnnouncement::default(),
+    ))
+    .unwrap();
+    header["hub"] = json!({"choice": "malformed"});
+    let (prepared, _) = session(
+        &manager,
+        &node.keypair,
+        &remote_keys,
+        RemoteHello::Raw(serde_json::to_vec(&header).unwrap()),
+    )
+    .await;
+    assert!(!prepared);
+    assert!(node.runtime.devices_read().unwrap()["devices"][0]
+        .get("hub_conflict")
+        .is_some());
+
+    header["hub_detached"] = json!(true);
+    let (prepared, _) = session(
+        &manager,
+        &node.keypair,
+        &remote_keys,
+        RemoteHello::Raw(serde_json::to_vec(&header).unwrap()),
+    )
+    .await;
+    assert!(prepared);
+    assert!(node.runtime.devices_read().unwrap()["devices"][0]
+        .get("hub_conflict")
+        .is_none());
+    assert_eq!(store.hub_read().unwrap(), old);
+    assert_eq!(sessions.generation(), generation);
+    drop(manager);
     node.stop();
 }
 
