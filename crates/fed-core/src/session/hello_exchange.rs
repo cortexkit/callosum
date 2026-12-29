@@ -6,6 +6,13 @@
 //! reads that one completely before it writes its own, so that its hello can
 //! answer the offer in it.
 
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
+
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     time::{sleep_until, Instant},
@@ -14,7 +21,7 @@ use zeroize::Zeroizing;
 
 use super::{
     link_kem::{self, LinkKemError},
-    HelloError, HelloParams, FEATURE_SHARE_V1, RECIPIENT_TOMBSTONED_BYE,
+    HelloError, HelloParams, HelloWriteFence, FEATURE_SHARE_V1, RECIPIENT_TOMBSTONED_BYE,
 };
 use crate::{
     frame::{checked_frame_lengths, encode_frame, FedHeader, FrameAssembler, HelloHeader},
@@ -56,12 +63,22 @@ pub(super) async fn exchange_hellos<S: AsyncRead + AsyncWrite + Unpin>(
     our_hello: &[u8],
     require: PeerRequirement,
     deadline: Instant,
+    before_send: impl Future<Output = Result<Option<HelloWriteFence>, HelloError>>,
 ) -> Result<ExchangedHellos, HelloError> {
     let exchange = async {
         if noise.is_initiator() {
-            dial(stream, noise, ours, our_hello, require, deadline).await
+            dial(
+                stream,
+                noise,
+                ours,
+                our_hello,
+                require,
+                deadline,
+                before_send,
+            )
+            .await
         } else {
-            accept(stream, noise, ours, our_hello, deadline).await
+            accept(stream, noise, ours, our_hello, deadline, before_send).await
         }
     };
     tokio::select! {
@@ -73,8 +90,8 @@ pub(super) async fn exchange_hellos<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// The dialing side: read the peer's hello, then write ours.
 ///
-/// A failure before our hello is on its way leaves the old keys in place, and
-/// the caller's `bye` takes the place of our hello (fed-wire §6).
+/// A protocol refusal before our hello is encrypted may send a `bye` in its
+/// place (fed-wire §6). An outdated outbound hello closes silently instead.
 async fn dial<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     noise: &mut NoiseSession,
@@ -82,6 +99,7 @@ async fn dial<S: AsyncRead + AsyncWrite + Unpin>(
     our_hello: &[u8],
     require: PeerRequirement,
     deadline: Instant,
+    before_send: impl Future<Output = Result<Option<HelloWriteFence>, HelloError>>,
 ) -> Result<ExchangedHellos, HelloError> {
     // An ordinary dialer may be hearing that its pairing ended while offline.
     // Share sessions and leaf bridges still require a responder hello.
@@ -130,11 +148,12 @@ async fn dial<S: AsyncRead + AsyncWrite + Unpin>(
                 bye_by: Some(deadline),
             },
         })?;
-    // Encrypting moves the send counter, so our hello becomes a Noise message
-    // only now, when it is certain that it is sent.
+    // The local check must follow the entire peer hello, not just the handshake.
+    let fence = before_send.await?;
+    // Encrypting advances the send counter even if the stream takes no bytes.
     let member = answer.as_ref().map(|answer| answer.member.as_str());
     let records = hello_records(noise, our_hello, member)?;
-    write_hello_records(stream, &records).await?;
+    write_hello_records(stream, &records, fence).await?;
     let quantum_safe = answer.is_some();
     if let Some(answer) = answer {
         noise.use_link_keys(&answer.keys);
@@ -157,6 +176,7 @@ async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     ours: &HelloParams,
     our_hello: &[u8],
     deadline: Instant,
+    before_send: impl Future<Output = Result<Option<HelloWriteFence>, HelloError>>,
 ) -> Result<ExchangedHellos, HelloError> {
     // None of the failures here gets a bye: this side can't know which key
     // the dialing side reads with (fed-wire §3.11).
@@ -168,16 +188,14 @@ async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
             what: error.to_string(),
             bye_by: None,
         })?;
+    // The accepting side checks before sending first, without waiting to read.
+    let fence = before_send.await?;
     // Encrypted ahead of the exchange, so the receive half has `noise` alone.
     let member = offer.as_ref().map(link_kem::Offer::member);
     let records = hello_records(noise, our_hello, member.as_ref().map(|text| text.as_str()))?;
     drop(member);
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let send = async {
-        write_hello_records(&mut writer, &records)
-            .await
-            .map_err(HelloError::Transport)
-    };
+    let send = write_hello_records(&mut writer, &records, fence);
     let receive = async {
         let first = read_first_frame(&mut reader, noise, true, deadline)
             .await
@@ -267,11 +285,64 @@ pub(super) fn hello_frame(
 async fn write_hello_records<W: AsyncWrite + Unpin>(
     writer: &mut W,
     records: &[Vec<u8>],
-) -> Result<(), TransportError> {
+    fence: Option<HelloWriteFence>,
+) -> Result<(), HelloError> {
+    let mut writer = HelloWriter {
+        writer,
+        fence,
+        stale: false,
+    };
     for record in records {
-        write_preframed_outer_record(writer, record).await?;
+        if let Err(error) = write_preframed_outer_record(&mut writer, record).await {
+            return Err(if writer.stale {
+                HelloError::StaleAnnouncement
+            } else {
+                error.into()
+            });
+        }
     }
     Ok(())
+}
+
+struct HelloWriter<'a, W> {
+    writer: &'a mut W,
+    fence: Option<HelloWriteFence>,
+    stale: bool,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for HelloWriter<'_, W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        // The entire poll, not just a revision check before it, is fenced.
+        // This writer is used only by the deadline-bounded hello exchange.
+        let mut poll = || Pin::new(&mut *this.writer).poll_write(cx, bytes);
+        let result = match &this.fence {
+            Some(fence) => match fence(&mut poll) {
+                Some(result) => result,
+                None => {
+                    this.stale = true;
+                    return Poll::Ready(Err(io::Error::other("outbound hello is stale")));
+                }
+            },
+            None => poll(),
+        };
+        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
+            this.fence = None;
+        }
+        result
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().writer).poll_shutdown(cx)
+    }
 }
 
 /// The first frame a peer sent on this session.

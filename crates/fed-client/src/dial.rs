@@ -7,8 +7,8 @@ use fed_core::{
     frame::HelloAnnouncement,
     identity::{IdentityProvider, PublicKey},
     session::{
-        exchange_hello_announcing, exchange_leaf_hello, send_hello_refusal_bye, HelloError,
-        HelloParams, NegotiatedSession,
+        exchange_hello_announcing_checked, exchange_leaf_hello, send_hello_refusal_bye, HelloError,
+        HelloParams, HelloWriteFence, NegotiatedSession,
     },
     share::SessionKind,
     transport::{initiate, NoiseSession, TransportError},
@@ -252,11 +252,39 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
     F: Future<Output = bool>,
 {
+    exchange_admitted_hello_checked(
+        stream,
+        noise,
+        ours,
+        serving,
+        admitted,
+        std::future::ready(Ok(None)),
+    )
+    .await
+}
+
+/// Also validate the serving host's prepared hello just before encrypting it.
+/// Only the dialing side waits to read the peer's hello first. A leaf that
+/// only dials has no serving announcement to validate.
+pub async fn exchange_admitted_hello_checked<T, F>(
+    stream: &mut T,
+    noise: &mut NoiseSession,
+    ours: &HelloParams,
+    serving: Option<&HelloAnnouncement>,
+    admitted: impl Fn(HelloAdmissionStage) -> F,
+    before_send: impl Future<Output = Result<Option<HelloWriteFence>, HelloError>>,
+) -> Result<NegotiatedSession, AdmittedHelloError>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+    F: Future<Output = bool>,
+{
     if !admitted(HelloAdmissionStage::BeforeHello).await {
         return Err(AdmittedHelloError::NotAdmitted);
     }
     let result = match serving {
-        Some(announcement) => exchange_hello_announcing(stream, noise, ours, announcement).await,
+        Some(announcement) => {
+            exchange_hello_announcing_checked(stream, noise, ours, announcement, before_send).await
+        }
         None => exchange_leaf_hello(stream, noise, ours).await,
     };
     let negotiated = match result {
