@@ -1,15 +1,20 @@
-use super::pairing_cli::{open_daemon_migrated_store, retire_roster_entry_tx};
+use super::pairing_cli::{
+    open_daemon_migrated_store, retire_roster_entry_tx, retirement_committed, RetirementJournal,
+};
 use super::phone_management::{
     approval_capability_conn, current_device_conn, current_phone_conn, ApprovalCapability,
     CurrentPhoneStatus,
 };
-use super::trust::lock_roster_retirement_journal_file;
-use super::{consent_key, instance, FedStore, RosterRetirementOutcome, StoreError};
+use super::trust::{append_locked_roster_retirement_journal, lock_roster_retirement_journal_file};
+use super::{
+    consent_key, instance, FedStore, RosterJournalEntry, RosterRetirementOutcome, StoreError,
+};
 use crate::approval_public_key::{ApprovalKey, KeyKind};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use fed_core::{identity::PublicKey, remote_pair_batch::Fingerprint, strict_json::MAX_SAFE_INT};
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::Serialize;
+use std::fs::File;
 
 const APPROVAL_MAX_AGE_MS: i128 = 120_000;
 
@@ -24,10 +29,12 @@ pub enum PhoneRetirementError {
     NotAvailable,
     ApprovalRequired,
     ApprovalInvalid,
-    /// The retirement did not reach its write phase.
+    /// The transaction did not commit and the journal append did not start.
     BeforeRetirement(StoreError),
-    /// The write phase failed. The journal line may exist even if SQLite rolled back.
-    RetirementFailed(StoreError),
+    /// The transaction rolled back and a durable Repair cancels the journal line.
+    TakenBack,
+    /// The transaction or its journal line could not be settled.
+    Unknown,
 }
 
 /// The bytes a phone signs to approve removing a specific pairing of another device.
@@ -256,33 +263,98 @@ impl FedStore {
             .map_err(read_error)?;
         let target = authorize(&tx, clock())?;
 
-        // Authorization is complete. From here on, errors in the retirement
-        // write phase may need journal settlement, even if the transaction fails.
-        let (outcome, renamed) = retire_roster_entry_tx(
+        let target_hex = target.to_hex();
+        let mut append = RetirementJournal::new(&mut journal);
+        let attempt = match retire_roster_entry_tx(
             &tx,
-            &mut journal,
+            &mut append,
             store_dir,
-            &target.to_hex(),
+            &target_hex,
             None,
             false,
             true,
-        )
-        .map_err(RetirementFailed)?;
-        if outcome != RosterRetirementOutcome::Retired {
-            return Err(NotAvailable);
-        }
-        let hold = before_commit();
-        tx.commit().map_err(|error| {
-            RetirementFailed(StoreError::Backend(format!(
-                "commit phone retirement: {error}"
-            )))
-        })?;
+        ) {
+            Ok((RosterRetirementOutcome::Retired, renamed)) => {
+                let hold = before_commit();
+                match commit(tx) {
+                    Ok(()) => Ok((hold, renamed)),
+                    Err(error) => Err((error, Some((hold, renamed)))),
+                }
+            }
+            Ok(_) => return Err(NotAvailable),
+            Err(error) => {
+                drop(tx);
+                Err((error, None))
+            }
+        };
+        let (hold, renamed) = match attempt {
+            Ok(committed) => committed,
+            Err((error, staged)) => {
+                let Some(line) = append.into_started() else {
+                    return Err(BeforeRetirement(error));
+                };
+                settle_failed_retirement(&conn, &mut journal, &target_hex, &line, error, staged)?
+            }
+        };
         if renamed {
             instance::name_only_current(&mut conn, store_dir);
         }
         Ok((target, hold))
     }
 }
+
+fn commit(tx: Transaction<'_>) -> Result<(), StoreError> {
+    #[cfg(test)]
+    faults::before_commit()?;
+    tx.commit()
+        .map_err(|error| StoreError::Backend(format!("commit phone retirement: {error}")))?;
+    #[cfg(test)]
+    faults::after_commit()?;
+    Ok(())
+}
+
+fn settle_failed_retirement<H>(
+    conn: &Connection,
+    journal: &mut File,
+    target_hex: &str,
+    line: &serde_json::Value,
+    error: StoreError,
+    staged: Option<(H, bool)>,
+) -> Result<(H, bool), PhoneRetirementError> {
+    use PhoneRetirementError::*;
+
+    let unknown = |reason: &dyn std::fmt::Display| {
+        tracing::warn!(target: "store", %error, %reason, "could not settle a phone retirement");
+        Unknown
+    };
+    // SQLite normally rolls back on drop after a failed commit. Never read a
+    // marker that might still belong to that same uncommitted transaction.
+    if !conn.is_autocommit() {
+        return Err(unknown(&"SQLite retirement transaction still open"));
+    }
+    #[cfg(test)]
+    faults::before_recovery_read().map_err(|error| unknown(&error))?;
+    match retirement_committed(conn, target_hex, line).map_err(|error| unknown(&error))? {
+        true => staged.ok_or_else(|| unknown(&"retirement marker present before commit")),
+        false => {
+            // The same lock covers the original append, the database check and
+            // this Repair. The append also fixes any torn tail left by the error.
+            append_locked_roster_retirement_journal(
+                journal,
+                &RosterJournalEntry::Repair {
+                    peer_pubkey_hex: target_hex.to_owned(),
+                    at_ms: super::now_unix_ms(),
+                },
+            )
+            .map_err(|error| unknown(&error))?;
+            Err(TakenBack)
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "phone_retirement_faults.rs"]
+pub(super) mod faults;
 
 #[cfg(test)]
 #[path = "phone_retirement_tests.rs"]

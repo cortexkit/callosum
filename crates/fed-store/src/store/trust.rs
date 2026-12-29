@@ -1419,6 +1419,7 @@ pub(super) fn lock_roster_retirement_journal_file(store_dir: &Path) -> Result<Fi
     // handles have neither. Read access is also needed to import the journal
     // through the same locked handle on every platform.
     let file = roster_retirement_journal_open_options(true)
+        .create(false)
         .open(&journal_path)
         .map_err(|error| {
             StoreError::Backend(format!(
@@ -1444,6 +1445,14 @@ pub(super) fn append_roster_retirement_journal(
 pub(super) fn append_locked_roster_retirement_journal(
     file: &mut File,
     entry: &RosterJournalEntry,
+) -> Result<(), StoreError> {
+    append_locked_roster_retirement_journal_with_start(file, entry, || ())
+}
+
+pub(super) fn append_locked_roster_retirement_journal_with_start(
+    file: &mut File,
+    entry: &RosterJournalEntry,
+    start: impl FnOnce(),
 ) -> Result<(), StoreError> {
     let line = match entry {
         RosterJournalEntry::Retire {
@@ -1488,14 +1497,20 @@ pub(super) fn append_locked_roster_retirement_journal(
             ))
         })?;
     }
-    file.write_all(line.as_bytes())
-        .and_then(|_| file.sync_all())
-        .map_err(|error| {
-            StoreError::Backend(format!(
-                "append and fsync roster retirement journal: {error}"
-            ))
-        })?;
-    Ok(())
+    start();
+    let mut write_and_sync = || {
+        #[cfg(test)]
+        if let Some(result) = super::phone_retirement::faults::journal_write(file, entry, &line) {
+            return result;
+        }
+        file.write_all(line.as_bytes())?;
+        file.sync_all()
+    };
+    write_and_sync().map_err(|error| {
+        StoreError::Backend(format!(
+            "append and fsync roster retirement journal: {error}"
+        ))
+    })
 }
 
 /// How many bytes `repair_journal_tail` reads at a time, walking back from the

@@ -616,7 +616,7 @@ fn retire_roster_entry(
         .map_err(|error| StoreError::Backend(format!("begin roster retirement: {error}")))?;
     let (outcome, renamed) = retire_roster_entry_tx(
         &transaction,
-        &mut journal,
+        &mut RetirementJournal::new(&mut journal),
         store_dir,
         peer_pubkey_hex,
         expected_roster_version,
@@ -636,7 +636,7 @@ fn retire_roster_entry(
 /// The caller must hold the journal lock until the transaction is resolved.
 pub(super) fn retire_roster_entry_tx(
     transaction: &rusqlite::Transaction<'_>,
-    journal: &mut File,
+    journal: &mut RetirementJournal<'_>,
     store_dir: &Path,
     peer_pubkey_hex: &str,
     expected_roster_version: Option<i64>,
@@ -681,7 +681,7 @@ pub(super) fn retire_roster_entry_tx(
             // journaled like a roster retirement, before the commit; otherwise a
             // restore from an older backup brings the device back. A key with no
             // roster row has no roster version to record, so it records 0.
-            append_retirement_tx(transaction, journal, peer_pubkey_hex, 0)?;
+            journal.append_tx(transaction, peer_pubkey_hex, 0)?;
             RosterRetirementOutcome::Retired
         }
         None => RosterRetirementOutcome::NoSuchRow,
@@ -879,29 +879,61 @@ fn know_retirement(
     super::enrollment::write_fields(conn, &[(KNOWN_RETIREMENTS, all)])
 }
 
-/// Write a retirement to the journal, which the caller has locked, and keep in the caller's
-/// transaction that this store knows it.
-fn append_retirement_tx(
-    transaction: &rusqlite::Transaction<'_>,
-    journal: &mut File,
+/// A locked journal and the retirement that this transaction tried to append to it.
+pub(super) struct RetirementJournal<'a> {
+    file: &'a mut File,
+    started: Option<serde_json::Value>,
+}
+
+impl<'a> RetirementJournal<'a> {
+    pub(super) fn new(file: &'a mut File) -> Self {
+        Self {
+            file,
+            started: None,
+        }
+    }
+
+    pub(super) fn into_started(self) -> Option<serde_json::Value> {
+        self.started
+    }
+
+    fn append_tx(
+        &mut self,
+        transaction: &rusqlite::Transaction<'_>,
+        peer_pubkey_hex: &str,
+        roster_version_retired: u64,
+    ) -> Result<(), StoreError> {
+        let retired_at_ms = now_unix_ms();
+        let line = retirement_line(roster_version_retired, retired_at_ms);
+        super::trust::append_locked_roster_retirement_journal_with_start(
+            self.file,
+            &RosterJournalEntry::Retire {
+                peer_pubkey_hex: peer_pubkey_hex.to_string(),
+                roster_version_retired,
+                retired_at_ms,
+            },
+            || self.started = Some(line.clone()),
+        )?;
+        know_retirement(transaction, peer_pubkey_hex, line)
+            .map_err(|error| StoreError::Backend(format!("keep the known retirement: {error}")))
+    }
+}
+
+/// A missing roster row alone could be the result of a different writer. A
+/// matching marker alone could be from an earlier startup that kept an org grant.
+pub(super) fn retirement_committed(
+    conn: &rusqlite::Connection,
     peer_pubkey_hex: &str,
-    roster_version_retired: u64,
-) -> Result<(), StoreError> {
-    let retired_at_ms = now_unix_ms();
-    append_locked_roster_retirement_journal(
-        journal,
-        &RosterJournalEntry::Retire {
-            peer_pubkey_hex: peer_pubkey_hex.to_string(),
-            roster_version_retired,
-            retired_at_ms,
-        },
+    line: &serde_json::Value,
+) -> rusqlite::Result<bool> {
+    let snapshot = conn.unchecked_transaction()?;
+    let absent: bool = snapshot.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1)",
+        [peer_pubkey_hex],
+        |row| row.get(0),
     )?;
-    know_retirement(
-        transaction,
-        peer_pubkey_hex,
-        retirement_line(roster_version_retired, retired_at_ms),
-    )
-    .map_err(|error| StoreError::Backend(format!("keep the known retirement: {error}")))
+    let known = known_retirements(&snapshot)?;
+    Ok(absent && known.get(peer_pubkey_hex) == Some(line))
 }
 
 /// Save with a pairing which retirement of its key came before it. Every grant calls this in its
@@ -1146,7 +1178,7 @@ fn is_computer_row(conn: &rusqlite::Connection, peer_pubkey_hex: &str) -> rusqli
 /// entry that is there already.
 pub(super) fn delete_roster_row_tx(
     transaction: &rusqlite::Transaction<'_>,
-    journal: Option<&mut File>,
+    journal: Option<&mut RetirementJournal<'_>>,
     peer_pubkey_hex: &str,
     version: u64,
 ) -> Result<(), StoreError> {
@@ -1220,7 +1252,7 @@ pub(super) fn delete_roster_row_tx(
     super::consent_key::voucher_after(transaction, peer_pubkey_hex, before).map_err(store_error)?;
 
     if let Some(journal) = journal {
-        append_retirement_tx(transaction, journal, peer_pubkey_hex, version)?;
+        journal.append_tx(transaction, peer_pubkey_hex, version)?;
     }
 
     // Prove the journal append and fsync must occur before the

@@ -1,5 +1,9 @@
 use super::*;
 use crate::fixture::Fixture;
+use crate::store::trust::{
+    export_trust_document, import_trust_document, read_roster_retirement_journal,
+    trust_store_descriptor,
+};
 use crate::store::{
     add_unpaired_device, LedgerAdmitDecision, PairedDevice, ROSTER_RETIREMENTS_JOURNAL,
 };
@@ -204,7 +208,7 @@ impl Rig {
                     "not_available",
                 PhoneRetirementError::ApprovalRequired => "approval_required",
                 PhoneRetirementError::ApprovalInvalid => "approval_invalid",
-                PhoneRetirementError::RetirementFailed(_) =>
+                PhoneRetirementError::TakenBack | PhoneRetirementError::Unknown =>
                     panic!("expected a refusal, got {error:?}"),
             }
         );
@@ -497,4 +501,309 @@ fn phone_retirement_leave_pins_own_pairing_and_hands_off_the_precommit_hold() {
     );
     drop(hold);
     assert!(!active.get());
+}
+
+fn restart_with<T>(mut rig: Rig, offline: impl FnOnce(&Path) -> T) -> (Rig, T) {
+    let path = rig.f.path.clone();
+    // Close the fixture's store and release its lease without deleting the database.
+    let dir = std::mem::take(&mut rig.f.dir);
+    let (credential, local, phone, secret) = (
+        rig.f.credential.clone(),
+        rig.f.local.clone(),
+        rig.f.phone,
+        rig.f.secret,
+    );
+    drop((rig.f, rig.conn));
+    let offline = offline(&path);
+    let mut descriptor = trust_store_descriptor(&path);
+    descriptor.module_id = "qr-test".into();
+    rig.f = Fixture {
+        dir,
+        path: path.clone(),
+        credential,
+        store: std::sync::Arc::new(FedStore::open_for_serving(&descriptor).unwrap()),
+        local,
+        phone,
+        secret,
+    };
+    rig.conn = Connection::open(path).unwrap();
+    (rig, offline)
+}
+
+fn restart(rig: Rig) -> Rig {
+    restart_with(rig, |_| ()).0
+}
+
+fn assert_current_target(rig: &Rig, store: &FedStore, counter: u64) {
+    let target = key(TARGET);
+    let page = store
+        .phone_management_snapshot(rig.f.phone, COUNTER)
+        .unwrap();
+    assert_eq!(page.caller, CurrentPhoneStatus::Current);
+    let row = page
+        .devices
+        .iter()
+        .find(|row| row.pairing.key == target)
+        .unwrap();
+    assert_eq!(row.pairing.ceremony_counter, counter);
+    assert_eq!(row.name.as_deref(), Some("target"));
+}
+
+#[test]
+fn phone_retirement_before_append_refuses_without_change() {
+    let rig = Rig::new();
+    rig.admit(rig.f.phone);
+    rig.admit(key(TARGET));
+    let rows = rig.rows();
+    let path = rig.f.dir.join(ROSTER_RETIREMENTS_JOURNAL);
+    let moved = rig.f.dir.join("held-journal.jsonl");
+    std::fs::rename(&path, &moved).unwrap();
+    assert!(matches!(
+        rig.unpair(None, NOW),
+        Err(PhoneRetirementError::BeforeRetirement(_))
+    ));
+    assert!(
+        !path.exists(),
+        "a refused retirement must not create a journal"
+    );
+    assert_eq!(rig.rows(), rows);
+    std::fs::rename(moved, path).unwrap();
+
+    rig.conn
+        .execute_batch(
+            "CREATE TRIGGER stop_retirement BEFORE DELETE ON roster
+             BEGIN SELECT RAISE(ABORT, 'stopped before the journal append'); END;",
+        )
+        .unwrap();
+    rig.refuses("not_available", || rig.unpair(None, NOW));
+    rig.conn
+        .execute_batch("DROP TRIGGER stop_retirement")
+        .unwrap();
+    assert_eq!(rig.unpair(None, NOW).unwrap(), key(TARGET));
+}
+
+#[test]
+fn phone_retirement_failed_appends_are_taken_back_across_restart_and_import() {
+    use faults::Fault::*;
+    let target = key(TARGET);
+    let target_hex = target.to_hex();
+    for fault in [PartialLine, Sync, BeforeCommit] {
+        let (mut rig, backup) = restart_with(Rig::new(), |path| {
+            export_trust_document(path).unwrap().bytes
+        });
+        rig.admit(rig.f.phone);
+        rig.admit(target);
+        let rows = rig.rows();
+        faults::arm(&[fault]);
+        let result = rig.unpair(None, NOW);
+        assert!(
+            matches!(result, Err(PhoneRetirementError::TakenBack)),
+            "{fault:?}: {result:?}"
+        );
+        faults::assert_used();
+        assert_eq!(rig.rows(), rows, "{fault:?}: retirement changed store rows");
+        assert_current_target(&rig, &rig.f.store, COUNTER);
+
+        assert!(journal(&rig.f).ends_with(b"\n"));
+        let lines = read_roster_retirement_journal(&rig.f.dir).unwrap();
+        if fault == PartialLine {
+            assert_eq!(lines.len(), 1, "the torn line must be cut off");
+        } else {
+            assert!(
+                matches!(lines.as_slice(), [RosterJournalEntry::Retire { peer_pubkey_hex, .. }, _]
+                if *peer_pubkey_hex == target_hex)
+            );
+        }
+        assert!(
+            matches!(lines.last(), Some(RosterJournalEntry::Repair { peer_pubkey_hex, .. })
+            if *peer_pubkey_hex == target_hex)
+        );
+
+        rig = restart(rig);
+        assert!(!rig.f.store.retirement_journal_unreadable());
+        assert_current_target(&rig, &rig.f.store, COUNTER);
+
+        // Import the same backup with each version of the journal. Only the
+        // retirement after the Repair may take the pairing out of the backup.
+        for (dir, should_keep) in [("repaired", true), ("unpaired", false)] {
+            if !should_keep {
+                assert_eq!(rig.unpair(None, NOW).unwrap(), target);
+                rig = restart(rig);
+                assert!(rig.f.store.roster_entry(target).unwrap().is_none());
+                assert!(rig.f.store.paired_device_name(target).unwrap().is_none());
+            }
+            let import_dir = rig.f.dir.join(dir);
+            std::fs::create_dir(&import_dir).unwrap();
+            std::fs::copy(
+                rig.f.dir.join(ROSTER_RETIREMENTS_JOURNAL),
+                import_dir.join(ROSTER_RETIREMENTS_JOURNAL),
+            )
+            .unwrap();
+            import_trust_document(&backup, &import_dir, None).unwrap();
+            let imported =
+                FedStore::open(&trust_store_descriptor(&import_dir.join("store.db"))).unwrap();
+            assert_eq!(
+                imported.roster_entry(target).unwrap().is_some(),
+                should_keep
+            );
+            assert_eq!(
+                imported.paired_device_name(target).unwrap().is_some(),
+                should_keep
+            );
+        }
+    }
+}
+
+#[test]
+fn phone_retirement_readback_keeps_the_leave_hold_only_after_commit() {
+    use faults::Fault::*;
+
+    struct Hold<'a>(&'a Cell<bool>);
+    impl Drop for Hold<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+
+    for (points, committed, taken_back) in [
+        (&[AfterCommit][..], true, false),
+        (&[BeforeCommit][..], false, true),
+        (&[BeforeCommit, RepairSync][..], false, false),
+        (&[BeforeCommit, RecoveryRead][..], false, false),
+    ] {
+        let rig = restart(Rig::new());
+        let store = &rig.f.store;
+        let phone = rig.f.phone;
+        rig.admit(phone);
+        let rows = rig.rows();
+        let name_path = rig.f.dir.join(instance::STORE_INSTANCE_FILE);
+        let names = || {
+            let file: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&name_path).unwrap()).unwrap();
+            file["instances"].as_array().unwrap().clone()
+        };
+        let old_names = names();
+        assert_eq!(old_names.len(), 1);
+        faults::arm(points);
+        let active = Cell::new(false);
+        let result = store.guarded_phone_leave(phone, COUNTER, &rig.pairing, || {
+            active.set(true);
+            Hold(&active)
+        });
+        faults::assert_used();
+        let named = names();
+        if committed {
+            let hold = result.unwrap();
+            assert!(active.get(), "commit readback must hand the hold back");
+            assert!(store.roster_entry(phone).unwrap().is_none());
+            assert!(store.paired_device_name(phone).unwrap().is_none());
+            assert_eq!(named.len(), 1, "the former store ID must be removed");
+            assert_ne!(named, old_names);
+            assert!(matches!(
+                read_roster_retirement_journal(&rig.f.dir)
+                    .unwrap()
+                    .as_slice(),
+                [RosterJournalEntry::Retire { .. }]
+            ));
+            drop(hold);
+        } else {
+            assert!(
+                if taken_back {
+                    matches!(result, Err(PhoneRetirementError::TakenBack))
+                } else {
+                    matches!(result, Err(PhoneRetirementError::Unknown))
+                },
+                "{points:?}"
+            );
+            assert_eq!(rig.rows(), rows, "{points:?}");
+            assert_eq!(named.len(), 2);
+            assert_eq!(
+                named[0], old_names[0],
+                "rollback must still name this store"
+            );
+            assert_eq!(
+                store.current_phone(phone, COUNTER).unwrap(),
+                CurrentPhoneStatus::Current
+            );
+        }
+        assert!(!active.get(), "the hold outlived {points:?}");
+    }
+}
+
+#[test]
+fn phone_retirement_restart_replays_crash_only_against_the_old_local_pairing() {
+    use crate::store::pairing_cli::note_known_retirement_tx;
+
+    let target = key(TARGET);
+    let target_hex = target.to_hex();
+    for (provenance, re_paired) in [
+        ("local_verified", false),
+        ("org_member", false),
+        ("local_verified", true),
+    ] {
+        let mut rig = restart(Rig::new());
+        rig.conn
+            .execute(
+                "UPDATE roster SET provenance = ?2 WHERE peer_pubkey_hex = ?1",
+                params![target_hex, provenance],
+            )
+            .unwrap();
+
+        // A crash skips in-process recovery. Leave the actual
+        // synced retirement line on disk without committing the SQLite writes.
+        {
+            let mut file = lock_roster_retirement_journal_file(&rig.f.dir).unwrap();
+            let tx = rig
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let (outcome, _) = retire_roster_entry_tx(
+                &tx,
+                &mut RetirementJournal::new(&mut file),
+                &rig.f.dir,
+                &target_hex,
+                None,
+                false,
+                true,
+            )
+            .unwrap();
+            assert_eq!(outcome, RosterRetirementOutcome::Retired);
+            tx.rollback().unwrap();
+        }
+        assert!(
+            matches!(read_roster_retirement_journal(&rig.f.dir).unwrap().as_slice(),
+            [RosterJournalEntry::Retire { peer_pubkey_hex, .. }] if *peer_pubkey_hex == target_hex)
+        );
+        assert_current_target(&rig, &rig.f.store, COUNTER);
+
+        if re_paired {
+            // A new pairing records the retirement it follows in its own
+            // transaction. Its own Repair is not required for local startup.
+            let mut file = lock_roster_retirement_journal_file(&rig.f.dir).unwrap();
+            let tx = rig
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            note_known_retirement_tx(&tx, &mut file, &rig.f.dir, &target_hex).unwrap();
+            tx.execute(
+                "UPDATE roster SET ceremony_counter = ceremony_counter + 1,
+                       roster_version = roster_version + 1 WHERE peer_pubkey_hex = ?1",
+                [&target_hex],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let rig = restart(rig);
+        let reopened = &rig.f.store;
+        assert!(!reopened.retirement_journal_unreadable());
+        if provenance == "local_verified" && !re_paired {
+            assert!(reopened.roster_entry(target).unwrap().is_none());
+            assert!(reopened.paired_device_name(target).unwrap().is_none());
+            assert_eq!(reopened.unpaired_again(), ["target"]);
+        } else {
+            assert!(reopened.unpaired_again().is_empty());
+            assert_current_target(&rig, reopened, COUNTER + u64::from(re_paired));
+        }
+    }
 }

@@ -1291,7 +1291,13 @@ impl FedStore {
                     {
                         super::paired_devices::bump_revision(tx)?;
                     }
-                    delete_roster_row_tx(tx, Some(&mut journal), &old_hex, version).map_err(sql)?;
+                    delete_roster_row_tx(
+                        tx,
+                        Some(&mut RetirementJournal::new(&mut journal)),
+                        &old_hex,
+                        version,
+                    )
+                    .map_err(sql)?;
                     forget_ledgers_tx(tx, &old_hex).map_err(sql)?;
                     renamed = self.renew_instance_tx(tx, instance::Renewal::Unpaired)?;
                     Some(old)
