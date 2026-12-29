@@ -28,7 +28,8 @@ NOTICE_TEXT = b"# Callosum third-party notices\n"
 APP = "Connected Devices.app"
 APP_PROGRAM = f"{APP}/Contents/MacOS/ck-callosum"
 APP_NOTICES = f"{APP}/Contents/Resources/{NOTICES}"
-TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+MAC_TARGETS = ("darwin-arm64", "darwin-x64")
+TARGETS = (*MAC_TARGETS, "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 WORKFLOW_PARSER = runpy.run_path(str(ROOT / "scripts/lib/workflow-gates.py"))["parse_workflow"]
 
 
@@ -161,10 +162,10 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
             self.verify("linux-x64")
         self.assertFalse(archive.with_suffix(".zip.sha256").exists())
 
-    def macos_app_archive(self, version=VERSION, stamp=REVISION[:12], extra=(), omit=(),
+    def macos_app_archive(self, target, version=VERSION, stamp=REVISION[:12], extra=(), omit=(),
                           replace=None, program_mode=0o755):
         self.built.mkdir(exist_ok=True)
-        archive = self.archive("darwin-arm64")
+        archive = self.archive(target)
         # The program insists on running from inside the unpacked app with its Info.plist.
         program = (
             f"#!/bin/sh\n[ \"$1\" = --version ] || exit 2\n"
@@ -196,71 +197,97 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
                 zipped.writestr(unix_info(name, stat.S_IFREG | 0o644), b"extra\n")
         return archive
 
-    def assert_macos_refused(self, archive, error):
+    def assert_macos_refused(self, target, archive, error):
         with self.assertRaisesRegex(ValueError, error) as failure:
-            self.verify("darwin-arm64")
+            self.verify(target)
         self.assertIn(archive.name, str(failure.exception))
         self.assertFalse(archive.with_suffix(".zip.sha256").exists())
 
     def test_macos_app_package_passes_verification_and_is_checksummed(self):
-        archive = self.macos_app_archive()
-        self.assertFalse(archive.with_suffix(".zip.sha256").exists())
-        self.verify("darwin-arm64")
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        self.assertEqual(archive.with_suffix(".zip.sha256").read_bytes(),
-                         f"{digest}  ck-callosum-darwin-arm64.zip\n".encode("ascii"))
+        for target in MAC_TARGETS:
+            with self.subTest(target=target):
+                archive = self.macos_app_archive(target)
+                self.assertFalse(archive.with_suffix(".zip.sha256").exists())
+                self.verify(target)
+                digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                self.assertEqual(archive.with_suffix(".zip.sha256").read_bytes(),
+                                 f"{digest}  ck-callosum-{target}.zip\n".encode("ascii"))
 
     def test_macos_assembly_accepts_an_app_and_refuses_one_with_an_extra_file(self):
         self.make_inventory()
-        self.assemble("with-app")
-        archive = self.macos_app_archive(extra=["beside-the-app.txt"])
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
-        with self.assertRaisesRegex(ValueError, "expected only Connected Devices.app"):
-            self.assemble("refused")
-        self.assertFalse((self.root / "refused").exists())
+        output = self.assemble("with-apps")
+        self.assertTrue((output / "release-manifest.json").is_file())
+        for target in MAC_TARGETS:
+            with self.subTest(target=target):
+                archive = self.archive(target)
+                sidecar = archive.with_suffix(".zip.sha256")
+                self.assertEqual((output / archive.name).read_bytes(), archive.read_bytes())
+                self.assertEqual((output / sidecar.name).read_bytes(), sidecar.read_bytes())
+                original = archive.read_bytes(), sidecar.read_bytes()
+                self.macos_app_archive(target, extra=["beside-the-app.txt"])
+                digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                sidecar.write_text(f"{digest}  {archive.name}\n")
+                with self.assertRaisesRegex(ValueError, "expected only Connected Devices.app") as failure:
+                    self.assemble("refused")
+                self.assertIn(archive.name, str(failure.exception))
+                self.assertFalse((self.root / "refused").exists())
+                archive.write_bytes(original[0])
+                sidecar.write_bytes(original[1])
 
     def test_macos_refuses_a_second_file_beside_the_app(self):
-        for extra in (["ck-callosum-test-vault"], ["README.txt"], [NOTICES],
-                      ["Other.app/Contents/Info.plist"], ["__MACOSX/._ck-callosum"]):
-            with self.subTest(extra=extra):
-                self.assert_macos_refused(self.macos_app_archive(extra=extra),
-                                          "expected only Connected Devices.app")
+        for target in MAC_TARGETS:
+            for extra in (["ck-callosum-test-vault"], ["README.txt"], [NOTICES],
+                          ["Other.app/Contents/Info.plist"], ["__MACOSX/._ck-callosum"]):
+                with self.subTest(target=target, extra=extra):
+                    self.assert_macos_refused(target, self.macos_app_archive(target, extra=extra),
+                                              "expected only Connected Devices.app")
 
     def test_macos_refuses_a_plain_layout_without_an_app(self):
         self.fixture_binary()
-        self.assert_macos_refused(self.pack("darwin-arm64"), "expected only Connected Devices.app")
+        for target in MAC_TARGETS:
+            with self.subTest(target=target):
+                self.assert_macos_refused(target, self.pack(target), "expected only Connected Devices.app")
 
     def test_macos_refuses_missing_or_empty_notices_and_missing_program(self):
-        for omit in ([APP_NOTICES], [APP_PROGRAM]):
-            with self.subTest(omit=omit):
-                self.assert_macos_refused(self.macos_app_archive(omit=omit), "lacks ")
-        self.assert_macos_refused(self.macos_app_archive(replace={APP_NOTICES: b""}), "must not be empty")
+        for target in MAC_TARGETS:
+            for omit in ([APP_NOTICES], [APP_PROGRAM]):
+                with self.subTest(target=target, omit=omit):
+                    self.assert_macos_refused(target, self.macos_app_archive(target, omit=omit), "lacks ")
+            with self.subTest(target=target):
+                self.assert_macos_refused(target, self.macos_app_archive(target, replace={APP_NOTICES: b""}),
+                                          "must not be empty")
 
     def test_macos_refuses_another_version_or_commit_inside_the_app(self):
-        for version, stamp in (("0.2.0", REVISION[:12]), (VERSION, "0" * 12)):
-            with self.subTest(version=version, stamp=stamp):
-                self.assert_macos_refused(self.macos_app_archive(version=version, stamp=stamp),
-                                          "unexpected --version")
+        for target in MAC_TARGETS:
+            for version, stamp in (("0.2.0", REVISION[:12]), (VERSION, "0" * 12)):
+                with self.subTest(target=target, version=version, stamp=stamp):
+                    self.assert_macos_refused(target, self.macos_app_archive(target, version=version, stamp=stamp),
+                                              "unexpected --version")
 
     def test_macos_refuses_a_non_executable_or_linked_program_and_extra_files_inside(self):
-        self.assert_macos_refused(self.macos_app_archive(program_mode=0o644), "must be a regular executable")
-        self.assert_macos_refused(self.macos_app_archive(extra=[f"{APP}/Contents/MacOS/ck-callosum-test-vault"]),
-                                  "doesn't belong")
-        archive = self.macos_app_archive()
-        with ZipFile(archive, "a") as zipped:
-            zipped.writestr(unix_info(f"{APP}/Contents/link", stat.S_IFLNK | 0o777), b"MacOS/ck-callosum")
-        self.assert_macos_refused(archive, "link or another special file")
+        for target in MAC_TARGETS:
+            with self.subTest(target=target):
+                self.assert_macos_refused(target, self.macos_app_archive(target, program_mode=0o644),
+                                          "must be a regular executable")
+                extra = [f"{APP}/Contents/MacOS/ck-callosum-test-vault"]
+                self.assert_macos_refused(target, self.macos_app_archive(target, extra=extra), "doesn't belong")
+                archive = self.macos_app_archive(target)
+                with ZipFile(archive, "a") as zipped:
+                    zipped.writestr(unix_info(f"{APP}/Contents/link", stat.S_IFLNK | 0o777), b"MacOS/ck-callosum")
+                self.assert_macos_refused(target, archive, "link or another special file")
 
     def test_macos_refuses_build_machine_paths_inside_the_app_program(self):
         body = (f"#!/bin/sh\nprintf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'\n".encode()
                 + b"# /Users/builduser/.cargo/registry/src/lib.rs\n")
-        self.assert_macos_refused(self.macos_app_archive(replace={APP_PROGRAM: body}), "contains build paths")
+        for target in MAC_TARGETS:
+            with self.subTest(target=target):
+                self.assert_macos_refused(target, self.macos_app_archive(target, replace={APP_PROGRAM: body}),
+                                          "contains build paths")
 
     def make_inventory(self):
         for target in TARGETS:
             if target.startswith("darwin-"):
-                archive = self.macos_app_archive()
+                archive = self.macos_app_archive(target)
                 with ZipFile(archive) as zipped:
                     self.assertIn(APP_PROGRAM, zipped.namelist())
                     self.assertIn(APP_NOTICES, zipped.namelist())
@@ -312,7 +339,7 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
             self.assemble("empty-page")
         self.assertFalse((self.root / "empty-page").exists())
 
-    def test_core_floor_and_manifest_include_both_windows_targets(self):
+    def test_core_floor_and_manifest_are_emitted_with_all_target_archives(self):
         self.make_inventory()
         with self.assertRaisesRegex(ValueError, "CALLOSUM_REQUIRES_CORE must be set"):
             self.assemble("missing-floor", floor="")
@@ -351,20 +378,28 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
         with self.assertRaisesRegex(ValueError, "wrong asset inventory:.*test-vault"):
             self.assemble("extra")
         extra.unlink()
-        archive = self.archive("windows-arm64")
-        archive.unlink()
-        with self.assertRaisesRegex(ValueError, r"wrong asset inventory: missing .*windows-arm64.zip"):
-            self.assemble("missing")
-        archive.write_bytes(b"changed after verification")
-        with self.assertRaisesRegex(ValueError, r"windows-arm64.zip.sha256: checksum does not match"):
-            self.assemble("corrupt")
-        self.assertFalse((self.root / "corrupt").exists())
+        for target in ("windows-arm64", "darwin-x64"):
+            archive = self.archive(target)
+            sidecar = archive.with_suffix(".zip.sha256")
+            with self.subTest(target=target):
+                for missing in (archive, sidecar):
+                    original = missing.read_bytes()
+                    missing.unlink()
+                    with self.assertRaisesRegex(ValueError, f"wrong asset inventory: missing .*{missing.name}"):
+                        self.assemble("missing")
+                    missing.write_bytes(original)
+                original = archive.read_bytes()
+                archive.write_bytes(b"changed after verification")
+                with self.assertRaisesRegex(ValueError, f"{sidecar.name}: checksum does not match"):
+                    self.assemble("corrupt")
+                self.assertFalse((self.root / "corrupt").exists())
+                archive.write_bytes(original)
 
     def test_release_requires_every_native_suite_and_the_loopback_step(self):
         programs = ("Clippy", "Test", "Documentation tests")
         suites = {"Checks (ubuntu)": ("Format check", "Clippy", "Clippy (release profile)"),
                   "Test (ubuntu)": ("Test", "Two-daemon e2e (loopback)"),
-                  "Test (darwin-arm64)": ("Test",), "Test (linux-arm64)": ("Test",),
+                  "Test (darwin-arm64)": ("Test",), "Test (darwin-x64)": ("Test",), "Test (linux-arm64)": ("Test",),
                   "Test (macos-15)": ("Test",),
                   "Test (windows-x64, libraries)": ("Test",), "Test (windows-x64, programs)": programs,
                   "Test (windows-arm64, libraries)": ("Test",), "Test (windows-arm64, programs)": programs}
@@ -445,25 +480,78 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
     def test_release_matrix_matches_ci_native_runners(self):
         release = WORKFLOW_PARSER(str(ROOT / ".github/workflows/release.yml"))["jobs"]
         ci = WORKFLOW_PARSER(str(ROOT / ".github/workflows/ci.yml"))["jobs"]
-        builds = {row["target"]: row for row in release["build"]["strategy"]["matrix"]["include"]}
+        build_rows = release["build"]["strategy"]["matrix"]["include"]
+        builds = {row["target"]: row for row in build_rows}
         self.assertEqual(set(builds), set(TARGETS))
-        tested = {row["target"]: row for name in ("arm64-test", "windows-test")
+        self.assertEqual(len(build_rows), len(builds))
+        tested = {row["target"]: row for name in ("native-test", "windows-test")
                   for row in ci[name]["strategy"]["matrix"]["include"]}
         oldest_macos = tested.pop("macos-15")
-        self.assertEqual(oldest_macos["runner"], release["start-on-oldest-macos"]["runs-on"])
         self.assertEqual(oldest_macos["rust_target"], builds["darwin-arm64"]["rust_target"])
+        self.assertEqual(tested["darwin-x64"]["runner"], "macos-15-intel")
+        self.assertEqual(tested["darwin-x64"]["rust_target"], "x86_64-apple-darwin")
+        self.assertEqual(tested["darwin-x64"]["arch"], "X64")
+        intel = builds["darwin-x64"]
+        self.assertEqual(intel["runner"], builds["darwin-arm64"]["runner"])
+        self.assertEqual(intel["runner"], "macos-latest")
+        self.assertEqual(intel["toolchain_host"], "aarch64-apple-darwin")
+        self.assertEqual(intel["release_dir"], "target/x86_64-apple-darwin/release")
+        build_job = release["build"]
+        self.assertEqual(build_job["env"]["RELEASE_DIR"], "${{ matrix.release_dir || 'target/release' }}")
+        toolchain = next(step for step in build_job["steps"] if step.get("uses", "").startswith("dtolnay/rust-toolchain@"))
+        self.assertEqual(toolchain["with"]["toolchain"], "1.100.1-${{ matrix.toolchain_host || matrix.rust_target }}")
+        self.assertEqual(toolchain["with"]["targets"], "${{ matrix.toolchain_host && matrix.rust_target || '' }}")
+        build_step = next(step for step in build_job["steps"] if step.get("name") == "Build and inspect the production binary")
+        self.assertIn("if ! arch -x86_64 /usr/bin/true; then", build_step["run"])
+        self.assertIn("::error::Rosetta is required", build_step["run"])
+        release_workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertNotIn("--install-rosetta", release_workflow)
+        self.assertNotIn("--agree-to-license", release_workflow)
         self.assertEqual(set(tested), set(TARGETS) - {"linux-x64"})
         self.assertEqual(tested["windows-arm64"]["runner"], "windows-11-arm")
         self.assertEqual(tested["linux-arm64"]["runner"], "ubuntu-24.04-arm")
         for target, row in tested.items():
             with self.subTest(target=target):
-                self.assertEqual(builds[target]["runner"], row["runner"])
+                if target != "darwin-x64":
+                    self.assertEqual(builds[target]["runner"], row["runner"])
                 self.assertEqual(builds[target]["rust_target"], row["rust_target"])
         self.assertEqual(release["build"]["needs"], "verify")
         verify = release["verify"]
         self.assertNotIn("if", verify)
         native_gate = next(step for step in verify["steps"] if " check-ci " in step.get("run", ""))
         self.assertNotIn("if", native_gate)
+        steps = ci["native-test"]["steps"]
+        native_check = next(step for step in steps if step.get("name") == "Require a native runner and toolchain")
+        self.assertEqual(native_check["env"]["EXPECTED_ARCH"], "${{ matrix.arch }}")
+        self.assertIn('"$RUNNER_ARCH" != "$EXPECTED_ARCH"', native_check["run"])
+        self.assertIn('"$rust_host" != "$RUST_TARGET"', native_check["run"])
+        native_tests = next(step for step in steps if step.get("name") == "Test")
+        self.assertEqual(native_tests["run"], "cargo test --locked --workspace --all-targets --no-fail-fast")
+        for step in (native_check, native_tests):
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+
+        startup = release["start-on-oldest-macos"]
+        self.assertEqual(startup["runs-on"], "${{ matrix.runner }}")
+        self.assertEqual(startup["strategy"]["matrix"]["include"], [
+            {"target": target, "runner": row["runner"], "arch": row["arch"]}
+            for target, row in (("darwin-arm64", oldest_macos), ("darwin-x64", tested["darwin-x64"]))
+        ])
+        self.assertIn("start-on-oldest-macos", release["assemble"]["needs"])
+        checkout, download, launch = startup["steps"]
+        self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+        self.assertEqual(checkout["with"]["ref"], "${{ needs.verify.outputs.revision }}")
+        self.assertEqual(download["with"]["name"], "build-${{ matrix.target }}")
+        self.assertEqual(launch["env"]["RELEASE_TARGET"], "${{ matrix.target }}")
+        self.assertEqual(launch["env"]["EXPECTED_ARCH"], "${{ matrix.arch }}")
+        self.assertNotIn("if", launch)
+        self.assertNotIn("continue-on-error", launch)
+        for check in ('[[ "$RUNNER_ARCH" == "$EXPECTED_ARCH" ]]', 'archive="ck-callosum-$RELEASE_TARGET.zip"',
+                      'shasum -a 256 --check "$archive.sha256"', 'ditto -x -k "$archive" .',
+                      "com.apple.quarantine", "codesign --verify --deep --strict", "spctl --assess",
+                      'bash ../scripts/check-release-binaries.sh "$program"',
+                      '"$program" --version', '"$program" --manifest', '"$program" --help'):
+            self.assertIn(check, launch["run"])
 
     def test_release_generates_and_checks_notices_around_packaging(self):
         steps = WORKFLOW_PARSER(str(ROOT / ".github/workflows/release.yml"))["jobs"]["build"]["steps"]
@@ -485,6 +573,9 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
         self.assertEqual(steps[pack]["if"], "runner.os != 'macOS'")
         self.assertRegex(steps[generate]["uses"], rf"^{action}[a-f0-9]{{40}}$")
         self.assertEqual(steps[generate]["uses"], steps[check]["uses"])
+        self.assertEqual(steps[generate]["with"]["output"],
+                         "${{ runner.os == 'Linux' && format('target/{0}/release/THIRD-PARTY-NOTICES.md', "
+                         "matrix.rust_target) || format('{0}/THIRD-PARTY-NOTICES.md', env.RELEASE_DIR) }}")
         for i in (generate, check):
             self.assertNotIn("if", steps[i])
             self.assertNotIn("continue-on-error", steps[i])
@@ -502,18 +593,23 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
 
     def test_release_packs_macos_as_an_app_with_the_shared_action(self):
         steps = WORKFLOW_PARSER(str(ROOT / ".github/workflows/release.yml"))["jobs"]["build"]["steps"]
-        app_action = "cortexkit/commons/.github/actions/macos-module-app@5a820206fed9f3e3822a08bcc8823418b3e9558b"
+        app_action = "cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15"
         build_steps = [i for i, step in enumerate(steps) if step.get("uses") == app_action]
         self.assertEqual(len(build_steps), 2)
         build, check = build_steps
+        arch_check = next(i for i, step in enumerate(steps)
+                          if step.get("name") == "Check macOS binary architecture before signing")
+        self.assertLess(arch_check, build)
+        self.assertEqual(steps[arch_check]["if"], "runner.os == 'macOS'")
+        self.assertNotIn("continue-on-error", steps[arch_check])
         self.assertEqual(steps[build]["if"], "runner.os == 'macOS'")
         self.assertNotIn("continue-on-error", steps[build])
         self.assertNotIn("run", steps[build])
         inputs = steps[build]["with"]
         self.assertEqual(inputs["module-id"], "callosum")
-        self.assertEqual(inputs["program"], "target/release/ck-callosum")
+        self.assertEqual(inputs["program"], "${{ env.RELEASE_DIR }}/ck-callosum")
         self.assertEqual(inputs["version"], "${{ needs.verify.outputs.version }}")
-        self.assertEqual(inputs["notices"], "target/release/THIRD-PARTY-NOTICES.md")
+        self.assertEqual(inputs["notices"], "${{ env.RELEASE_DIR }}/THIRD-PARTY-NOTICES.md")
         self.assertEqual(inputs["output"], "target/release-assets")
         self.assertEqual(inputs["api-key-path"], "${{ runner.temp }}/notary-key.p8")
         self.assertEqual(inputs["api-key-id"], "${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}")
@@ -524,9 +620,9 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
         check_inputs = steps[check]["with"]
         self.assertEqual(check_inputs["mode"], "check")
         self.assertEqual(check_inputs["module-id"], "callosum")
-        self.assertEqual(check_inputs["archive"], "target/release-assets/ck-callosum-darwin-arm64.zip")
+        self.assertEqual(check_inputs["archive"], "target/release-assets/ck-callosum-${{ matrix.target }}.zip")
         self.assertEqual(check_inputs["version"], "${{ needs.verify.outputs.version }}")
-        self.assertEqual(check_inputs["notices"], "target/release/THIRD-PARTY-NOTICES.md")
+        self.assertEqual(check_inputs["notices"], "${{ env.RELEASE_DIR }}/THIRD-PARTY-NOTICES.md")
         self.assertEqual(str(check_inputs["team-id"]), "5R5846NBPW")
         self.assertEqual(check_inputs.get("notarized", "true"), "true")
 
@@ -645,7 +741,11 @@ esac
     done
     printf '%s\\n' "cortexkit-fed-client v{VERSION} (/checkout/crates/fed-client)|daemon-host${{EXTRA_FEATURE:-}}" ;;
   build)
-    [ "$*" = 'build --locked --release --no-default-features -p fed-module --bin ck-callosum' ] || exit 91
+    case "${{RELEASE_TARGET:-}}:$*" in
+      ':build --locked --release --no-default-features -p fed-module --bin ck-callosum') ;;
+      'darwin-x64:build --locked --release --target x86_64-apple-darwin --no-default-features -p fed-module --bin ck-callosum') ;;
+      *) exit 91 ;;
+    esac
     [ "$CARGO_PROFILE_RELEASE_STRIP:$CARGO_PROFILE_RELEASE_DEBUG" = debuginfo:0 ] || exit 92
     printf '%s' "${{CARGO_ENCODED_RUSTFLAGS-}}" > flags.encoded
     printf '%s' "${{MSYS2_ENV_CONV_EXCL-}}" > flags.msys
@@ -676,6 +776,15 @@ esac
         self.tool("objdump", 'printf "%s\\n" "  0 .text  00000100" "${MOCK_DEBUG:-}"\n')
         self.tool("llvm-objdump", 'exec objdump "$@"\n')
         self.tool("nm", 'printf "%s\\n" "${MOCK_DEBUG:-}"\n')
+        self.tool("otool", '''[ "$1" = -L ] && [ -x "$2" ]
+printf '%s:\\n' "$2"
+for path in /usr/lib/libSystem.B.dylib /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation; do
+    printf '\\t%s (compatibility version 1.0.0, current version 1.0.0)\\n' "$path"
+done
+if [ -n "${MOCK_LINKED_LIBRARY:-}" ]; then
+    printf '\\t%s (compatibility version 1.0.0, current version 1.0.0)\\n' "$MOCK_LINKED_LIBRARY"
+fi
+''')
         self.tool("readelf", '''[ "$1 $2 $3" = '--wide --version-info --' ] && [ -s "$4" ] || exit 94
 printf '  0x0010:   Name: GLIBC_%s  Flags: none  Version: 2\\n' "${MOCK_GLIBC:-2.28}"
 printf '  0x0020:   Name: GLIBC_2.9  Flags: none  Version: 3\\n'
@@ -705,6 +814,49 @@ printf '  0x0020:   Name: GLIBC_2.9  Flags: none  Version: 3\\n'
         self.assertTrue((self.root / "built").is_file())
         self.assertIn("no fault-hooks or test-probes", result.stdout)
         self.assertIn(f"ck-callosum {VERSION} ({REVISION[:12]})", result.stdout)
+
+    def test_intel_macos_build_verifies_the_target_binary(self):
+        triple = "x86_64-apple-darwin"
+        image = self.target.parent / triple / "release" / self.image.name
+        image.parent.mkdir(parents=True)
+        self.image.replace(image)
+        options = dict(MOCK_PLATFORM="Darwin", RELEASE_TARGET="darwin-x64")
+        result = self.run_script("release-build.sh", **options, RUST_TARGET="aarch64-apple-darwin")
+        self.assert_failed(result, "darwin-x64 requires RUST_TARGET=x86_64-apple-darwin")
+        self.assertFalse((self.root / "built").exists())
+        result = self.run_script("release-build.sh", **options, RUST_TARGET=triple)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / "built").is_file())
+        self.assertIn(f"{image}: no test fault hooks or debug information found", result.stdout)
+        self.assertIn(f"ck-callosum {VERSION} ({REVISION[:12]})", result.stdout)
+
+    def test_release_rejects_mislabeled_macos_architecture_before_signing(self):
+        steps = WORKFLOW_PARSER(str(ROOT / ".github/workflows/release.yml"))["jobs"]["build"]["steps"]
+        step = next(step for step in steps if step.get("name") == "Check macOS binary architecture before signing")
+        self.tool("lipo", '[ "$1" = -archs ] && [ "$2" = "$RELEASE_DIR/ck-callosum" ]\n'
+                          'printf "%s\\n" "$MOCK_MACH_ARCHS"\n')
+        for target, expected, other in (("darwin-x64", "x86_64", "arm64"), ("darwin-arm64", "arm64", "x86_64")):
+            for archs in (expected, other, f"{expected} {other}"):
+                with self.subTest(target=target, archs=archs):
+                    result = subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], cwd=self.root,
+                                            env=dict(self.env, RELEASE_TARGET=target, RELEASE_DIR=str(self.target),
+                                                     MOCK_MACH_ARCHS=archs), capture_output=True, text=True, timeout=15)
+                    if archs == expected:
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(f"{target} must contain only {expected}, found {archs}", result.stdout)
+
+    def test_macos_binary_checker_refuses_non_system_libraries(self):
+        options = dict(MOCK_PLATFORM="Darwin")
+        result = self.run_script("check-release-binaries.sh", self.image, **options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for library in ("/opt/homebrew/opt/openssl/lib/libssl.dylib", "/usr/local/lib/libssl.dylib",
+                        "@rpath/libssl.dylib", "/usr/lib/../../opt/custom/libssl.dylib"):
+            with self.subTest(library=library):
+                result = self.run_script("check-release-binaries.sh", self.image,
+                                         **options, MOCK_LINKED_LIBRARY=library)
+                self.assert_failed(result, f"links to non-system macOS libraries: {library}")
 
     def test_linux_build_uses_glibc_target_and_verifies_target_binary(self):
         for triple in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
