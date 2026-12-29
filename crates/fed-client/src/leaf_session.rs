@@ -151,6 +151,7 @@ pub(crate) struct LeafHello {
     /// The largest body the computer may send.
     pub(crate) max_body_bytes: u64,
     pub(crate) app_version: Option<AppVersion>,
+    pub(crate) departure: Option<Arc<crate::leave_computer::DepartureDial>>,
 }
 
 impl<S: ClientStore> ClientCoordinator<S> {
@@ -168,10 +169,12 @@ impl<S: ClientStore> ClientCoordinator<S> {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let _reservation = self.reserve_ordinary_leaf(noise.peer_static())?;
         let hello = LeafHello {
             device_name,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             app_version: None,
+            departure: None,
         };
         self.open_leaf_with_attempt(stream, noise, hello, None, None)
             .await
@@ -359,14 +362,23 @@ impl<S: ClientStore> ClientCoordinator<S> {
         };
         // Or it can end the pairing then. Its goodbye may still wait among the
         // events when something else notices the end of the session first.
+        let note_peer_removal = |error: &LeafSessionError| {
+            if let Some(round) = round {
+                round.removed_by_computer(error);
+            }
+            if let Some(departure) = &hello.departure {
+                departure.note_removal();
+            }
+        };
         let note_removal = |events: &mut mpsc::Receiver<SessionEvent>, error: &LeafSessionError| {
             while let Ok(event) = events.try_recv() {
-                if let Some(round) = round.filter(|_| ends_the_pairing(&event)) {
-                    round.removed_by_computer(error);
+                if ends_the_pairing(&event) {
+                    note_peer_removal(error);
                 }
             }
         };
-        self.start_driver(driver)?;
+        let scope = hello.departure.as_ref().map(|departure| &departure.work);
+        self.start_driver_tracked_by(driver, scope)?;
         timeout(
             QUEUE_TIMEOUT,
             handle.send(OutboundFrame {
@@ -398,8 +410,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
                     let removed = event.as_ref().is_some_and(ends_the_pairing);
                     if let Err(error) = router.route(event, &mut events).await {
                         note_restart();
-                        if let Some(round) = round.filter(|_| removed) {
-                            round.removed_by_computer(&error);
+                        if removed {
+                            note_peer_removal(&error);
                         }
                         note_removal(&mut events, &error);
                         return Err(error);
@@ -559,7 +571,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let store = Arc::clone(&self.store);
         let history = Arc::clone(&self.catalog_history);
         let unanswered = Arc::clone(&session.origin.pending);
-        let route_task = self.work.spawn(async move {
+        let route_task = self.work.spawn_tracked_by(scope, async move {
             let ended = routing.await;
             // Every answer that arrived has been routed, and nothing new can be
             // asked on this session. End the waits for the other answers: the

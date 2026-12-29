@@ -50,6 +50,8 @@ mod dial_ordinary;
 mod earlier_starts;
 #[path = "late_changes.rs"]
 mod late_changes;
+#[path = "dial/leave_computer.rs"]
+mod leave_computer;
 #[path = "qr_pairing.rs"]
 mod qr_pairing;
 #[path = "dial/racing.rs"]
@@ -2602,6 +2604,7 @@ fn leaf_hello() -> crate::leaf_session::LeafHello {
         device_name: "leaf".into(),
         max_body_bytes: fed_core::profile::DEFAULT_MAX_BODY_BYTES,
         app_version: None,
+        departure: None,
     }
 }
 

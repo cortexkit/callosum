@@ -380,6 +380,7 @@ impl OriginCallError {
                 | CoordinatorError::EffectsUnsupported
                 | CoordinatorError::RecoveryRequired
                 | CoordinatorError::SessionReplaced
+                | CoordinatorError::LeafConnectionBusy
                 | CoordinatorError::WriteTimedOut
                 | CoordinatorError::Send(_) => MutationVerdict::DidNotRun,
                 CoordinatorError::Terminal(_)
@@ -620,6 +621,10 @@ impl OriginWire {
     /// End this session before it writes anything more.
     pub(crate) fn fence(&self) {
         self.handle.fence();
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.handle.is_closed()
     }
 
     /// Hand the outcome of a change of an earlier session to its caller, if one
@@ -1060,6 +1065,7 @@ struct Request {
     body: Vec<u8>,
     name: Option<String>,
     payload_len: Option<usize>,
+    require_listed_mutation: bool,
 }
 
 impl Request {
@@ -1084,6 +1090,7 @@ impl Request {
                     body,
                     name,
                     payload_len: None,
+                    require_listed_mutation: false,
                 })
             }
             OriginRequest::Framed { head, payload } => {
@@ -1117,6 +1124,7 @@ impl Request {
                     body,
                     name: Some(name.to_owned()),
                     payload_len: Some(payload.len()),
+                    require_listed_mutation: false,
                 })
             }
         }
@@ -1145,6 +1153,16 @@ impl Request {
                 &entry.operation_kinds,
             )
         });
+        // A departure needs explicit support, unlike a general mutation whose
+        // catalog entry may simply be late. Recheck under the queue handoff lock.
+        if self.require_listed_mutation
+            && (classification != CallMutability::Mutating
+                || entry
+                    .zip(self.name.as_ref())
+                    .is_some_and(|(entry, name)| entry.operation_delivery.contains_key(name)))
+        {
+            return Err(OriginCallError::NotMutating);
+        }
         match (mutating, classification) {
             // An unlisted name is treated as a change (see `classify_call`).
             (false, CallMutability::Mutating | CallMutability::Unlisted) => {
@@ -1360,7 +1378,43 @@ impl<S: ClientStore> ClientCoordinator<S> {
         order: ChangeOrder,
         deadline_ms: u64,
     ) -> Result<(Terminal, MutationVerdict), OriginCallError> {
-        let (request, deadline) = self.prepare_call(session, module, input, deadline_ms, true)?;
+        let prepared = self.prepare_call(session, module, input, deadline_ms, true)?;
+        self.run_mutating_call(session, module, prepared, order, deadline_ms, None)
+            .await
+    }
+
+    pub(crate) async fn call_listed_mutation_with_verdict(
+        &self,
+        session: &OriginSession,
+        module: &str,
+        input: OriginRequest,
+        deadline_ms: u64,
+        scope: &Arc<Work>,
+    ) -> Result<(Terminal, MutationVerdict), OriginCallError> {
+        let (mut request, deadline) =
+            self.prepare_call(session, module, input, deadline_ms, true)?;
+        request.require_listed_mutation = true;
+        Self::validate_call(session, &request, module, true)?;
+        self.run_mutating_call(
+            session,
+            module,
+            (request, deadline),
+            ChangeOrder::Now,
+            deadline_ms,
+            Some(scope),
+        )
+        .await
+    }
+
+    async fn run_mutating_call(
+        &self,
+        session: &OriginSession,
+        module: &str,
+        (request, deadline): (Request, Instant),
+        order: ChangeOrder,
+        deadline_ms: u64,
+        scope: Option<&Arc<Work>>,
+    ) -> Result<(Terminal, MutationVerdict), OriginCallError> {
         let answer_by = AnswerDeadline::new(deadline, session.handle.receive_clock());
         let slot = timeout_at(deadline, self.mutation_slot(session, order))
             .await
@@ -1376,7 +1430,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let (report, reported) = oneshot::channel();
         // Recording can commit even after the caller drops its future. The task
         // owns the slot, and it settles locally if the frame isn't queued.
-        let task = self.work.spawn(async move {
+        let task = self.work.spawn_tracked_by(scope, async move {
             let session = installed;
             let queued = async {
                 // Room comes first, so that no number and no row are used up for
@@ -1881,7 +1935,14 @@ impl<S: ClientStore> QueuedMutation<S> {
         // The next connection takes over this call and answers only once it has
         // asked the peer for the call's recorded outcome and saved it. A closed
         // transport by itself proves nothing about whether the call ran.
-        match wait_recovered(&session, &work, answer_by, recovered).await {
+        let result = tokio::select! {
+            biased;
+            // The row has been left to recovery. A dropped caller no longer
+            // needs this waiter to stay alive until a successor or its deadline.
+            () = caller_cancelled.cancelled() => return,
+            result = wait_recovered(&session, &work, answer_by, recovered) => result,
+        };
+        match result {
             Ok(settlement) => caller.settled(settlement),
             Err(error @ OriginCallError::Deadline) => {
                 let cause = if session.has_open_successor() {

@@ -13,6 +13,7 @@ use fed_core::{
     profile::{DEFAULT_MAX_BODY_BYTES, MIN_MAX_BODY_BYTES},
     rdv::{lower_pubkey_initiates, DirectAddresses, PipeSide},
     remote_pair::{Mode, Purpose},
+    session::{HelloError, RECIPIENT_TOMBSTONED_BYE},
     transport::{read_handshake_record, NoiseSession, HANDSHAKE_TIMEOUT},
 };
 use tokio::{sync::watch, task::JoinHandle, time::timeout};
@@ -25,6 +26,7 @@ use crate::{
         DIAL_BACKOFF_CAP, DIAL_BACKOFF_INITIAL,
     },
     leaf_session::{LeafExit, LeafHello},
+    leave_computer::DepartureDial,
     link_check::session_works,
     link_status::{
         direct_failure, observed, opening_failure, relay_failure, routed_failure, AwayReason,
@@ -389,23 +391,25 @@ impl<S: ClientStore> ClientCoordinator<S> {
         &self,
         config: &LeafDialConfig,
     ) -> Result<OriginSession, LeafSessionError> {
-        self.dial_leaf_attempt(config, &config.direct, None)
+        let _reservation = self.reserve_ordinary_leaf(config.peer)?;
+        self.dial_leaf_attempt(config, &config.direct, None, None)
             .await
             .map(|(session, _)| session)
     }
 
-    async fn dial_leaf_attempt(
+    pub(crate) async fn dial_leaf_attempt(
         &self,
         config: &LeafDialConfig,
         direct: &DirectAddresses,
         round: Observer<'_>,
+        departure: Option<&Arc<DepartureDial>>,
     ) -> Result<(OriginSession, JoinHandle<LeafExit>), LeafSessionError> {
         self.work
             .run_ordered(async {
                 tokio::select! {
                     biased;
                     () = self.work.stopping() => Err(CoordinatorError::Stopped.into()),
-                    result = self.try_leaf_carriers(config, direct, round) => result,
+                    result = self.try_leaf_carriers(config, direct, round, departure) => result,
                 }
             })
             .await?
@@ -416,6 +420,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         config: &LeafDialConfig,
         direct: &DirectAddresses,
         round: Observer<'_>,
+        departure: Option<&Arc<DepartureDial>>,
     ) -> Result<(OriginSession, JoinHandle<LeafExit>), LeafSessionError> {
         let admitted = move || self.leaf_peer_admission(config.peer);
         let hello = LeafHello {
@@ -424,6 +429,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             max_body_bytes: config
                 .max_body_bytes
                 .clamp(MIN_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES),
+            departure: departure.cloned(),
         };
         let not_admitted_or_dial = |error| match error {
             DialError::NotAdmitted => LeafSessionError::NotAdmitted,
@@ -502,6 +508,13 @@ impl<S: ClientStore> ClientCoordinator<S> {
                             .await
                     }
                 };
+                if departure.is_some_and(|departure| departure.removed()) {
+                    // This is a refusal from the authenticated peer, not a
+                    // carrier failure that another address could repair.
+                    return Err(LeafSessionError::Hello(HelloError::PeerBye {
+                        code: RECIPIENT_TOMBSTONED_BYE.into(),
+                    }));
+                }
                 observed(round, result, opening_failure)
             })
         })
@@ -560,6 +573,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         self: &Arc<Self>,
         config: LeafDialConfig,
     ) -> Result<ReconnectingSession<S>, CoordinatorError> {
+        let reservation = self.reserve_ordinary_leaf(config.peer)?;
         let (report, receive) = LinkReport::new(config.peer, Arc::clone(&self.sleep_clock));
         let (direct, addresses) = watch::channel(config.direct.clone());
         let (dial_now, dial_requests) = watch::channel(0);
@@ -581,6 +595,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 report.say_goodbye().await;
             }
             report.close();
+            drop(reservation);
         })?;
         Ok(ReconnectingSession {
             engine: Arc::clone(self),
@@ -615,7 +630,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             let attempt = tokio::select! {
                 biased;
                 () = self.work.stopping() => return,
-                attempt = self.dial_leaf_attempt(&config, &direct, Some(&round)) => attempt,
+                attempt = self.dial_leaf_attempt(&config, &direct, Some(&round), None) => attempt,
             };
             match attempt {
                 Ok((session, routed)) => {
