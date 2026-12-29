@@ -241,11 +241,20 @@ impl FedStore {
         caller: PublicKey,
         expected_counter: u64,
         pairing_id: &str,
+        caller_allowed: impl FnOnce() -> bool,
         before_commit: impl FnOnce() -> H,
     ) -> Result<H, PhoneRetirementError> {
         self.retire_phone_pairing(
             super::now_unix_ms,
-            |tx, _| authorize_leave(tx, self.incarnation(), caller, expected_counter, pairing_id),
+            |tx, _| {
+                let target =
+                    authorize_leave(tx, self.incarnation(), caller, expected_counter, pairing_id)?;
+                // A stale departure must report the changed pairing first. A pending
+                // account removal of the current phone still prevents a local leave.
+                caller_allowed()
+                    .then_some(target)
+                    .ok_or(PhoneRetirementError::NotAvailable)
+            },
             before_commit,
         )
         .map(|(_, hold)| hold)

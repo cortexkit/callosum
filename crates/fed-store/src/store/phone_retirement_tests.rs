@@ -467,9 +467,22 @@ fn phone_retirement_leave_pins_own_pairing_and_hands_off_the_precommit_hold() {
     let old_pairing = format!("{}:{}", store.incarnation(), COUNTER - 1);
     rig.admit(phone);
     rig.refuses("pairing_changed", || {
-        store.guarded_phone_leave(phone, COUNTER, &old_pairing, || {
-            panic!("a refused leave must not hold teardown")
-        })
+        store.guarded_phone_leave(
+            phone,
+            COUNTER,
+            &old_pairing,
+            || false,
+            || panic!("a refused leave must not hold teardown"),
+        )
+    });
+    rig.refuses("not_available", || {
+        store.guarded_phone_leave(
+            phone,
+            COUNTER,
+            &rig.pairing,
+            || false,
+            || panic!("a pending account removal must not hold teardown"),
+        )
     });
 
     struct Hold<'a>(&'a Cell<bool>);
@@ -480,20 +493,26 @@ fn phone_retirement_leave_pins_own_pairing_and_hands_off_the_precommit_hold() {
     }
     let active = Cell::new(false);
     let hold = store
-        .guarded_phone_leave(phone, COUNTER, &rig.pairing, || {
-            assert_retirement_locks(&rig.f.path, &rig.f.dir);
-            // A separate connection still sees the phone before commit.
-            assert!(rig
-                .conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1)",
-                    [phone.to_hex()],
-                    |row| row.get::<_, bool>(0),
-                )
-                .unwrap());
-            active.set(true);
-            Hold(&active)
-        })
+        .guarded_phone_leave(
+            phone,
+            COUNTER,
+            &rig.pairing,
+            || true,
+            || {
+                assert_retirement_locks(&rig.f.path, &rig.f.dir);
+                // A separate connection still sees the phone before commit.
+                assert!(rig
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1)",
+                        [phone.to_hex()],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .unwrap());
+                active.set(true);
+                Hold(&active)
+            },
+        )
         .unwrap();
     assert!(active.get(), "the hold outlives the SQLite commit");
     assert!(store.roster_entry(phone).unwrap().is_none());
@@ -690,10 +709,16 @@ fn phone_retirement_readback_keeps_the_leave_hold_only_after_commit() {
         assert_eq!(old_names.len(), 1);
         faults::arm(points);
         let active = Cell::new(false);
-        let result = store.guarded_phone_leave(phone, COUNTER, &rig.pairing, || {
-            active.set(true);
-            Hold(&active)
-        });
+        let result = store.guarded_phone_leave(
+            phone,
+            COUNTER,
+            &rig.pairing,
+            || true,
+            || {
+                active.set(true);
+                Hold(&active)
+            },
+        );
         faults::assert_used();
         let named = names();
         if committed {
