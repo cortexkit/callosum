@@ -362,18 +362,19 @@ fn phone_retirement_ordinary_target_checks_supplied_proof_but_needs_no_key() {
             [caller.to_hex()],
         )
         .unwrap();
-    let request = |target| {
+    let request = |target, allowed| {
         rig.f.store.guarded_phone_unpair(
             rig.f.local.public(),
-            caller,
-            COUNTER,
+            (caller, COUNTER),
             fingerprint(target),
             &rig.pairing,
             None,
+            || allowed,
         )
     };
-    rig.refuses("not_available", || request(caller));
-    assert_eq!(request(target).unwrap(), target);
+    rig.refuses("not_available", || request(caller, true));
+    rig.refuses("not_available", || request(target, false));
+    assert_eq!(request(target, true).unwrap(), target);
 }
 
 #[test]
