@@ -1,7 +1,32 @@
+use crate::rdv_control::RendezvousCredential;
 use crate::remote_pair_runtime::introduce::MissingLink;
 use crate::settings::AccessSettings;
 use crate::store::{ApprovalCapability, PhoneApprovalKeyStatus, PhonePageSnapshot};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) enum RenameUnavailable {
+    NotSignedIn,
+    Unreadable,
+}
+
+pub(super) fn rename(
+    shared: &super::Shared,
+) -> Result<(&str, RendezvousCredential), RenameUnavailable> {
+    let secrets = shared.secrets.get().ok_or(RenameUnavailable::Unreadable)?;
+    let credential = secrets
+        .optional_authentication_credential()
+        .map_err(|_| RenameUnavailable::Unreadable)?
+        .ok_or(RenameUnavailable::NotSignedIn)?;
+    // Use the startup endpoint, as the direct rename does. A pending change
+    // to the restart settings must not redirect an account credential.
+    let endpoint = &shared
+        .profile
+        .rendezvous
+        .as_ref()
+        .ok_or(RenameUnavailable::Unreadable)?
+        .control_url;
+    Ok((endpoint, credential))
+}
 
 pub(super) fn unpair(
     is_caller: bool,

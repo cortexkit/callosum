@@ -837,10 +837,11 @@ async fn share_exposure_checks_body_method_and_share_profile_then_fences_again()
             })
             .collect::<Vec<_>>()
             .into();
-        let mut state = h.admission.lock_state();
-        state.static_expose = entries.clone();
-        state.share_operations = entries;
-        drop(state);
+        {
+            let mut state = h.admission.lock_state();
+            state.static_expose = entries.clone();
+            state.share_operations = entries;
+        }
         let check = |method| {
             h.admission.share_authorize(
                 &session.peer,
@@ -859,6 +860,24 @@ async fn share_exposure_checks_body_method_and_share_profile_then_fences_again()
                 matches!(check(method), Err("fed_not_exposed")),
                 "{method} must not go through a share connection"
             );
+        }
+        for (seq, body) in [
+            (
+                33,
+                &br#"{"method":"callosum.phone_rename","params":{"name":"Lab"}}"#[..],
+            ),
+            (
+                34,
+                &br#"{"method":"callosum.phone_rename","params":[]}"#[..],
+            ),
+        ] {
+            phone
+                .send(
+                    &share_call_header(&share_id(seq), "callosum").unwrap(),
+                    body,
+                )
+                .await;
+            error(&phone.next().await, "fed_not_exposed", true);
         }
     }
     h.admission.lock_state().static_expose = vec![operation("messages.send")].into();

@@ -4106,6 +4106,20 @@ impl LocalDispatch for PeerDispatch {
                 }
             };
         }
+        use crate::runtime::phone_management::{self, Operation};
+        if phone_management::operation(module, surface, op) == Some(Operation::Mutation) {
+            let Some((service, admitted)) = self
+                .phone_management
+                .as_ref()
+                .zip(prepared.phone_mutation.as_ref())
+                .filter(|(_, admitted)| !framed && admitted.matches(effect, op))
+            else {
+                finish!(DispatchOutcome::NotExposed);
+            };
+            // A promoted mutation belongs to the pairing, not to the session.
+            // The serving forwarder already checked the session and its release-build proof.
+            finish!(service.serve_mutation(op, &body, admitted).await);
+        }
         let identity = (self.identity)();
         if crate::remote_pairing_batch::offer_operation(module, surface, op) {
             if framed {
@@ -4123,7 +4137,7 @@ impl LocalDispatch for PeerDispatch {
             check_send!();
             finish!(offers.serve(op, &body).await);
         }
-        if crate::runtime::phone_management::operation(module, surface, op).is_some() {
+        if phone_management::operation(module, surface, op).is_some() {
             if framed || !peer_route_permits_call(module, surface, op, &identity) {
                 finish!(DispatchOutcome::NotExposed);
             }

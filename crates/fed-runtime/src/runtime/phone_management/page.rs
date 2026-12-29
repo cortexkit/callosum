@@ -170,14 +170,10 @@ impl PhoneManagement {
             });
         }
         devices.sort_unstable_by(|a, b| a.identity.fingerprint.cmp(&b.identity.fingerprint));
-        let rename = match shared
-            .secrets
-            .get()
-            .map(|secrets| secrets.optional_authentication_credential())
-        {
-            Some(Ok(Some(_))) => "yes",
-            Some(Ok(None)) => "not_signed_in",
-            _ => "unavailable",
+        let rename = match capabilities::rename(shared) {
+            Ok(_) => "yes",
+            Err(capabilities::RenameUnavailable::NotSignedIn) => "not_signed_in",
+            Err(capabilities::RenameUnavailable::Unreadable) => "unavailable",
         };
         let missing_links = shared
             .remote_pairing

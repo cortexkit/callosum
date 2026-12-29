@@ -1823,6 +1823,7 @@ struct Harness {
     root: PathBuf,
     store: Arc<FedStore>,
     settings: Option<watch::Receiver<Option<crate::settings::Settings>>>,
+    rendezvous: Option<fed_core::profile::RendezvousConfig>,
     handle: SessionHandle,
     link_handle: PeerLinkHandle,
     admission: Arc<PeerAdmission>,
@@ -1986,6 +1987,7 @@ impl Harness {
             root,
             store,
             settings: None,
+            rendezvous: None,
             handle,
             link_handle,
             admission,
@@ -2121,7 +2123,8 @@ impl Harness {
             exposure_json,
             self.peer_public.to_hex()
         );
-        let profile = Profile::parse(&raw_profile, own_keypair.public()).unwrap();
+        let mut profile = Profile::parse(&raw_profile, own_keypair.public()).unwrap();
+        profile.rendezvous = self.rendezvous.clone();
         let peer = Arc::new(
             Profile::parse(&raw_profile, own_keypair.public())
                 .unwrap()

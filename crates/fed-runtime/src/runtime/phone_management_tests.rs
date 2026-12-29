@@ -1,11 +1,14 @@
 use super::*;
-use crate::runtime::phone_management::{self, READ, WATCH};
+use crate::runtime::phone_management::{self, READ, RENAME, WATCH};
 use serde_json::{json, Value};
+
+#[path = "phone_rename_tests.rs"]
+mod phone_rename_tests;
 
 const RESERVED: [&str; 6] = [
     READ,
     WATCH,
-    "callosum.phone_rename",
+    RENAME,
     "callosum.phone_introduce",
     "callosum.phone_unpair",
     "callosum.phone_leave",
@@ -112,9 +115,14 @@ fn install_forwarder(peer: &mut ConsentPeer, body_limit: u64) {
     .with_phone_management(phone_management::PhoneManagement::for_session(
         &peer.session,
     ));
-    peer.forwarder = Forwarder::with_execution_budget_and_authority(
+    peer.forwarder = Arc::new(Forwarder::with_execution_budget_and_authority(
         Arc::new(dispatch),
-        Arc::new(crate::forwarder::RingAdmission::new()),
+        Arc::new(crate::ledger::LedgerAdmission::new(
+            Arc::clone(&peer.harness.store),
+            1024,
+            1 << 20,
+            crate::forwarder::EffectRegistry::new(),
+        )),
         Arc::clone(&peer.harness.store),
         peer.harness.peer_fp.clone(),
         crate::forwarder::ExecutionBudget::new(8),
@@ -124,7 +132,7 @@ fn install_forwarder(peer: &mut ConsentPeer, body_limit: u64) {
         Some(Arc::clone(&peer.harness.admission)),
         peer.session.shared.catalog_tx.subscribe(),
         out,
-    );
+    ));
     peer.output = output;
 }
 
@@ -173,6 +181,10 @@ async fn phone_management_call_checks_authority_before_params_even_with_a_profil
         body(&peer.call(5, read_request(json!({}))).await)["code"],
         "fed_session_closed"
     );
+    assert_eq!(
+        body(&peer.call(6, json!({"method": RENAME, "params": []})).await)["code"],
+        "fed_session_closed"
+    );
     peer.cleanup();
 }
 
@@ -217,7 +229,10 @@ async fn phone_management_catalog_is_derived_from_current_authority_not_the_prof
             .cloned()
             .collect();
         let mut expected = if admitted {
-            vec![json!({"name":READ,"kind":"query"})]
+            vec![
+                json!({"name":READ,"kind":"query"}),
+                json!({"name":RENAME,"kind":"mutation"}),
+            ]
         } else {
             Vec::new()
         };
@@ -364,6 +379,15 @@ async fn phone_management_restore_hold_withdraws_both_catalog_and_call_but_vault
         .iter()
         .any(|op| op["name"] == READ));
     assert_eq!(page(&mut peer, 1).await["phone"], phone.fingerprint());
+    assert_eq!(
+        body(
+            &peer
+                .call(2, json!({"method": RENAME, "params": {"name":"Lab"}}))
+                .await
+        )["code"],
+        "not_available",
+        "only the account credential is missing"
+    );
 
     hold_restored(&db, phone);
     peer.session.send_snapshot(&local, &mut sent).await;
@@ -375,20 +399,24 @@ async fn phone_management_restore_hold_withdraws_both_catalog_and_call_but_vault
         .iter()
         .any(|op| op["name"] == READ));
     assert_eq!(
-        body(&peer.call(2, read_request(json!([]))).await)["code"],
+        body(&peer.call(3, read_request(json!([]))).await)["code"],
+        "fed_not_exposed"
+    );
+    assert_eq!(
+        body(&peer.call(4, json!({"method": RENAME, "params": []})).await)["code"],
         "fed_not_exposed"
     );
 
     db.execute("DELETE FROM trust_restore_unconfirmed", [])
         .unwrap();
-    assert_eq!(page(&mut peer, 3).await["phone"], phone.fingerprint());
+    assert_eq!(page(&mut peer, 5).await["phone"], phone.fingerprint());
     db.execute(
         "UPDATE roster SET ceremony_counter = ceremony_counter + 1 WHERE peer_pubkey_hex = ?1",
         [phone.to_hex()],
     )
     .unwrap();
     assert_eq!(
-        body(&peer.call(4, read_request(json!({}))).await)["code"],
+        body(&peer.call(6, read_request(json!({}))).await)["code"],
         "fed_not_exposed"
     );
     peer.cleanup();
@@ -588,9 +616,19 @@ struct PageFixture {
 
 impl PageFixture {
     async fn new() -> Self {
+        Self::with_control_url("ws://127.0.0.1:1/v1/ws".into()).await
+    }
+
+    async fn with_control_url(control_url: String) -> Self {
         let mut harness = phone_harness().await;
         let (settings, receiver) = watch::channel(Some(crate::settings::Settings::default()));
         harness.settings = Some(receiver);
+        harness.rendezvous = Some(fed_core::profile::RendezvousConfig {
+            control_url,
+            relay_base_url: "wss://relay.example".into(),
+            allow_insecure_relay: false,
+            allow_insecure_enrollment: false,
+        });
         Self {
             peer: phone_with_harness(
                 harness,
@@ -644,7 +682,9 @@ impl PageFixture {
 
 #[tokio::test]
 async fn phone_management_page_reports_rename_and_unpair_capabilities() {
-    let mut f = PageFixture::new().await;
+    use phone_rename_tests::{account_rename, rename_fixture, request};
+
+    let (mut f, server) = rename_fixture().await;
     let caller = f.peer.harness.peer_public;
     let (ordinary, _) = add_device(&f.peer, DeviceClass::Sim);
     let (approver, generation) = add_device(&f.peer, DeviceClass::Computer);
@@ -680,8 +720,22 @@ async fn phone_management_page_reports_rename_and_unpair_capabilities() {
         assert_eq!(row(&page, unknown).unwrap()["can"]["unpair"], "unavailable");
     }
 
+    let rename = request(json!({"name":"Lab"}));
+    f.seq += 1;
+    let signed_out = body(&f.peer.call(f.seq, rename.clone()).await);
+    assert_eq!(signed_out["code"], "not_available");
+    assert_eq!(signed_out["message"], "this computer is not signed in");
+
     let path = f.sign_in();
     assert_eq!(f.read().await["can"], json!({"rename":"yes","leave":"yes"}));
+    f.seq += 1;
+    let (renamed, ()) = tokio::join!(
+        f.peer.call(f.seq, rename.clone()),
+        account_rename(&server, "Lab", Some("200 OK"))
+    );
+    assert_eq!(renamed.kind, "response");
+    assert_eq!(body(&renamed), json!({}));
+
     std::fs::remove_file(&path).unwrap();
     f.peer
         .session
@@ -694,6 +748,13 @@ async fn phone_management_page_reports_rename_and_unpair_capabilities() {
     assert_eq!(
         f.read().await["can"],
         json!({"rename":"unavailable","leave":"yes"})
+    );
+    f.seq += 1;
+    let unreadable = body(&f.peer.call(f.seq, rename).await);
+    assert_eq!(unreadable["code"], "not_available");
+    assert_eq!(
+        unreadable["message"],
+        "this computer's account is not available"
     );
     f.peer.cleanup();
 }

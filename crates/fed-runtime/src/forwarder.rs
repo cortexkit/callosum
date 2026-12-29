@@ -56,6 +56,8 @@ mod audit_queue;
 mod canonical;
 mod effect_registry;
 mod final_start;
+mod phone_mutation;
+pub(crate) use phone_mutation::AdmittedPhoneMutation;
 mod restart_wait;
 
 pub(crate) use audit_queue::AuditJob;
@@ -651,6 +653,7 @@ pub struct PreparedDispatch {
     pub(crate) selector: Option<subc_protocol::scope::ScopeSelector>,
     pub(crate) _lease: Option<Arc<dyn Send + Sync>>,
     pub(crate) _scope_guard: Option<Arc<InboundDispatchGuard>>,
+    pub(crate) phone_mutation: Option<Arc<AdmittedPhoneMutation>>,
 }
 
 #[derive(Clone)]
@@ -3095,6 +3098,14 @@ impl<D: LocalDispatch> Forwarder<D> {
         // The gauge unit now belongs to the dispatch task, which releases it
         // once the outcome is recorded or the row abandoned.
         let admitted_at = tokio::time::Instant::now();
+        if phone_management::operation(&call.module, surface_kind, &canonical.name)
+            == Some(phone_management::Operation::Mutation)
+        {
+            prepared.phone_mutation = Some(Arc::new(AdmittedPhoneMutation::new(
+                effect,
+                canonical.name.clone(),
+            )));
+        }
         prepared.timings = Some(timings);
         let mut task = self.dispatch_task(
             &call,
@@ -3673,6 +3684,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         let mut wire_handoff = final_start_guard;
         let mut execution_permit = Some(execution_permit);
         let dispatch_body = body;
+        let phone_mutation = prepared.phone_mutation.clone();
         let mut dispatch_task = tokio::spawn({
             let dispatch = Arc::clone(&dispatch);
             let effect = effect.clone();
@@ -3733,6 +3745,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         module: &settlement_module,
                         tool: &settlement_call_name,
                         payload_len,
+                        phone_mutation: phone_mutation.as_deref(),
                     };
                     let dispatch_frame = dispatch_outcome_to_frame(
                         &settlement_effect,
@@ -3907,6 +3920,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                                 module: &module,
                                 tool: &call_name,
                                 payload_len,
+                                phone_mutation: phone_mutation.as_deref(),
                             };
                             match late_joined_dispatch_frame(&effect, &module, outcome, true) {
                                 Some(DispatchFrame::Terminal {
@@ -3976,14 +3990,16 @@ impl<D: LocalDispatch> Forwarder<D> {
                         let _ = (&mut dispatch_task).await;
                         drop(execution_permit.take());
                         if let Err(error) = ledger_completion_unit(move || {
-                            append_allowed_audit(
-                                &store,
-                                &peer_fingerprint,
-                                &effect,
-                                &module,
-                                &call_name,
+                            LedgeredAudit {
+                                store: &store,
+                                peer_fingerprint: &peer_fingerprint,
+                                effect: &effect,
+                                module: &module,
+                                tool: &call_name,
                                 payload_len,
-                            );
+                                phone_mutation: phone_mutation.as_deref(),
+                            }
+                            .append_allowed();
                             log_refused_abandon(
                                 admission.abandon_admitted(&peer_fingerprint, &effect),
                                 &effect,
@@ -4020,14 +4036,16 @@ impl<D: LocalDispatch> Forwarder<D> {
                 .0
                 .with_wire_handoff(wire_handoff.take());
                 if let Err(error) = ledger_completion_unit(move || {
-                    append_allowed_audit(
-                        &store,
-                        &peer_fingerprint,
-                        &effect,
-                        &module,
-                        &call_name,
+                    LedgeredAudit {
+                        store: &store,
+                        peer_fingerprint: &peer_fingerprint,
+                        effect: &effect,
+                        module: &module,
+                        tool: &call_name,
                         payload_len,
-                    );
+                        phone_mutation: phone_mutation.as_deref(),
+                    }
+                    .append_allowed();
                     if let Some(hold) = &registry_hold {
                         hold.end();
                     }
@@ -4806,20 +4824,6 @@ fn payload_audit_detail(payload_len: Option<usize>, detail: Option<String>) -> O
     })
 }
 
-fn append_allowed_audit(
-    store: &FedStore,
-    peer_fingerprint: &str,
-    effect: &EffectRef,
-    module: &str,
-    tool: &str,
-    payload_len: Option<usize>,
-) {
-    let event = allowed_audit_event(peer_fingerprint, effect, module, tool, payload_len);
-    if let Err(error) = store.append_audit(&event) {
-        tracing::error!(target: "forwarder", %error, "could not write an audit row");
-    }
-}
-
 fn settled_audit_event(
     peer_fingerprint: &str,
     effect: &EffectRef,
@@ -4865,18 +4869,33 @@ struct LedgeredAudit<'a> {
     tool: &'a str,
     /// A framed call's payload length, recorded on the `allowed` row.
     payload_len: Option<usize>,
+    phone_mutation: Option<&'a AdmittedPhoneMutation>,
 }
 
 impl LedgeredAudit<'_> {
-    fn append_allowed(&self) {
-        append_allowed_audit(
-            self.store,
+    fn allowed(&self) -> AuditEvent {
+        let mut event = allowed_audit_event(
             self.peer_fingerprint,
             self.effect,
             self.module,
             self.tool,
             self.payload_len,
         );
+        if let Some(phone) = self.phone_mutation {
+            event.detail = payload_audit_detail(self.payload_len, phone.audit_detail());
+        }
+        event
+    }
+
+    fn append_allowed(&self) {
+        let mut event = self.allowed();
+        if self.phone_mutation.is_some() {
+            // The audit can report uncertainty without recording a ledger result.
+            event.outcome = Some(FED_DISPATCH_AMBIGUOUS.into());
+        }
+        if let Err(error) = self.store.append_audit(&event) {
+            tracing::error!(target: "forwarder", %error, "could not write an audit row");
+        }
     }
 
     /// Record `frame` as the call's outcome together with its `allowed` and
@@ -4892,13 +4911,7 @@ impl LedgeredAudit<'_> {
         not_dispatched: bool,
     ) -> Result<(), String> {
         let rows = [
-            allowed_audit_event(
-                self.peer_fingerprint,
-                self.effect,
-                self.module,
-                self.tool,
-                self.payload_len,
-            ),
+            self.allowed(),
             settled_audit_event(
                 self.peer_fingerprint,
                 self.effect,

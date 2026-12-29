@@ -11,12 +11,13 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 mod capabilities;
+mod mutations;
 mod page;
 mod watch;
 
 pub(crate) const READ: &str = "callosum.computer_page_read";
 pub(crate) const WATCH: &str = "callosum.computer_page_watch";
-const RENAME: &str = "callosum.phone_rename";
+pub(crate) const RENAME: &str = "callosum.phone_rename";
 const INTRODUCE: &str = "callosum.phone_introduce";
 const UNPAIR: &str = "callosum.phone_unpair";
 const LEAVE: &str = "callosum.phone_leave";
@@ -58,11 +59,14 @@ pub(crate) fn malformed_call(module: &str, body: &[u8]) -> Option<crate::forward
     if module != crate::consent_key::MODULE {
         return None;
     }
-    let doc: Value = serde_json::from_slice(body).ok()?;
-    let name = doc.get("method")?.as_str()?;
-    kind(name)?;
+    #[derive(serde::Deserialize)]
+    struct MethodOnly {
+        method: String,
+    }
+    let MethodOnly { method } = serde_json::from_slice(body).ok()?;
+    kind(&method)?;
     Some(crate::forwarder::CanonicalCall {
-        name: name.to_owned(),
+        name: method,
         bytes: body.to_vec(),
         payload_len: None,
     })
@@ -91,7 +95,10 @@ pub(super) fn project_catalog(
         }
     }
     if admitted {
-        let mut operations = vec![json!({"name": READ, "kind": "query"})];
+        let mut operations = vec![
+            json!({"name": READ, "kind": "query"}),
+            json!({"name": RENAME, "kind": "mutation"}),
+        ];
         if subscriptions {
             operations.push(json!({"name": WATCH, "kind": "query", "delivery": "watch"}));
         }
