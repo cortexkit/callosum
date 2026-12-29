@@ -766,6 +766,8 @@ pub struct PeerHealthEntry {
     /// taking the health snapshot's peer-map lock. Zero serializes as null.
     #[serde(serialize_with = "serialize_last_seen")]
     last_seen_unix_ms: Arc<AtomicU64>,
+    #[serde(skip)]
+    pairing_counter: Option<u64>,
     /// Unix ms of the dormant reconnect deadline, present only while dormant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deadline_unix_ms: Option<u64>,
@@ -2881,6 +2883,7 @@ pub use listener::{run_listener, run_managed_listener};
 mod own_computer;
 mod own_key;
 pub(crate) mod own_proof;
+pub(crate) mod phone_management;
 pub use own_key::spawn_own_key_record_refresh;
 #[cfg(test)]
 use own_key::*;

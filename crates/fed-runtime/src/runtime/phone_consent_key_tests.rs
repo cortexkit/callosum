@@ -6,6 +6,9 @@ use crate::presence::{self, PresenceRegistry};
 use subc_protocol::approver::{ApproverAlg, ApproverKey, ApproverKind};
 use subc_protocol::session::{PresenceOutcome, PresenceRequest};
 
+#[path = "phone_management_tests.rs"]
+mod phone_management_tests;
+
 /// A peer session's serving side for the phone consent-key operations: the
 /// production `PeerDispatch` over a disconnected consumer (so anything
 /// forwarded to the daemon is counted), with the in-process service

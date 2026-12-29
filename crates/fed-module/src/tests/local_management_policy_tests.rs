@@ -1,5 +1,76 @@
 use super::*;
 
+const PHONE_ONLY: &[&str] = &[
+    "callosum.computer_page_read",
+    "callosum.computer_page_watch",
+    "callosum.phone_rename",
+    "callosum.phone_introduce",
+    "callosum.phone_unpair",
+    "callosum.phone_leave",
+];
+
+#[tokio::test]
+async fn phone_management_is_unknown_to_local_callers() {
+    use subc_client_rs::{test_support::ModuleHarness, RouteBindRequest, RouteHandle};
+    use subc_protocol::{BindIdentity, FrameType, Principal, RouteTarget};
+
+    let root = temp_dir("phone-management-local-refusal");
+    let handler = test_handler();
+    *handler.state.store.lock().unwrap() =
+        Some(Arc::new(FedStore::open(&descriptor(&root)).unwrap()));
+    handler.state.health.clear_identity_error();
+    let state = handler.state;
+    let mut module = ModuleHarness::start(
+        move |_| FedModuleHandler {
+            state: Arc::clone(&state),
+        },
+        vec![],
+    )
+    .await;
+    for (channel, principal) in [
+        (1, Principal::Direct),
+        (
+            2,
+            Principal::Reserved {
+                module_id: "prefrontal".into(),
+            },
+        ),
+    ] {
+        let route = module
+            .bind_route(
+                RouteBindRequest::new(
+                    RouteHandle::detached(channel, 1),
+                    RouteTarget::ManagementSurface {
+                        module_id: "callosum".into(),
+                    },
+                    BindIdentity::new("test", "phone-management-local-refusal"),
+                )
+                .with_principal(principal),
+            )
+            .await;
+        for operation in PHONE_ONLY {
+            let request = serde_json::json!({"method": operation, "params": {}});
+            let corr = module
+                .send_request(route, serde_json::to_vec(&request).unwrap())
+                .await;
+            let reply =
+                tokio::time::timeout(Duration::from_secs(30), module.read_reply(route, corr))
+                    .await
+                    .unwrap();
+            assert_eq!(reply.header.ty, FrameType::Error, "{operation}");
+            let reply: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(reply["code"], "fed_bad_request", "{operation}: {reply}");
+            assert_eq!(
+                reply["message"],
+                format!("unknown management method '{operation}'")
+            );
+        }
+    }
+    module.shutdown().await;
+    drop(module);
+    std::fs::remove_dir_all(root).ok();
+}
+
 #[tokio::test]
 async fn push_device_read_requires_prefrontal_before_worker_access() {
     let target = "ab".repeat(32);
@@ -228,6 +299,11 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.remote_providers_watch", "reserved:prefrontal"),
     ];
     let source = include_str!("../main.rs");
+    for &operation in PHONE_ONLY {
+        // These are served only by the peer forwarder. The local handler
+        // doesn't declare them and its unknown-method arm refuses them.
+        assert!(!source.contains(operation), "{operation} is peer-only");
+    }
     let structure = super::super::source_scan::code(source);
     let visible = super::super::source_scan::without_comments(source);
     let marker = "match request.method.as_str()";

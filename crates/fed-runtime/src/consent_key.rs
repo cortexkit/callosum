@@ -50,6 +50,7 @@ pub fn is_phone_consent_key_call(module: &str, surface: CallSurfaceKind, name: &
 /// Built-in operations whose caller rule takes the place of exposure.
 pub(crate) fn is_approval_operation(module: &str, surface: CallSurfaceKind, name: &str) -> bool {
     is_phone_consent_key_call(module, surface, name)
+        || crate::runtime::phone_management::operation(module, surface, name).is_some()
         || (module == MODULE
             && surface == CallSurfaceKind::Management
             && matches!(
@@ -68,7 +69,7 @@ pub fn is_mutating(name: &str) -> bool {
 }
 
 pub(crate) fn approval_operation_is_mutating(name: &str) -> bool {
-    is_mutating(name)
+    is_mutating(name) || crate::runtime::phone_management::requires_ledger(name)
 }
 
 /// The caller rule, read from the bind identity callosum stamps for the peer's
@@ -82,13 +83,17 @@ pub fn identity_admits(identity: &subc_protocol::BindIdentity) -> bool {
 
 pub(crate) fn approval_identity_admits(identity: &subc_protocol::BindIdentity, name: &str) -> bool {
     identity_admits(identity)
-        || (name != REGISTER_OPERATION && identity.harness.starts_with("fed-app:"))
+        || (name != REGISTER_OPERATION
+            && !crate::runtime::phone_management::reserved(name)
+            && identity.harness.starts_with("fed-app:"))
 }
 
 pub(crate) fn approval_class_admits(class: Option<crate::roster::DeviceClass>, name: &str) -> bool {
     use crate::roster::DeviceClass;
     class == Some(DeviceClass::Phone)
-        || (name != REGISTER_OPERATION && class == Some(DeviceClass::App))
+        || (name != REGISTER_OPERATION
+            && !crate::runtime::phone_management::reserved(name)
+            && class == Some(DeviceClass::App))
 }
 
 /// Add the phone's operations under module `callosum` to a catalog snapshot being

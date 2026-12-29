@@ -1856,6 +1856,7 @@ pub struct PeerDispatch {
     /// posts.
     peer_name: String,
     own_declared_operations: Option<crate::runtime::declared_operations::OwnDeclaredOperations>,
+    phone_management: Option<crate::runtime::phone_management::PhoneManagement>,
     release_proof: Option<Arc<crate::runtime::ReleaseProof>>,
     batch_offers: Option<crate::remote_pairing_batch::PeerOffers>,
     before_send: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -2977,6 +2978,7 @@ impl PeerDispatch {
             pending_cancels: Arc::default(),
             federated_peer: None,
             pairing_counter: None,
+            phone_management: None,
             approver_offer_session: None,
             peer_name: String::new(),
             own_declared_operations: None,
@@ -2998,6 +3000,14 @@ impl PeerDispatch {
 
     pub(crate) fn with_pairing_counter(mut self, counter: Option<u64>) -> Self {
         self.pairing_counter = counter;
+        self
+    }
+
+    pub(crate) fn with_phone_management(
+        mut self,
+        service: Option<crate::runtime::phone_management::PhoneManagement>,
+    ) -> Self {
+        self.phone_management = service;
         self
     }
 
@@ -4017,6 +4027,13 @@ impl LocalDispatch for PeerDispatch {
         peer_route_permits_call(module, surface, name, &(self.identity)())
     }
 
+    async fn admits_phone_management(&self) -> bool {
+        match &self.phone_management {
+            Some(service) => service.admitted().await,
+            None => false,
+        }
+    }
+
     async fn call(
         &self,
         effect: &fed_core::frame::EffectRef,
@@ -4105,6 +4122,16 @@ impl LocalDispatch for PeerDispatch {
             };
             check_send!();
             finish!(offers.serve(op, &body).await);
+        }
+        if crate::runtime::phone_management::operation(module, surface, op).is_some() {
+            if framed || !peer_route_permits_call(module, surface, op, &identity) {
+                finish!(DispatchOutcome::NotExposed);
+            }
+            let Some(service) = &self.phone_management else {
+                finish!(DispatchOutcome::NotExposed);
+            };
+            check_send!();
+            finish!(service.serve(op, &body).await);
         }
         let name = if module == "claustrum" || module == crate::consent_key::MODULE {
             let canonical = if framed {

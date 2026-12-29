@@ -822,6 +822,11 @@ impl WatchRoutes for PeerWatchRoutes {
         timings: &mut crate::subc::PeerDispatchTimings,
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
         let identity = (self.identity)();
+        if crate::runtime::phone_management::operation(module, CallSurfaceKind::Management, op)
+            .is_some()
+        {
+            return Err(FED_NOT_EXPOSED.into());
+        }
         if is_presence_watch(module, op) {
             let (Some(peer), Some(presence)) = (self.federated_peer, self.dispatch.presence())
             else {
@@ -1660,6 +1665,11 @@ impl SubscriptionRelay {
             return Err(FED_NOT_EXPOSED);
         }
         let own_watch = self.own_declared_watch(module, op).is_some();
+        if crate::runtime::phone_management::operation(module, CallSurfaceKind::Management, op)
+            .is_some()
+        {
+            return Err(FED_NOT_EXPOSED);
+        }
         let batch_watch = Self::is_batch_watch(module, op);
         let presence_watch = is_presence_watch(module, op);
         let builtin_watch = own_watch || batch_watch || presence_watch;

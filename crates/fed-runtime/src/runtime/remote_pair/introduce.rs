@@ -1160,27 +1160,49 @@ impl RemotePairHub {
         snapshot_devices: Option<&[crate::store::PhoneManagementDevice]>,
         connected: impl Fn(PublicKey, u64) -> bool,
     ) -> Result<Vec<MissingLink>, cortexkit_store::StoreError> {
-        let current_pairings_only = snapshot_devices.is_some();
-        let computers = match snapshot_devices {
-            Some(devices) => {
-                let mut computers: Vec<_> = devices
-                    .iter()
-                    .map(|device| &device.pairing)
-                    .filter(|pairing| pairing.class == Some(crate::roster::DeviceClass::Computer))
-                    .map(|pairing| (pairing.key, pairing.ceremony_counter))
-                    .collect();
-                computers.sort_unstable_by_key(|(key, _)| *key.as_bytes());
-                computers.dedup_by_key(|(key, _)| *key);
-                computers
-            }
-            None => self.store.introduction_links()?,
-        };
         let made = self.store.introductions_made(fed_core::time::now_ms())?;
+        Ok(match snapshot_devices {
+            Some(devices) => self.missing_links_in_snapshot(devices, &made, connected),
+            None => self.project_missing_links(
+                &self.store.introduction_links()?,
+                &made,
+                false,
+                connected,
+            ),
+        })
+    }
+
+    /// Project the durable introduction rows read together with the device
+    /// pairings. Only the reachability and link reports are taken live.
+    pub(crate) fn missing_links_in_snapshot(
+        &self,
+        devices: &[crate::store::PhoneManagementDevice],
+        made: &[Made],
+        connected: impl Fn(PublicKey, u64) -> bool,
+    ) -> Vec<MissingLink> {
+        let mut computers: Vec<_> = devices
+            .iter()
+            .map(|device| &device.pairing)
+            .filter(|pairing| pairing.class == Some(crate::roster::DeviceClass::Computer))
+            .map(|pairing| (pairing.key, pairing.ceremony_counter))
+            .collect();
+        computers.sort_unstable_by_key(|(key, _)| *key.as_bytes());
+        computers.dedup_by_key(|(key, _)| *key);
+        self.project_missing_links(&computers, made, true, connected)
+    }
+
+    fn project_missing_links(
+        &self,
+        computers: &[(PublicKey, u64)],
+        made: &[Made],
+        current_pairings_only: bool,
+        connected: impl Fn(PublicKey, u64) -> bool,
+    ) -> Vec<MissingLink> {
         let ready = self.introduction_controls();
         let links = self.introductions.lock().links.clone();
-        Ok(missing_links(
-            &computers,
-            &made,
+        missing_links(
+            computers,
+            made,
             &links,
             current_pairings_only,
             |key, generation| {
@@ -1194,7 +1216,7 @@ impl RemotePairHub {
                     Reach::Away
                 }
             },
-        ))
+        )
     }
 }
 

@@ -522,8 +522,8 @@ fn the_caller_rule_needs_a_phone_harness_and_a_verified_release_build() {
 }
 
 /// The forwarder is the one place a peer call can skip the exposure check.
-/// Only the fixed consent-key, presence, own-declared-operation and batch-offer
-/// lists, and a module's declaration grant, may stand in for exposure.
+/// Only the fixed consent-key, presence, phone-management, own-declared-operation
+/// and batch-offer lists, and a module's declaration grant, may stand in for exposure.
 #[test]
 fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
     let source = include_str!("forwarder.rs");
@@ -531,6 +531,7 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
     let approval_condition = concat!(
         "fn is_approval_operation(module: &str, surface: CallSurfaceKind, name: &str) -> bool {\n",
         "    is_phone_consent_key_call(module, surface, name)\n",
+        "        || crate::runtime::phone_management::operation(module, surface, name).is_some()\n",
         "        || (module == MODULE\n",
         "            && surface == CallSurfaceKind::Management\n",
         "            && matches!(\n",

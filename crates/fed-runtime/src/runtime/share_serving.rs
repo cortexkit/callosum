@@ -126,7 +126,10 @@ impl PeerAdmission {
         facts: &ShareFacts,
         expected: Option<&ShareAuthority>,
     ) -> Result<ShareAuthority, &'static str> {
-        if crate::restore_status::is_operation(module, method) {
+        if crate::restore_status::is_operation(module, method)
+            || super::phone_management::operation(module, CallSurfaceKind::Management, method)
+                .is_some()
+        {
             return Err("fed_not_exposed");
         }
         let _barrier = self.local_membership.admission_barrier();
