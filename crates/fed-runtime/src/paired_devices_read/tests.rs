@@ -561,6 +561,7 @@ impl Fixture {
             settings: None,
             remote_pairing: Default::default(),
             secrets: Default::default(),
+            local_pairing: Default::default(),
             keypair,
             profile,
             roster: RosterAuthority::new(),

@@ -302,6 +302,7 @@ pub struct Shared {
     pub keypair: Arc<DeviceKeypair>,
     pub remote_pairing: std::sync::OnceLock<Arc<crate::remote_pair_runtime::RemotePairHub>>,
     pub secrets: std::sync::OnceLock<Arc<crate::secret_source::SecretSource>>,
+    pub local_pairing: std::sync::OnceLock<Arc<crate::computer_pairing::LocalPairing>>,
     pub profile: Profile,
     pub store: Arc<FedStore>,
     /// Live roster projection shared by every peer runtime and control path.
@@ -1041,6 +1042,16 @@ pub struct TransientTombstones(StdMutex<HashMap<PublicKey, TransientTombstoneSta
 impl TransientTombstones {
     fn allows(&self, key: PublicKey) -> bool {
         crate::lock_poison::lock_or_refuse(&self.0).is_ok_and(|tombstones| {
+            !tombstones
+                .get(&key)
+                .is_some_and(TransientTombstoneState::is_active)
+        })
+    }
+
+    fn allows_without_waiting(&self, key: PublicKey) -> bool {
+        // Retirement already holds the journal and store transaction. Refuse
+        // on contention or poison instead of waiting for a removal publisher.
+        self.0.try_lock().is_ok_and(|tombstones| {
             !tombstones
                 .get(&key)
                 .is_some_and(TransientTombstoneState::is_active)

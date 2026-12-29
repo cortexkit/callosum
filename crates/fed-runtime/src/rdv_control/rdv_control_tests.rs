@@ -1975,6 +1975,7 @@ fn test_runtime_with_profile(
         settings: None,
         remote_pairing: Default::default(),
         secrets: std::sync::OnceLock::from(secrets),
+        local_pairing: Default::default(),
         keypair,
         profile,
         store,

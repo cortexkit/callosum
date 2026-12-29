@@ -1321,6 +1321,7 @@ async fn run_module(
         settings: Some(managed_settings.active.subscribe()),
         remote_pairing: Default::default(),
         secrets: std::sync::OnceLock::from(Arc::clone(&secrets)),
+        local_pairing: handler_state.local_pairing.clone(),
         keypair: Arc::clone(&keypair),
         catalog: CatalogClient::new(&connection_file),
         catalog_tx: new_catalog_watch(),

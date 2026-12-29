@@ -1,4 +1,4 @@
-use super::{capabilities, PhoneManagement, INTRODUCE, RENAME};
+use super::{capabilities, PhoneManagement, INTRODUCE, RENAME, UNPAIR};
 use crate::device_name::{self, PhoneNameReply, Rename};
 use crate::forwarder::{AdmittedPhoneMutation, DispatchOutcome};
 use crate::store::CurrentPhoneStatus;
@@ -45,6 +45,7 @@ impl PhoneManagement {
         match operation {
             RENAME => self.rename(body, admitted).await,
             INTRODUCE => self.introduce(body, admitted).await,
+            UNPAIR => self.unpair(body, admitted).await,
             _ => DispatchOutcome::NotExposed,
         }
     }
