@@ -326,6 +326,7 @@ async fn account_deletion_rendezvous_vectors() {
                     &mut state,
                     raw.clone(),
                     body.as_bytes(),
+                    false,
                     parse_control_signed_payload
                 ),
                 Err(ControlError::BadSignature(_))
@@ -335,6 +336,7 @@ async fn account_deletion_rendezvous_vectors() {
                 &mut state,
                 raw,
                 body.as_bytes(),
+                false,
                 parse_control_signed_payload,
             )
             .unwrap()
@@ -360,7 +362,8 @@ async fn account_deletion_rendezvous_vectors() {
                 local_key,
                 false,
                 &mut state,
-                authenticated.payload.clone()
+                authenticated.payload.clone(),
+                None,
             )
             .await
             .is_err());
@@ -372,6 +375,7 @@ async fn account_deletion_rendezvous_vectors() {
                 false,
                 &mut state,
                 authenticated.payload,
+                None,
             )
             .await
             .unwrap();

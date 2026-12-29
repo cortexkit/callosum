@@ -355,6 +355,10 @@ impl CallosumControl<'_> {
 impl ControlHooks for CallosumControl<'_> {
     type Candidates = CandidateSet;
 
+    fn accepts_tombstone_self(&self) -> bool {
+        true
+    }
+
     fn begin_reconnect(&self) -> u64 {
         // A session that ends for a new sign-in reports no status, so the
         // former account's state is dropped here at the latest.
@@ -466,6 +470,7 @@ impl ControlHooks for CallosumControl<'_> {
         _local: PublicKey,
         update: RegistryUpdate,
     ) -> Result<(), ControlError> {
+        let removal_self = update.removal_self();
         match update.into_view() {
             RegistryUpdateView::Snapshot {
                 server_seq,
@@ -537,7 +542,11 @@ impl ControlHooks for CallosumControl<'_> {
             // also comes as a change of the device list, handled above.
             RegistryUpdateView::Tombstone(record) => {
                 let binding = binding.map(str::to_owned);
-                if !self.runtime.apply_tombstone_bound(&record, binding).await {
+                if !self
+                    .runtime
+                    .apply_tombstone_with_origin(&record, binding, removal_self)
+                    .await
+                {
                     return Err(ControlError::TombstoneNotDurable);
                 }
             }
@@ -958,6 +967,8 @@ fn announce_capabilities(
 
 #[cfg(test)]
 pub(crate) use tests::deliver_paired_rename_delta;
+#[cfg(test)]
+pub(crate) use tests::tombstone_ack::tombstone_self_cases;
 
 #[cfg(test)]
 mod tests {

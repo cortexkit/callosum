@@ -472,11 +472,21 @@ async fn computers_read_vectors_match_production() {
         "every other reply keeps its bytes"
     );
     cases.extend(removed_cases().await);
+    let published = std::fs::read(vectors.join("computers-read-v1.6/cases.json")).unwrap();
+    assert_eq!(
+        published,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({"version":1,"cases":cases})).unwrap()
+        )
+        .as_bytes(),
+    );
+    cases.extend(crate::rdv_control::tombstone_self_cases().await);
     let generated = format!(
         "{}\n",
         serde_json::to_string_pretty(&json!({"version":1,"cases":cases})).unwrap()
     );
-    let path = vectors.join("computers-read-v1.6/cases.json");
+    let path = vectors.join("computers-read-v1.7/cases.json");
     if let Some(output) = std::env::var_os("WRITE_COMPUTERS_READ_VECTORS") {
         std::fs::write(output, generated).unwrap();
     } else {

@@ -1355,7 +1355,7 @@
 
         let durable = timeout(
             Duration::from_secs(30),
-            apply_tombstone_inner(&store, &peers, &router, &shutdown, &record, None),
+            apply_tombstone_inner(&store, &peers, &router, &shutdown, &record, None, None),
         )
         .await
         .expect("a full control channel must not stall tombstone disposition");
@@ -1442,7 +1442,7 @@
         tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
             .await
             .unwrap();
-        apply_tombstone_inner(&store, &control.peers, &router, &shutdown, &record, None).await;
+        apply_tombstone_inner(&store, &control.peers, &router, &shutdown, &record, None, None).await;
         assert_eq!(
             store
                 .rdv_is_tombstoned(PublicKey::from_hex(&record.x25519_pubkey_hex).unwrap())
@@ -1507,7 +1507,7 @@
             .fault_hooks()
             .arm(FaultPoint::RdvAppendTombstone);
 
-        apply_tombstone_inner(&harness.store, &peers, &router, &shutdown, &record, None).await;
+        apply_tombstone_inner(&harness.store, &peers, &router, &shutdown, &record, None, None).await;
         assert!(matches!(
             control_rx.recv().await,
             Some(PeerControl::Tombstone)
@@ -1591,9 +1591,10 @@
         let first = supersession_tombstone_for_retry_test(peer, "enrollment-1", 1, 10);
         let second = supersession_tombstone_for_retry_test(peer, "enrollment-2", 2, 30);
 
-        assert!(router.enqueue_tombstone_retry(peer, (first.clone(), None)));
-        assert!(!router.enqueue_tombstone_retry(peer, (first.clone(), None)));
-        assert!(!router.enqueue_tombstone_retry(peer, (second.clone(), None)));
+        assert!(router.enqueue_tombstone_retry(peer, (first.clone(), None, None)));
+        assert!(!router.enqueue_tombstone_retry(peer, (first.clone(), None, None)));
+        assert!(!router.enqueue_tombstone_retry(peer, (second.clone(), None, None)));
+        assert!(!router.enqueue_tombstone_retry(peer, (second.clone(), None, Some(false))));
         assert_eq!(
             router
                 .inner
@@ -1602,13 +1603,13 @@
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .get(&peer)
                 .cloned(),
-            Some(VecDeque::from([(first.clone(), None), (second.clone(), None)])),
-            "the active record may be queued once as a replay, while a distinct generation must follow it"
+            Some(VecDeque::from([(first.clone(), None, None), (second.clone(), None, None), (second.clone(), None, Some(false))])),
+            "a distinct generation or a replay with new origin must remain queued"
         );
 
         assert_eq!(
-            router.next_tombstone_retry(peer, &(first, None)),
-            Some((second.clone(), None)),
+            router.next_tombstone_retry(peer, &(first, None, None)),
+            Some((second.clone(), None, None)),
             "completing T1 must coalesce its byte-identical replay and retain distinct T2"
         );
         assert!(
@@ -1620,7 +1621,8 @@
                 .contains_key(&peer),
             "ownership must remain held while T2 is outstanding"
         );
-        assert_eq!(router.next_tombstone_retry(peer, &(second, None)), None);
+        assert_eq!(router.next_tombstone_retry(peer, &(second.clone(), None, None)), Some((second.clone(), None, Some(false))));
+        assert_eq!(router.next_tombstone_retry(peer, &(second, None, Some(false))), None);
         assert!(
             !router
                 .inner
@@ -1650,7 +1652,7 @@
 
         store.fault_hooks().arm(FaultPoint::RdvAppendTombstone);
         assert!(
-            !apply_tombstone_inner(&store, &peers, &router, &shutdown, &first, None).await,
+            !apply_tombstone_inner(&store, &peers, &router, &shutdown, &first, None, None).await,
             "T1 must enter the retry owner after its initial append fails"
         );
         tokio::task::yield_now().await;
@@ -1662,7 +1664,7 @@
             .contains_key(&peer));
 
         assert!(
-            apply_tombstone_inner(&store, &peers, &router, &shutdown, &first, None).await,
+            apply_tombstone_inner(&store, &peers, &router, &shutdown, &first, None, None).await,
             "control replay must persist T1 while its old retry remains asleep"
         );
         assert!(store
@@ -1678,7 +1680,7 @@
 
         store.fault_hooks().arm(FaultPoint::RdvAppendTombstone);
         assert!(
-            !apply_tombstone_inner(&store, &peers, &router, &shutdown, &second, None).await,
+            !apply_tombstone_inner(&store, &peers, &router, &shutdown, &second, None, None).await,
             "T2 must take the failed-append path while T1 still owns retry"
         );
         assert_eq!(
@@ -1689,7 +1691,7 @@
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .get(&peer)
                 .cloned(),
-            Some(VecDeque::from([(second.clone(), None)])),
+            Some(VecDeque::from([(second.clone(), None, None)])),
             "the newer re-revocation must be queued instead of discarded"
         );
 
@@ -1755,8 +1757,7 @@
             router.clone(),
             shutdown.clone(),
             peer,
-            record,
-            None,
+            (record, None, None),
         );
         tokio::task::yield_now().await;
         assert!(router
