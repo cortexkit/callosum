@@ -1585,6 +1585,18 @@ issued_at_ms}` is signed. On receipt a device MUST:
 - refuse future handshakes from it, even over a static profile `addr`;
 - invalidate outstanding relay grants toward it.
 
+On the `GET /v1/ws` upgrade a reader can send
+`CK-Rendezvous-Accept: tombstone-self-v1`. Only on that connection, a
+`tombstone` may also carry `self`: `true` if the device removed itself,
+`false` if it was removed elsewhere. Omission means unknown, including for
+records made before the service knew the distinction. This optional boolean
+is not a nullable field. It describes the removal; it changes neither the
+revocation nor its identity. Never infer the answer from a missing device in
+a snapshot. The service sends the tombstone as soon as the removal is decided
+(`retiring`), without waiting for delivery to finish (`removed`). It applies
+the connection's choice to backlog replay too. Without the header it omits
+`self` even if an earlier connection accepted it.
+
 The ack is `tombstone_ack {seq, x25519_pubkey_hex, generation}`, scoped to the
 acking device. A device also acks a tombstone it refuses to store permanently,
 and keeps the refusal in force. That covers a different payload
@@ -2665,7 +2677,7 @@ DO→device, signed (envelope `{type:"signed", key_id, payload, sig_hex}`;
 | `connect_offer` | `{type, server_seq, from, candidates:[<candidate>], offer_nonce, snapshot_hash, issued_at_ms, expires_at_ms}` |
 | `connect_accepted` | `{type, server_seq, from, candidates:[<candidate>], offer_nonce, issued_at_ms}` |
 | `device_joined` | `{type, server_seq, join_event_id, device:<row>, issued_at_ms}` (§5.3) |
-| `tombstone` | `{type, server_seq, x25519_pubkey_hex, enrollment_id, generation, supersession_generation?, issued_at_ms}` |
+| `tombstone` | `{type, server_seq, x25519_pubkey_hex, enrollment_id, generation, supersession_generation?, issued_at_ms, self?}` (see §5.4) |
 | `device_joined_receipt` | `{type, server_seq, join_event_id}` (§5.3; a fresh dispatch per valid ack, never cached bytes) |
 | `resync_required` | `{type, server_seq}` |
 
