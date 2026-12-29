@@ -3,8 +3,8 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU8, Ordering},
-        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        Arc, Mutex, MutexGuard, Weak,
     },
     time::Duration,
 };
@@ -14,7 +14,10 @@ use fed_core::{
     identity::PublicKey,
     time::{now_ms, SleepClock},
 };
-use tokio::{net::TcpListener, sync::watch};
+use tokio::{
+    net::TcpListener,
+    sync::{watch, Notify},
+};
 
 use crate::{
     blocking::run_blocking,
@@ -30,13 +33,15 @@ use crate::{
     },
 };
 
+mod browser;
 mod items;
+mod loopback;
 mod reply;
 mod start;
 mod time;
+mod vault;
 
 pub use reply::{StartError, StartReason, State, StateError, StateReply};
-use start::StartItems;
 use time::ServiceTime;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,7 +103,24 @@ struct Accepted {
     attempt: String,
     listener: Option<TcpListener>,
     time: ServiceTime,
-    items: StartItems,
+    listener_bound: bool,
+    running: bool,
+    retry_tick: Duration,
+    recovered: bool,
+}
+
+impl Accepted {
+    fn from_stored(op: &RemovalOtherOperation, local: u64, tick: Duration) -> Self {
+        Self {
+            attempt: op.claim.attempt_id.clone(),
+            listener: None,
+            time: ServiceTime::from_stored(op.time, local, tick),
+            listener_bound: false,
+            running: false,
+            retry_tick: Duration::ZERO,
+            recovered: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -145,6 +167,11 @@ pub struct RemovalOther {
     clock: Arc<dyn SleepClock>,
     closed_routes: AtomicU8,
     run: Mutex<Run>,
+    item_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    maintenance_running: AtomicBool,
+    maintenance_errors: AtomicU8,
+    maintenance_wake: Notify,
+    sweep_wake: Notify,
 }
 
 impl RemovalOther {
@@ -167,6 +194,11 @@ impl RemovalOther {
             clock,
             closed_routes: AtomicU8::new(0),
             run: Mutex::new(Run::default()),
+            item_locks: Mutex::new(HashMap::new()),
+            maintenance_running: AtomicBool::new(false),
+            maintenance_errors: AtomicU8::new(0),
+            maintenance_wake: Notify::new(),
+            sweep_wake: Notify::new(),
         })
     }
 
@@ -202,32 +234,6 @@ impl RemovalOther {
             .collect())
     }
 
-    #[allow(
-        dead_code,
-        reason = "the browser task will take over the accepted socket"
-    )]
-    pub(crate) fn take_listener(&self, id: &str, attempt: &str) -> Option<TcpListener> {
-        let mut run = self.run().ok()?;
-        let accepted = run.accepted.get_mut(id)?;
-        if accepted.attempt != attempt {
-            return None;
-        }
-        let operation = self.shared.store.removal_other_get(id).ok()??;
-        if operation.claim.attempt_id != attempt
-            || !matches!(
-                operation.step,
-                RemovalOtherStep::Browser {
-                    phase: crate::store::removal_other::RemovalOtherBrowser::Waiting { .. },
-                    ..
-                }
-            )
-        {
-            accepted.listener = None;
-            return None;
-        }
-        accepted.listener.take()
-    }
-
     pub async fn state(self: &Arc<Self>, app: &str, id: &str) -> Result<StateReply, StateError> {
         self.read_or_cancel(app, id, false).await
     }
@@ -242,12 +248,17 @@ impl RemovalOther {
         id: &str,
         cancel: bool,
     ) -> Result<StateReply, StateError> {
-        let (this, app, id) = (Arc::clone(self), app.to_owned(), id.to_owned());
-        run_blocking("device removal status", move || {
-            this.read_or_cancel_sync(&app, &id, cancel)
+        let (this, owned_app, owned_id) = (Arc::clone(self), app.to_owned(), id.to_owned());
+        let reply = run_blocking("device removal status", move || {
+            this.read_or_cancel_sync(&owned_app, &owned_id, cancel)
         })
         .await
-        .map_err(|_| StateError::Unavailable)?
+        .map_err(|_| StateError::Unavailable)??;
+        if cancel {
+            Ok(reply)
+        } else {
+            self.with_state_url(app, id, reply).await
+        }
     }
 
     fn read_or_cancel_sync(
@@ -257,7 +268,7 @@ impl RemovalOther {
         cancel: bool,
     ) -> Result<StateReply, StateError> {
         let mut run = self.run()?;
-        let (reply, cleanup) = self
+        let reply = self
             .secrets
             .with_removal_other_credential(|credential| {
                 let account = &credential.sign_in().account_id;
@@ -271,7 +282,7 @@ impl RemovalOther {
                         })
                         .ok_or(StateError::NotFound)?;
                     if !cancel {
-                        return Ok((StateReply::starting(claim), None));
+                        return Ok(StateReply::starting(claim));
                     }
                     let local = now_ms();
                     let tick = self.clock.now();
@@ -296,7 +307,7 @@ impl RemovalOther {
                     if let Some(pending) = run.pending.remove(id) {
                         pending.result.send_replace(Some(Ok(reply.clone()).into()));
                     }
-                    return Ok((reply, None));
+                    return Ok(reply);
                 }
                 let operation = self
                     .shared
@@ -336,22 +347,13 @@ impl RemovalOther {
                 } else {
                     operation
                 };
-                let cleanup = if matches!(operation.step, RemovalOtherStep::Finished(_)) {
-                    run.accepted.remove(id).map(|accepted| accepted.items)
-                } else {
-                    None
-                };
-                Ok((StateReply::from_operation(&operation, service_now), cleanup))
+                Ok(self.project(&run, &operation, service_now))
             })
             .map_err(state_credential_error)??;
         drop(run);
-        if let Some(items) = cleanup {
-            // The state has committed. Vault availability cannot hold up the reply.
-            let vault = Arc::clone(&self.vault);
-            let _task =
-                crate::blocking::start_blocking("device removal start cleanup", move || {
-                    items.erase(vault.as_ref())
-                });
+        if cancel {
+            self.maintenance_wake.notify_one();
+            self.sweep_wake.notify_one();
         }
         Ok(reply)
     }

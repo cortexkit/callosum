@@ -73,6 +73,23 @@ pub(crate) struct UrlItem {
     pub approval_url: String,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CodeItem {
+    #[serde(deserialize_with = "version_one")]
+    pub v: u8,
+    pub flow_id: String,
+    pub code: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProofItem {
+    #[serde(deserialize_with = "version_one")]
+    pub v: u8,
+    pub attestation: String,
+}
+
 fn version_one<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
     match u8::deserialize(deserializer)? {
         1 => Ok(1),

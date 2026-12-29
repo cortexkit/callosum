@@ -1,5 +1,3 @@
-use std::net::Ipv4Addr;
-
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_claustrum_client::Secret;
 use cortexkit_fed_client::approvals::{
@@ -31,17 +29,30 @@ type StartResult = Result<StateReply, StartError>;
 enum Begin {
     Current(StateReply),
     Wait(Arc<Ticket>, watch::Receiver<Option<StartCompletion>>),
-    Reserved(Arc<Ticket>, watch::Receiver<Option<StartCompletion>>),
+    Reserved(StartGuard, watch::Receiver<Option<StartCompletion>>),
+}
+
+struct StartGuard {
+    removal: Arc<RemovalOther>,
+    ticket: Arc<Ticket>,
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        self.removal
+            .fail_start(&self.ticket, StartReason::Unavailable.into());
+    }
 }
 
 impl RemovalOther {
     /// Dropping the calling route detaches only its wait, not the work that
     /// reserved the id. A second waiter can therefore use the same result.
     pub async fn start(self: &Arc<Self>, app: &str, input: StartInput) -> StartResult {
-        let (this, app) = (Arc::clone(self), app.to_owned());
-        tokio::spawn(async move { this.start_owned(app, input).await })
+        let (this, caller, pending_input) = (Arc::clone(self), app.to_owned(), input.clone());
+        let reply = tokio::spawn(async move { this.start_owned(caller, pending_input).await })
             .await
-            .map_err(|_| StartReason::Unavailable)?
+            .map_err(|_| StartReason::Unavailable)??;
+        self.with_start_url(app, input, reply).await
     }
 
     async fn start_owned(self: Arc<Self>, app: String, input: StartInput) -> StartResult {
@@ -54,8 +65,9 @@ impl RemovalOther {
             {
                 Begin::Current(reply) => return Ok(reply),
                 Begin::Wait(ticket, result) => (ticket, result),
-                Begin::Reserved(ticket, result) => {
-                    tokio::spawn(Arc::clone(&self).drive_start(Arc::clone(&ticket)));
+                Begin::Reserved(guard, result) => {
+                    let ticket = Arc::clone(&guard.ticket);
+                    self.spawn_start(guard);
                     (ticket, result)
                 }
             };
@@ -82,7 +94,7 @@ impl RemovalOther {
         }
     }
 
-    fn begin(&self, app: String, input: StartInput) -> Result<Begin, StartError> {
+    fn begin(self: &Arc<Self>, app: String, input: StartInput) -> Result<Begin, StartError> {
         let mut run = self.run().map_err(|_| StartReason::Unavailable)?;
         self.secrets
             .with_removal_other_credential(|credential| {
@@ -111,7 +123,8 @@ impl RemovalOther {
                     {
                         return Err(StartReason::IdConflict.into());
                     }
-                    return Ok(Begin::Current(StateReply::from_operation(
+                    return Ok(Begin::Current(self.project(
+                        &run,
                         &operation,
                         self.service_now(&run, &operation),
                     )));
@@ -132,56 +145,76 @@ impl RemovalOther {
                         result: send,
                     },
                 );
-                Ok(Begin::Reserved(ticket, receive))
-            })
-            .map_err(start_credential_error)?
-    }
-
-    fn current_after_wait(&self, ticket: &Ticket) -> StartResult {
-        let run = self.run().map_err(|_| StartReason::Unavailable)?;
-        self.secrets
-            .with_removal_other_credential(|credential| {
-                if credential.sign_in().account_id != ticket.credential.sign_in().account_id {
-                    return Err(StartReason::IdConflict.into());
-                }
-                let operation = self
-                    .shared
-                    .store
-                    .removal_other_for_owner(
-                        &ticket.input.id,
-                        &credential.sign_in().account_id,
-                        &ticket.app,
-                    )
-                    .map_err(|_| StartReason::Unavailable)?
-                    .ok_or(StartReason::Unavailable)?;
-                Ok(StateReply::from_operation(
-                    &operation,
-                    self.service_now(&run, &operation),
+                Ok(Begin::Reserved(
+                    StartGuard {
+                        removal: Arc::clone(self),
+                        ticket,
+                    },
+                    receive,
                 ))
             })
             .map_err(start_credential_error)?
     }
 
-    async fn drive_start(self: Arc<Self>, ticket: Arc<Ticket>) {
+    fn current_after_wait(&self, ticket: &Ticket) -> StartResult {
+        self.current_start(&ticket.app, &ticket.input)
+    }
+
+    pub(super) fn current_start(&self, app: &str, input: &StartInput) -> StartResult {
+        let run = self.run().map_err(|_| StartReason::Unavailable)?;
+        self.secrets
+            .with_removal_other_credential(|credential| {
+                let operation = self
+                    .shared
+                    .store
+                    .removal_other_get(&input.id)
+                    .map_err(|_| StartReason::Unavailable)?
+                    .ok_or(StartReason::Unavailable)?;
+                if operation.sign_in.account_id != credential.sign_in().account_id
+                    || !input.matches(app, &operation.claim)
+                {
+                    return Err(StartReason::IdConflict.into());
+                }
+                Ok(self.project(&run, &operation, self.service_now(&run, &operation)))
+            })
+            .map_err(start_credential_error)?
+    }
+
+    fn spawn_start(self: &Arc<Self>, guard: StartGuard) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(Arc::clone(self).drive_start(guard))
+    }
+
+    fn fail_start(&self, ticket: &Arc<Ticket>, failure: StartFailure) {
+        let finished = self.run().ok().and_then(|mut run| {
+            matching(&mut run, ticket).ok()?;
+            run.pending.remove(&ticket.input.id)
+        });
+        if let Some(pending) = finished {
+            drop(pending.listener);
+            pending.result.send_replace(Some(StartCompletion {
+                result: Err(failure.error),
+                retry_until: failure.retry_until,
+            }));
+            self.maintenance_wake.notify_one();
+            self.sweep_wake.notify_one();
+        }
+    }
+
+    async fn drive_start(self: Arc<Self>, guard: StartGuard) {
+        let ticket = &guard.ticket;
         let mut items = StartItems::default();
-        if let Err(failure) = self.perform_start(&ticket, &mut items).await {
-            let finished = self.run().ok().and_then(|mut run| {
-                matching(&mut run, &ticket).ok()?;
-                run.pending.remove(&ticket.input.id)
-            });
-            if let Some(pending) = finished {
-                drop(pending.listener);
-                pending.result.send_replace(Some(StartCompletion {
-                    result: Err(failure.error),
-                    retry_until: failure.retry_until,
-                }));
-            }
+        if let Err(failure) = self.perform_start(ticket, &mut items).await {
+            self.fail_start(ticket, failure);
             let vault = Arc::clone(&self.vault);
+            let lock = self.item_lock(&ticket.input.id);
             let _ = run_blocking("device removal start cleanup", move || {
+                let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
                 items.erase(vault.as_ref())
             })
             .await;
         }
+        self.maintenance_wake.notify_one();
+        self.sweep_wake.notify_one();
     }
 
     async fn perform_start(
@@ -203,7 +236,7 @@ impl RemovalOther {
         self.check_ticket(ticket).await?;
         // A loopback-only socket with no reuse options remains bound while the
         // service creates the flow. It cannot be reopened by a late reply.
-        let listener = bind_listener().map_err(|_| StartReason::Unavailable)?;
+        let listener = super::loopback::bind_listener(0).map_err(|_| StartReason::Unavailable)?;
         let port = listener
             .local_addr()
             .map_err(|_| StartReason::Unavailable)?
@@ -256,14 +289,14 @@ impl RemovalOther {
         self.check_ticket(ticket).await?;
         write?;
 
-        let (this, ticket, cleanup) = (Arc::clone(self), Arc::clone(ticket), items.clone());
+        let (this, ticket) = (Arc::clone(self), Arc::clone(ticket));
         let browser = BrowserAcceptance {
             set: reply.set,
             comparison_phrase: reply.comparison_phrase,
             expires_at_ms: reply.expires_at_ms,
         };
         blocking_start("device removal acceptance", move || {
-            this.accept(&ticket, claim, browser, time, cleanup)
+            this.accept(&ticket, claim, browser, time)
         })
         .await?;
         Ok(())
@@ -365,7 +398,6 @@ impl RemovalOther {
         claim: RemovalOtherClaim,
         browser: BrowserAcceptance,
         time: ServiceTime,
-        items: StartItems,
     ) -> Result<(), StartError> {
         let mut run = self.run().map_err(|_| StartReason::Unavailable)?;
         if matching(&mut run, ticket)?.listener.is_none() {
@@ -434,7 +466,10 @@ impl RemovalOther {
                     attempt: operation.claim.attempt_id.clone(),
                     listener: pending.listener,
                     time,
-                    items,
+                    listener_bound: true,
+                    running: false,
+                    retry_tick: Duration::ZERO,
+                    recovered: true,
                 },
             );
             pending.result.send_replace(Some(Ok(reply).into()));
@@ -512,9 +547,12 @@ impl RemovalOther {
                         .check_for_approval_after_rejection(bearer.expose())
                         .await;
                     self.check_ticket(ticket).await?;
-                    // The host records a removed computer before returning. Its
-                    // local backoff is not a service wait for this start request.
-                    renewal.map_err(|_| StartReason::Unavailable)?;
+                    // Control records the withdrawal for the rejected bearer.
+                    // Its task may not have processed that notification yet.
+                    renewal.map_err(|error| match (error.status, error.code) {
+                        (Some(401), "device_removed") => StartReason::NotEnrolled,
+                        _ => StartReason::Unavailable,
+                    })?;
                 }
                 Err(Failure::Refused(refused)) => {
                     let reason = match (route, refused.code) {
@@ -570,15 +608,6 @@ struct BrowserAcceptance {
     set: RemovalSet,
     comparison_phrase: String,
     expires_at_ms: u64,
-}
-
-fn bind_listener() -> std::io::Result<TcpListener> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
-    socket.bind(&std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())?;
-    socket.listen(16)?;
-    socket.set_nonblocking(true)?;
-    TcpListener::from_std(socket.into())
 }
 
 struct StartFailure {
@@ -660,8 +689,8 @@ impl StartRequest<'_> {
     }
 }
 
-#[derive(Clone, Default)]
-pub(super) struct StartItems {
+#[derive(Default)]
+struct StartItems {
     hand: Option<WrittenItem>,
     url: Option<WrittenItem>,
 }
@@ -674,7 +703,7 @@ struct WrittenItem {
 }
 
 impl StartItems {
-    pub(super) fn erase(self, vault: &dyn Vault) {
+    fn erase(self, vault: &dyn Vault) {
         for item in [self.hand, self.url].into_iter().flatten() {
             let result = item.version.map_or(Err(VaultError::Conflict), |version| {
                 vault.delete(&item.name, version)

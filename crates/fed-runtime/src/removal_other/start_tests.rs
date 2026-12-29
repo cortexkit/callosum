@@ -1,4 +1,5 @@
 use std::{
+    net::Ipv4Addr,
     path::PathBuf,
     sync::atomic::{AtomicBool, AtomicU64},
 };
@@ -26,11 +27,20 @@ const RECORD: &str = "/v1/device/record";
 const START: &str = "/v1/device/removals/other/start";
 const WAIT: Duration = Duration::from_secs(30);
 
+#[path = "browser_tests.rs"]
+mod browser_tests;
+
 #[derive(Default)]
-struct Clock(AtomicU64);
+struct Clock(AtomicU64, Mutex<Option<ClockHook>>);
+
+type ClockHook = Box<dyn Fn() -> bool + Send>;
 
 impl SleepClock for Clock {
     fn now(&self) -> Duration {
+        let mut hook = self.1.lock().unwrap();
+        if hook.as_ref().is_some_and(|hook| hook()) {
+            *hook = None;
+        }
         Duration::from_millis(self.0.load(Ordering::Relaxed))
     }
 }
@@ -40,14 +50,48 @@ struct TestVault {
     items: Mutex<HashMap<String, Item>>,
     sequence: AtomicU64,
     unavailable_for_delete: AtomicBool,
+    unavailable_for_list: AtomicBool,
+    failed_listings: AtomicU64,
+    held_write: Mutex<Option<HeldWrite>>,
+    held_read: Mutex<Option<HeldWrite>>,
+    failed_write: Mutex<Option<(&'static str, bool)>>,
+}
+
+struct HeldWrite {
+    suffix: &'static str,
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+fn wait_on_vault(name: &str, gate: &Mutex<Option<HeldWrite>>) {
+    let held = {
+        let mut gate = gate.lock().unwrap();
+        if gate
+            .as_ref()
+            .is_some_and(|gate| name.ends_with(gate.suffix))
+        {
+            gate.take()
+        } else {
+            None
+        }
+    };
+    if let Some(held) = held {
+        held.entered.send(()).unwrap();
+        held.release.recv_timeout(WAIT).unwrap();
+    }
 }
 
 impl Vault for TestVault {
     fn list(&self) -> Result<Vec<String>, VaultError> {
+        if self.unavailable_for_list.load(Ordering::Relaxed) {
+            self.failed_listings.fetch_add(1, Ordering::Relaxed);
+            return Err(VaultError::Unavailable);
+        }
         Ok(self.items.lock().unwrap().keys().cloned().collect())
     }
 
     fn get(&self, name: &str) -> Result<Item, VaultError> {
+        wait_on_vault(name, &self.held_read);
         let items = self.items.lock().unwrap();
         let item = items.get(name).ok_or(VaultError::Absent)?;
         Ok(Item {
@@ -64,10 +108,25 @@ impl Vault for TestVault {
         expected: Option<u64>,
         protected: bool,
     ) -> Result<u64, VaultError> {
-        assert_eq!(expected, None);
         assert!(!protected);
+        wait_on_vault(name, &self.held_write);
+        let failed = {
+            let mut failure = self.failed_write.lock().unwrap();
+            if failure.is_some_and(|(suffix, _)| name.ends_with(suffix)) {
+                failure.take()
+            } else {
+                None
+            }
+        };
+        if failed.is_some_and(|(_, happened)| !happened) {
+            return Err(VaultError::Unavailable);
+        }
+        let mut items = self.items.lock().unwrap();
+        if expected != items.get(name).map(|item| item.version) {
+            return Err(VaultError::Conflict);
+        }
         let version = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-        self.items.lock().unwrap().insert(
+        items.insert(
             name.to_owned(),
             Item {
                 bytes: bytes.to_vec(),
@@ -75,7 +134,11 @@ impl Vault for TestVault {
                 protected,
             },
         );
-        Ok(version)
+        if failed.is_some() {
+            Err(VaultError::Unavailable)
+        } else {
+            Ok(version)
+        }
     }
 
     fn delete(&self, name: &str, expected: u64) -> Result<(), VaultError> {
@@ -97,10 +160,15 @@ struct Fixture {
     removal: Arc<RemovalOther>,
     service: TcpListener,
     vault: Arc<TestVault>,
+    clock: Arc<Clock>,
 }
 
 impl Fixture {
     async fn new(enabled: bool) -> Self {
+        Self::with_origin(enabled, false).await
+    }
+
+    async fn with_origin(enabled: bool, local_account: bool) -> Self {
         let root = std::env::temp_dir().join(format!("fed-removal-other-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let keypair = Arc::new(DeviceKeypair::generate().unwrap());
@@ -148,7 +216,17 @@ impl Fixture {
             enabled,
             shared,
             secrets,
-            RemovalClient::new(&config).unwrap(),
+            if local_account {
+                RemovalClient::with_test_account_origin(
+                    &config,
+                    format!("http://{}", service.local_addr().unwrap())
+                        .parse()
+                        .unwrap(),
+                )
+                .unwrap()
+            } else {
+                RemovalClient::new(&config).unwrap()
+            },
             renewal,
             vault.clone(),
             clock.clone(),
@@ -158,6 +236,7 @@ impl Fixture {
             removal,
             service,
             vault,
+            clock,
         };
         fixture.sign_in("original");
         fixture.install_list();
@@ -165,15 +244,7 @@ impl Fixture {
     }
 
     fn sign_in(&self, token_id: &str) {
-        let bearer = format!(
-            "{}.seal",
-            URL_SAFE_NO_PAD.encode(
-                json!({
-                    "account_id": ACCOUNT, "token_id": token_id, "token_version": "1"
-                })
-                .to_string()
-            )
-        );
+        let bearer = self.bearer(token_id, now_ms() + 60_000);
         self.removal
             .secrets
             .publish_sign_in(
@@ -181,6 +252,20 @@ impl Fixture {
                 AccountSigningKeyPair::from_seed("account", [7; 32]).pin(),
             )
             .unwrap();
+    }
+
+    fn bearer(&self, token_id: &str, expires_at_ms: u64) -> String {
+        format!(
+            "{}.seal",
+            URL_SAFE_NO_PAD.encode(
+                json!({
+                    "account_id": ACCOUNT, "token_id": token_id, "token_version": "1",
+                    "x25519_pubkey_hex": self.removal.secrets.keypair().public().to_hex(),
+                    "expires_at_ms": expires_at_ms.to_string(),
+                })
+                .to_string()
+            )
+        )
     }
 
     fn install_list(&self) {
@@ -203,9 +288,15 @@ impl Fixture {
         )
         .unwrap();
         sql.execute("INSERT INTO rdv_registry_platform (peer_pubkey_hex, platform, updated_ms, enrollment_id) VALUES (?1, 'linux', 0, ?2)", [TARGET, ACCOUNT]).unwrap();
+        self.mark_list_live();
+    }
+
+    fn mark_list_live(&self) {
+        let store = &self.removal.shared.store;
         store
             .set_enrollment_field("device_list_is_whole", &json!(true))
             .unwrap();
+        let binding = store.qr_account_binding().unwrap().unwrap();
         let roster = &self.removal.shared.roster;
         let generation = roster.begin_reconnect();
         roster.removal_other_connection_status(true);
@@ -227,6 +318,11 @@ impl Fixture {
     }
 
     async fn request(&self, path: &str) -> (TcpStream, Value) {
+        let (socket, body, _) = self.request_with_bearer(path).await;
+        (socket, body)
+    }
+
+    async fn request_with_bearer(&self, path: &str) -> (TcpStream, Value, Option<String>) {
         timeout(WAIT, async {
             let (socket, _) = self.service.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
@@ -234,6 +330,7 @@ impl Fixture {
             socket.read_line(&mut line).await.unwrap();
             assert_eq!(line.split_whitespace().nth(1), Some(path));
             let mut len = 0;
+            let mut bearer = None;
             loop {
                 line.clear();
                 assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
@@ -243,6 +340,11 @@ impl Fixture {
                 if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                     len = value.trim().parse().unwrap();
                 }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("authorization") {
+                        bearer = Some(value.trim().to_owned());
+                    }
+                }
             }
             let mut body = vec![0; len];
             socket.read_exact(&mut body).await.unwrap();
@@ -251,10 +353,10 @@ impl Fixture {
             } else {
                 serde_json::from_slice(&body).unwrap()
             };
-            (socket.into_inner(), body)
+            (socket.into_inner(), body, bearer)
         })
         .await
-        .unwrap()
+        .unwrap_or_else(|_| panic!("expected a request to {path}"))
     }
 
     async fn reach_post(&self) -> (TcpStream, Value) {
@@ -299,6 +401,184 @@ async fn valid_start(socket: TcpStream) {
 
 async fn result(task: tokio::task::JoinHandle<StartResult>) -> StartResult {
     timeout(WAIT, task).await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn removal_other_aborted_start_releases_listener_and_wakes_reservation_waiters() {
+    let f = Fixture::new(true).await;
+    let input = Fixture::input(270);
+    let Begin::Reserved(guard, first) = f.removal.begin(APP.into(), input.clone()).unwrap() else {
+        panic!("reservation missing")
+    };
+    let Begin::Wait(_, repeat) = f.removal.begin(APP.into(), input.clone()).unwrap() else {
+        panic!("repeat did not wait")
+    };
+    let task = f.removal.spawn_start(guard);
+    let (_post, params) = f.reach_post().await;
+    let port = params["loopback_port"].as_u64().unwrap() as u16;
+    assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .is_err());
+    assert_eq!(f.removal.live_claims().unwrap().len(), 1);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    for mut waiter in [first, repeat] {
+        let reply = timeout(WAIT, waiter.wait_for(Option::is_some))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reply.as_ref().unwrap().result,
+            Err(StartReason::Unavailable.into())
+        );
+    }
+    assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.is_ok());
+    assert!(f.removal.live_claims().unwrap().is_empty());
+    assert_eq!(
+        f.removal.state(APP, &input.id).await,
+        Err(StateError::NotFound)
+    );
+    let retry = f.spawn(input);
+    let (post, _) = f.reach_post_allowing_orphans().await;
+    valid_start(post).await;
+    assert_eq!(result(retry).await.unwrap().state, State::Browser);
+}
+
+impl Fixture {
+    async fn reach_post_allowing_orphans(&self) -> (TcpStream, Value) {
+        let (record, _) = self.request(RECORD).await;
+        respond(
+            record,
+            "200 OK",
+            "CK-Account-Features: removals-other\r\n",
+            "{}",
+        )
+        .await;
+        self.request(START).await
+    }
+}
+
+#[tokio::test]
+async fn removal_other_start_renews_a_refused_token_once_on_each_route() {
+    use crate::rdv_renew::{
+        tests::{reply, FakeHttp},
+        with_transport, RenewalClock,
+    };
+
+    struct WallClock;
+    impl RenewalClock for WallClock {
+        fn now_ms(&self) -> u64 {
+            now_ms()
+        }
+    }
+
+    // Constructed responses exercise the real renewal exchange and start's own retry limit.
+    for (route_index, route) in [RECORD, START].into_iter().enumerate() {
+        for (code_index, code) in ["device_token_expired", "auth_failed", "revoked", "revoked"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut f = Fixture::new(true).await;
+            let original_expiry = now_ms() + 120_000;
+            let old = f.bearer(ACCOUNT, original_expiry);
+            let replacement = f.bearer(ACCOUNT, original_expiry + 180_000);
+            f.removal
+                .secrets
+                .publish_sign_in(
+                    old.clone(),
+                    AccountSigningKeyPair::from_seed("account", [7; 32]).pin(),
+                )
+                .unwrap();
+            // Publishing another sign-in invalidates the previous account list.
+            // The test service's first snapshot for this connection lists the same rows.
+            f.mark_list_live();
+            let http = Arc::new(FakeHttp::new());
+            let removed = code_index == 2;
+            if removed {
+                http.push(Ok(reply(401, json!({"error":"device_removed"}))));
+            } else {
+                http.push(Ok(reply(200, json!({"challenge_id": ACCOUNT, "nonce": URL_SAFE_NO_PAD.encode([0; 32]), "expires_at_ms": original_expiry.to_string()}))));
+                http.push(Ok(reply(200, json!({"device_token": replacement, "token_expires_at_ms": (original_expiry + 180_000).to_string()}))));
+            }
+            let runtime = Arc::get_mut(&mut f.removal).unwrap();
+            runtime.renewal = Arc::new(with_transport(
+                Arc::clone(&runtime.secrets),
+                "http://127.0.0.1:1",
+                http.clone(),
+                Arc::new(WallClock),
+            ));
+            let input = Fixture::input(300 + (route_index * 4 + code_index) as u128);
+            let mut start = f.spawn(input.clone());
+            if route == START {
+                let (record, _) = f.request(RECORD).await;
+                respond(
+                    record,
+                    "200 OK",
+                    "CK-Account-Features: removals-other\r\n",
+                    "{}",
+                )
+                .await;
+            }
+            let (request, first_body, bearer) = f.request_with_bearer(route).await;
+            assert_eq!(bearer, Some(format!("Bearer {old}")));
+            respond(
+                request,
+                "401 Unauthorized",
+                "",
+                &json!({"error":code}).to_string(),
+            )
+            .await;
+            if removed {
+                assert_eq!(result(start).await, Err(StartReason::NotEnrolled.into()));
+                assert_eq!(http.count(), 1);
+                assert_eq!(
+                    f.removal.state(APP, &input.id).await,
+                    Err(StateError::NotFound)
+                );
+                assert!(f.removal.live_claims().unwrap().is_empty());
+                continue;
+            }
+            let (repeated, body, bearer) = tokio::select! {
+                repeated = f.request_with_bearer(route) => repeated,
+                result = &mut start => panic!("start ended before repeating {route} after {} renewal requests: {result:?}", http.count()),
+            };
+            assert_eq!(body, first_body);
+            assert_eq!(bearer, Some(format!("Bearer {replacement}")));
+            assert_eq!(http.count(), 2);
+            if code_index == 1 {
+                respond(
+                    repeated,
+                    "401 Unauthorized",
+                    "",
+                    &json!({"error": code}).to_string(),
+                )
+                .await;
+                assert_eq!(result(start).await, Err(StartReason::Unavailable.into()));
+                assert_eq!(
+                    f.removal.state(APP, &input.id).await,
+                    Err(StateError::NotFound)
+                );
+            } else {
+                let post = if route == START {
+                    repeated
+                } else {
+                    respond(
+                        repeated,
+                        "200 OK",
+                        "CK-Account-Features: removals-other\r\n",
+                        "{}",
+                    )
+                    .await;
+                    f.request(START).await.0
+                };
+                valid_start(post).await;
+                assert_eq!(result(start).await.unwrap().state, State::Browser);
+            }
+            assert!(timeout(Duration::from_millis(40), f.service.accept())
+                .await
+                .is_err());
+        }
+    }
 }
 
 #[tokio::test]
@@ -398,7 +678,7 @@ async fn removal_other_cancel_releases_claim_before_late_reply_and_detached_star
         "{}",
     )
     .await;
-    let (finish, _) = f.request(START).await;
+    let (finish, params) = f.request(START).await;
     second_task.abort();
     assert!(second_task.await.unwrap_err().is_cancelled());
     valid_start(late).await;
@@ -427,18 +707,12 @@ async fn removal_other_cancel_releases_claim_before_late_reply_and_detached_star
         .removal_other_get(&second.id)
         .unwrap()
         .unwrap();
-    assert!(f
-        .removal
-        .take_listener(&first.id, &stored.claim.attempt_id)
-        .is_none());
-    assert!(f
-        .removal
-        .take_listener(&second.id, &stored.claim.attempt_id)
-        .is_some());
-    assert!(f
-        .removal
-        .take_listener(&second.id, &stored.claim.attempt_id)
-        .is_none());
+    let port = params["loopback_port"].as_u64().unwrap() as u16;
+    assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .is_err());
+    assert!(accepted.approval_url.is_some());
+    assert!(!f.removal.run().unwrap().accepted.contains_key(&first.id));
     for item in f.vault.list().unwrap() {
         let (id, attempt, _) = super::super::items::parse_item_name(&item).unwrap();
         assert_eq!(id, second.id);

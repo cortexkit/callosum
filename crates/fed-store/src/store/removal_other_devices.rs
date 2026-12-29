@@ -41,7 +41,7 @@ impl RemovalOtherDeviceList {
         self.whole && self.selected && self.binding.as_deref() == Some(binding)
     }
 
-    pub(super) fn check(&self, target: &RemovalOtherTarget) -> Result<(), RemovalOtherWriteResult> {
+    pub fn check(&self, target: &RemovalOtherTarget) -> Result<(), RemovalOtherWriteResult> {
         let Some(row) = self
             .rows
             .iter()

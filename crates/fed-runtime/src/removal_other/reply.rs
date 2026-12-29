@@ -49,6 +49,22 @@ pub struct StateReply {
     pub reason: Option<RemovalOtherRefusal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) approval_url: Option<ApprovalUrl>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_required: Option<bool>,
+    #[serde(skip)]
+    pub(super) url_attempt: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub(super) struct ApprovalUrl(pub(super) String);
+
+impl std::fmt::Debug for ApprovalUrl {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("<redacted approval URL>")
+    }
 }
 
 impl StateReply {
@@ -69,6 +85,9 @@ impl StateReply {
             removal_id: None,
             reason: None,
             retry_after_ms: None,
+            approval_url: None,
+            update_required: None,
+            url_attempt: None,
         }
     }
 

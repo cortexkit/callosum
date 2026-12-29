@@ -193,6 +193,11 @@ mod logger_name_tests {
     const LOGGING_FILES: &[(&str, &str, &str)] = &[
         ("approvers.rs", include_str!("approvers.rs"), "approvers"),
         (
+            "removal_other/browser.rs",
+            include_str!("removal_other/browser.rs"),
+            "device-removal",
+        ),
+        (
             "blocking.rs",
             include_str!("../../fed-base/src/blocking.rs"),
             "blocking",
