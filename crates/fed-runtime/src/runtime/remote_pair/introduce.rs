@@ -1227,7 +1227,7 @@ struct IntroduceParams {
     right: String,
 }
 
-fn introduce_question(left: &str, right: &str) -> crate::trust_confirmation::Question {
+pub(super) fn introduce_question(left: &str, right: &str) -> crate::trust_confirmation::Question {
     use cortexkit_causes::Value as Word;
     crate::trust_confirmation::fit_prompt(&[left, right], |names| {
         let (left, right) = (&names[0], &names[1]);

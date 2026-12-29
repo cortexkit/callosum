@@ -2943,6 +2943,20 @@ impl ModuleHandler for FedModuleHandler {
                 )
                 .await
             }
+            fed_module::remote_pair_runtime::introduction_question::OPERATION => {
+                let hub =
+                    self.state.peer_keys.lock().ok().and_then(|runtime| {
+                        runtime.as_ref().map(|runtime| runtime.remote_pairing())
+                    });
+                fed_module::remote_pair_runtime::introduction_question::handle(
+                    hub.as_ref(),
+                    caller.as_ref(),
+                    &request.value["params"],
+                    self.state.module_handle.get(),
+                    &ctx,
+                )
+                .await
+            }
             fed_module::APPROVAL_KEY_CONFIRM_OPERATION => {
                 let hub =
                     self.state.peer_keys.lock().ok().and_then(|runtime| {
