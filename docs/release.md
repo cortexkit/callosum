@@ -11,8 +11,9 @@
    part of the release commit. The release's title and first sentence come from
    `docs/module/callosum.md`, whose public address must answer before step 4.
 3. Land the release commit on `master` and wait for its push CI to pass the
-   native tests on all five targets and on macOS 15, including the Linux x64 two-daemon loopback
-   tests. Run `scripts/e2e-remote.sh` on the same commit. Its suite
+   native tests on all six targets, including both architectures on macOS 15
+   and the Linux x64 two-daemon loopback tests. Run `scripts/e2e-remote.sh` on
+   the same commit. Its suite
    `update_from_public` signs a computer in and pairs a phone with the last public
    version, and then starts this version over the same store and settings.
 4. Start the Release workflow by hand on `master` (a `workflow_dispatch` run). It
@@ -30,22 +31,28 @@
    its own: `Tested-Run: <run id>`. If a draft is left after verification
    fails, investigate the failure before rerunning; do not publish it by hand.
 
-The workflow builds only `ck-callosum` on native runners for macOS ARM64, Linux
-x64 and ARM64, and Windows x64 and ARM64. It checks that
+The workflow builds only `ck-callosum` for macOS, Linux and Windows, each on
+x64 and ARM64. Linux and Windows build on native runners. Both macOS packages
+are built and signed on `macos-latest`; the ARM64 toolchain cross-compiles the
+Intel binary and uses Rosetta for the build-time executable checks. The workflow
+checks each macOS binary's architecture before signing. It also checks that
 test features and debug information are absent and that the archived binary
-reports the expected version and commit prefix. The build remaps compiler
+reports the expected version and commit prefix. On macOS, both the build and the
+signed-package startup check reject linked libraries outside `/usr/lib/` and
+`/System/Library/`. The build remaps compiler
 source paths off the build machine, and the release rejects any archive whose
 binary still contains a user home, CI or checkout path. On macOS the shared step
 `macos-module-app` packs the program into `Connected Devices.app`, signs it with a
 Developer ID Application signature, hardened runtime and the identifier
-`io.cortexkit.callosum`, and has Apple notarize it. A separate job then starts the
-finished app on macOS 15, the oldest macOS that CortexKit supports. The release
-stops if it doesn't start.
+`io.cortexkit.callosum`, and has Apple notarize it. Separate jobs start the
+finished apps on `macos-15` (Apple silicon) and `macos-15-intel` (Intel), the
+oldest macOS that CortexKit supports. The release stops if either fails to start.
 
 Windows builds link the C runtime statically, and the release rejects Visual C++ runtime DLL imports.
 
-The macOS ZIP contains only the app, with the notices inside it. Each of the
-others contains exactly two files at its root: the executable and
+The macOS ZIPs (`ck-callosum-darwin-arm64.zip` and `ck-callosum-darwin-x64.zip`)
+contain only the app, with the notices inside it. Each of the others contains
+exactly two files at its root: the executable and
 `THIRD-PARTY-NOTICES.md`. The release workflow generates the notices for each
 target from the production Cargo dependencies and the Rust standard library.
 Use `licenses/components.json` and its accompanying license texts for
@@ -60,6 +67,7 @@ names the database with the migration that a program has to know to open it, fro
 `scripts/release/stores.json`. When that number rises, `ck upgrade` copies the database
 before the update, and `ck upgrade --undo` puts the copy back. A new migration needs its
 version there unless `HARMLESS` in `crates/fed-store/src/store/migrations.rs` names it; a
-test checks that. The archive of each of the five systems must be present and verified.
+test checks that. All six archives and their checksum files must be present and
+verified before the workflow generates the manifest.
 The workflow publishes the draft only after downloading and comparing every uploaded asset and rechecking that the
 tag still points at the built commit.

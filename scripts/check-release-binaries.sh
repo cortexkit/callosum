@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Refuse test-only fault hooks, retained debug info and unsupported glibc requirements.
+# Refuse test hooks, retained debug info and unsupported runtime library dependencies.
 set -euo pipefail
 
 binary="${1:?usage: $0 <ck-callosum-binary>}"
@@ -24,6 +24,16 @@ case "$platform" in
         # Cargo may succeed even if stripping failed. Mach-O debug-map entries
         # name object files on the build machine, so reject them explicitly.
         debug=$(nm -a "$binary" | awk '$2 == "-" || /[[:space:]]OSO[[:space:]]/')
+        # A runner may have Homebrew or other libraries that a user's Mac lacks.
+        # Skip the binary path on the first line and check the library paths below it.
+        non_system=$(otool -L "$binary" | awk 'NR > 1 {
+            sub(/^[[:space:]]+/, "")
+            if ($0 !~ /^\/(usr\/lib|System\/Library)\// || $0 ~ /\/\.\.?\//) print
+        }')
+        if [[ -n "$non_system" ]]; then
+            echo "$binary: links to non-system macOS libraries: $non_system" >&2
+            exit 1
+        fi
         ;;
     Linux|MINGW*|MSYS*|CYGWIN*)
         reader=objdump

@@ -249,11 +249,13 @@ working tree and resolves the base before submitting the job. Session,
 call-path, store/schema and test-harness changes also select the daemon
 end-to-end suites. The protected paths are in `scripts/lib/quick_check.py`.
 
-The macOS release ZIP (`ck-callosum-darwin-arm64.zip`) holds
+Each macOS release ZIP (`ck-callosum-darwin-arm64.zip` for Apple silicon or
+`ck-callosum-darwin-x64.zip` for Intel) holds
 `Connected Devices.app` with `ck-callosum` and `THIRD-PARTY-NOTICES.md` inside it
 and nothing beside it, while the other four release ZIPs hold the executable and
 `THIRD-PARTY-NOTICES.md` at their root. `scripts/deploy-local.sh --package`
-installs the plain program from either kind, signed again with your own identity.
+installs the plain program, signed again with your own identity. Choose the
+ZIP for the machine's architecture.
 It takes the program out of the app, because only `ck upgrade` installs apps:
 
 ```sh
@@ -317,12 +319,13 @@ still run through `scripts/e2e-remote.sh`.
 
 ## Native CI on every release target
 
-`ci.yml` tests natively on each of the five release targets, for the same
+`ci.yml` tests natively on each of the six release targets, for the same
 triggers as `Test (ubuntu)`, including pushes to `train/**` and `master`:
 `Test (windows-x64, …)` on `windows-latest`, `Test (windows-arm64, …)` on
-`windows-11-arm`, `Test (linux-arm64)` on `ubuntu-24.04-arm` and
-`Test (darwin-arm64)` on `macos-latest`. `Test (macos-15)` runs the macOS tests
-again on the oldest macOS that CortexKit supports. Each job first checks that the runner's
+`windows-11-arm`, `Test (linux-arm64)` on `ubuntu-24.04-arm`,
+`Test (darwin-arm64)` on `macos-latest`, and `Test (darwin-x64)` on
+`macos-15-intel`. `Test (macos-15)` also runs the Apple silicon suite on the
+oldest macOS that CortexKit supports. Each job first checks that the runner's
 architecture and Rust host match its target, so nothing is cross-compiled.
 `Test (ubuntu)` also runs the two-daemon loopback suite (`two_daemon_e2e::`).
 `Checks (ubuntu)` runs formatting, the path-dependency and internal-file checks,
