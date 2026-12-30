@@ -111,7 +111,7 @@ pub use hub::{hub_cli_chosen_fingerprint, hub_cli_has_paired_computer};
 #[path = "store/hub_leave.rs"]
 mod hub_leave;
 pub use hub_leave::{
-    HubLeaveBegin, HubLeaveIntent, HubLeaveStatus, HubLeaveTarget, HubLeaveTargetRead,
+    HubLeaveBegin, HubLeaveIntent, HubLeaveStatus, HubLeaveTarget, HubLeaveTargetRead, HubMoveTurn,
 };
 
 #[path = "store/hub_local.rs"]
@@ -1882,10 +1882,10 @@ pub struct FedStore {
     pub remote_vault_fence: std::sync::Mutex<()>,
     first_apps: remote_pair::FirstApps,
     pub kept_yeses: crate::kept_yes::KeptYeses,
-    /// Held by whoever uses the one pending key in `hub_move_pending`, from before the
-    /// key is saved until it is gone or given up, so nobody cancels a running move.
-    pub hub_move_turn: tokio::sync::Mutex<()>,
-    /// Wakes move recovery after a choice or an unfinished key is saved.
+    /// Held from before a move or leave key is saved until it is settled or given up,
+    /// so recovery cannot abort a running change.
+    pub hub_move_turn: tokio::sync::Mutex<HubMoveTurn>,
+    /// Wakes recovery after a choice or an unfinished key is saved.
     pub hub_move_wake: tokio::sync::Notify,
     hub_hello_revision: std::sync::Mutex<u64>,
     #[cfg(any(test, feature = "fault-hooks"))]

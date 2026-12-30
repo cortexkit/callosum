@@ -8,6 +8,7 @@ use super::RendezvousRuntime;
 use crate::hub::{self, HubLeaveActivation, HubQuestion};
 use crate::store::{
     FedStore, HubLeaveBegin, HubLeaveIntent, HubLeaveStatus, HubLeaveTarget, HubLeaveTargetRead,
+    HubMoveTurn,
 };
 use crate::trust_confirmation::Question;
 use cortexkit_store::StoreError;
@@ -15,29 +16,31 @@ use serde_json::Value;
 use std::{future::Future, sync::Arc};
 use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
 use subc_protocol::Principal;
-use tokio::sync::MutexGuard;
 
-pub(super) struct PreparedLeave<'a> {
+pub(super) struct PreparedLeave {
     pub(super) intent: HubLeaveIntent,
     pub(super) reservation_id: String,
-    _turn: MutexGuard<'a, ()>,
 }
 
-pub(super) enum AfterPrepare {
-    /// The continuation committed, or owns reconciliation of an uncertain commit.
-    Handled(HandlerOutcome),
-    /// The role was not changed; abort the intent before returning this refusal.
-    Abort(HandlerOutcome),
+pub(super) enum LeaveCommit {
+    Saved,
+    Changed,
+    SaveUnknown,
 }
 
-#[async_trait::async_trait]
-pub(super) trait ContinueLeave: Send + Sync {
-    async fn prepared(
+/// The commit must compare the exact intent and target in one immediate transaction,
+/// then atomically replace the intent with the detachment and reservation. Return an
+/// error only for a definite rollback, and `SaveUnknown` if COMMIT may have landed.
+/// The caller still owns the hub-move turn and must not activate or finalize until
+/// the detachment is known saved, including after an uncertain COMMIT.
+pub(super) trait CommitLeave: Send + Sync {
+    fn commit(
         &self,
-        runtime: &Arc<RendezvousRuntime>,
-        holds: &Arc<dyn MoveHolds>,
-        prepared: &PreparedLeave<'_>,
-    ) -> AfterPrepare;
+        store: &FedStore,
+        own_fingerprint: &str,
+        prepared: &PreparedLeave,
+        previous_generation: &str,
+    ) -> Result<LeaveCommit, StoreError>;
 }
 
 pub(super) async fn direct<F, Fut>(
@@ -47,7 +50,7 @@ pub(super) async fn direct<F, Fut>(
     activation: HubLeaveActivation,
     holds: Option<Arc<dyn MoveHolds>>,
     confirm: F,
-    continuation: Option<Arc<dyn ContinueLeave>>,
+    commit: Option<Arc<dyn CommitLeave>>,
 ) -> HandlerOutcome
 where
     F: FnOnce(Question) -> Fut,
@@ -76,26 +79,13 @@ where
     // Nothing durable was written while the caller could still decline. From here
     // on, a disconnected caller must not interrupt the prepare or its cleanup.
     tokio::spawn(async move {
-        let prepared = match prepare(&runtime, &holds, proof).await {
+        let store = &runtime.shared.store;
+        let mut turn = store.hub_move_turn.lock().await;
+        let prepared = match prepare(&runtime, &holds, proof, &mut turn).await {
             Ok(prepared) => prepared,
             Err(outcome) => return outcome,
         };
-        let next = match continuation {
-            Some(next) => next.prepared(&runtime, &holds, &prepared).await,
-            None => AfterPrepare::Abort(report_changed()),
-        };
-        match next {
-            AfterPrepare::Handled(outcome) => outcome,
-            AfterPrepare::Abort(refusal) => {
-                abort_or_refuse(
-                    &runtime.shared.store,
-                    &holds,
-                    &prepared.intent.request_key,
-                    refusal,
-                )
-                .await
-            }
-        }
+        commit_prepared(&runtime, &holds, prepared, commit, &mut turn).await
     })
     .await
     .unwrap_or_else(|_| pending())
@@ -117,13 +107,8 @@ async fn before_question(
     let target = {
         // A running move can change which computer the leave would cancel.
         // Wait for that move before reading the choice.
-        let _turn = store.hub_move_turn.lock().await;
-        check_outstanding(
-            store,
-            holds,
-            on_store(store, FedStore::hub_leave_status).await?,
-        )
-        .await?;
+        let mut turn = store.hub_move_turn.lock().await;
+        check_outstanding(store, holds, read_status(store, &mut turn).await?).await?;
         if !activation.enabled() {
             return Err(error(
                 "hub_leave_unavailable",
@@ -155,9 +140,7 @@ async fn before_question(
     let HubLeaveTargetRead::Remote(target) = target else {
         return Err(report_changed());
     };
-    if !status.linked
-        || status.hub_id.as_deref() != Some(&target.pin.spki_sha256)
-        || status.generation != target.generation.to_string()
+    if !matches_upstream(&target, &status)
         || preview.hub_id != target.pin.spki_sha256
         || preview.installed_hub_id != own.hub_id
     {
@@ -169,6 +152,12 @@ async fn before_question(
         preview,
         ento,
     })
+}
+
+fn matches_upstream(target: &HubLeaveTarget, status: &HubStatus) -> bool {
+    status.linked
+        && status.hub_id.as_deref() == Some(&target.pin.spki_sha256)
+        && status.generation == target.generation.to_string()
 }
 
 async fn read_bus(bus: &dyn PinnedHolds) -> Result<(OwnHub, HubStatus), HandlerOutcome> {
@@ -186,19 +175,14 @@ async fn read_bus(bus: &dyn PinnedHolds) -> Result<(OwnHub, HubStatus), HandlerO
     Ok((own, status))
 }
 
-async fn prepare<'a>(
-    runtime: &'a RendezvousRuntime,
+async fn prepare(
+    runtime: &RendezvousRuntime,
     holds: &Arc<dyn MoveHolds>,
     proof: Proof,
-) -> Result<PreparedLeave<'a>, HandlerOutcome> {
+    turn: &mut HubMoveTurn,
+) -> Result<PreparedLeave, HandlerOutcome> {
     let store = &runtime.shared.store;
-    let turn = store.hub_move_turn.lock().await;
-    check_outstanding(
-        store,
-        holds,
-        on_store(store, FedStore::hub_leave_status).await?,
-    )
-    .await?;
+    check_outstanding(store, holds, read_status(store, turn).await?).await?;
     settle_move(runtime, holds).await?;
     let intent = HubLeaveIntent {
         request_key: format!("{:032x}", rand::random::<u128>()),
@@ -244,7 +228,6 @@ async fn prepare<'a>(
             return Ok(PreparedLeave {
                 intent,
                 reservation_id: prepared.reservation_id,
-                _turn: turn,
             });
         }
         Err(ProviderError::Refused { code, .. }) => {
@@ -253,6 +236,111 @@ async fn prepare<'a>(
         _ => report_changed(),
     };
     Err(abort_or_refuse(store, holds, &intent.request_key, refusal).await)
+}
+
+async fn commit_prepared(
+    runtime: &RendezvousRuntime,
+    holds: &Arc<dyn MoveHolds>,
+    prepared: PreparedLeave,
+    commit: Option<Arc<dyn CommitLeave>>,
+    turn: &mut HubMoveTurn,
+) -> HandlerOutcome {
+    let store = &runtime.shared.store;
+    let key = prepared.intent.request_key.clone();
+    let own = runtime.own_fingerprint();
+    let Some(previous_generation) = prove_prepared(store, holds, &own, &prepared.intent).await
+    else {
+        return abort_or_refuse(store, holds, &key, report_changed()).await;
+    };
+    let Some(commit) = commit else {
+        return abort_or_refuse(store, holds, &key, report_changed()).await;
+    };
+    let store_for_commit = Arc::clone(store);
+    match crate::blocking::run_blocking("commit main computer leave", move || {
+        commit.commit(&store_for_commit, &own, &prepared, &previous_generation)
+    })
+    .await
+    {
+        Ok(Ok(LeaveCommit::Saved)) => pending(),
+        Ok(Ok(LeaveCommit::Changed)) => abort_or_refuse(store, holds, &key, report_changed()).await,
+        Ok(Err(why)) => {
+            log_store_error(&why);
+            abort_or_refuse(store, holds, &key, store_error()).await
+        }
+        Ok(Ok(LeaveCommit::SaveUnknown)) | Err(_) => {
+            turn.leave_commit_unknown = true;
+            match read_status(store, turn).await {
+                Ok(HubLeaveStatus::Intent(saved)) if saved == key => {
+                    // The exact intent survived. A committed detachment would have replaced it.
+                    abort_or_refuse(store, holds, &key, store_error()).await
+                }
+                Ok(HubLeaveStatus::Pending { .. }) => pending(),
+                _ => {
+                    store.hub_move_wake.notify_one();
+                    pending()
+                }
+            }
+        }
+    }
+}
+
+async fn prove_prepared(
+    store: &Arc<FedStore>,
+    holds: &Arc<dyn MoveHolds>,
+    own_fingerprint: &str,
+    intent: &HubLeaveIntent,
+) -> Option<String> {
+    let bus = Arc::clone(holds)
+        .connect(ProviderRequirement::OwnHubRead)
+        .await
+        .ok()?;
+    let (own, status) = read_bus(&*bus).await.ok()?;
+    if own.hub_id != intent.own_hub_id || !matches_upstream(&intent.target, &status) {
+        return None;
+    }
+    let own_fingerprint = own_fingerprint.to_owned();
+    let target = on_store(store, move |store| store.hub_leave_target(&own_fingerprint))
+        .await
+        .ok()?;
+    match target {
+        HubLeaveTargetRead::Remote(current) if current == intent.target => Some(
+            own.generation
+                .unwrap_or_else(|| current.generation.to_string()),
+        ),
+        _ => None,
+    }
+}
+
+async fn read_status(
+    store: &Arc<FedStore>,
+    turn: &mut HubMoveTurn,
+) -> Result<HubLeaveStatus, HandlerOutcome> {
+    match on_store_named(
+        store,
+        "read main computer leave status",
+        FedStore::hub_leave_status,
+    )
+    .await
+    {
+        Ok(status) => {
+            turn.leave_commit_unknown = false;
+            Ok(status)
+        }
+        Err(_) if turn.leave_commit_unknown => Err(pending()),
+        Err(refusal) => Err(refusal),
+    }
+}
+
+pub(super) async fn recover_abort_under_turn(
+    store: &Arc<FedStore>,
+    holds: &Arc<dyn MoveHolds>,
+    turn: &mut HubMoveTurn,
+) -> bool {
+    match read_status(store, turn).await {
+        Ok(HubLeaveStatus::Intent(key)) => abort_intent(store, holds, &key).await,
+        Ok(_) => true,
+        Err(_) => false,
+    }
 }
 
 async fn settle_move(
@@ -278,7 +366,7 @@ async fn check_outstanding(
         HubLeaveStatus::Intent(key) => {
             // This call found an earlier intent. Even a clean abort doesn't make
             // it a fresh request with permission to ask another question.
-            abort_intent(store, holds, &key).await;
+            abort_or_wake(store, holds, &key).await;
             Err(aborting())
         }
         HubLeaveStatus::Pending { .. } => Err(pending()),
@@ -293,10 +381,12 @@ pub(super) async fn reconcile_intent_save(
 ) {
     // No prepare went out. If the save did land, settle that exact key rather
     // than treat the newly durable intent as permission to prepare.
-    if matches!(on_store(store, FedStore::hub_leave_status).await,
-        Ok(HubLeaveStatus::Intent(saved)) if saved == key)
-    {
-        abort_intent(store, holds, key).await;
+    match on_store(store, FedStore::hub_leave_status).await {
+        Ok(HubLeaveStatus::Intent(saved)) if saved == key => {
+            abort_or_wake(store, holds, key).await;
+        }
+        Err(_) => store.hub_move_wake.notify_one(),
+        _ => {}
     }
 }
 
@@ -306,10 +396,19 @@ async fn abort_or_refuse(
     key: &str,
     refusal: HandlerOutcome,
 ) -> HandlerOutcome {
-    if abort_intent(store, holds, key).await {
+    if abort_or_wake(store, holds, key).await {
         refusal
     } else {
         aborting()
+    }
+}
+
+async fn abort_or_wake(store: &Arc<FedStore>, holds: &Arc<dyn MoveHolds>, key: &str) -> bool {
+    if abort_intent(store, holds, key).await {
+        true
+    } else {
+        store.hub_move_wake.notify_one();
+        false
     }
 }
 
@@ -325,10 +424,13 @@ async fn abort_intent(store: &Arc<FedStore>, holds: &Arc<dyn MoveHolds>, key: &s
         return false;
     }
     let saved = key.to_owned();
-    if on_store(store, move |store| store.hub_leave_forget_intent(&saved))
-        .await
-        .is_ok()
-    {
+    if matches!(
+        on_store(store, move |store| {
+            store.hub_leave_forget_intent(&saved)
+        })
+        .await,
+        Ok(true)
+    ) {
         return true;
     }
     match on_store(store, FedStore::hub_leave_status).await {
@@ -342,8 +444,16 @@ async fn on_store<T: Send + 'static>(
     store: &Arc<FedStore>,
     work: impl FnOnce(&FedStore) -> Result<T, StoreError> + Send + 'static,
 ) -> Result<T, HandlerOutcome> {
+    on_store_named(store, "main computer leave", work).await
+}
+
+async fn on_store_named<T: Send + 'static>(
+    store: &Arc<FedStore>,
+    label: &'static str,
+    work: impl FnOnce(&FedStore) -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, HandlerOutcome> {
     let store = Arc::clone(store);
-    match crate::blocking::run_blocking("main computer leave", move || work(&store)).await {
+    match crate::blocking::run_blocking(label, move || work(&store)).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(why)) => {
             log_store_error(&why);
