@@ -7,6 +7,68 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 #[path = "hub_leave_tests.rs"]
 mod hub_leave;
+#[path = "hub_selection_vectors_tests.rs"]
+mod selection_vectors;
+
+fn unary_sample(operation: &str, params: Value, outcome: HandlerOutcome) -> Value {
+    let (member, body) = match outcome {
+        HandlerOutcome::Response(body) => ("reply", serde_json::from_slice(&body).unwrap()),
+        HandlerOutcome::Error { code, message } => (
+            "error",
+            serde_json::to_value(subc_protocol::ErrorBody {
+                code,
+                message,
+                detail: None,
+            })
+            .unwrap(),
+        ),
+        HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } => (
+            "error",
+            serde_json::to_value(subc_protocol::ErrorBody {
+                code,
+                message,
+                detail: Some(detail),
+            })
+            .unwrap(),
+        ),
+        other => panic!("expected a unary outcome, got {other:?}"),
+    };
+    json!({"operation": operation, "params": params, member: body})
+}
+
+fn publish_cases(version: &str, cases: serde_json::Map<String, Value>) {
+    let vectors = json!({"version": version, "cases": cases});
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&vectors).unwrap());
+    let output = std::env::var_os("HUB_CAMPAIGN_VECTOR_OUTPUT");
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let path = base
+        .join(output.as_deref().map_or_else(
+            || std::path::Path::new("../../test-vectors"),
+            std::path::Path::new,
+        ))
+        .join(version);
+    if output.is_some() {
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("cases.json"), &bytes).unwrap();
+    } else {
+        let published = std::fs::read_to_string(path.join("cases.json")).unwrap();
+        assert_eq!(published, bytes, "{version}");
+    }
+}
+
+fn record_case(
+    cases: &mut serde_json::Map<String, Value>,
+    name: &str,
+    sample: Value,
+    code: Option<&str>,
+) {
+    assert_eq!(sample["error"]["code"].as_str(), code, "{name}: {sample}");
+    assert!(cases.insert(name.to_owned(), sample).is_none(), "{name}");
+}
 
 const OTHER: &str = "11111111111111111111111111111111";
 /// Stands for the random request key in the published samples.
@@ -2594,6 +2656,32 @@ async fn hub_move_targeted_settles_only_when_delivery_and_capability_allow_it() 
     );
 }
 
+struct CatalogHolds {
+    catalog: crate::subc::CatalogClient,
+    dispatch: Arc<crate::subc::ConsumerDispatchShared>,
+}
+
+#[async_trait::async_trait]
+impl MoveHolds for CatalogHolds {
+    async fn usable(&self) -> bool {
+        panic!("a targeted selection must not check legacy support")
+    }
+
+    async fn call(&self, _: Vec<u8>) -> Result<Vec<u8>, LocalManagementCallError> {
+        panic!("a targeted selection must not send an unpinned call")
+    }
+
+    async fn connect(
+        self: Arc<Self>,
+        requirement: ProviderRequirement,
+    ) -> Result<Box<dyn PinnedHolds>, ProviderError> {
+        Ok(Box::new(LocalPinnedHolds {
+            provider: HubProvider::connect(&self.catalog, requirement).await?,
+            dispatch: Arc::clone(&self.dispatch),
+        }))
+    }
+}
+
 #[tokio::test]
 async fn targeted_selections_keep_the_catalog_pin_across_confirmation() {
     use crate::subc::{scripted_daemon, tests::phone_catalog_script_modules};
@@ -2601,33 +2689,6 @@ async fn targeted_selections_keep_the_catalog_pin_across_confirmation() {
     use subc_control::{CatalogState, ClientControlResponse};
     use subc_protocol::manifest::CapabilityDeclarations;
     use subc_protocol::FrameType;
-
-    struct CatalogHolds {
-        catalog: crate::subc::CatalogClient,
-        dispatch: Arc<crate::subc::ConsumerDispatchShared>,
-    }
-
-    #[async_trait::async_trait]
-    impl MoveHolds for CatalogHolds {
-        async fn usable(&self) -> bool {
-            panic!("a targeted selection must not check legacy support")
-        }
-
-        async fn call(&self, _: Vec<u8>) -> Result<Vec<u8>, LocalManagementCallError> {
-            panic!("a targeted selection must not send an unpinned call")
-        }
-
-        async fn connect(
-            self: Arc<Self>,
-            requirement: ProviderRequirement,
-        ) -> Result<Box<dyn PinnedHolds>, ProviderError> {
-            Ok(Box::new(LocalPinnedHolds {
-                provider: HubProvider::connect(&self.catalog, requirement).await?,
-                dispatch: Arc::clone(&self.dispatch),
-            }))
-        }
-    }
-
     let mut capable =
         crate::sharing::tests::entry(ENTORHINAL_MODULE, &["hub.admit_move"], None, true);
     capable.state = Some(CatalogState::Running);

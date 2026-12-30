@@ -1,0 +1,3134 @@
+{
+  "cases": {
+    "abort_acknowledged_but_intent_removal_failed": {
+      "error": {
+        "code": "hub_leave_aborting",
+        "message": "The previous cancellation is still being ended. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "abort_acknowledged_reread_proves_removal": {
+      "error": {
+        "code": "join_not_cancellable",
+        "message": "This join can no longer be cancelled."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "abort_reply_lost": {
+      "error": {
+        "code": "hub_leave_aborting",
+        "message": "The previous cancellation is still being ended. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "activation_disabled": {
+      "activation": false,
+      "error": {
+        "code": "hub_leave_unavailable",
+        "message": "Update Connected Devices before cancelling this join."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {}
+    },
+    "agents_and_projects_absent_after_commit": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        }
+      ]
+    },
+    "agents_and_projects_caller_forbidden": {
+      "error": {
+        "code": "fed_target_unavailable",
+        "message": "Agents and Projects could not report whether this join can be cancelled."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "agents_and_projects_hub_not_ready_reply": {
+      "error": {
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "agents_and_projects_lost_registration": {
+      "error": {
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "agents_and_projects_lost_reply": {
+      "error": {
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "agents_and_projects_malformed_reply": {
+      "error": {
+        "code": "fed_target_unavailable",
+        "message": "Agents and Projects could not report whether this join can be cancelled."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "agents_and_projects_not_ready_reply": {
+      "error": {
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "agents_and_projects_not_running": {
+      "error": {
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        }
+      ]
+    },
+    "agents_and_projects_unrecognized_refusal": {
+      "error": {
+        "code": "fed_target_unavailable",
+        "message": "Agents and Projects could not report whether this join can be cancelled."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "agents_and_projects_unsupported_after_commit": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        }
+      ]
+    },
+    "agents_and_projects_without_compatibility_signal": {
+      "error": {
+        "code": "hub_leave_unavailable",
+        "message": "Update Agents and Projects before cancelling this join."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        }
+      ]
+    },
+    "already_finalized": {
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "reply": {}
+    },
+    "bus_absent_after_commit": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        }
+      ]
+    },
+    "bus_caller_forbidden": {
+      "error": {
+        "code": "fed_target_unavailable",
+        "message": "CortexKit could not report the hubs needed to cancel this join."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        }
+      ]
+    },
+    "bus_caller_forbidden_after_commit": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        }
+      ]
+    },
+    "bus_hub_not_ready_reply": {
+      "error": {
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        }
+      ]
+    },
+    "bus_lost_registration": {
+      "error": {
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        }
+      ]
+    },
+    "bus_lost_reply": {
+      "error": {
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        }
+      ]
+    },
+    "bus_malformed_reply": {
+      "error": {
+        "code": "fed_target_unavailable",
+        "message": "CortexKit could not report the hubs needed to cancel this join."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        }
+      ]
+    },
+    "bus_not_linked_to_remote": {
+      "error": {
+        "code": "join_report_changed",
+        "message": "This computer could not confirm the same join and hubs. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "bus_not_ready_reply": {
+      "error": {
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        }
+      ]
+    },
+    "bus_not_running": {
+      "error": {
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {}
+    },
+    "bus_other_refusal_after_commit": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        }
+      ]
+    },
+    "bus_record_unreadable_after_commit": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        }
+      ]
+    },
+    "bus_unlinked_with_safe_setup_error": {
+      "error": {
+        "code": "hub_leave_pending",
+        "detail": {
+          "hub_setup_error": "The hub is still warming up."
+        },
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "hub_status_reply": {
+        "generation": "007",
+        "hub_setup_error": "The hub is still warming up.",
+        "linked": false
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        }
+      ]
+    },
+    "bus_unlinked_with_unsafe_setup_error": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "hub_status_reply": {
+        "generation": "007",
+        "hub_setup_error": "Private first line.\nPrivate second line.",
+        "linked": false
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        }
+      ]
+    },
+    "bus_unrecognized_refusal": {
+      "error": {
+        "code": "fed_target_unavailable",
+        "message": "CortexKit could not report the hubs needed to cancel this join."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        }
+      ]
+    },
+    "bus_unsupported_after_commit": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {}
+    },
+    "bus_without_compatibility_signal": {
+      "error": {
+        "code": "hub_leave_unavailable",
+        "message": "Update CortexKit before cancelling this join."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {}
+    },
+    "commit_definitely_failed": {
+      "error": {
+        "code": "fed_store_error",
+        "message": "Connected Devices could not read or save this cancellation."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "commit_reread_proves_rollback": {
+      "error": {
+        "code": "fed_store_error",
+        "message": "Connected Devices could not read or save this cancellation."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "commit_result_unknown_and_reread_unavailable": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        }
+      ]
+    },
+    "committed_but_installed_hub_missing": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        }
+      ]
+    },
+    "detached_hello": {
+      "frame": "hello",
+      "header": {
+        "device_name": "Workshop",
+        "features": [],
+        "hub_detached": true,
+        "incarnation": "653f590a-836a-4a2d-90dc-e841801b0c39",
+        "keepalive_interval_ms": 60000,
+        "ledger_epoch": "ledger-example",
+        "max_body_bytes": 4096,
+        "max_in_flight": 8,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      }
+    },
+    "earlier_move_key_unsettled": {
+      "error": {
+        "code": "hub_move_held",
+        "message": "A previous change of the main computer has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {}
+    },
+    "earlier_move_notification_unacknowledged": {
+      "error": {
+        "code": "hub_move_held",
+        "message": "A previous change of the main computer has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {}
+    },
+    "finalization_acknowledged_and_saved": {
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        }
+      ],
+      "reply": {}
+    },
+    "finalization_save_failed": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        }
+      ]
+    },
+    "finalization_save_unknown_still_pending": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        }
+      ]
+    },
+    "finalize_caller_forbidden": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        }
+      ]
+    },
+    "finalize_hub_not_ready": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        }
+      ]
+    },
+    "finalize_move_held": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        }
+      ]
+    },
+    "finalize_not_ready": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        }
+      ]
+    },
+    "finalize_other_refusal": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        }
+      ]
+    },
+    "finalize_reply_lost": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        }
+      ]
+    },
+    "finalize_reply_malformed": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        }
+      ]
+    },
+    "finalize_target_changed": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        }
+      ]
+    },
+    "finalized_self_with_pin": {
+      "operation": "callosum.hub_read",
+      "params": {
+        "resume_hub": true
+      },
+      "reply": {
+        "hub": {
+          "candidates": [],
+          "fingerprint": "a0289810032eb417274eebc4a38e6899",
+          "generation": "007",
+          "source": "self",
+          "spki_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      }
+    },
+    "finalized_self_without_pin": {
+      "operation": "callosum.hub_read",
+      "params": {
+        "resume_hub": true
+      },
+      "reply": {
+        "hub": {
+          "candidates": [],
+          "fingerprint": "a0289810032eb417274eebc4a38e6899",
+          "generation": "007",
+          "source": "self"
+        }
+      }
+    },
+    "installed_hub_changed_after_commit": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        }
+      ]
+    },
+    "installed_hub_disagrees_with_preview": {
+      "error": {
+        "code": "join_report_changed",
+        "message": "This computer could not confirm the same join and hubs. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "intent_save_failed": {
+      "error": {
+        "code": "fed_store_error",
+        "message": "Connected Devices could not read or save this cancellation."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "intent_save_unknown": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The cancellation has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "move_key_unsettled_after_confirmation": {
+      "earlier_move_calls": [
+        {
+          "method": "hub.cancel_move",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          },
+          "reply": {
+            "result": {
+              "cleared": true
+            }
+          }
+        }
+      ],
+      "error": {
+        "code": "hub_move_held",
+        "message": "A previous change of the main computer has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "name_changed_after_prepare": {
+      "error": {
+        "code": "join_report_changed",
+        "message": "This computer could not confirm the same join and hubs. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Attic\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "name_changed_during_confirmation": {
+      "error": {
+        "code": "join_report_changed",
+        "message": "This computer could not confirm the same join and hubs. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "no_prompt_on_this_platform": {
+      "error": {
+        "code": "fed_operator_confirmation_refused",
+        "message": "This computer couldn't ask whether it's you. This computer's hub is unchanged."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "no_remote_choice": {
+      "error": {
+        "code": "no_join_pending",
+        "message": "There is no unfinished join to cancel."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {}
+    },
+    "outstanding_abort_retry": {
+      "error": {
+        "code": "hub_leave_aborting",
+        "message": "The previous cancellation is still being ended. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "own_hub_changed_after_prepare": {
+      "error": {
+        "code": "join_report_changed",
+        "message": "This computer could not confirm the same join and hubs. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "own_hub_generation_wrong_type": {
+      "error": {
+        "code": "fed_target_unavailable",
+        "message": "CortexKit could not report the hubs needed to cancel this join."
+      },
+      "operation": "callosum.hub_leave",
+      "own_hub_reply": {
+        "own_hub": {
+          "generation": 7,
+          "hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      },
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        }
+      ]
+    },
+    "pending_read_waits_for_current_bus_proof": {
+      "error": {
+        "code": "fed_not_ready",
+        "message": "hub inventory is not ready"
+      },
+      "operation": "callosum.hub_read",
+      "params": {
+        "resume_hub": true
+      }
+    },
+    "pending_read_without_opt_in": {
+      "error": {
+        "code": "fed_not_ready",
+        "message": "hub inventory is not ready"
+      },
+      "operation": "callosum.hub_read",
+      "params": {}
+    },
+    "pending_self_with_pin": {
+      "operation": "callosum.hub_read",
+      "params": {
+        "resume_hub": true
+      },
+      "reply": {
+        "hub": {
+          "candidates": [],
+          "fingerprint": "a0289810032eb417274eebc4a38e6899",
+          "generation": "007",
+          "resume_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "source": "self",
+          "spki_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      }
+    },
+    "pending_self_without_pin": {
+      "operation": "callosum.hub_read",
+      "params": {
+        "resume_hub": true
+      },
+      "reply": {
+        "hub": {
+          "candidates": [],
+          "fingerprint": "a0289810032eb417274eebc4a38e6899",
+          "generation": "007",
+          "resume_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "source": "self"
+        }
+      }
+    },
+    "prepare_hub_has_other_members": {
+      "error": {
+        "code": "hub_has_other_members",
+        "message": "Other computers still use this computer's own hub."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "prepare_hub_move_held": {
+      "error": {
+        "code": "hub_move_held",
+        "message": "A previous change of the main computer has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "prepare_hub_not_ready": {
+      "error": {
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "prepare_installed_hub_changed": {
+      "error": {
+        "code": "join_report_changed",
+        "message": "This computer could not confirm the same join and hubs. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "prepare_join_not_cancellable": {
+      "error": {
+        "code": "join_not_cancellable",
+        "message": "This join can no longer be cancelled."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "prepare_join_report_changed": {
+      "error": {
+        "code": "join_report_changed",
+        "message": "This computer could not confirm the same join and hubs. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "prepare_no_join_pending": {
+      "error": {
+        "code": "no_join_pending",
+        "message": "There is no unfinished join to cancel."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "prepare_reply_bare": {
+      "error": {
+        "code": "join_report_changed",
+        "message": "This computer could not confirm the same join and hubs. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "prepare_reply_lost": {
+      "error": {
+        "code": "join_report_changed",
+        "message": "This computer could not confirm the same join and hubs. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "prepare_reply_without_installed_hub": {
+      "error": {
+        "code": "join_report_changed",
+        "message": "This computer could not confirm the same join and hubs. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "prepare_request_key_reused": {
+      "error": {
+        "code": "request_key_reused",
+        "message": "Agents and Projects could not use this cancellation request. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "fleet_id": "dddddddddddddddddddddddddddddddd",
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "hub.leave_abort",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      ]
+    },
+    "preview_hub_has_other_members": {
+      "error": {
+        "code": "hub_has_other_members",
+        "message": "Other computers still use this computer's own hub."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "preview_hub_move_held": {
+      "error": {
+        "code": "hub_move_held",
+        "message": "A previous change of the main computer has not finished. Try again later."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "preview_hub_not_ready": {
+      "error": {
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "preview_join_not_cancellable": {
+      "error": {
+        "code": "join_not_cancellable",
+        "message": "This join can no longer be cancelled."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "preview_join_report_changed": {
+      "error": {
+        "code": "join_report_changed",
+        "message": "This computer could not confirm the same join and hubs. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "preview_no_join_pending": {
+      "error": {
+        "code": "no_join_pending",
+        "message": "There is no unfinished join to cancel."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "preview_request_key_reused": {
+      "error": {
+        "code": "request_key_reused",
+        "message": "Agents and Projects could not use this cancellation request. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "previous_hub_missing": {
+      "error": {
+        "code": "hub_record_unreadable",
+        "message": "CortexKit could not read this computer's own hub."
+      },
+      "operation": "callosum.hub_leave",
+      "own_hub_reply": {
+        "own_hub": null
+      },
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        }
+      ]
+    },
+    "previous_hub_unreadable": {
+      "error": {
+        "code": "hub_record_unreadable",
+        "message": "CortexKit could not read this computer's own hub."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        }
+      ]
+    },
+    "question_declined": {
+      "error": {
+        "code": "fed_operator_confirmation_refused",
+        "message": "You declined. This computer's hub is unchanged."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "remote_generation_disagrees_with_bus": {
+      "error": {
+        "code": "join_report_changed",
+        "message": "This computer could not confirm the same join and hubs. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "remote_pin_disagrees_with_bus": {
+      "error": {
+        "code": "join_report_changed",
+        "message": "This computer could not confirm the same join and hubs. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "remote_pin_disagrees_with_preview": {
+      "error": {
+        "code": "join_report_changed",
+        "message": "This computer could not confirm the same join and hubs. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "remote_pin_missing": {
+      "error": {
+        "code": "join_report_changed",
+        "message": "This computer could not confirm the same join and hubs. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
+    "runtime_not_ready": {
+      "error": {
+        "code": "fed_not_ready",
+        "message": "The main computer is not ready."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {}
+    },
+    "store_read_failed": {
+      "error": {
+        "code": "fed_store_error",
+        "message": "Connected Devices could not read or save this cancellation."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {}
+    },
+    "unauthorized_caller": {
+      "caller": null,
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "caller may not access the hub operation"
+      },
+      "operation": "callosum.hub_leave",
+      "params": {}
+    }
+  },
+  "version": "hub-leave-v1"
+}
