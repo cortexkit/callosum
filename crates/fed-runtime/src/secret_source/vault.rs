@@ -249,10 +249,7 @@ impl Vault for LiveVault {
 
         // The released vault client does not yet expose set_aside. Use the same
         // authenticated SDK consumer and management surface as its other secret calls.
-        let request = serde_json::json!({
-            "method": "module_secret.set_aside",
-            "params": { "name": IDENTITY, "expected_version": expected_version },
-        });
+        let request = set_aside_request(expected_version);
         let reply = self
             .runtime
             .block_on(self.consumer.call(
@@ -270,20 +267,34 @@ impl Vault for LiveVault {
                 CallError::Module(body) => SetAsideError::from_code(&body.code),
                 _ => SetAsideError::Unavailable,
             })?;
-        let reply: serde_json::Value =
-            serde_json::from_slice(&reply).map_err(|_| SetAsideError::Unavailable)?;
-        let result = reply.get("result").ok_or(SetAsideError::Unavailable)?;
-        if let Some(code) = result
-            .pointer("/error/code")
-            .and_then(serde_json::Value::as_str)
-        {
-            return Err(SetAsideError::from_code(code));
-        }
-        match result.get("set_aside") {
-            Some(serde_json::Value::String(_)) if expected_version.is_some() => Ok(()),
-            Some(serde_json::Value::Null) if expected_version.is_none() => Ok(()),
-            _ => Err(SetAsideError::Unavailable),
-        }
+        read_set_aside_reply(&reply, expected_version)
+    }
+}
+
+pub(super) fn set_aside_request(expected_version: Option<u64>) -> serde_json::Value {
+    serde_json::json!({
+        "method": "module_secret.set_aside",
+        "params": { "name": IDENTITY, "expected_version": expected_version },
+    })
+}
+
+pub(super) fn read_set_aside_reply(
+    reply: &[u8],
+    expected_version: Option<u64>,
+) -> Result<(), SetAsideError> {
+    let reply: serde_json::Value =
+        serde_json::from_slice(reply).map_err(|_| SetAsideError::Unavailable)?;
+    let result = reply.get("result").ok_or(SetAsideError::Unavailable)?;
+    if let Some(code) = result
+        .pointer("/error/code")
+        .and_then(serde_json::Value::as_str)
+    {
+        return Err(SetAsideError::from_code(code));
+    }
+    match result.get("set_aside") {
+        Some(serde_json::Value::String(_)) if expected_version.is_some() => Ok(()),
+        Some(serde_json::Value::Null) if expected_version.is_none() => Ok(()),
+        _ => Err(SetAsideError::Unavailable),
     }
 }
 
