@@ -9,6 +9,27 @@ use fed_core::{
 const A: &str = "11111111111111111111111111111111";
 const B: &str = "22222222222222222222222222222222";
 
+async fn set_with<F, Fut>(
+    runtime: Option<Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    confirm: F,
+) -> HandlerOutcome
+where
+    F: FnOnce(crate::trust_confirmation::Question) -> Fut,
+    Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
+{
+    set_with_admission(
+        runtime,
+        caller,
+        value,
+        HubLeaveActivation::for_test(false),
+        None,
+        confirm,
+    )
+    .await
+}
+
 #[test]
 fn hub_leave_activation_has_explicit_test_inputs() {
     assert_eq!(
@@ -1561,7 +1582,7 @@ async fn hub_initial_self_rechecks_roster_and_choice_before_commit() {
             add_hub_test_roster_row(&f, DeviceClass::Computer, LocalTrust::Verified);
             None
         };
-        let refused = f.runtime.hub_set_self_unconfirmed().await;
+        let refused = f.runtime.hub_set_self_unconfirmed(false).await;
         assert!(
             matches!(
                 &refused,
@@ -1584,7 +1605,7 @@ async fn hub_initial_self_accepts_concurrent_self_choice_without_writing() {
     assert!(f.shared.store.hub_set(Some(&own), &own, None).unwrap());
     assert_eq!(*revision.borrow_and_update(), 1);
 
-    assert_hub_set_succeeded(f.runtime.hub_set_self_unconfirmed().await);
+    assert_hub_set_succeeded(f.runtime.hub_set_self_unconfirmed(false).await);
     assert_eq!(
         f.shared.store.hub_read().unwrap(),
         Some(announcement(&own, 1, &own))

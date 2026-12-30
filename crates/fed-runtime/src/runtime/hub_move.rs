@@ -18,7 +18,9 @@ use super::*;
 use crate::{
     cause_reply::refused,
     fleet_carrier::ENTORHINAL_MODULE,
-    hub::{HubLeaveActivation, HUB_LEAVE_ACTIVATION},
+    hub::{
+        AfterPairingChoice, HubConfirmation, HubLeaveActivation, HubQuestion, HUB_LEAVE_ACTIVATION,
+    },
     store::{
         EffectiveHubChoice, EffectiveHubRole, HubMoveHold, HubMoveNotification, HubMovePlan,
         HubMoveRefinement, HubMoveTarget, HubMoveWrite, PendingHubMove,
@@ -161,6 +163,20 @@ fn rejoin_unavailable() -> HandlerOutcome {
     )
 }
 
+pub(super) fn not_covered() -> HandlerOutcome {
+    plain(
+        "fed_hub_confirmation_required",
+        "the pairing doesn't cover this hub choice; confirm it",
+    )
+}
+
+fn clear_held() -> HandlerOutcome {
+    plain(
+        "hub_move_held",
+        "Another change of the main computer isn't finished yet. Try again later.",
+    )
+}
+
 /// A failure in this module that certainly left the choice of the main computer unchanged.
 fn failed(message: &str) -> HandlerOutcome {
     refused(
@@ -203,6 +219,7 @@ fn overtaken(write: HubMoveWrite, target: Option<fed_core::causes::Value>) -> Ha
             "fed_target_unavailable",
             "The computer's identity has changed. The main computer is unchanged. Check it, then try again.",
         ),
+        HubMoveWrite::ConfirmationRequired => not_covered(),
         HubMoveWrite::LeaveAborting => plain("hub_leave_aborting", "The previous cancellation is still being ended. Try again later."),
         HubMoveWrite::LeavePending => plain("hub_leave_pending", "The previous cancellation is still being finished. Try again later."),
         HubMoveWrite::HoldEnded => {
@@ -212,7 +229,7 @@ fn overtaken(write: HubMoveWrite, target: Option<fed_core::causes::Value>) -> Ha
     }
 }
 
-fn outside_account() -> HandlerOutcome {
+pub(super) fn outside_account() -> HandlerOutcome {
     refused(
         "fed_not_ready",
         "this computer was removed from its account",
@@ -259,9 +276,7 @@ pub async fn handle(
     handle: Option<&ModuleHandle>,
     ctx: &RequestCtx,
 ) -> HandlerOutcome {
-    let holds = runtime
-        .as_ref()
-        .map(|runtime| Arc::new(LocalHolds(Arc::clone(&runtime.shared))) as Arc<dyn MoveHolds>);
+    let holds = runtime.as_ref().map(|runtime| local_holds(runtime));
     let route = ctx.route_handle();
     direct(
         runtime.zip(holds),
@@ -280,6 +295,10 @@ pub async fn handle(
         },
     )
     .await
+}
+
+pub(crate) fn local_holds(runtime: &RendezvousRuntime) -> Arc<dyn MoveHolds> {
+    Arc::new(LocalHolds(Arc::clone(&runtime.shared)))
 }
 
 pub(crate) async fn direct<F, Fut>(
@@ -347,38 +366,60 @@ struct Wanted {
     name: String,
 }
 
+struct RequestedComputer {
+    role: EffectiveHubRole,
+    fingerprint: String,
+    selection: Selection,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Move,
+    SetSelf,
+    SetFingerprint,
+    AfterPairing,
+}
+
+impl Selection {
+    fn unchanged(self) -> &'static str {
+        match self {
+            Self::Move => "The main computer is unchanged.",
+            _ => "The hub is unchanged.",
+        }
+    }
+}
+
 impl RendezvousRuntime {
     /// `None` if the wanted computer is the main one already.
-    fn hub_move_lookup(
+    fn hub_selection_lookup(
         &self,
-        request: Request,
+        request: RequestedComputer,
         targeted: bool,
     ) -> Result<Option<Wanted>, HandlerOutcome> {
+        let RequestedComputer {
+            role,
+            fingerprint,
+            selection,
+        } = request;
         let own = self.shared.keypair.public();
         let store = &self.shared.store;
-        let role = self.hub_role().map_err(|_| unreadable())?;
-        // Before the target, because whoever saw another choice has to look again anyway.
-        if shown_main(&own.fingerprint(), &role) != request.shown_main {
-            return Err(choice_changed(role.fingerprint().map(str::to_owned)));
-        }
-        let wanted = request.fingerprint.unwrap_or_else(|| own.fingerprint());
-        if matches!(role.choice, EffectiveHubChoice::Detached(_)) {
-            return if role.fingerprint() == Some(&wanted) {
-                Ok(None)
-            } else {
-                Err(rejoin_unavailable())
-            };
-        }
-        let target = self.hub_target(Some(wanted.clone()))?;
-        let plan = if targeted {
-            store.hub_targeted_move_plan(
-                own,
-                target
-                    .peer_key()
-                    .map_or(HubMoveTarget::Own, HubMoveTarget::Peer),
-            )
-        } else {
-            store.hub_move_plan(own, target.peer_key())
+        let target = match self.hub_target(Some(fingerprint.clone())) {
+            Ok(target) => target,
+            Err(refusal) => {
+                let current = self.hub_role().map_err(|_| unreadable())?;
+                if !current.same_choice(&role) {
+                    return Err(choice_changed(current.fingerprint().map(str::to_owned)));
+                }
+                return Err(refusal);
+            }
+        };
+        let wanted = target
+            .peer_key()
+            .map_or(HubMoveTarget::Own, HubMoveTarget::Peer);
+        let plan = match (targeted, selection) {
+            (true, Selection::AfterPairing) => store.hub_after_pairing_move_plan(own, wanted),
+            (true, _) => store.hub_targeted_move_plan(own, wanted),
+            (false, _) => store.hub_move_plan(own, target.peer_key()),
         }
         .map_err(|_| unreadable())?;
         if !plan.role().same_choice(&role) {
@@ -394,12 +435,137 @@ impl RendezvousRuntime {
                 None => outside_account(),
             });
         }
-        if role.fingerprint() == Some(&wanted) {
+        if selection != Selection::SetFingerprint && role.fingerprint() == Some(&fingerprint) {
             return Ok(None);
+        }
+        if plan.after_pairing_choice() == Some(AfterPairingChoice::ConfirmationRequired) {
+            return Err(not_covered());
         }
         let name = plan.target_name().unwrap_or(&target.name).to_owned();
         Ok(Some(Wanted { target, plan, name }))
     }
+}
+
+async fn selection_role(runtime: &RendezvousRuntime) -> Result<EffectiveHubRole, HandlerOutcome> {
+    match selection_snapshot(runtime).await {
+        Some(Ok(role)) => Ok(role),
+        Some(Err(_)) => {
+            // A running leave owns the turn until it has resolved its local write.
+            let _turn = runtime.shared.store.hub_move_turn.lock().await;
+            role_under_turn(runtime).await
+        }
+        None => Err(unreadable()),
+    }
+}
+
+async fn selection_snapshot(
+    runtime: &RendezvousRuntime,
+) -> Option<Result<EffectiveHubRole, HubMoveWrite>> {
+    let own = runtime.shared.keypair.public();
+    on_store(&runtime.shared.store, move |store| {
+        store.hub_selection_role(own)
+    })
+    .await
+}
+
+async fn role_under_turn(runtime: &RendezvousRuntime) -> Result<EffectiveHubRole, HandlerOutcome> {
+    selection_snapshot(runtime)
+        .await
+        .ok_or_else(unreadable)?
+        .map_err(|write| overtaken(write, None))
+}
+
+fn reader_binding(clear: bool) -> HandlerOutcome {
+    if clear {
+        clear_held()
+    } else {
+        plain(
+            UNAVAILABLE,
+            "Update Connected Devices before changing the main computer.",
+        )
+    }
+}
+
+async fn reader_preflight(
+    runtime: &RendezvousRuntime,
+    holds: &Arc<dyn MoveHolds>,
+    clear: bool,
+) -> Result<(), HandlerOutcome> {
+    let saved = on_store(&runtime.shared.store, FedStore::hub_move_recovery)
+        .await
+        .ok_or_else(unreadable)?;
+    if saved.null_binding
+        || saved.notification.is_some()
+        || saved.pending.is_some_and(|key| key.targeted)
+    {
+        // A reader must resolve new durable state before it can take the old path.
+        let _turn = reader_turn(runtime, holds, clear, None).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn reader_turn<'a>(
+    runtime: &'a RendezvousRuntime,
+    holds: &Arc<dyn MoveHolds>,
+    clear: bool,
+    after_pairing: Option<&str>,
+) -> Result<tokio::sync::MutexGuard<'a, ()>, HandlerOutcome> {
+    let store = &runtime.shared.store;
+    let turn = store.hub_move_turn.lock().await;
+    let role = role_under_turn(runtime).await?;
+    if let Some(fingerprint) = after_pairing {
+        if let Some(answer) = detached_selection(&role, Some(fingerprint), true) {
+            return Err(answer);
+        }
+        if role.fingerprint() == Some(fingerprint) {
+            return Err(ok());
+        }
+    }
+    if matches!(role.choice, EffectiveHubChoice::Detached(_)) {
+        return Err(choice_changed(role.fingerprint().map(str::to_owned)));
+    }
+    let blocked = || {
+        if clear {
+            clear_held()
+        } else {
+            not_holding(&runtime.own_fingerprint())
+        }
+    };
+    let saved = on_store(store, FedStore::hub_move_recovery)
+        .await
+        .ok_or_else(blocked)?;
+    let null_binding =
+        if saved.pending.is_some_and(|key| key.targeted) || saved.notification.is_some() {
+            if !settle_previous(store, holds, &runtime.shared.health).await {
+                return Err(blocked());
+            }
+            on_store(store, FedStore::hub_move_recovery)
+                .await
+                .ok_or_else(blocked)?
+                .null_binding
+        } else {
+            saved.null_binding
+        };
+    if null_binding {
+        return Err(reader_binding(clear));
+    }
+    Ok(turn)
+}
+
+fn detached_selection(
+    role: &EffectiveHubRole,
+    wanted: Option<&str>,
+    after_pairing: bool,
+) -> Option<HandlerOutcome> {
+    if !matches!(role.choice, EffectiveHubChoice::Detached(_)) {
+        return None;
+    }
+    Some(match wanted {
+        Some(wanted) if role.fingerprint() == Some(wanted) => ok(),
+        None => plain("hub_detached", "This computer uses its own hub alone."),
+        Some(_) if after_pairing => not_covered(),
+        Some(_) => rejoin_unavailable(),
+    })
 }
 
 /// Make the wanted computer the main one. Nothing has started, and nobody was asked, if
@@ -416,10 +582,195 @@ where
     F: FnOnce(Question) -> Fut,
     Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
 {
+    let role = match selection_role(&runtime).await {
+        Ok(role) => role,
+        Err(refusal) => return refusal,
+    };
+    let own = runtime.own_fingerprint();
+    if shown_main(&own, &role) != request.shown_main {
+        return choice_changed(role.fingerprint().map(str::to_owned));
+    }
+    let fingerprint = request.fingerprint.unwrap_or(own);
+    if let Some(answer) = detached_selection(&role, Some(&fingerprint), false) {
+        return answer;
+    }
+    select(
+        runtime,
+        RequestedComputer {
+            role,
+            fingerprint,
+            selection: Selection::Move,
+        },
+        holds,
+        ask,
+        activation,
+        confirm,
+    )
+    .await
+}
+
+pub(crate) enum SetSelector {
+    ThisComputer { only_if_lone: bool },
+    Fingerprint(String),
+    AfterPairing(String),
+    Clear,
+}
+
+pub(crate) async fn select_set<F, Fut>(
+    runtime: Arc<RendezvousRuntime>,
+    selector: SetSelector,
+    holds: Arc<dyn MoveHolds>,
+    activation: HubLeaveActivation,
+    confirm: F,
+) -> HandlerOutcome
+where
+    F: FnOnce(Question) -> Fut,
+    Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
+{
+    let role = match selection_role(&runtime).await {
+        Ok(role) => role,
+        Err(refusal) => return refusal,
+    };
+    let own = runtime.own_fingerprint();
+    let fingerprint = match &selector {
+        SetSelector::ThisComputer { .. } => Some(own),
+        SetSelector::Fingerprint(fingerprint) | SetSelector::AfterPairing(fingerprint) => {
+            Some(fingerprint.clone())
+        }
+        SetSelector::Clear => None,
+    };
+    if let Some(answer) = detached_selection(
+        &role,
+        fingerprint.as_deref(),
+        matches!(selector, SetSelector::AfterPairing(_)),
+    ) {
+        return answer;
+    }
+    if let SetSelector::ThisComputer { only_if_lone } = selector {
+        if only_if_lone
+            || !activation.enabled()
+            || matches!(role.choice, EffectiveHubChoice::Shared(None))
+        {
+            let _turn = runtime.shared.store.hub_move_turn.lock().await;
+            match role_under_turn(&runtime).await {
+                Ok(role) => {
+                    if let Some(answer) = detached_selection(&role, fingerprint.as_deref(), false) {
+                        return answer;
+                    }
+                }
+                Err(refusal) => return refusal,
+            }
+            if only_if_lone {
+                return runtime.hub_set_self_unconfirmed(activation.enabled()).await;
+            }
+            let lookup = Arc::clone(&runtime);
+            match crate::blocking::run_blocking("self hub choice lookup", move || {
+                lookup.hub_can_set_self_unconfirmed()
+            })
+            .await
+            {
+                Ok(Ok(true)) => {
+                    return runtime.hub_set_self_unconfirmed(activation.enabled()).await
+                }
+                Ok(Ok(false)) => {}
+                _ => {
+                    return plain(
+                        "fed_target_unavailable",
+                        "could not read hub choice or paired computers",
+                    )
+                }
+            }
+        }
+    }
+    // The legacy withdrawal writes no admission key. Detached withdrawal was refused above.
+    if !activation.enabled() || matches!(selector, SetSelector::Clear) {
+        return legacy_set(runtime, selector, fingerprint, holds, confirm).await;
+    }
+    let selection = match selector {
+        SetSelector::ThisComputer { .. } => Selection::SetSelf,
+        SetSelector::Fingerprint(_) => Selection::SetFingerprint,
+        SetSelector::AfterPairing(_) => Selection::AfterPairing,
+        SetSelector::Clear => unreachable!("withdrawal uses the legacy writer"),
+    };
+    if selection == Selection::AfterPairing && runtime.shared.store.kept_yeses.locked().await {
+        return not_covered();
+    }
+    let ask = selection != Selection::AfterPairing && runtime.access_settings().confirm_hub_change;
+    select(
+        runtime,
+        RequestedComputer {
+            role,
+            fingerprint: fingerprint.expect("computer selector"),
+            selection,
+        },
+        holds,
+        ask,
+        activation,
+        confirm,
+    )
+    .await
+}
+
+async fn legacy_set<F, Fut>(
+    runtime: Arc<RendezvousRuntime>,
+    selector: SetSelector,
+    fingerprint: Option<String>,
+    holds: Arc<dyn MoveHolds>,
+    confirm: F,
+) -> HandlerOutcome
+where
+    F: FnOnce(Question) -> Fut,
+    Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
+{
+    if let SetSelector::AfterPairing(fingerprint) = selector {
+        return runtime.hub_set_after_pairing(fingerprint, &holds).await;
+    }
+    let lookup = Arc::clone(&runtime);
+    let target = match crate::blocking::run_blocking("hub target lookup", move || {
+        lookup.hub_target(fingerprint)
+    })
+    .await
+    {
+        Ok(Ok(target)) => target,
+        Ok(Err(refusal)) => return refusal,
+        Err(_) => return plain("fed_target_unavailable", "could not read hub target"),
+    };
+    let clear = matches!(selector, SetSelector::Clear);
+    if let Err(refusal) = reader_preflight(&runtime, &holds, clear).await {
+        return refusal;
+    }
+    let question = HubQuestion::Ordinary {
+        ask: runtime.access_settings().confirm_hub_change,
+        name: target.fingerprint.as_ref().map(|_| target.name.as_str()),
+    };
+    let confirmed = match question.confirm(confirm, "The hub is unchanged.").await {
+        Ok(confirmation) => confirmation == HubConfirmation::AnsweredYes,
+        Err(refusal) => return refusal,
+    };
+    let _turn = match reader_turn(&runtime, &holds, clear, None).await {
+        Ok(turn) => turn,
+        Err(refusal) => return refusal,
+    };
+    runtime.hub_commit(target, confirmed).await
+}
+
+async fn select<F, Fut>(
+    runtime: Arc<RendezvousRuntime>,
+    request: RequestedComputer,
+    holds: Arc<dyn MoveHolds>,
+    ask: bool,
+    activation: HubLeaveActivation,
+    confirm: F,
+) -> HandlerOutcome
+where
+    F: FnOnce(Question) -> Fut,
+    Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
+{
     let targeted = activation.enabled();
+    let selection = request.selection;
     let lookup = Arc::clone(&runtime);
     let wanted = match crate::blocking::run_blocking("main computer lookup", move || {
-        lookup.hub_move_lookup(request, targeted)
+        lookup.hub_selection_lookup(request, targeted)
     })
     .await
     {
@@ -428,6 +779,11 @@ where
         Ok(Err(refusal)) => return refusal,
         Err(_) => return unreadable(),
     };
+    if !targeted {
+        if let Err(refusal) = reader_preflight(&runtime, &holds, false).await {
+            return refusal;
+        }
+    }
     let unavailable = |message| plain(UNAVAILABLE, message);
     // Keep the provider from the capability check through the question.
     let pinned = if targeted {
@@ -447,20 +803,24 @@ where
             "Agents and Projects on this computer can't take part in this change now.",
         );
     };
-    let question = crate::hub::HubQuestion::Ordinary {
+    let question = HubQuestion::Ordinary {
         ask,
         name: Some(&wanted.name),
     };
-    if let Err(refusal) = question
-        .confirm(confirm, "The main computer is unchanged.")
-        .await
-    {
-        return refusal;
-    }
+    let confirmed = match question.confirm(confirm, selection.unchanged()).await {
+        Ok(confirmation) => confirmation == HubConfirmation::AnsweredYes,
+        Err(refusal) => return refusal,
+    };
+    let wanted = Wanted {
+        plan: wanted.plan.with_confirmation(confirmed),
+        ..wanted
+    };
     // A caller that goes away after the question must not stop the write or its abort.
-    tokio::spawn(async move { carry_out(runtime, wanted, &holds, pinned.as_deref()).await })
-        .await
-        .unwrap_or_else(|_| unknown())
+    tokio::spawn(
+        async move { carry_out(runtime, wanted, selection, &holds, pinned.as_deref()).await },
+    )
+    .await
+    .unwrap_or_else(|_| unknown())
 }
 
 /// Hold Fonso moves back, write the choice, and end the hold only if the choice was
@@ -468,14 +828,25 @@ where
 async fn carry_out(
     runtime: Arc<RendezvousRuntime>,
     wanted: Wanted,
+    selection: Selection,
     holds: &Arc<dyn MoveHolds>,
     pinned: Option<&dyn PinnedHolds>,
 ) -> HandlerOutcome {
     let store = Arc::clone(&runtime.shared.store);
     let _turn = store.hub_move_turn.lock().await;
+    if let Err(refusal) = role_under_turn(&runtime).await {
+        return refusal;
+    }
     let no_hold = || not_holding(&runtime.own_fingerprint());
     if !settle_previous(&store, holds, &runtime.shared.health).await {
         return no_hold();
+    }
+    if pinned.is_none() {
+        match on_store(&store, FedStore::hub_move_recovery).await {
+            Some(saved) if saved.null_binding => return reader_binding(false),
+            Some(_) => {}
+            None => return no_hold(),
+        }
     }
     let Wanted { target, plan, name } = wanted;
     let cause_target = target.cause_target();
@@ -523,10 +894,12 @@ async fn carry_out(
         Admission::Held(hold) => {
             let current = Arc::clone(&runtime);
             let key = key.clone();
+            let targeted = pinned.is_some();
+            let executor = tokio::runtime::Handle::current();
             runtime
-                .commit_target(target, move |store, own, peer| {
+                .commit_target(target, !targeted, move |store, own, peer| {
                     // A name that isn't saved can't be checked in the transaction.
-                    if plan.target_name().is_none() {
+                    if !targeted && plan.target_name().is_none() {
                         let wanted = peer.map_or_else(|| own.to_owned(), |peer| peer.fingerprint());
                         if !current
                             .hub_target(Some(wanted))
@@ -537,6 +910,13 @@ async fn carry_out(
                                 cause_target,
                             )));
                         }
+                    }
+                    // This read is asynchronous, so do it on the blocking worker before
+                    // entering the write transaction rather than while holding SQLite.
+                    if selection == Selection::AfterPairing
+                        && executor.block_on(store.kept_yeses.locked())
+                    {
+                        return Ok(Committed::Refused(not_covered()));
                     }
                     Ok(
                         match store.hub_move_commit_hold(&plan, &key, hold, |peer, pairing| {
