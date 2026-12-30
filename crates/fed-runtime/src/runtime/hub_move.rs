@@ -1,9 +1,9 @@
 //! A change of the main computer that a person confirmed, made only while Agents and
 //! Projects holds Fonso moves back.
 //!
-//! The order is what makes it safe. The person is asked first, so a question that stays
-//! open holds nothing up. Then a random request key is saved, the hold is requested
-//! under it, and one transaction writes the choice and consumes the pending key.
+//! An open question holds nothing up. A withdrawal settles earlier work before asking;
+//! no selection saves its own key or requests its hold until after the question. One
+//! transaction writes the choice and consumes the pending key.
 //! Only a still-pending key may be cancelled. A persistent commit replaces it
 //! with a notification that recovery sends with the saved value.
 //!
@@ -359,16 +359,16 @@ impl Request {
     }
 }
 
-/// The wanted computer as the person is asked about it.
+/// The choice as the person is asked about it.
 struct Wanted {
     target: HubTarget,
     plan: HubMovePlan,
     name: String,
 }
 
-struct RequestedComputer {
+struct RequestedChoice {
     role: EffectiveHubRole,
-    fingerprint: String,
+    fingerprint: Option<String>,
     selection: Selection,
 }
 
@@ -376,7 +376,7 @@ struct RequestedComputer {
 enum Selection {
     Move,
     SetSelf,
-    SetFingerprint,
+    SetExplicit,
     AfterPairing,
 }
 
@@ -390,20 +390,20 @@ impl Selection {
 }
 
 impl RendezvousRuntime {
-    /// `None` if the wanted computer is the main one already.
+    /// `None` if the request doesn't need to change the choice.
     fn hub_selection_lookup(
         &self,
-        request: RequestedComputer,
+        request: RequestedChoice,
         targeted: bool,
     ) -> Result<Option<Wanted>, HandlerOutcome> {
-        let RequestedComputer {
+        let RequestedChoice {
             role,
             fingerprint,
             selection,
         } = request;
         let own = self.shared.keypair.public();
         let store = &self.shared.store;
-        let target = match self.hub_target(Some(fingerprint.clone())) {
+        let target = match self.hub_target(fingerprint.clone()) {
             Ok(target) => target,
             Err(refusal) => {
                 let current = self.hub_role().map_err(|_| unreadable())?;
@@ -413,9 +413,11 @@ impl RendezvousRuntime {
                 return Err(refusal);
             }
         };
-        let wanted = target
-            .peer_key()
-            .map_or(HubMoveTarget::Own, HubMoveTarget::Peer);
+        let wanted = match (fingerprint.as_ref(), target.peer_key()) {
+            (_, Some(peer)) => HubMoveTarget::Peer(peer),
+            (Some(_), None) => HubMoveTarget::Own,
+            (None, None) => HubMoveTarget::Clear,
+        };
         let plan = match (targeted, selection) {
             (true, Selection::AfterPairing) => store.hub_after_pairing_move_plan(own, wanted),
             (true, _) => store.hub_targeted_move_plan(own, wanted),
@@ -435,8 +437,14 @@ impl RendezvousRuntime {
                 None => outside_account(),
             });
         }
-        if selection != Selection::SetFingerprint && role.fingerprint() == Some(&fingerprint) {
+        if selection != Selection::SetExplicit && role.fingerprint() == fingerprint.as_deref() {
             return Ok(None);
+        }
+        if wanted == HubMoveTarget::Clear && plan.target_machine_id().is_none() {
+            return Err(plain(
+                "fed_not_ready",
+                "This computer doesn't have a machine ID yet. Try again later.",
+            ));
         }
         if plan.after_pairing_choice() == Some(AfterPairingChoice::ConfirmationRequired) {
             return Err(not_covered());
@@ -596,9 +604,9 @@ where
     }
     select(
         runtime,
-        RequestedComputer {
+        RequestedChoice {
             role,
-            fingerprint,
+            fingerprint: Some(fingerprint),
             selection: Selection::Move,
         },
         holds,
@@ -682,15 +690,13 @@ where
             }
         }
     }
-    // The legacy withdrawal writes no admission key. Detached withdrawal was refused above.
-    if !activation.enabled() || matches!(selector, SetSelector::Clear) {
+    if !activation.enabled() {
         return legacy_set(runtime, selector, fingerprint, holds, confirm).await;
     }
     let selection = match selector {
         SetSelector::ThisComputer { .. } => Selection::SetSelf,
-        SetSelector::Fingerprint(_) => Selection::SetFingerprint,
+        SetSelector::Fingerprint(_) | SetSelector::Clear => Selection::SetExplicit,
         SetSelector::AfterPairing(_) => Selection::AfterPairing,
-        SetSelector::Clear => unreachable!("withdrawal uses the legacy writer"),
     };
     if selection == Selection::AfterPairing && runtime.shared.store.kept_yeses.locked().await {
         return not_covered();
@@ -698,9 +704,9 @@ where
     let ask = selection != Selection::AfterPairing && runtime.access_settings().confirm_hub_change;
     select(
         runtime,
-        RequestedComputer {
+        RequestedChoice {
             role,
-            fingerprint: fingerprint.expect("computer selector"),
+            fingerprint,
             selection,
         },
         holds,
@@ -756,7 +762,7 @@ where
 
 async fn select<F, Fut>(
     runtime: Arc<RendezvousRuntime>,
-    request: RequestedComputer,
+    request: RequestedChoice,
     holds: Arc<dyn MoveHolds>,
     ask: bool,
     activation: HubLeaveActivation,
@@ -768,6 +774,21 @@ where
 {
     let targeted = activation.enabled();
     let selection = request.selection;
+    if request.fingerprint.is_none() {
+        // A withdrawal can't start while a previous hold is unresolved. Wait for any
+        // running change, but release the turn before asking the operator.
+        let _turn = runtime.shared.store.hub_move_turn.lock().await;
+        let current = match role_under_turn(&runtime).await {
+            Ok(role) => role,
+            Err(refusal) => return refusal,
+        };
+        if let Some(answer) = detached_selection(&current, None, false) {
+            return answer;
+        }
+        if let Err(refusal) = settle_for_clear(&runtime, &holds).await {
+            return refusal;
+        }
+    }
     let lookup = Arc::clone(&runtime);
     let wanted = match crate::blocking::run_blocking("main computer lookup", move || {
         lookup.hub_selection_lookup(request, targeted)
@@ -805,7 +826,11 @@ where
     };
     let question = HubQuestion::Ordinary {
         ask,
-        name: Some(&wanted.name),
+        name: wanted
+            .target
+            .fingerprint
+            .as_ref()
+            .map(|_| wanted.name.as_str()),
     };
     let confirmed = match question.confirm(confirm, selection.unchanged()).await {
         Ok(confirmation) => confirmation == HubConfirmation::AnsweredYes,
@@ -823,6 +848,21 @@ where
     .unwrap_or_else(|_| unknown())
 }
 
+/// With `hub_move_turn` held, resolve earlier work before checking for a null binding.
+async fn settle_for_clear(
+    runtime: &RendezvousRuntime,
+    holds: &Arc<dyn MoveHolds>,
+) -> Result<(), HandlerOutcome> {
+    let store = &runtime.shared.store;
+    if !settle_previous(store, holds, &runtime.shared.health).await {
+        return Err(clear_held());
+    }
+    match on_store(store, FedStore::hub_move_recovery).await {
+        Some(saved) if !saved.null_binding => Ok(()),
+        _ => Err(clear_held()),
+    }
+}
+
 /// Hold Fonso moves back, write the choice, and end the hold only if the choice was
 /// certainly not written.
 async fn carry_out(
@@ -837,8 +877,13 @@ async fn carry_out(
     if let Err(refusal) = role_under_turn(&runtime).await {
         return refusal;
     }
+    let clear = wanted.target.fingerprint.is_none();
     let no_hold = || not_holding(&runtime.own_fingerprint());
-    if !settle_previous(&store, holds, &runtime.shared.health).await {
+    if clear {
+        if let Err(refusal) = settle_for_clear(&runtime, holds).await {
+            return refusal;
+        }
+    } else if !settle_previous(&store, holds, &runtime.shared.health).await {
         return no_hold();
     }
     if pinned.is_none() {
@@ -858,7 +903,7 @@ async fn carry_out(
     .await
     {
         Some(HubMoveWrite::Done) => {}
-        Some(HubMoveWrite::HoldOutstanding) => return no_hold(),
+        Some(HubMoveWrite::HoldOutstanding) => return if clear { clear_held() } else { no_hold() },
         Some(write) => return overtaken(write, cause_target),
         None => {
             store.hub_move_wake.notify_one();
@@ -891,6 +936,8 @@ async fn carry_out(
             return refusal.unwrap_or_else(no_hold);
         }
         Admission::Unclear => no_hold(),
+        // A withdrawal has no hub ID to hand off. End only this fresh hold.
+        Admission::Held(HubMoveHold::Persistent) if clear => clear_held(),
         Admission::Held(hold) => {
             let current = Arc::clone(&runtime);
             let key = key.clone();
@@ -926,6 +973,9 @@ async fn carry_out(
                             Some((sessions.lock_current(peer, pairing, &announced)?, pin))
                         }) {
                             Ok(HubMoveWrite::Done) => Committed::Changed,
+                            Ok(
+                                HubMoveWrite::PersistentRequired | HubMoveWrite::HoldOutstanding,
+                            ) if clear => Committed::Refused(clear_held()),
                             Ok(
                                 HubMoveWrite::PersistentRequired | HubMoveWrite::HoldOutstanding,
                             ) => Committed::Refused(not_holding(own)),

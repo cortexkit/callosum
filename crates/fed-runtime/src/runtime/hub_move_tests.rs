@@ -1335,7 +1335,7 @@ fn persistent_hold() -> Answer {
 }
 
 #[tokio::test]
-async fn hub_set_active_admits_explicit_reselection_but_not_no_ops_or_legacy_clear() {
+async fn hub_set_active_admits_explicit_reselection_and_clear_but_not_no_ops() {
     let rig = Rig::new("hub-set-active");
     let own = rig.own();
     let machine = "bc".repeat(16);
@@ -1394,7 +1394,13 @@ async fn hub_set_active_admits_explicit_reselection_but_not_no_ops_or_legacy_cle
     );
 
     rig.holds.absent.store(true, Ordering::SeqCst);
-    assert_done(rig.set(json!({"clear": true}), true, confirm).await);
+    let before = rig.choice();
+    assert_eq!(
+        error(rig.set(json!({"clear": true}), true, no_question).await).0,
+        "hub_move_unavailable"
+    );
+    assert_eq!(rig.choice(), before);
+    assert_done(rig.set(json!({"clear": true}), false, confirm).await);
     assert_eq!(questions.load(Ordering::SeqCst), 2);
     assert!(rig.choice().unwrap().fingerprint.is_none());
     rig.holds
@@ -1402,6 +1408,37 @@ async fn hub_set_active_admits_explicit_reselection_but_not_no_ops_or_legacy_cle
 
     let remote = json!({"fingerprint": rig.peer.fingerprint()});
     rig.holds.absent.store(false, Ordering::SeqCst);
+    let clear = |question: Question| {
+        assert_eq!(question.english(), "Stop using a hub for your computers?");
+        confirm(question)
+    };
+    for (prior, existing_choice) in [
+        (Some(own.as_str()), true),
+        (Some(OTHER), true),
+        (None, false),
+        (None, true),
+    ] {
+        if let Some(prior) = prior {
+            rig.choose(Some(prior));
+        } else if !existing_choice {
+            rig.sql("DELETE FROM hub");
+        }
+        let next_generation = rig.choice().map_or(1, |choice| choice.generation + 1);
+        let next_question = questions.load(Ordering::SeqCst) + 1;
+        rig.holds.calls.lock().unwrap().clear();
+        assert_done(rig.set(json!({"clear": true}), true, clear).await);
+        assert_eq!(questions.load(Ordering::SeqCst), next_question);
+        let choice = rig.choice().unwrap();
+        assert_eq!(choice.fingerprint, None);
+        assert_eq!(choice.generation, next_generation);
+        assert_eq!(choice.set_by, own);
+        rig.holds.assert_calls(&["hub.admit_move"], "active clear");
+        assert_eq!(
+            rig.holds.recorded.lock().unwrap().last().unwrap()["params"]["target_machine_id"],
+            machine
+        );
+        assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+    }
     rig.holds.calls.lock().unwrap().clear();
     rig.holds.script(|| {
         Err(refusal(
@@ -1443,6 +1480,358 @@ async fn hub_set_active_admits_explicit_reselection_but_not_no_ops_or_legacy_cle
         Some(saved)
     );
     assert!(rig.settle().await);
+}
+
+#[tokio::test]
+async fn hub_set_active_clear_keeps_unresolved_holds() {
+    let rig = Rig::new("hub-clear-unresolved");
+    let clear = json!({"clear": true});
+    let no_question = |_| async { panic!("the unresolved hold takes precedence") };
+    rig.choose(Some(OTHER));
+    let plan = rig
+        .store()
+        .hub_targeted_move_plan(rig.account.local.public(), HubMoveTarget::Peer(rig.peer))
+        .unwrap();
+    assert_eq!(
+        rig.store().hub_move_begin(&plan, SAMPLE_KEY).unwrap(),
+        HubMoveWrite::Done
+    );
+
+    for (stage, method) in [
+        ("pending admission", Some("hub.cancel_move")),
+        ("unacknowledged notification", Some("hub.move_committed")),
+        ("acknowledged null", None),
+    ] {
+        let before = rig.choice();
+        let saved = rig.store().hub_move_recovery().unwrap();
+        rig.holds.calls.lock().unwrap().clear();
+        for absent in [true, false] {
+            rig.holds.absent.store(absent, Ordering::SeqCst);
+            rig.holds
+                .target_unsupported
+                .store(!absent, Ordering::SeqCst);
+            assert_eq!(
+                error(rig.set(clear.clone(), true, no_question).await),
+                ("hub_move_held".into(), Value::Null),
+                "{stage}"
+            );
+            assert_eq!(
+                error(
+                    rig.set(json!({"fingerprint": rig.own()}), true, no_question)
+                        .await
+                ),
+                ("hub_move_unavailable".into(), Value::Null),
+                "{stage}"
+            );
+            assert_eq!(rig.store().hub_move_recovery().unwrap(), saved, "{stage}");
+        }
+        assert!(rig.holds.methods().is_empty(), "{stage}");
+        rig.holds.target_unsupported.store(false, Ordering::SeqCst);
+        if method.is_some() {
+            rig.holds.script(|| Ok(json!({"result": null})));
+        }
+        assert_eq!(
+            error(rig.set(clear.clone(), true, no_question).await),
+            ("hub_move_held".into(), Value::Null),
+            "{stage}"
+        );
+        let saved_key = saved
+            .pending
+            .as_ref()
+            .map(|pending| &pending.request_key)
+            .or_else(|| saved.notification.as_ref().map(|sent| &sent.request_key));
+        let calls = rig.holds.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            method
+                .zip(saved_key)
+                .map(|(method, key)| (method.to_owned(), key.clone()))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "{stage}"
+        );
+        assert_eq!(rig.choice(), before, "{stage}");
+        assert_eq!(rig.store().hub_move_recovery().unwrap(), saved, "{stage}");
+        match stage {
+            "pending admission" => {
+                assert!(rig.settle().await);
+                rig.holds.script(persistent_hold);
+                assert_done(rig.yes_targeted(rig.to_peer()).await);
+            }
+            "unacknowledged notification" => {
+                assert_eq!(
+                    error(rig.set(clear.clone(), true, no_question).await).0,
+                    "hub_move_held"
+                );
+                let acknowledged = rig.store().hub_move_recovery().unwrap();
+                assert!(acknowledged.notification.is_none());
+                assert!(acknowledged.null_binding);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn hub_set_active_clear_requires_a_readable_machine_id_before_asking() {
+    let rig = Rig::new("hub-clear-machine");
+    rig.choose(Some(OTHER));
+    let before = rig.choice();
+    let clear = json!({"clear": true});
+    let no_question = |_| async { panic!("no usable machine ID") };
+    assert_eq!(
+        error(rig.set(clear.clone(), true, no_question).await).0,
+        "fed_not_ready"
+    );
+    rig.sql("PRAGMA ignore_check_constraints = ON; UPDATE fed_identity SET machine_id = X'00'");
+    let (code, detail) = error(rig.set(clear.clone(), true, no_question).await);
+    assert_eq!(code, "fed_target_unavailable");
+    assert_eq!(detail["causes"][0]["started"], "no");
+    assert!(rig.holds.methods().is_empty());
+    assert_eq!(rig.choice(), before);
+    assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+
+    rig.sql("UPDATE fed_identity SET machine_id = 'bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc'");
+    assert_done(rig.set(clear, true, |_| async { Ok(()) }).await);
+    rig.holds
+        .assert_calls(&["hub.admit_move"], "the bound machine ID is usable");
+}
+
+#[tokio::test]
+async fn hub_set_active_clear_settles_on_both_sides_of_the_question() {
+    let rig = Arc::new(Rig::new("hub-clear-turn"));
+    rig.choose(Some(OTHER));
+    rig.sql("UPDATE fed_identity SET machine_id = 'bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc'");
+    let gate = Arc::new(Semaphore::new(0));
+    *rig.holds.gate.lock().unwrap() = Some(gate.clone());
+    // Both the admission and its initial cancellation lose their replies.
+    for _ in 0..2 {
+        rig.holds.script(|| Err(refusal(None, Value::Null)));
+    }
+    let first = tokio::spawn({
+        let rig = rig.clone();
+        async move { rig.yes_targeted(rig.to_peer()).await }
+    });
+    tokio::time::timeout(SOON, rig.holds.entered.notified())
+        .await
+        .unwrap();
+    let first_key = rig.store().hub_move_pending().unwrap().unwrap();
+    let questions = Arc::new(AtomicUsize::new(0));
+    let clear = tokio::spawn({
+        let rig = rig.clone();
+        let first_key = first_key.clone();
+        let questions = questions.clone();
+        async move {
+            let confirm = |_| {
+                questions.fetch_add(1, Ordering::SeqCst);
+                let _turn = rig
+                    .store()
+                    .hub_move_turn
+                    .try_lock()
+                    .expect("the question must not hold the turn");
+                assert_eq!(rig.store().hub_move_pending().unwrap(), None);
+                assert_eq!(
+                    *rig.holds.calls.lock().unwrap(),
+                    [
+                        ("hub.admit_move".into(), first_key.clone()),
+                        ("hub.cancel_move".into(), first_key.clone()),
+                        ("hub.cancel_move".into(), first_key.clone()),
+                    ]
+                );
+                // Another change can save a key while the question is open.
+                let plan = rig
+                    .store()
+                    .hub_targeted_move_plan(
+                        rig.account.local.public(),
+                        HubMoveTarget::Peer(rig.peer),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    rig.store().hub_move_begin(&plan, SAMPLE_KEY).unwrap(),
+                    HubMoveWrite::Done
+                );
+                async { Ok(()) }
+            };
+            rig.set(json!({"clear": true}), true, confirm).await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(questions.load(Ordering::SeqCst), 0);
+    rig.holds.assert_calls(
+        &["hub.admit_move"],
+        "the earlier admission is still running",
+    );
+    gate.add_permits(10);
+    assert_no_hold(tokio::time::timeout(SOON, first).await.unwrap().unwrap());
+    assert_done(tokio::time::timeout(SOON, clear).await.unwrap().unwrap());
+    assert_eq!(questions.load(Ordering::SeqCst), 1);
+    let calls = rig.holds.calls.lock().unwrap();
+    assert_eq!(calls.len(), 5);
+    assert_eq!(calls[3], ("hub.cancel_move".into(), SAMPLE_KEY.into()));
+    assert_eq!(calls[4].0, "hub.admit_move");
+    assert_ne!(calls[4].1, SAMPLE_KEY);
+    assert_ne!(calls[4].1, first_key);
+    assert_eq!(rig.choice().unwrap().fingerprint, None);
+    assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+}
+
+#[tokio::test]
+async fn hub_set_active_clear_rejects_a_persistent_reply_and_keeps_provider_refusals() {
+    let rig = Rig::new("hub-clear-admission");
+    let clear = json!({"clear": true});
+    let own = rig.own();
+    rig.choose(Some(&own));
+    rig.sql("UPDATE fed_identity SET machine_id = 'bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc'");
+    assert!(rig
+        .store()
+        .hub_update_local_pin(
+            &own,
+            Some(fed_core::frame::HubPin {
+                spki_sha256: "cd".repeat(32),
+                leaf_port: 7422,
+            })
+        )
+        .unwrap());
+    rig.holds.script(persistent_hold);
+    assert_done(
+        rig.set(json!({"fingerprint": own}), true, |_| async { Ok(()) })
+            .await,
+    );
+    let sent = rig
+        .store()
+        .hub_move_recovery()
+        .unwrap()
+        .notification
+        .unwrap();
+    assert!(sent.target_hub_id.is_some());
+    let before = rig.choice();
+    let questions = AtomicUsize::new(0);
+    let confirm = |_| {
+        questions.fetch_add(1, Ordering::SeqCst);
+        async { Ok(()) }
+    };
+
+    rig.holds.calls.lock().unwrap().clear();
+    rig.holds.script(|| Ok(json!({"result": {}})));
+    rig.holds.script(persistent_hold);
+    let outcome = rig
+        .set(clear.clone(), true, |question| {
+            assert_eq!(
+                *rig.holds.calls.lock().unwrap(),
+                [("hub.move_committed".into(), sent.request_key.clone())]
+            );
+            confirm(question)
+        })
+        .await;
+    assert_eq!(error(outcome), ("hub_move_held".into(), Value::Null));
+    let calls = rig.holds.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1].0, "hub.admit_move");
+    assert_ne!(calls[1].1, sent.request_key);
+    assert_eq!(calls[2], ("hub.cancel_move".into(), calls[1].1.clone()));
+    assert_eq!(rig.choice(), before);
+    assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+
+    for (code, detail) in [
+        ("hub_move_held", json!({"hold_until_ms": HOLD_UNTIL})),
+        ("join_archived_agents_present", Value::Null),
+    ] {
+        let provider_detail = detail.clone();
+        rig.holds.calls.lock().unwrap().clear();
+        rig.holds
+            .script(move || Err(refusal(Some(code), provider_detail)));
+        assert_eq!(
+            error(rig.set(clear.clone(), true, confirm).await),
+            (code.into(), detail)
+        );
+        rig.holds.assert_calls(&["hub.admit_move"], code);
+        assert_eq!(rig.choice(), before);
+        assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+    }
+    rig.holds.calls.lock().unwrap().clear();
+    assert_done(rig.set(clear, true, confirm).await);
+    assert_eq!(questions.load(Ordering::SeqCst), 4);
+    rig.holds.assert_calls(&["hub.admit_move"], "timed clear");
+    assert_eq!(rig.choice().unwrap().fingerprint, None);
+}
+
+#[tokio::test]
+async fn hub_set_active_clear_revalidates_its_choice_and_machine_id() {
+    let rig = Arc::new(Rig::new("hub-clear-revalidate"));
+    for changed_choice in [true, false] {
+        for admitted in [false, true] {
+            rig.choose(Some(OTHER));
+            rig.sql("UPDATE fed_identity SET machine_id = 'bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc'");
+            rig.holds.calls.lock().unwrap().clear();
+            let change = {
+                let rig = Arc::downgrade(&rig);
+                move || {
+                    let rig = rig.upgrade().unwrap();
+                    if changed_choice {
+                        rig.choose(Some(&rig.own()));
+                    } else {
+                        rig.sql("UPDATE fed_identity SET machine_id = NULL");
+                    }
+                }
+            };
+            let during_question = if admitted {
+                rig.holds.script(move || {
+                    change();
+                    Ok(json!({"result": {"admitted": true, "hold_until_ms": HOLD_UNTIL}}))
+                });
+                None
+            } else {
+                Some(change)
+            };
+            let outcome = rig
+                .set(json!({"clear": true}), true, |_| async {
+                    if let Some(change) = during_question {
+                        change();
+                    }
+                    Ok(())
+                })
+                .await;
+            if changed_choice {
+                assert_eq!(
+                    error(outcome),
+                    (
+                        "hub_choice_changed".into(),
+                        json!({"fingerprint": rig.own()})
+                    )
+                );
+                assert_eq!(rig.choice().unwrap().fingerprint, Some(rig.own()));
+            } else {
+                assert_plain(outcome, "fed_target_unavailable", "The computer's identity has changed. The main computer is unchanged. Check it, then try again.");
+                assert_eq!(rig.choice().unwrap().fingerprint.as_deref(), Some(OTHER));
+            }
+            rig.holds.assert_calls(
+                if admitted {
+                    &["hub.admit_move", "hub.cancel_move"]
+                } else {
+                    &[]
+                },
+                "the overtaken clear does not write",
+            );
+            assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+        }
+    }
+    rig.sql("UPDATE fed_identity SET machine_id = 'bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc'");
+    let own = rig.account.local.public();
+    rig.store()
+        .rdv_append_tombstone(&fed_core::rdv::LocalTombstoneRecord {
+            x25519_pubkey_hex: own.to_hex(),
+            enrollment_id: "old".into(),
+            generation: 1_u64.into(),
+            supersession_generation: None,
+            issued_at_ms: 1_u64.into(),
+        })
+        .unwrap();
+    assert!(rig.store().rdv_is_tombstoned(own).unwrap());
+    assert_done(
+        rig.set(json!({"clear": true}), true, |_| async { Ok(()) })
+            .await,
+    );
+    assert_eq!(rig.choice().unwrap().fingerprint, None);
 }
 
 #[tokio::test]
