@@ -92,20 +92,20 @@ impl MoveHolds for LocalHolds {
     ) -> Result<Box<dyn PinnedHolds>, ProviderError> {
         Ok(Box::new(LocalPinnedHolds {
             provider: HubProvider::connect(&self.0.catalog, requirement).await?,
-            shared: Arc::clone(&self.0),
+            dispatch: Arc::clone(&self.0.dispatch),
         }))
     }
 }
 
 struct LocalPinnedHolds {
     provider: HubProvider,
-    shared: Arc<Shared>,
+    dispatch: Arc<crate::subc::ConsumerDispatchShared>,
 }
 
 #[async_trait::async_trait]
 impl PinnedHolds for LocalPinnedHolds {
     async fn call(&self, request: HubRequest<'_>) -> Result<HubReply, ProviderError> {
-        self.provider.call(&self.shared.dispatch, request).await
+        self.provider.call(&self.dispatch, request).await
     }
 }
 

@@ -349,6 +349,31 @@ fn assert_done(outcome: HandlerOutcome) {
     );
 }
 
+#[track_caller]
+fn assert_plain(outcome: HandlerOutcome, expected_code: &str, expected_message: &str) {
+    let HandlerOutcome::Error { code, message } = outcome else {
+        panic!("expected a refusal without detail: {outcome:?}");
+    };
+    assert_eq!(code, expected_code);
+    assert_eq!(message, expected_message);
+}
+
+#[track_caller]
+fn assert_no_hold(outcome: HandlerOutcome) {
+    let HandlerOutcome::ErrorWithDetail {
+        code,
+        detail,
+        message,
+    } = outcome
+    else {
+        panic!("expected a refusal with a cause: {outcome:?}");
+    };
+    assert_eq!(code, "fed_target_unavailable");
+    assert_eq!(message, "Agents and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again.");
+    assert_eq!(detail["causes"][0]["code"], "part_not_answering");
+    assert_eq!(detail["causes"][0]["started"], "no");
+}
+
 /// The reference is a published value: callers of a later version still have to find
 /// the choice that an earlier one named.
 #[test]
@@ -712,6 +737,194 @@ async fn hub_move_refuses_whatever_changed_during_the_question_or_the_hold() {
 }
 
 #[tokio::test]
+async fn targeted_selections_revalidate_the_plan_in_refusal_order() {
+    use fed_core::rdv::{DecimalString, LocalTombstoneRecord};
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Change {
+        Choice,
+        Revision,
+        Pairing,
+        Removed,
+        Name,
+        Bound,
+        Rebound,
+        Withheld,
+    }
+    use Change::*;
+
+    const NEW_MAIN: &str = "33333333333333333333333333333333";
+    // The first change in each row is the refusal the caller should get.
+    const ROWS: &[(bool, &[Change])] = &[
+        (false, &[]),
+        (true, &[]),
+        (false, &[Choice, Pairing, Name, Bound]),
+        (false, &[Revision, Pairing, Name, Bound]),
+        (false, &[Pairing, Name, Bound]),
+        (false, &[Removed, Name, Bound]),
+        (false, &[Name, Bound]),
+        (false, &[Bound]),
+        (false, &[Rebound]),
+        (false, &[Withheld]),
+        (true, &[Removed, Name, Bound]),
+    ];
+    for &(own, changes) in ROWS {
+        for set in [false, true] {
+            for held in [false, true] {
+                let context = format!("own: {own}, changes: {changes:?}, set: {set}, held: {held}");
+                let rig = Arc::new(Rig::new("hub-target-refusals"));
+                rig.choose(Some(OTHER));
+                let before = rig.choice().unwrap();
+                if !changes.contains(&Bound) {
+                    rig.bind_peer_machine(OTHER);
+                }
+                rig.sql(
+                    "INSERT OR REPLACE INTO paired_devices (public_key_hex, name, bind_session)
+                         SELECT peer_pubkey_hex, 'Studio', 'studio' FROM roster",
+                );
+                let changing = Arc::downgrade(&rig);
+                let apply = move || {
+                    let rig = changing.upgrade().unwrap();
+                    for change in changes.iter().rev() {
+                        match change {
+                            Choice => rig.choose(Some(NEW_MAIN)),
+                            Revision => rig.sql(
+                            "INSERT INTO hub_detachment (singleton, previous_generation, finalized)
+                             VALUES (1, '007', 1);
+                             DELETE FROM hub_detachment;",
+                            ),
+                            Pairing => rig.sql("UPDATE roster SET ceremony_counter = ceremony_counter + 1"),
+                            Removed => {
+                                let removed = if own { rig.account.local.public() } else { rig.peer };
+                                rig.store().rdv_append_tombstone(&LocalTombstoneRecord {
+                                    x25519_pubkey_hex: removed.to_hex(),
+                                    enrollment_id: "old".into(),
+                                    generation: DecimalString::from(1),
+                                    supersession_generation: None,
+                                    issued_at_ms: DecimalString::from(1),
+                                }).unwrap();
+                            }
+                            Name if own => rig.rename_own("Attic"),
+                            Name => rig.sql("UPDATE paired_devices SET name = 'Attic'"),
+                            Bound if own => rig.sql("UPDATE fed_identity SET machine_id = 'bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc'"),
+                            Bound => rig.bind_peer_machine(OTHER),
+                            Rebound => rig.bind_peer_machine(NEW_MAIN),
+                            Withheld => {
+                                let attempt = rig.store().hub_hello_attempt(rig.peer).unwrap();
+                                rig.store().record_session_facts(
+                                    rig.peer,
+                                    attempt.pairing.unwrap(),
+                                    attempt,
+                                    &HelloAnnouncement {
+                                        machine_id: Some(NEW_MAIN.into()),
+                                        ..Default::default()
+                                    },
+                                    fed_core::time::now_ms(),
+                                ).unwrap();
+                            }
+                        }
+                    }
+                };
+                let during_question = if held {
+                    rig.holds.script(move || {
+                        apply();
+                        persistent_hold()
+                    });
+                    None
+                } else {
+                    rig.holds.script(persistent_hold);
+                    Some(apply)
+                };
+                let confirm = |_| async move {
+                    if let Some(apply) = during_question {
+                        apply();
+                    }
+                    Ok(())
+                };
+                let outcome = if set {
+                    let params = if own {
+                        json!({"self": true})
+                    } else {
+                        json!({"fingerprint": rig.peer.fingerprint()})
+                    };
+                    rig.set(params, true, confirm).await
+                } else {
+                    let params = if own { rig.to_self() } else { rig.to_peer() };
+                    rig.ask_with_activation(params, true, confirm).await
+                };
+                let Some(first) = changes.first() else {
+                    assert_done(outcome);
+                    assert_eq!(
+                        rig.choice().unwrap().fingerprint,
+                        Some(if own {
+                            rig.own()
+                        } else {
+                            rig.peer.fingerprint()
+                        })
+                    );
+                    rig.holds.assert_calls(&["hub.admit_move"], &context);
+                    continue;
+                };
+                match first {
+                    Choice | Revision => {
+                        let fingerprint = if *first == Choice { NEW_MAIN } else { OTHER };
+                        assert_eq!(error(outcome), ("hub_choice_changed".into(), json!({"fingerprint": fingerprint})), "{context}");
+                    }
+                    Removed if own => {
+                        let (code, detail) = error(outcome);
+                        assert_eq!(code, "fed_not_ready", "{context}");
+                        assert_eq!(detail["causes"][0]["code"], "not_in_account", "{context}");
+                    }
+                    Pairing | Removed => {
+                        let (code, detail) = error(outcome);
+                        assert_eq!(code, "fed_not_paired", "{context}");
+                        assert_eq!(detail["causes"][0]["code"], "pairing_changed_meanwhile", "{context}");
+                    }
+                    Name => assert_plain(outcome, "fed_target_unavailable",
+                        "The computer has another name now. The main computer is unchanged. Check the name, then try again."),
+                    Bound | Rebound | Withheld => assert_plain(outcome, "fed_target_unavailable",
+                        "The computer's identity has changed. The main computer is unchanged. Check it, then try again."),
+                }
+                rig.holds.assert_calls(
+                    if held {
+                        &["hub.admit_move", "hub.cancel_move"]
+                    } else {
+                        &[]
+                    },
+                    &context,
+                );
+                assert_eq!(
+                    rig.store().hub_move_recovery().unwrap(),
+                    Default::default(),
+                    "{context}"
+                );
+                if *first != Choice {
+                    assert_eq!(rig.choice(), Some(before), "{context}");
+                } else {
+                    let now = rig.choice().unwrap();
+                    assert_eq!(now.generation, before.generation + 1, "{context}");
+                    assert_eq!(now.fingerprint.as_deref(), Some(NEW_MAIN), "{context}");
+                }
+                if own {
+                    rig.holds.script(persistent_hold);
+                    let allowed = if set {
+                        rig.set(
+                            json!({"fingerprint": rig.peer.fingerprint()}),
+                            true,
+                            |_| async { Ok(()) },
+                        )
+                        .await
+                    } else {
+                        rig.yes_targeted(rig.to_peer()).await
+                    };
+                    assert_done(allowed);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn hub_move_ends_its_own_hold_unless_agents_and_projects_refused_it() {
     let past = i64::try_from(fed_core::time::now_ms()).unwrap();
     let lost = || Err(refusal(None, Value::Null));
@@ -1057,10 +1270,7 @@ async fn hub_move_targeted_recovers_only_the_committed_value() {
         );
     }
     rig.holds.script(|| Err(refusal(None, Value::Null)));
-    assert_eq!(
-        error(rig.yes_targeted(rig.to_self()).await).0,
-        "fed_target_unavailable"
-    );
+    assert_no_hold(rig.yes_targeted(rig.to_self()).await);
     rig.holds.assert_calls(
         &[
             "hub.admit_move",
@@ -1092,12 +1302,21 @@ async fn hub_move_targeted_recovers_only_the_committed_value() {
     // Nothing connects to the old target. The next change must still be able
     // to take over the hold, but a timed reply cannot replace it.
     let before = rig.choice();
-    assert_eq!(
-        error(rig.yes_targeted(rig.to_self()).await).0,
-        "fed_target_unavailable"
+    rig.sql("UPDATE fed_identity SET machine_id = 'bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc'");
+    rig.holds.calls.lock().unwrap().clear();
+    assert_no_hold(rig.yes_targeted(rig.to_self()).await);
+    rig.holds.assert_calls(
+        &["hub.admit_move", "hub.cancel_move"],
+        "only the new key is cancelled",
     );
+    assert_ne!(rig.holds.calls.lock().unwrap()[0].1, key);
     assert_eq!(rig.choice(), before);
-    assert!(rig.store().hub_move_recovery().unwrap().null_binding);
+    let unchanged = rig.store().hub_move_recovery().unwrap();
+    assert_eq!(unchanged, state);
+    assert!(matches!(
+        rig.store().hub_move_refinement().unwrap(),
+        Some(HubMoveRefinement::WaitingForPin { request_key, .. }) if request_key == key
+    ));
     rig.holds.script(persistent_hold);
     assert_done(rig.yes_targeted(rig.to_self()).await);
     assert_eq!(rig.choice().unwrap().fingerprint, Some(rig.own()));
@@ -1191,9 +1410,10 @@ async fn hub_set_active_admits_explicit_reselection_but_not_no_ops_or_legacy_cle
         ))
     });
     let before = rig.choice();
-    assert_eq!(
-        error(rig.set(remote.clone(), true, confirm).await),
-        ("join_archived_agents_present".into(), Value::Null)
+    assert_plain(
+        rig.set(remote.clone(), true, confirm).await,
+        "join_archived_agents_present",
+        "Restore the archived Fonsos on this computer before joining another group.",
     );
     rig.holds.assert_calls(
         &["hub.admit_move"],
@@ -1217,10 +1437,7 @@ async fn hub_set_active_admits_explicit_reselection_but_not_no_ops_or_legacy_cle
         .unwrap();
     rig.holds
         .script(|| Err(refusal(Some("request_key_reused"), Value::Null)));
-    assert_eq!(
-        error(rig.set(json!({"self": true}), true, confirm).await).0,
-        "fed_target_unavailable"
-    );
+    assert_no_hold(rig.set(json!({"self": true}), true, confirm).await);
     assert_eq!(
         rig.store().hub_move_recovery().unwrap().notification,
         Some(saved)
@@ -1364,6 +1581,25 @@ async fn hub_set_active_automatic_rechecks_pairing_coverage_and_locked_at_commit
     let announce_self = format!("INSERT INTO hub_peer_choices VALUES ('{key}', '{peer}')");
     rig.sql(&announce_self);
 
+    rig.holds.script(|| {
+        Err(refusal(
+            Some("join_archived_agents_present"),
+            json!({"text": "private"}),
+        ))
+    });
+    assert_plain(
+        rig.set(to_peer.clone(), true, no_question).await,
+        "join_archived_agents_present",
+        "Restore the archived Fonsos on this computer before joining another group.",
+    );
+    rig.holds.assert_calls(
+        &["hub.admit_move"],
+        "the archived Fonso refusal does not hold a key",
+    );
+    assert_eq!(rig.choice(), before);
+    assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+    rig.holds.calls.lock().unwrap().clear();
+
     for lock_during_admission in [false, true] {
         let locked = safety.clone();
         let fixture = Arc::downgrade(&rig);
@@ -1485,7 +1721,11 @@ async fn hub_move_targeted_settles_only_when_delivery_and_capability_allow_it() 
             panic!("no question after downgrade")
         })
         .await;
-    assert_eq!(error(denied).0, "hub_move_unavailable");
+    assert_plain(
+        denied,
+        "hub_move_unavailable",
+        "Update Agents and Projects before changing the main computer.",
+    );
     rig.holds.target_unsupported.store(false, Ordering::SeqCst);
     *rig.holds.next_error.lock().unwrap() = Some(ProviderError::NotSent(None));
     assert!(!rig.settle().await);
@@ -1503,10 +1743,37 @@ async fn hub_move_targeted_settles_only_when_delivery_and_capability_allow_it() 
     assert!(rig.store().hub_move_pending().unwrap().is_none());
     assert_eq!(rig.choice(), before);
 
+    // A previous key still excludes an ordinary selection if cancellation fails.
+    assert_eq!(
+        rig.store()
+            .hub_move_begin(
+                &rig.store()
+                    .hub_targeted_move_plan(
+                        rig.account.local.public(),
+                        HubMoveTarget::Peer(rig.peer)
+                    )
+                    .unwrap(),
+                SAMPLE_KEY,
+            )
+            .unwrap(),
+        HubMoveWrite::Done,
+    );
     rig.holds.calls.lock().unwrap().clear();
-    let (code, detail) = error(rig.yes_targeted(rig.to_peer()).await);
-    assert_eq!(code, "fed_target_unavailable");
-    assert_eq!(detail["causes"][0]["started"], "no");
+    rig.holds.script(|| Ok(json!({"cleared": true})));
+    assert_no_hold(rig.yes_targeted(rig.to_peer()).await);
+    rig.holds.assert_calls(
+        &["hub.cancel_move"],
+        "a malformed cancellation does not unblock admission",
+    );
+    assert_eq!(
+        rig.store().hub_move_pending().unwrap().as_deref(),
+        Some(SAMPLE_KEY)
+    );
+    assert_eq!(rig.choice(), before);
+    assert!(rig.settle().await);
+
+    rig.holds.calls.lock().unwrap().clear();
+    assert_no_hold(rig.yes_targeted(rig.to_peer()).await);
     rig.holds.assert_calls(
         &["hub.admit_move", "hub.cancel_move"],
         "an unbound target needs a persistent hold",
@@ -1516,13 +1783,69 @@ async fn hub_move_targeted_settles_only_when_delivery_and_capability_allow_it() 
     rig.holds.calls.lock().unwrap().clear();
     rig.holds.script(|| {
         Err(refusal(
+            Some("invalid_params"),
+            json!({"target_machine_id": "unexpected"}),
+        ))
+    });
+    assert_no_hold(rig.yes_targeted(rig.to_peer()).await);
+    rig.holds.assert_calls(
+        &["hub.admit_move"],
+        "rejection of the targeted request does not retry it as legacy",
+    );
+    assert!(rig.store().hub_move_pending().unwrap().is_none());
+    assert_eq!(rig.choice(), before);
+
+    rig.holds.calls.lock().unwrap().clear();
+    rig.holds.script(|| {
+        Err(refusal(
+            Some("hub_move_held"),
+            json!({"hold_until_ms": HOLD_UNTIL, "text": "private"}),
+        ))
+    });
+    let outcome = rig.yes_targeted(rig.to_peer()).await;
+    let HandlerOutcome::ErrorWithDetail {
+        code,
+        message,
+        detail,
+    } = outcome
+    else {
+        panic!("expected a timed refusal: {outcome:?}");
+    };
+    assert_eq!(code, "hub_move_held");
+    assert_eq!(
+        message,
+        "Another change of the main computer isn't finished yet. Try again later."
+    );
+    assert_eq!(detail, json!({"hold_until_ms": HOLD_UNTIL}));
+    rig.holds.assert_calls(
+        &["hub.admit_move"],
+        "a refused admission has no hold to cancel",
+    );
+    assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+    assert_eq!(rig.choice(), before);
+
+    rig.holds.calls.lock().unwrap().clear();
+    rig.holds
+        .script(|| Ok(json!({"admitted": true, "persistent": true})));
+    assert_no_hold(rig.yes_targeted(rig.to_peer()).await);
+    rig.holds.assert_calls(
+        &["hub.admit_move", "hub.cancel_move"],
+        "bare admission success is unclear and needs exact-key cancellation",
+    );
+    assert!(rig.store().hub_move_pending().unwrap().is_none());
+    assert_eq!(rig.choice(), before);
+
+    rig.holds.calls.lock().unwrap().clear();
+    rig.holds.script(|| {
+        Err(refusal(
             Some("join_archived_agents_present"),
             json!({"text": "private"}),
         ))
     });
-    assert_eq!(
-        error(rig.yes_targeted(rig.to_peer()).await),
-        ("join_archived_agents_present".into(), Value::Null)
+    assert_plain(
+        rig.yes_targeted(rig.to_peer()).await,
+        "join_archived_agents_present",
+        "Restore the archived Fonsos on this computer before joining another group.",
     );
     rig.holds.assert_calls(
         &["hub.admit_move"],
@@ -1545,6 +1868,244 @@ async fn hub_move_targeted_settles_only_when_delivery_and_capability_allow_it() 
         Default::default(),
         "timed admission sends no notification"
     );
+}
+
+#[tokio::test]
+async fn targeted_selections_keep_the_catalog_pin_across_confirmation() {
+    use crate::subc::{scripted_daemon, tests::phone_catalog_script_modules};
+    use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+    use subc_control::{CatalogState, ClientControlResponse};
+    use subc_protocol::manifest::CapabilityDeclarations;
+    use subc_protocol::FrameType;
+
+    struct CatalogHolds {
+        catalog: crate::subc::CatalogClient,
+        dispatch: Arc<crate::subc::ConsumerDispatchShared>,
+    }
+
+    #[async_trait::async_trait]
+    impl MoveHolds for CatalogHolds {
+        async fn usable(&self) -> bool {
+            panic!("a targeted selection must not check legacy support")
+        }
+
+        async fn call(&self, _: Vec<u8>) -> Result<Vec<u8>, LocalManagementCallError> {
+            panic!("a targeted selection must not send an unpinned call")
+        }
+
+        async fn connect(
+            self: Arc<Self>,
+            requirement: ProviderRequirement,
+        ) -> Result<Box<dyn PinnedHolds>, ProviderError> {
+            Ok(Box::new(LocalPinnedHolds {
+                provider: HubProvider::connect(&self.catalog, requirement).await?,
+                dispatch: Arc::clone(&self.dispatch),
+            }))
+        }
+    }
+
+    let mut capable =
+        crate::sharing::tests::entry(ENTORHINAL_MODULE, &["hub.admit_move"], None, true);
+    capable.state = Some(CatalogState::Running);
+    capable.incarnation = Some("capable".into());
+    capable.spawn = Some(10);
+    capable.capabilities = Some(CapabilityDeclarations {
+        provides: vec!["hub-admit-target/v1".into()],
+        requires: vec![],
+        must_never_reach: vec![],
+    });
+    let mut old = capable.clone();
+    old.incarnation = Some("old".into());
+    old.spawn = Some(11);
+    old.capabilities = None;
+    let mut unpinned = capable.clone();
+    unpinned.incarnation = None;
+    let mut restored = capable.clone();
+    restored.incarnation = Some("restored".into());
+    restored.spawn = Some(12);
+    for (set, tag) in [(false, "hub-move-pinned"), (true, "hub-set-pinned")] {
+        let rig = Rig::new(tag);
+        rig.choose(Some(OTHER));
+        let before = rig.choice();
+        rig.bind_peer_machine(OTHER);
+        let plan = rig
+            .store()
+            .hub_targeted_move_plan(rig.account.local.public(), HubMoveTarget::Peer(rig.peer))
+            .unwrap();
+        assert_eq!(
+            rig.store().hub_move_begin(&plan, SAMPLE_KEY).unwrap(),
+            HubMoveWrite::Done
+        );
+        let saved = rig.store().hub_move_recovery().unwrap();
+        let (catalog, server, _, reads) = phone_catalog_script_modules(vec![
+            (None, 1, vec![], Duration::ZERO),
+            (None, 2, vec![old.clone()], Duration::ZERO),
+            (None, 3, vec![unpinned.clone()], Duration::ZERO),
+            (None, 4, vec![capable.clone()], Duration::ZERO),
+            (None, 5, vec![old.clone()], Duration::ZERO),
+            (None, 6, vec![restored.clone()], Duration::ZERO),
+        ])
+        .await;
+        let (dispatch, mut daemon) = scripted_daemon::start_pin_capable(tag, false).await;
+        let holds = Arc::new(CatalogHolds { catalog, dispatch });
+        let runtime = &rig.f.runtime;
+        let select = |confirm| async {
+            if set {
+                crate::hub::set_with_admission(
+                    Some(runtime.clone()),
+                    Some(&Principal::Direct),
+                    &json!({"params":{"fingerprint": rig.peer.fingerprint()}}),
+                    HubLeaveActivation::for_test(true),
+                    Some(holds.clone()),
+                    confirm,
+                )
+                .await
+            } else {
+                direct(
+                    Some((runtime.clone(), holds.clone())),
+                    Some(&Principal::Direct),
+                    &json!({"params": rig.to_peer()}),
+                    HubLeaveActivation::for_test(true),
+                    confirm,
+                )
+                .await
+            }
+        };
+        let confirmations = AtomicUsize::new(0);
+        let confirm = |_| {
+            let question = confirmations.fetch_add(1, Ordering::SeqCst);
+            let holds = &holds;
+            async move {
+                if question == 0 {
+                    // The newly registered module no longer supports targeted admission.
+                    let current = holds
+                        .catalog
+                        .running_module_registration(ENTORHINAL_MODULE)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(current.pin.unwrap().spawn, 11);
+                }
+                Ok(())
+            }
+        };
+        for missing in ["provider", "capability", "pin"] {
+            assert_plain(
+                select(confirm).await,
+                "hub_move_unavailable",
+                "Update Agents and Projects before changing the main computer.",
+            );
+            assert_eq!(confirmations.load(Ordering::SeqCst), 0, "missing {missing}");
+            assert_eq!(
+                rig.store().hub_move_recovery().unwrap(),
+                saved,
+                "missing {missing}"
+            );
+            assert_eq!(rig.choice(), before, "missing {missing}");
+        }
+        rig.store().hub_move_forget(SAMPLE_KEY).unwrap();
+
+        for replaced in [true, false] {
+            let call = select(confirm);
+            tokio::pin!(call);
+            let open = tokio::select! {
+                frame = daemon.next_of(FrameType::Request) => frame,
+                result = &mut call => panic!("selection ended before opening its pinned route: {result:?}"),
+            };
+            let body: Value = serde_json::from_slice(&open.body).unwrap();
+            assert_eq!(open.header.channel, 0);
+            assert_eq!(body["op"], "route.open");
+            let pin = if replaced {
+                json!({"incarnation": "capable", "spawn": 10})
+            } else {
+                json!({"incarnation": "restored", "spawn": 12})
+            };
+            assert_eq!(body["expect_target"], pin);
+            let pending = rig.store().hub_move_recovery().unwrap().pending.unwrap();
+            assert!(pending.targeted);
+            assert_eq!(pending.target_machine_id.as_deref(), Some(OTHER));
+            if replaced {
+                daemon.send(scripted_daemon::reply(
+                    FrameType::Error,
+                    0,
+                    0,
+                    open.header.corr,
+                    br#"{"code":"target_changed","message":"spawn changed"}"#.to_vec(),
+                ));
+                let outcome = tokio::select! {
+                    result = &mut call => result,
+                    frame = daemon.next_of(FrameType::Request) => panic!("an unsent admission must not be retried or cancelled: {frame:?}"),
+                };
+                assert_no_hold(outcome);
+                assert_eq!(rig.choice(), before);
+                // Open a separate copy of the committed database; the running
+                // fixture still holds the lease on its original.
+                let copy = rig.account.dir.join("after-unsent");
+                std::fs::create_dir(&copy).unwrap();
+                let path = copy.join("store.db");
+                rusqlite::Connection::open(&rig.account.path)
+                    .unwrap()
+                    .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+                    .unwrap();
+                let reopened = FedStore::open(&StorageDescriptor {
+                    module_id: "qr-test".into(),
+                    storage_namespace: "default".into(),
+                    isolation: Isolation::Module,
+                    backend: StorageBackend::Sqlite {
+                        path: path.to_string_lossy().into_owned(),
+                    },
+                })
+                .unwrap();
+                assert_eq!(reopened.hub_move_recovery().unwrap(), Default::default());
+            } else {
+                let channel = scripted_daemon::FIRST_ROUTE_CHANNEL;
+                let epoch = scripted_daemon::ROUTE_EPOCH;
+                daemon.send(scripted_daemon::reply(
+                    FrameType::Response,
+                    0,
+                    0,
+                    open.header.corr,
+                    serde_json::to_vec(&ClientControlResponse::RouteOpen {
+                        route_channel: channel,
+                        route_epoch: epoch,
+                        request_window: None,
+                        watch_window: None,
+                    })
+                    .unwrap(),
+                ));
+                let frame = tokio::select! {
+                    frame = daemon.next_of(FrameType::Request) => frame,
+                    result = &mut call => panic!("selection ended before asking for admission: {result:?}"),
+                };
+                assert_eq!(frame.header.channel, channel);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&frame.body).unwrap(),
+                    json!({
+                        "method":"hub.admit_move",
+                        "params":{"request_key":pending.request_key, "target_machine_id":OTHER},
+                    })
+                );
+                daemon.send(scripted_daemon::reply(
+                    FrameType::Response,
+                    channel,
+                    epoch,
+                    frame.header.corr,
+                    serde_json::to_vec(
+                        &json!({"result":{"admitted":true,"hold_until_ms":HOLD_UNTIL}}),
+                    )
+                    .unwrap(),
+                ));
+                assert_done(tokio::time::timeout(SOON, call).await.unwrap());
+                assert_eq!(
+                    rig.choice().unwrap().fingerprint,
+                    Some(rig.peer.fingerprint())
+                );
+            }
+        }
+        assert_eq!(confirmations.load(Ordering::SeqCst), 2);
+        assert_eq!(reads.load(Ordering::SeqCst), 6);
+        server.await.unwrap();
+    }
 }
 
 async fn announcing_session(
