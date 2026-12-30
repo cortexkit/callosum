@@ -62,7 +62,8 @@ async fn start_anew_prints_before_call_and_waits_only_for_an_automatic_restart()
                     "ck account login --pair",
                     "ck callosum pair --computer",
                     "ck callosum pair --qr",
-                    "ck account devices remove",
+                    "Remove it with ck callosum devices remove",
+                    "only once, leave that entry there",
                     "ck auth module-secret put-back",
                 ] {
                     assert!(output.contains(command), "omitted {command}");
