@@ -272,6 +272,9 @@ fn cmd_use_shared_permissions(args: &[OsString]) -> Result<(), CliError> {
                 }
             }
             Some(true) => write_stdout(format_args!("This computer will use the permissions for all your computers without waiting for the others.\n{}\n", crate::fleet_carrier::SHARED_PERMISSIONS_USE_WARNING)),
+            // `ck account` runs this in the middle of a sign-in, where the sentence reads
+            // like a failure.
+            Some(false) if account.is_some() => Ok(()),
             Some(false) => write_stdout(format_args!("Nothing changed. There is nothing to confirm.\n")),
             None => Err(CliError::new(EXIT_FAILURE, "Connected Devices returned no valid answer")),
         }
