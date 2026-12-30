@@ -108,13 +108,19 @@ impl Phone {
     }
 
     async fn open_v2(context: &SessionPreparation, phone: &DeviceKeypair) -> Self {
-        Self::open_with_features(
+        Self::open_with_stream(
             context,
             phone,
             false,
             Some("share"),
             &HelloAnnouncement::default(),
             &[FEATURE_MGMT_V1, fed_core::session::FEATURE_SHARE_V2],
+            |stream, hello| {
+                // This phone sends no keepalives, and on a busy machine it's silent for
+                // seconds while it prepares or waits for a large call.
+                hello.keepalive_interval_ms = 10_000;
+                Box::new(stream)
+            },
         )
         .await
     }
