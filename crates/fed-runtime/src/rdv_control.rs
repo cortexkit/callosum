@@ -482,7 +482,7 @@ impl ControlHooks for CallosumControl<'_> {
     async fn apply_registry(
         &self,
         binding: Option<&str>,
-        _local: PublicKey,
+        local: PublicKey,
         update: RegistryUpdate,
     ) -> Result<(), ControlError> {
         let roster = &self.shared.roster;
@@ -527,6 +527,9 @@ impl ControlHooks for CallosumControl<'_> {
                 self.account_online().replace(binding, &rows, unix_now_ms());
                 if let Ok(secrets) = self.shared.secrets() {
                     secrets.account_contact_succeeded();
+                    secrets.note_computer_link_registry(rows.iter().any(|row| {
+                        PublicKey::from_hex(&row.x25519_pubkey_hex).ok() == Some(local)
+                    }));
                 }
             }
             RegistryUpdateView::Delta {
@@ -572,6 +575,13 @@ impl ControlHooks for CallosumControl<'_> {
                         })
                         .inspect_err(|_| roster.clear_removal_other_snapshot())?;
                     self.account_online().update(binding, &row, unix_now_ms());
+                }
+                if matches!(change, RegistryChange::Added | RegistryChange::Removed)
+                    && PublicKey::from_hex(&row.x25519_pubkey_hex).ok() == Some(local)
+                {
+                    if let Ok(secrets) = self.shared.secrets() {
+                        secrets.note_computer_link_registry(change == RegistryChange::Added);
+                    }
                 }
             }
             // This leaves the shown connection state alone: an old tombstone can

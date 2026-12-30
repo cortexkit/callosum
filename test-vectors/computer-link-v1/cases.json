@@ -1,0 +1,19 @@
+{
+  "version": "computer-link-v1",
+  "challenge_request": {
+    "device_id": "31d4ab6aceec961137917037936e60716fac573afe94d9da84a8020448dfc112"
+  },
+  "challenge_reply": {
+    "challenge": "synthetic|challenge.with-visible-ASCII_1",
+    "account_id": "01K00000000000000000000080",
+    "key_id": "01K00000000000000000000081",
+    "device_id": "31d4ab6aceec961137917037936e60716fac573afe94d9da84a8020448dfc112",
+    "linked": false,
+    "expires_at_ms": 1800000300000
+  },
+  "line": "ck-computer-link-v1|01K00000000000000000000080|01K00000000000000000000081|31d4ab6aceec961137917037936e60716fac573afe94d9da84a8020448dfc112|756d469d5eb2f1ef86835f496c5b9f2646a623e36aa4f89219ff1e9c7436e944",
+  "link_request": {
+    "challenge": "synthetic|challenge.with-visible-ASCII_1",
+    "signature": "cd5313c11e69fa0527b91fc2f23018dcfcc147f2f027d857ce6fe71f7d793e6ad28cdb181fce9edcf0fdb6a6a1cc04603dc64ef655fd94eaa48c50f512181f0f"
+  }
+}

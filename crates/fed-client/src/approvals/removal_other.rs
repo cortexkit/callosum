@@ -16,6 +16,7 @@ use super::{
 use crate::capabilities::device_route_url;
 
 mod browser;
+pub mod computer_link;
 pub use browser::{
     validate_proof, CheckedCompletion, CompletionChallenge, CompletionProof, ProofError, StartReply,
 };
@@ -113,6 +114,7 @@ impl<T> Reply<T> {
     }
 }
 
+#[derive(Clone)]
 pub struct RemovalClient {
     client: Client,
     control_url: String,
@@ -416,6 +418,8 @@ enum Route {
     Challenge,
     Decide,
     TimeCheck,
+    ComputerLinkChallenge,
+    ComputerLink,
 }
 
 type Codes = &'static [(u16, &'static str)];
@@ -463,11 +467,19 @@ impl Route {
             Self::Challenge => CHALLENGE_PATH,
             Self::Decide => OTHER_REMOVAL_PATH,
             Self::TimeCheck => "/v1/device/approvals",
+            Self::ComputerLinkChallenge => "/v1/machine/link/challenge",
+            Self::ComputerLink => "/v1/machine/link",
         }
     }
 
     fn takes_token(self) -> bool {
-        !matches!(self, Self::CompletionChallenge | Self::Complete)
+        !matches!(
+            self,
+            Self::CompletionChallenge
+                | Self::Complete
+                | Self::ComputerLinkChallenge
+                | Self::ComputerLink
+        )
     }
 
     fn refusal(self, status: u16, body: &Value) -> Failure {
@@ -500,6 +512,7 @@ impl Route {
                 COMMON, DEVICE, FEATURE, POST, TARGET, STEP_UP, SIGNATURE, DECIDE,
             ],
             Self::TimeCheck => &[COMMON, DEVICE],
+            Self::ComputerLinkChallenge | Self::ComputerLink => &[COMMON, computer_link::REFUSALS],
         };
         match lists
             .iter()

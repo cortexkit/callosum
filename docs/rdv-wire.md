@@ -992,6 +992,14 @@ service. When the enrollment is active, one half can collect before `access_read
 is true; that flag becomes true only when both halves are in. The pair still
 waits on a retryable `activation_pending` refusal without provisional access.
 
+**Linking the two entries of this computer.** Connected Devices follows the
+shared cloud contract `computer-link-v1/contract-draft-2.md`. After a join, after
+the push service confirms sign-in on startup, and once a day with up to an hour
+of spread, it asks the account service whether the two current entries are
+linked. It uses a vault token scoped to `cortexkit-computer-link` and signs a
+fixed `ck-computer-link-v1|` statement only if the service asks to move the link.
+It does not ask while the computer is leaving or held as a copy or replacement.
+
 **Removal.** Removal lists combine both rosters, are ordered by
 `(created_at_ms,removal_id)`, return 50 per page, and use an opaque cursor bound
 to the account. Self-revoke needs no unexpired device bearer. Revoking or

@@ -56,18 +56,11 @@ pub(super) fn install(
     handler: &super::FedModuleHandlerState,
     shared: &Arc<fed_runtime::runtime::Shared>,
     secrets: Arc<fed_runtime::secret_source::SecretSource>,
+    client: cortexkit_fed_client::approvals::removal_other::RemovalClient,
     renewal: Arc<fed_runtime::rdv_renew::Renewal>,
     vault: Arc<dyn fed_runtime::secret_source::vault::Vault>,
     enabled: bool,
 ) {
-    let Some(config) = shared.profile.rendezvous.as_ref() else {
-        return;
-    };
-    let Ok(client) = cortexkit_fed_client::approvals::removal_other::RemovalClient::new(config)
-    else {
-        // A removal client that could not be built must not stop other management calls.
-        return;
-    };
     let coordinator = RemovalOther::new(
         enabled,
         shared.clone(),

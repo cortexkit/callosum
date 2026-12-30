@@ -156,6 +156,34 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # which serves the device-token renewal and device name routes.
 VENDORED_FILES: dict[str, dict[str, str]] = {
     **{
+        f"test-vectors/computer-link-v1/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (synthetic computer-link-v1 signer sample)",
+            "source_path": f"test-vectors/computer-link-v1/{name}",
+        }
+        for name, sha256 in {
+            "README.md": "b1e12762de80001ca174f898432670ef4e541dab41c735c50255c9e7868f84f3",
+            "SHA256SUMS": "bf269378a6efcf342a343840a007a23d1d16bbe2ef1569fbd36d993dec1c3708",
+            "cases.json": "bba1c7796e36346bf9be6c579b8df49dfa2cfd5fd104db5970bac36c8e7610fe",
+        }.items()
+    },
+    **{
+        f"crates/fed-runtime/tests/fixtures/computer-link-v1/{name}": {
+            "sha256": sha256,
+            "source_repo": "CortexKit-scratch/shared-cloud" if name == "samples.json" else "callosum",
+            "source_path": (
+                "shared-cloud/computer-link-v1/samples.json"
+                if name == "samples.json"
+                else f"crates/fed-runtime/tests/fixtures/computer-link-v1/{name}"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "fc6fd508aabf570a3f4826af21dee76f20fd40a9917e6c80feb6d34f515749d7",
+            "SHA256SUMS": "f8dd679f5237272a217a2fcc3350fe16bdd637a9dd6b549eb1d656afa9899de8",
+            "samples.json": "589d9777ba016a4a47963f09068ccce8583d4a10baaea693ed53e96f16f9315b",
+        }.items()
+    },
+    **{
         f"test-vectors/account-devices-v1/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (production-generated account-devices-v1 samples)",

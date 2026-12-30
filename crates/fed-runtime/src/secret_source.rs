@@ -170,6 +170,8 @@ pub struct SecretSource {
     removal_other_roster: std::sync::OnceLock<Arc<crate::roster::RosterAuthority>>,
     account_move_runtime: std::sync::OnceLock<std::sync::Weak<crate::runtime::RendezvousRuntime>>,
     account_told: watch::Sender<bool>,
+    // A signed registry has confirmed sign-in; the value says whether it lists us.
+    computer_link_control: watch::Sender<Option<bool>>,
 }
 
 impl IdentityProvider for SecretSource {
@@ -225,6 +227,7 @@ impl SecretSource {
             removal_other_roster: Default::default(),
             account_move_runtime: Default::default(),
             account_told: watch::Sender::new(false),
+            computer_link_control: watch::Sender::new(None),
         }
     }
 
@@ -259,6 +262,52 @@ impl SecretSource {
     /// Whether the account has let this computer in since the start.
     pub(crate) fn account_told(&self) -> watch::Receiver<bool> {
         self.account_told.subscribe()
+    }
+
+    pub(crate) fn computer_link_control(&self) -> watch::Receiver<Option<bool>> {
+        self.computer_link_control.subscribe()
+    }
+
+    pub(crate) fn note_computer_link_registry(&self, own_entry_present: bool) {
+        self.computer_link_control.send_if_modified(|present| {
+            let next = Some(own_entry_present);
+            if *present == next {
+                return false;
+            }
+            *present = next;
+            true
+        });
+    }
+
+    pub(crate) fn computer_link_account(
+        &self,
+    ) -> Result<Option<(String, CancellationToken)>, String> {
+        if crate::rdv_pending::waiting_for_approval(self, &self.keypair)? {
+            return Ok(None);
+        }
+        let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        self.authentication_bearer_locked(&state)?
+            .map(|(bearer, _)| {
+                let account = enrollment_account(bearer).map_err(|_| "invalid device token")?;
+                Ok((account, state.cloud_session.clone()))
+            })
+            .transpose()
+    }
+
+    pub(crate) fn computer_link_account_is_current(&self, account: &str) -> bool {
+        // A concurrent credential write must settle before admitting another proof.
+        let Ok(state) = self.token.try_lock() else {
+            return false;
+        };
+        !state.cloud_session.is_cancelled()
+            && state
+                .token
+                .as_ref()
+                .ok()
+                .and_then(Option::as_deref)
+                .and_then(|token| enrollment_account(token).ok())
+                .as_deref()
+                == Some(account)
     }
 
     pub(crate) fn copy_notification(&self) -> Option<(u64, watch::Receiver<bool>)> {
@@ -722,6 +771,7 @@ impl SecretSource {
         if previous != account || state.cloud_session.is_cancelled() {
             state.cloud_session.cancel();
             state.cloud_session = CancellationToken::new();
+            self.computer_link_control.send_replace(None);
         }
         if state
             .removal_sign_in
@@ -1050,6 +1100,7 @@ impl SecretSource {
         state.pin_digest = None;
         state.dirty = false;
         self.set_approval_account(None);
+        self.computer_link_control.send_replace(None);
         self.enrollment_changes.send_replace(());
     }
 
