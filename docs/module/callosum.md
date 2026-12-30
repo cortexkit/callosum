@@ -306,6 +306,23 @@ the one in front of you. The two computers must already be paired.
   a removed computer it names the computers that came through it and are still
   paired.
 
+### Allow a new device from a server that can't ask you
+
+If your account requires approval, one of your devices must allow each new one, and it
+asks you to verify it's you. A Linux server can't ask without polkit, or if your user
+there has no password, for example because you only sign in with an SSH key. Its 12-digit
+code alone isn't enough. If another of your devices can answer, allow the new one there.
+If the server is the only device in your account:
+
+1. Give your user a password with `sudo passwd <user>`, or run
+   `ck setup operator-prompt` if the refusal names it. Then allow the new device again.
+2. If you can't, and the server has nothing yet that you'd miss, let it leave: run
+   `ck callosum devices remove this-computer` and `ck account devices remove` with its
+   key (see "Remove a device"). The new device then joins at once. Add the server again
+   with `ck account login --pair`, and allow it on the new device.
+
+If you do nothing, the new device joins by itself after the waiting time that it shows.
+
 ### Move to a new computer
 
 Let the new computer take over everything, and stop CortexKit on the old one before

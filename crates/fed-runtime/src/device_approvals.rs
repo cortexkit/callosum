@@ -401,9 +401,10 @@ pub(crate) fn question_samples(long: &str) -> Vec<Question> {
     cases
 }
 
+/// Only the service's confirmation counts. A typed code proves which device is meant,
+/// not who sits at the computer, so it never stands in, on no system.
 pub(crate) async fn confirm_answer<F, Fut>(
     summary: Question,
-    typed_code_can_stand_in: bool,
     operator: F,
     cancelled: impl Future<Output = ()>,
 ) -> Result<(), HandlerOutcome>
@@ -419,12 +420,6 @@ where
     };
     match confirmed {
         Ok(()) => Ok(()),
-        Err(error)
-            if typed_code_can_stand_in
-                && crate::cpair_runtime::presence_unavailable_is_platform_absence(&error) =>
-        {
-            Ok(())
-        }
         Err(error) => Err(crate::trust_confirmation::refused(
             &error,
             "Nothing was sent.",
@@ -551,9 +546,7 @@ where
             Pending::Join(_) => account_device_question(name, platform, AccountChange::Join),
             Pending::Removal(_) => account_device_question(name, platform, AccountChange::Remove),
         };
-        // The directly typed code can stand in for the existing approval path
-        // on unsupported platforms, not for a cancellation that keeps a device in.
-        if let Err(refusal) = confirm_answer(summary, approve, operator, &mut cancelled).await {
+        if let Err(refusal) = confirm_answer(summary, operator, &mut cancelled).await {
             return refusal;
         }
     }

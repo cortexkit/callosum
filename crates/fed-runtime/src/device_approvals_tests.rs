@@ -257,14 +257,15 @@ async fn expired_answer_preflight_renews_then_checks_the_code() {
     assert!(backend.writes.lock().unwrap().is_empty());
 }
 
-/// A daemon with no prompt on this platform lets the typed code stand; a
-/// daemon that is merely unavailable sends nothing.
+/// The right code without the service's confirmation approves nothing, also on
+/// a system that has no prompt.
 #[tokio::test]
-async fn approval_counts_only_platform_absence_as_the_operator_act() {
-    for (error, sent) in [
-        (OperatorConfirmError::PresenceUnavailable, false),
-        (OperatorConfirmError::PresenceSetupRequired, false),
-        (OperatorConfirmError::PresenceUnsupportedPlatform, true),
+async fn an_approval_never_counts_without_the_confirmation() {
+    for error in [
+        OperatorConfirmError::PresenceUnavailable,
+        OperatorConfirmError::PresenceSetupRequired,
+        OperatorConfirmError::PresenceAccountWithoutPassword,
+        OperatorConfirmError::PresenceUnsupportedPlatform,
     ] {
         let backend = Fixture::default();
         let reply = answer_with(
@@ -282,8 +283,8 @@ async fn approval_counts_only_platform_absence_as_the_operator_act() {
             std::future::pending(),
         )
         .await;
-        assert_eq!(matches!(reply, HandlerOutcome::Response(_)), sent);
-        assert_eq!(backend.writes.lock().unwrap().len(), usize::from(sent));
+        assert!(!matches!(reply, HandlerOutcome::Response(_)));
+        assert!(backend.writes.lock().unwrap().is_empty());
         if error == OperatorConfirmError::PresenceSetupRequired {
             crate::trust_confirmation::test_support::assert_setup_required(
                 &reply,

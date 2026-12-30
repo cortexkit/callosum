@@ -607,7 +607,7 @@ where
     tokio::pin!(cancelled);
     let summary = crate::device_approvals::keep_removal_summary(&view);
     if let Err(refusal) =
-        crate::device_approvals::confirm_answer(summary, false, operator, &mut cancelled).await
+        crate::device_approvals::confirm_answer(summary, operator, &mut cancelled).await
     {
         return refusal;
     }

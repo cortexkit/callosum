@@ -1848,11 +1848,11 @@ carries no reason. Apps decide on `detail.reason`, never on the message
 (`device-approval-ops-v1.6`). Approval then calls
 the daemon's `operator.confirm` with kind `enrollment` on the original route, with the summary `Let "<name>" (<platform>) join your
 account?` for a join and `Remove "<name>" (<platform>) from your account?` for a
-removal; name and platform pass through `display_safe`. On a platform where the
-daemon reports that it has no operator prompt (`operator_presence_unavailable`
-with reason `unsupported_platform`), the direct caller's typed code counts as
-the operator act, as for computer pairing. Any other refusal, error, backoff or
-cancellation before submission sends nothing.
+removal; name and platform pass through `display_safe`. Any refusal, error, backoff or cancellation before
+submission sends nothing. That includes a computer that can't ask at all: the typed
+code names the device, not the person, so it never stands in for the confirmation.
+(Until 0.1.12 it did where the daemon reports `unsupported_platform`.) Such a
+computer can't approve; the person answers on another device, or sets the prompt up.
 Cancelling a join never prompts. Cancelling a removal asks `Keep "<name>"
 (<platform>) in your account? Somebody asked to remove it.` For `rotate-token`,
 it asks `Leave the sign-in of "<name>" (<platform>) as it is? Somebody asked to
