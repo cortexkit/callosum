@@ -107,6 +107,7 @@ pub(super) struct Inventory {
     /// until the answer is stored, so nothing is pruned meanwhile.
     delivering: bool,
     watching_hub: bool,
+    pub(super) settings_retry: bool,
     shown: BTreeMap<String, Arc<Mutex<shown::Lane>>>,
 }
 
@@ -269,6 +270,33 @@ impl Inventory {
                 slot.checked = None;
             }
         }
+    }
+
+    pub(super) fn settings_need_recheck(&self, book: &FleetKeyBook, now: u64) -> bool {
+        &self.book != book
+            || self.live_setting_slots().any(|(_, slot)| {
+                slot.checked
+                    .as_ref()
+                    .and_then(|check| check.recheck_at_ms)
+                    .is_some_and(|at| at <= now)
+            })
+    }
+
+    fn live_setting_slots(&self) -> impl Iterator<Item = (&str, &Slot)> {
+        self.slots
+            .iter()
+            .filter(|(key, _)| key.starts_with("setting."))
+            .flat_map(|(key, slots)| {
+                slots
+                    .iter()
+                    .filter(|slot| slot.on_hub)
+                    .map(move |slot| (key.as_str(), slot))
+            })
+    }
+
+    pub(super) fn live_settings(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.live_setting_slots()
+            .map(|(key, slot)| (key, slot.bytes.as_ref()))
     }
 }
 
@@ -893,7 +921,7 @@ impl FleetCarrier {
 }
 
 /// What this computer says about a container that is meant for `machine`.
-fn decide(
+pub(super) fn decide(
     lease: &FleetLease,
     book: &FleetKeyBook,
     now: u64,

@@ -6204,9 +6204,24 @@ also one that names only other computers, and puts back what the current hub lac
 so after each complete reading of the bucket, before it asks its guards for the records that
 they hold (`fleet.records_held`). A container under the same key is left as it is. A record
 with a wrong signature isn't kept. One whose signer isn't known here is, up to 256 for each
-group, because another computer may know the key. Grants and settings aren't kept in this way.
+group, because another computer may know the key. Grants aren't kept in this way.
 Leaving the group clears these records, a removal from the account doesn't, and a trust
 backup doesn't carry them.
+
+For each `setting.<subject>` key, Connected Devices keeps the winning container it has seen
+for the group. The higher generation wins, then the greater record ID, compared by bytes,
+then the greater digest of the canonical record. The time does not decide. A removed setting
+is a record under the same key and follows the same order. A container that this computer
+can't verify is kept only if no verified one is kept for that key. The computer keeps up to
+256 such settings for the group and checks them again when it learns a signer's key.
+
+After a complete reading, Connected Devices puts back a kept setting if the hub has no entry
+for its key. It replaces an entry only if it can verify its own container and that container
+wins against the entry it read. It uses the revision it read for the write. If the revision
+has changed, it tries again on a later pass. It leaves an entry it can't read alone. This work
+does not affect `fleet.records_caught_up`. Connected Devices does not do this work while the
+computer is outside its account. Leaving the group clears the settings it kept. A trust backup
+does not carry them.
 
 A Connected Devices that carries denies and lifts has `fleet-deny/v1` in its manifest's
 `capabilities.provides`. An older one doesn't deliver either

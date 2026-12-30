@@ -4,6 +4,7 @@ mod catch_up;
 mod delivery;
 mod hub;
 mod inventory;
+mod kept_settings;
 mod keybook;
 mod management;
 mod membership;
@@ -505,6 +506,7 @@ pub struct FleetCarrier {
     lines_wanted: tokio::sync::Notify,
     /// Asks for a check that the hub still holds every guard's records.
     republish: tokio::sync::Notify,
+    settings_republish: tokio::sync::Notify,
     /// Counts changes a status can show.
     changed: watch::Sender<u64>,
     /// Counts changes that can give a guard something to receive, apart from
@@ -587,6 +589,7 @@ impl FleetCarrier {
             recovery_status: Mutex::default(),
             lines_wanted: tokio::sync::Notify::new(),
             republish: tokio::sync::Notify::new(),
+            settings_republish: tokio::sync::Notify::new(),
             changed: watch::Sender::new(0),
             records_wanted: watch::Sender::new(0),
             queued: watch::Sender::new(0),

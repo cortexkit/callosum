@@ -242,6 +242,7 @@ const HUB_LOCAL_STATE_SCHEMA: u32 = 123;
 const TOMBSTONE_SELF_SCHEMA: u32 = 124;
 const PERMISSION_RECOVERY_SCHEMA: u32 = 125;
 const REMOVAL_OTHER_SCHEMA: u32 = 126;
+const KEPT_SETTINGS_SCHEMA: u32 = 127;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -720,6 +721,7 @@ const EPHEMERAL_TABLES: &[&str] = &[
     // Read again from the hub. A restored computer mustn't speak for a group
     // that it may have left since the backup.
     "fleet_removals",
+    "fleet_settings_kept",
     "device_access_replays",
     // What a phone or an app said about itself, for display. It says so again
     // when it connects.
@@ -2703,11 +2705,13 @@ mod send_log;
 use send_log::*;
 
 mod fleet_carrier;
+mod fleet_settings;
 mod permission_recovery;
 pub use fleet_carrier::{
     FleetDenyWrite, FleetPublication, FleetRecordKeys, FleetRemoval, FleetReportWrite, QueuedDeny,
     SeenFleetContainer,
 };
+pub use fleet_settings::{FleetSetting, FleetSettingRank};
 pub use permission_recovery::{
     DebtGuard, DebtQuestion, DebtQuestions, DebtResync, FleetBookPermissions, RecoveryGuardAck,
     RecoveryGuardAckWrite, RecoveryHoldWrite, RecoveryIncidentScope, RecoverySkippedRemovals,

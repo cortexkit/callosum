@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     catch_up::{Footing, LinesWatch},
     inventory::{Delivery, Inventory, Sweep, DELIVERY_RETRY},
+    kept_settings::SettingSlot,
     protocol::{key_held_by_guards, Meta},
     settings::{DeliveryError, SettingsAttempt, SettingsSweep},
     Bucket, BucketEntry, FleetCarrier, FleetLease, Guard, GuardError, Guards, HubLink,
@@ -58,6 +59,7 @@ impl FleetCarrier {
                     self.drive_hub(),
                     self.drive_outbox(),
                     self.drive_republish(),
+                    self.drive_kept_settings(),
                     self.drive_lines(),
                     self.drive_returned_card(),
                     self.watch_reading(),
@@ -419,9 +421,15 @@ impl FleetCarrier {
             debt_questions,
             revision,
         } = start;
-        let hub_keys = cut
-            .as_ref()
-            .map(|cut| HubKeys::new(self, footing.link.clone(), inventory.0, &cut.entries));
+        let hub_keys = cut.as_ref().map(|cut| {
+            HubKeys::new(
+                self,
+                &lease.id,
+                footing.link.clone(),
+                inventory.0,
+                &cut.entries,
+            )
+        });
         let (through, mut loaded, mut changes) = match cut {
             Some(cut) => (Some(cut.through), Some(cut.entries), cut.changes),
             None => (
@@ -734,6 +742,23 @@ impl FleetCarrier {
             let mut inventory = inventory.lock().unwrap_or_else(|p| p.into_inner());
             if !inventory.claim(cut) {
                 return Err("a newer cut replaced this one".into());
+            }
+            if !matches!(mode, SweepMode::Offline) {
+                let recheck = loaded.is_some()
+                    || inventory.settings_retry
+                    || inventory.settings_need_recheck(&book, fed_core::time::now_ms());
+                let current = (recheck && loaded.is_none())
+                    .then(|| inventory.live_settings()).into_iter().flatten();
+                let entries = loaded.iter().flatten().chain(&updates).filter_map(|entry| {
+                    entry.key.starts_with("setting.").then_some(())?;
+                    Some((entry.key.as_str(), entry.bytes.as_deref()?))
+                });
+                let remembered = carrier.remember_settings(&lease, &book, recheck, current.chain(entries));
+                inventory.settings_retry = remembered.is_err();
+                match remembered {
+                    Ok(()) => carrier.settings_checked(cut),
+                    Err(error) => tracing::debug!(target: "runtime", %error, "could not keep shared settings from the hub"),
+                }
             }
             if let Some(entries) = loaded {
                 inventory.load(&lease, entries);
@@ -1419,6 +1444,7 @@ enum Done {
 /// as a cut is followed.
 struct HubKeys<'a> {
     carrier: &'a FleetCarrier,
+    fleet: &'a str,
     /// The keys that the cut's first reading had.
     first: BTreeSet<String>,
 }
@@ -1428,7 +1454,11 @@ pub(super) struct HeldKeys {
     pub link: Option<HubLink>,
     pub keys: BTreeSet<String>,
     /// The number of the cut.
-    cut: u64,
+    pub(super) cut: u64,
+    pub(super) settings: BTreeMap<String, SettingSlot>,
+    /// Save the settings from the bucket reading before trying to put any back.
+    /// Guard delivery and catch-up do not wait for settings to be put back.
+    pub(super) settings_checked: bool,
     /// The keys of the removals that this computer keeps and that belong on the hub.
     /// `None` until all of them were put there while this cut was followed.
     expected: Option<BTreeSet<String>>,
@@ -1451,6 +1481,17 @@ impl FleetCarrier {
         held.as_ref().map(|held| held.cut)
     }
 
+    fn settings_checked(&self, cut: u64) {
+        let mut held = self.hub_keys.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(held) = held
+            .as_mut()
+            .filter(|held| held.cut == cut && !held.settings_checked)
+        {
+            held.settings_checked = true;
+            self.settings_republish.notify_one();
+        }
+    }
+
     /// Every removal with one of these keys was put on the hub. That counts only
     /// for the cut that was followed when it began: a later one can be of another
     /// hub.
@@ -1468,6 +1509,7 @@ impl FleetCarrier {
 impl<'a> HubKeys<'a> {
     fn new(
         carrier: &'a FleetCarrier,
+        fleet: &'a str,
         link: Option<HubLink>,
         cut: u64,
         entries: &[BucketEntry],
@@ -1477,15 +1519,28 @@ impl<'a> HubKeys<'a> {
             .filter(|entry| entry.bytes.is_some() && key_held_by_guards(&entry.key))
             .map(|entry| entry.key.clone())
             .collect();
+        let mut settings = BTreeMap::new();
+        for entry in entries
+            .iter()
+            .filter(|entry| entry.key.starts_with("setting."))
+        {
+            SettingSlot::follow(&mut settings, fleet, entry);
+        }
         *carrier.hub_keys.lock().unwrap_or_else(|p| p.into_inner()) = Some(HeldKeys {
             link,
             keys: first.clone(),
             cut,
             expected: None,
+            settings,
+            settings_checked: false,
         });
         carrier.republish.notify_one();
         carrier.lines_wanted.notify_one();
-        Self { carrier, first }
+        Self {
+            carrier,
+            fleet,
+            first,
+        }
     }
 
     fn kept_removals(&self) -> KeptRemovals {
@@ -1507,7 +1562,8 @@ impl<'a> HubKeys<'a> {
 
     fn follow(&self, next: Option<Result<BucketEntry, String>>) -> Result<BucketEntry, String> {
         let entry = next.ok_or("fleet records watch ended")??;
-        if key_held_by_guards(&entry.key) {
+        let setting = entry.key.starts_with("setting.");
+        if setting || key_held_by_guards(&entry.key) {
             let mut held = self
                 .carrier
                 .hub_keys
@@ -1516,7 +1572,10 @@ impl<'a> HubKeys<'a> {
             let Some(held) = held.as_mut() else {
                 return Ok(entry);
             };
-            if entry.bytes.is_some() {
+            if setting {
+                SettingSlot::follow(&mut held.settings, self.fleet, &entry);
+                held.settings_checked = false;
+            } else if entry.bytes.is_some() {
                 held.keys.insert(entry.key.clone());
             } else {
                 held.keys.remove(&entry.key);
