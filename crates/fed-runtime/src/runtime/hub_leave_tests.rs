@@ -41,22 +41,44 @@ struct Services {
     join_id: StdMutex<&'static str>,
     after_prepare: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
     before_finalize_reply: StdMutex<Option<oneshot::Receiver<()>>>,
+    before_status_reply: StdMutex<Option<oneshot::Receiver<()>>>,
+    require_bus_registration: bool,
+    bus_unavailable: Notify,
+    aborted_keys: StdMutex<std::collections::BTreeSet<String>>,
     call_times: StdMutex<Vec<tokio::time::Instant>>,
     called: Notify,
 }
 
 impl Services {
     fn new(rig: &Rig) -> Arc<Self> {
+        Self::with_catalog(
+            &rig.f,
+            rig.holds.clone(),
+            rig.choice().map_or(0, |choice| choice.generation),
+            false,
+        )
+    }
+
+    fn with_catalog(
+        f: &InventoryFixture,
+        moves: Arc<Holds>,
+        generation: u64,
+        require_bus_registration: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            moves: rig.holds.clone(),
-            catalog: rig.f.shared.catalog_tx.subscribe(),
+            moves,
+            catalog: f.shared.catalog_tx.subscribe(),
             calls: Default::default(),
             scripts: Default::default(),
             requirements: Default::default(),
-            generation: rig.choice().map_or(0, |choice| choice.generation),
+            generation,
             join_id: StdMutex::new(JOIN),
             after_prepare: Default::default(),
             before_finalize_reply: Default::default(),
+            before_status_reply: Default::default(),
+            require_bus_registration,
+            bus_unavailable: Default::default(),
+            aborted_keys: Default::default(),
             call_times: Default::default(),
             called: Default::default(),
         })
@@ -107,6 +129,9 @@ impl MoveHolds for Services {
         ) {
             return self.moves.clone().connect(requirement).await;
         }
+        if requirement == ProviderRequirement::Leave && self.moves.absent.load(Ordering::SeqCst) {
+            return Err(ProviderError::Unavailable);
+        }
         let mut next = self.requirements.lock().unwrap();
         if next
             .as_ref()
@@ -115,9 +140,35 @@ impl MoveHolds for Services {
             return Err(next.take().unwrap().1);
         }
         drop(next);
-        let pin = (requirement == ProviderRequirement::OwnHubRead)
-            .then(|| crate::runtime::hub::ckbus_target_pin(&self.catalog.borrow()))
-            .flatten();
+        let pin = if requirement == ProviderRequirement::OwnHubRead {
+            let catalog = self.catalog.borrow();
+            let pin = crate::runtime::hub::ckbus_target_pin(&catalog);
+            if self.require_bus_registration {
+                let result = if pin.is_none() {
+                    Err(ProviderError::Unavailable)
+                } else if !catalog
+                    .as_ref()
+                    .and_then(|current| current.as_ref().ok())
+                    .and_then(|current| current.phone_declarations.get("ckbus"))
+                    .is_some_and(|entry| {
+                        entry
+                            .management_descriptions
+                            .contains_key("ckbus.own_hub_read")
+                    })
+                {
+                    Err(ProviderError::Unsupported)
+                } else {
+                    Ok(())
+                };
+                if result.is_err() {
+                    self.bus_unavailable.notify_one();
+                    result?;
+                }
+            }
+            pin
+        } else {
+            None
+        };
         Ok(Box::new((self, requirement, pin)))
     }
 }
@@ -155,7 +206,21 @@ impl PinnedHolds
                 wait.await.unwrap();
             }
         }
+        if method == "ckbus.hub_status" {
+            let wait = services.before_status_reply.lock().unwrap().take();
+            if let Some(wait) = wait {
+                wait.await.unwrap();
+            }
+        }
         if method == "hub.leave_prepare" {
+            if services
+                .aborted_keys
+                .lock()
+                .unwrap()
+                .contains(value["params"]["request_key"].as_str().unwrap())
+            {
+                return Err(provider_refusal("request_key_reused"));
+            }
             let change = services.after_prepare.lock().unwrap().take();
             if let Some(change) = change {
                 change();
@@ -181,7 +246,15 @@ impl PinnedHolds
                 _ => panic!("unexpected call: {method}"),
             }
         };
-        request.decode_success(&serde_json::to_vec(&answer).unwrap())
+        let reply = request.decode_success(&serde_json::to_vec(&answer).unwrap())?;
+        if method == "hub.leave_abort" && matches!(reply, HubReply::Acknowledged) {
+            services
+                .aborted_keys
+                .lock()
+                .unwrap()
+                .insert(value["params"]["request_key"].as_str().unwrap().into());
+        }
+        Ok(reply)
     }
 }
 
@@ -291,7 +364,11 @@ fn bus_principal() -> Principal {
 }
 
 fn publish_bus(rig: &Rig, spawn: Option<u64>) {
-    rig.f.shared.catalog_tx.send_modify(|current| {
+    publish_bus_registration(&rig.f, spawn, true);
+}
+
+fn publish_bus_registration(f: &InventoryFixture, spawn: Option<u64>, supports_resume: bool) {
+    f.shared.catalog_tx.send_modify(|current| {
         let previous = crate::runtime::hub::ckbus_target_pin(current);
         let current = current.get_or_insert_with(|| {
             Ok(Arc::new(crate::subc::LocalCatalog {
@@ -310,7 +387,11 @@ fn publish_bus(rig: &Rig, spawn: Option<u64>) {
             entries.insert(
                 "ckbus".into(),
                 crate::subc::ModulePhoneDeclaration {
-                    management_descriptions: Default::default(),
+                    management_descriptions: if supports_resume {
+                        [("ckbus.own_hub_read".into(), "Read the installed hub".into())].into()
+                    } else {
+                        Default::default()
+                    },
                     unread: false,
                     operations: Default::default(),
                     module_name: "ckbus".into(),
@@ -322,8 +403,7 @@ fn publish_bus(rig: &Rig, spawn: Option<u64>) {
         } else {
             entries.remove("ckbus");
         }
-        rig.f
-            .shared
+        f.shared
             .health
             .hub_bus_readiness
             .registration_changed(previous.as_ref(), catalog.target_pin("ckbus").as_ref());
@@ -339,8 +419,12 @@ fn bus_params(resume: bool) -> Value {
 }
 
 async fn bus_read(rig: &Rig, resume: bool) -> HandlerOutcome {
+    bus_read_from(&rig.f, resume).await
+}
+
+async fn bus_read_from(f: &InventoryFixture, resume: bool) -> HandlerOutcome {
     crate::hub::read(
-        Some(rig.f.runtime.clone()),
+        Some(f.runtime.clone()),
         Some(&bus_principal()),
         &bus_params(resume),
     )
@@ -362,7 +446,11 @@ struct BusWatch {
 
 impl BusWatch {
     fn open(rig: &Rig, resume: bool) -> Self {
-        let runtime = rig.f.runtime.clone();
+        Self::open_from(&rig.f, resume)
+    }
+
+    fn open_from(f: &InventoryFixture, resume: bool) -> Self {
+        let runtime = f.runtime.clone();
         let (send, rows) = tokio::sync::mpsc::unbounded_channel();
         let ended = tokio_util::sync::CancellationToken::new();
         let cancelled = ended.clone().cancelled_owned();
@@ -558,6 +646,166 @@ async fn hub_leave_legacy_bus_watch_lags_even_if_it_misses_the_pending_state() {
         error(tokio::time::timeout(SOON, job).await.unwrap().unwrap()).0,
         "lagged"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn hub_leave_recovery_waits_for_the_current_bus_after_restart() {
+    for (tag, bus_first, replace_with) in [
+        ("leave-bus-first", true, None),
+        ("leave-callosum-first", false, None),
+        ("leave-bus-replaced", true, Some(true)),
+        ("leave-bus-downgraded", true, Some(false)),
+    ] {
+        let rig = joined(tag);
+        publish_bus(&rig, Some(1));
+        seed_binding(&rig);
+        let services = Services::new(&rig);
+        script_finalize_bus(&services, json!({"own_hub":null}), None);
+        assert_eq!(
+            error(leave_for_real(&rig, &services).await).0,
+            "hub_leave_pending"
+        );
+        let calls = services.take_calls(&[VERIFY_PREPARED, &["ckbus.own_hub_read"]].concat());
+        let finalize_params =
+            json!({"request_key":calls[3]["params"]["request_key"], "reservation_id":RESERVATION});
+        let pending = rig.store().hub_leave_status().unwrap();
+        assert!(matches!(&pending, HubLeaveStatus::Pending { leave, .. }
+            if leave.request_key == finalize_params["request_key"] && leave.reservation_id == RESERVATION && leave.own_hub_id == OWN));
+
+        let restarted = restart_from_saved_store(&rig);
+        let store = &restarted.shared.store;
+        let services = Services::with_catalog(&restarted, Arc::default(), 0, true);
+        let (reply, wait) = oneshot::channel();
+        *services.before_status_reply.lock().unwrap() = Some(wait);
+        services.script("ckbus.hub_status", Ok(own_linked()));
+        if bus_first {
+            publish_bus_registration(&restarted, Some(2), true);
+        }
+        let mut watch = BusWatch::open_from(&restarted, true);
+        assert_eq!(
+            error(bus_read_from(&restarted, true).await).0,
+            "fed_not_ready"
+        );
+        assert_eq!(store.hub_leave_status().unwrap(), pending);
+
+        let recovery = tokio::spawn({
+            let shared = restarted.shared.clone();
+            let holds: Arc<dyn MoveHolds> = services.clone();
+            async move { recover(&shared, &holds, false).await }
+        });
+        if !bus_first {
+            tokio::time::timeout(SOON, services.bus_unavailable.notified())
+                .await
+                .unwrap();
+            watch.no_row().await;
+            services.take_calls(&[]);
+            publish_bus_registration(&restarted, Some(2), true);
+        }
+        let row = pending_row(&rig);
+        assert_eq!(watch.row().await, row);
+        services.wait_for_calls(2).await;
+        services.take_calls(&["ckbus.own_hub_read", "ckbus.hub_status"]);
+        assert_eq!(store.hub_leave_status().unwrap(), pending);
+        assert!(store.hub_move_recovery().unwrap().null_binding);
+
+        let expected = if let Some(current) = replace_with {
+            if current {
+                services.script("ckbus.hub_status", Ok(own_linked()));
+            }
+            publish_bus_registration(&restarted, Some(3), current);
+            watch.expect_error("lagged").await;
+            assert_eq!(
+                error(bus_read_from(&restarted, false).await).0,
+                "fed_not_ready"
+            );
+            assert_eq!(
+                error(bus_read_from(&restarted, true).await).0,
+                "fed_not_ready"
+            );
+            watch = BusWatch::open_from(&restarted, current);
+            if !current {
+                watch.expect_error("fed_not_ready").await;
+                reply.send(()).unwrap();
+                tokio::select! {
+                    result = tokio::time::timeout(SOON, services.bus_unavailable.notified()) => result.unwrap(),
+                    () = services.wait_for_calls(1) => panic!("a linked reply from the replaced bus must not send finalize"),
+                }
+                tokio::time::sleep(RECOVERY_INTERVAL * 2).await;
+                services.take_calls(&[]);
+                assert_eq!(store.hub_leave_status().unwrap(), pending);
+                assert!(store.hub_move_recovery().unwrap().null_binding);
+                assert_eq!(
+                    error(bus_read_from(&restarted, false).await).0,
+                    "fed_not_ready"
+                );
+                services.script("ckbus.hub_status", Ok(own_linked()));
+                publish_bus_registration(&restarted, Some(4), true);
+                watch = BusWatch::open_from(&restarted, true);
+            } else {
+                reply.send(()).unwrap();
+            }
+            &[
+                "ckbus.own_hub_read",
+                "ckbus.hub_status",
+                "hub.leave_finalize",
+            ][..]
+        } else {
+            reply.send(()).unwrap();
+            &["hub.leave_finalize"][..]
+        };
+
+        let mut updates = store.management_signals.subscribe_hub();
+        tokio::time::timeout(SOON, async {
+            while store.hub_leave_status().unwrap() == pending {
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            services.take_calls(expected).last().unwrap()["params"],
+            finalize_params
+        );
+        assert_eq!(
+            store.hub_leave_status().unwrap(),
+            HubLeaveStatus::Finalized { role_revision: 1 }
+        );
+        assert!(!store.hub_move_recovery().unwrap().null_binding);
+        let mut finalized = row.clone();
+        finalized["hub"]
+            .as_object_mut()
+            .unwrap()
+            .remove("resume_hub_id");
+        let observed = watch.row().await;
+        assert_eq!(
+            if observed == row {
+                watch.row().await
+            } else {
+                observed
+            },
+            finalized
+        );
+        assert_eq!(
+            read_value(bus_read_from(&restarted, false).await),
+            finalized
+        );
+        watch.close().await;
+        recovery.abort();
+        assert!(recovery.await.unwrap_err().is_cancelled());
+        assert_success(
+            leave::direct(
+                Some(restarted.runtime.clone()),
+                Some(&Principal::Direct),
+                &json!({"params":{}}),
+                HubLeaveActivation::for_test(false),
+                Some(services.clone()),
+                no_question,
+                None,
+            )
+            .await,
+        );
+        services.take_calls(&[]);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -761,6 +1009,7 @@ async fn hub_leave_finalization_retries_the_saved_reservation_until_the_save_lan
         services.script("ckbus.own_hub_read", Ok(own_hub(Value::Null)));
         services.script("ckbus.hub_status", Ok(json!({"linked":true,"generation":services.generation.to_string(),"hub":{"id":REMOTE}})));
     }
+    crate::blocking::fault::arm_panic("save main computer leave finalization");
     // Keep the successful post-commit provider reply independent of the failing save.
     for retry in 0..7 {
         let detail = if retry == 6 {
@@ -810,6 +1059,29 @@ async fn hub_leave_finalization_retries_the_saved_reservation_until_the_save_lan
         matches!(rig.store().hub_leave_status().unwrap(), HubLeaveStatus::Pending { leave, .. } if leave.own_hub_id == OWN && leave.reservation_id == RESERVATION)
     );
     assert!(rig.store().hub_move_recovery().unwrap().null_binding);
+    for active in [true, false] {
+        assert_eq!(
+            error(
+                rig.ask_with_activation(rig.to_self(), active, no_question)
+                    .await
+            )
+            .0,
+            "hub_leave_pending"
+        );
+        for params in [
+            json!({"self":true}),
+            json!({"clear":true}),
+            json!({"fingerprint":rig.peer.fingerprint()}),
+            json!({"self":true,"after_pairing":true}),
+        ] {
+            assert_eq!(
+                error(rig.set(params, active, no_question).await).0,
+                "hub_leave_pending"
+            );
+        }
+    }
+    rig.holds
+        .assert_calls(&[], "an unconfirmed finalization still fences selections");
     let crate::store::EffectiveHubChoice::Detached(detached) =
         rig.store().hub_effective_role(&rig.own()).unwrap().choice
     else {
@@ -1458,6 +1730,114 @@ async fn hub_leave_abort_needs_a_saved_removal_and_never_asks_on_a_retry() {
     assert_eq!(rig.choice(), before);
 }
 
+#[tokio::test]
+async fn hub_leave_recovery_aborts_a_delayed_prepare_before_it_can_reserve() {
+    use crate::runtime::hub_provider::LeavePreview;
+
+    let rig = joined("leave-delayed-prepare");
+    let services = Services::new(&rig);
+    let before = rig.choice();
+    let plan = rig
+        .store()
+        .hub_targeted_move_plan(rig.account.local.public(), HubMoveTarget::Own)
+        .unwrap();
+    let no_session = |_, _| None::<((), String)>;
+    services.script("hub.leave_prepare", Err(ProviderError::Unclear(None)));
+    services.script("hub.leave_abort", Err(ProviderError::Unclear(None)));
+    assert_eq!(
+        error(leave_for_real(&rig, &services).await).0,
+        "hub_leave_aborting"
+    );
+    let calls = services.take_calls(&[PREPARE, &["hub.leave_abort"]].concat());
+    let delayed = &calls[3];
+    let key = delayed["params"]["request_key"].as_str().unwrap();
+    assert_eq!(calls[4]["params"], json!({"request_key":key}));
+
+    rig.holds.absent.store(true, Ordering::SeqCst);
+    let restarted = restart_from_saved_store(&rig);
+    for f in [&rig.f, &restarted] {
+        let holds: Arc<dyn MoveHolds> = services.clone();
+        assert_eq!(
+            error(
+                direct(
+                    Some((f.runtime.clone(), holds)),
+                    Some(&Principal::Direct),
+                    &json!({"params":rig.to_self()}),
+                    HubLeaveActivation::for_test(true),
+                    no_question,
+                )
+                .await
+            )
+            .0,
+            "hub_leave_aborting"
+        );
+        let store = &f.shared.store;
+        assert_eq!(
+            store.hub_leave_status().unwrap(),
+            HubLeaveStatus::Intent(key.into())
+        );
+        assert!(store.hub_move_recovery().unwrap().pending.is_none());
+        assert_eq!(store.hub_read().unwrap().map(|row| row.choice), before);
+    }
+    assert_eq!(
+        rig.store().hub_move_begin(&plan, FLEET).unwrap(),
+        HubMoveWrite::LeaveAborting
+    );
+    assert_eq!(
+        rig.store()
+            .hub_move_commit_hold(&plan, FLEET, HubMoveHold::Persistent, no_session)
+            .unwrap(),
+        HubMoveWrite::LeaveAborting
+    );
+    services.take_calls(&[]);
+    rig.holds
+        .assert_calls(&[], "the move cannot clear a leave intent");
+
+    rig.holds.absent.store(false, Ordering::SeqCst);
+    let holds: Arc<dyn MoveHolds> = services.clone();
+    tokio::time::timeout(SOON, recover(&restarted.shared, &holds, true))
+        .await
+        .unwrap();
+    assert_eq!(
+        services.take_calls(&["hub.leave_abort"])[0]["params"],
+        json!({"request_key":key})
+    );
+    assert_eq!(
+        restarted.shared.store.hub_leave_status().unwrap(),
+        HubLeaveStatus::None
+    );
+
+    // Let the transport deliver the original prepare only after recovery's abort.
+    let service = holds.connect(ProviderRequirement::Leave).await.unwrap();
+    let preview = LeavePreview {
+        fleet_id: FLEET.into(),
+        hub_id: REMOTE.into(),
+        installed_hub_id: OWN.into(),
+        join_id: JOIN.into(),
+    };
+    assert!(
+        matches!(service.call(HubRequest::LeavePrepare { request_key: key, preview: &preview }).await,
+        Err(ProviderError::Refused { code, .. }) if code == "request_key_reused")
+    );
+    assert_eq!(
+        services.take_calls(&["hub.leave_prepare"]).as_slice(),
+        std::slice::from_ref(delayed)
+    );
+    assert_eq!(
+        restarted.shared.store.hub_leave_status().unwrap(),
+        HubLeaveStatus::None
+    );
+    assert_eq!(
+        restarted
+            .shared
+            .store
+            .hub_read()
+            .unwrap()
+            .map(|row| row.choice),
+        before
+    );
+}
+
 fn write_test_detachment(
     path: &std::path::Path,
     prepared: &PreparedLeave,
@@ -1564,10 +1944,13 @@ async fn hub_leave_reconciles_commit_failure_before_aborting() {
     );
 
     rig.sql("DROP TRIGGER refuse_commit");
+    *services.after_prepare.lock().unwrap() = Some(Box::new(|| {
+        crate::blocking::fault::arm_panic("read main computer leave status");
+    }));
     script_finalize_bus(&services, json!({"own_hub":null}), None);
     let answer = ask_with_commit(&rig, &services, |_| async { Ok(()) }, Some(commit)).await;
     assert_eq!(error(answer).0, "hub_leave_pending");
-    let calls = services.take_calls(&[VERIFY_PREPARED, &["ckbus.own_hub_read"]].concat());
+    let calls = services.take_calls(VERIFY_PREPARED);
     let key = calls[3]["params"]["request_key"].as_str().unwrap();
     assert!(
         matches!(rig.store().hub_leave_status().unwrap(), HubLeaveStatus::Pending { leave, .. }
@@ -1576,7 +1959,7 @@ async fn hub_leave_reconciles_commit_failure_before_aborting() {
     tokio::time::timeout(SOON, recover(&rig.f.shared, &holds, true))
         .await
         .unwrap();
-    services.take_calls(&[]);
+    services.take_calls(&["ckbus.own_hub_read"]);
     assert_eq!(rig.choice(), before);
 }
 
@@ -1591,6 +1974,36 @@ async fn hub_leave_settles_move_work_before_and_after_the_question() {
         error(ask(&rig, &services, no_question).await).0,
         "hub_move_held"
     );
+    let restarted = restart_from_saved_store(&rig);
+    let store = &restarted.shared.store;
+    assert_eq!(
+        error(
+            leave::direct(
+                Some(restarted.runtime.clone()),
+                Some(&Principal::Direct),
+                &json!({"params":{}}),
+                HubLeaveActivation::for_test(true),
+                Some(services.clone()),
+                no_question,
+                None,
+            )
+            .await
+        )
+        .0,
+        "hub_move_held"
+    );
+    assert_eq!(
+        store
+            .hub_move_recovery()
+            .unwrap()
+            .pending
+            .unwrap()
+            .request_key,
+        JOIN
+    );
+    assert_eq!(store.hub_leave_status().unwrap(), HubLeaveStatus::None);
+    rig.holds
+        .assert_calls(&[], "the unavailable provider cannot settle the move");
     services.take_calls(&[]);
     rig.holds.absent.store(false, Ordering::SeqCst);
     let answer = ask(&rig, &services, |_| {
@@ -1945,7 +2358,7 @@ async fn hub_leave_never_prepares_after_a_failed_or_uncertain_intent_save() {
 
 #[tokio::test]
 async fn hub_leave_reconciles_a_landed_save_only_by_its_exact_key() {
-    use crate::store::{HubLeaveBegin, HubLeaveIntent, HubLeaveTargetRead};
+    use crate::store::{HubLeaveBegin, HubLeaveCommit, HubLeaveIntent, HubLeaveTargetRead};
 
     let rig = joined("leave-unknown-save-key");
     let services = Services::new(&rig);
@@ -1965,10 +2378,49 @@ async fn hub_leave_reconciles_a_landed_save_only_by_its_exact_key() {
         own_generation: None,
         target,
     };
+    let pending_move = format!("INSERT INTO hub_move_pending (singleton, request_key, target_admission) VALUES (1, '{FLEET}', 1)");
+    rig.sql(&pending_move);
+    assert_eq!(
+        store.hub_leave_begin(&own, &intent).unwrap(),
+        HubLeaveBegin::MoveHeld
+    );
+    assert_eq!(
+        store
+            .hub_move_recovery()
+            .unwrap()
+            .pending
+            .unwrap()
+            .request_key,
+        FLEET
+    );
+    assert_eq!(store.hub_leave_status().unwrap(), HubLeaveStatus::None);
+    rig.sql("DELETE FROM hub_move_pending");
     assert_eq!(
         store.hub_leave_begin(&own, &intent).unwrap(),
         HubLeaveBegin::Saved
     );
+    // Exercise the commit check independently of the earlier begin check.
+    rig.sql(&pending_move);
+    assert_eq!(
+        store
+            .hub_leave_commit(&own, &intent, RESERVATION, "007")
+            .unwrap(),
+        HubLeaveCommit::Changed
+    );
+    assert_eq!(
+        store
+            .hub_move_recovery()
+            .unwrap()
+            .pending
+            .unwrap()
+            .request_key,
+        FLEET
+    );
+    assert_eq!(
+        store.hub_leave_status().unwrap(),
+        HubLeaveStatus::Intent(JOIN.into())
+    );
+    rig.sql("DELETE FROM hub_move_pending");
     leave::reconcile_intent_save(store, &holds, FLEET).await;
     services.take_calls(&[]);
     assert_eq!(
