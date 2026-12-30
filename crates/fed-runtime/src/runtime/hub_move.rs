@@ -47,7 +47,7 @@ pub const CAPABILITY: &str = "hub-move/v1";
 const HOLD_CAPABILITY: &str = "hub-move-callosum/v1";
 const UNAVAILABLE: &str = "hub_move_unavailable";
 const HOLD_CALL_TIMEOUT: Duration = Duration::from_secs(10);
-const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
+pub(super) const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Agents and Projects on this computer, which keeps Fonsos from moving between
 /// computers while the main computer changes.
@@ -1381,7 +1381,7 @@ async fn refine(shared: &Shared, holds: &Arc<dyn MoveHolds>) -> bool {
     deliver(store, holds, &shared.health, sent, true).await
 }
 
-/// Recover unfinished moves and leave aborts, regardless of activation.
+/// Recover unfinished moves and leaves, regardless of activation.
 pub fn spawn_hub_move_recovery(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
     let holds: Arc<dyn MoveHolds> = Arc::new(LocalHolds(Arc::clone(&shared)));
     tokio::spawn(async move {
@@ -1408,24 +1408,34 @@ async fn recover_on_registration(
     stop_when_settled: bool,
     mut registration: watch::Receiver<Option<Value>>,
 ) {
+    use super::hub_leave::{recover_finalize, recover_leave_under_turn, Registrations};
+    let mut catalog = shared.catalog_tx.subscribe();
     let mut hub_updates = shared.store.management_signals.subscribe_hub();
     let sessions = shared.health.hub_sessions();
     loop {
         // Mark it seen first, so a restart during the attempt causes another one.
-        registration.borrow_and_update();
+        let ento = registration.borrow_and_update().clone();
+        catalog.borrow_and_update();
+        let registrations = Registrations::read(shared, ento);
+        let bus_registration = registrations.bus.clone();
         hub_updates.borrow_and_update();
-        let (moves_settled, abort_settled) = {
+        let (moves_settled, leave) = {
             let mut turn = shared.store.hub_move_turn.lock().await;
-            let abort_settled =
-                super::hub_leave::recover_abort_under_turn(&shared.store, holds, &mut turn).await;
+            let leave = recover_leave_under_turn(&shared.store, holds, &mut turn).await;
             (
                 settle_previous(&shared.store, holds, &shared.health).await,
-                abort_settled,
+                leave,
             )
         };
+        let abort_unsettled = leave.is_err();
+        let retry_finalize = if let Ok(Some((revision, pending))) = leave {
+            recover_finalize(shared, holds, revision, pending, registrations).await
+        } else {
+            None
+        };
         let move_settled = moves_settled && refine(shared, holds).await;
-        let retry = !move_settled || !abort_settled;
-        if stop_when_settled && !retry {
+        let retry = !move_settled || abort_unsettled;
+        if stop_when_settled && !retry && retry_finalize.is_none() {
             return;
         }
         tokio::select! {
@@ -1434,7 +1444,9 @@ async fn recover_on_registration(
             _ = hub_updates.changed(), if move_settled => {}
             // A new registration may have the required capability again.
             _ = registration.changed() => {}
+            _ = catalog.wait_for(|value| super::hub::ckbus_target_pin(value) != bus_registration) => {}
             () = tokio::time::sleep(RECOVERY_INTERVAL), if retry => {}
+            () = tokio::time::sleep_until(retry_finalize.unwrap_or_else(tokio::time::Instant::now)), if retry_finalize.is_some() => {}
         }
     }
 }

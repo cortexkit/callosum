@@ -171,13 +171,6 @@ pub(crate) enum HubRequest<'a> {
     LeaveAbort {
         request_key: &'a str,
     },
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "The leave workflow will finalize saved reservations"
-        )
-    )]
     LeaveFinalize {
         request_key: &'a str,
         reservation_id: &'a str,

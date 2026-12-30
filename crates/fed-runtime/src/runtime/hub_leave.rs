@@ -1,4 +1,8 @@
-//! Proof and confirmation for leaving an unfinished join, before changing the local role.
+//! Proof and confirmation for leaving an unfinished join, and recovery of the local switch.
+
+#[path = "hub_leave_finalize.rs"]
+mod finalize;
+pub(super) use finalize::{recover_finalize, FinalizeRetries, Registrations};
 
 use super::hub_move::{settle_saved, MoveHolds, PinnedHolds};
 use super::hub_provider::{
@@ -6,9 +10,10 @@ use super::hub_provider::{
 };
 use super::RendezvousRuntime;
 use crate::hub::{self, HubLeaveActivation, HubQuestion};
+pub(super) use crate::store::HubLeaveCommit as LeaveCommit;
 use crate::store::{
     FedStore, HubLeaveBegin, HubLeaveIntent, HubLeaveStatus, HubLeaveTarget, HubLeaveTargetRead,
-    HubMoveTurn,
+    HubMoveTurn, PendingHubLeave,
 };
 use crate::trust_confirmation::Question;
 use cortexkit_store::StoreError;
@@ -20,12 +25,6 @@ use subc_protocol::Principal;
 pub(super) struct PreparedLeave {
     pub(super) intent: HubLeaveIntent,
     pub(super) reservation_id: String,
-}
-
-pub(super) enum LeaveCommit {
-    Saved,
-    Changed,
-    SaveUnknown,
 }
 
 /// The commit must compare the exact intent and target in one immediate transaction,
@@ -41,6 +40,54 @@ pub(super) trait CommitLeave: Send + Sync {
         prepared: &PreparedLeave,
         previous_generation: &str,
     ) -> Result<LeaveCommit, StoreError>;
+}
+
+pub(super) struct StoreCommit;
+
+impl CommitLeave for StoreCommit {
+    fn commit(
+        &self,
+        store: &FedStore,
+        own_fingerprint: &str,
+        prepared: &PreparedLeave,
+        previous_generation: &str,
+    ) -> Result<LeaveCommit, StoreError> {
+        store.hub_leave_commit(
+            own_fingerprint,
+            &prepared.intent,
+            &prepared.reservation_id,
+            previous_generation,
+        )
+    }
+}
+
+impl RendezvousRuntime {
+    #[expect(
+        dead_code,
+        reason = "The bus projection gate and operation registration are not wired"
+    )]
+    pub(crate) async fn hub_leave<F, Fut>(
+        self: &Arc<Self>,
+        caller: Option<&Principal>,
+        value: &Value,
+        confirm: F,
+    ) -> HandlerOutcome
+    where
+        F: FnOnce(Question) -> Fut,
+        Fut: Future<Output = Result<(), OperatorConfirmError>>,
+    {
+        // Keep new leaves disabled until the bus can opt in to restoring the saved hub.
+        direct(
+            Some(Arc::clone(self)),
+            caller,
+            value,
+            crate::hub::HUB_LEAVE_ACTIVATION,
+            None,
+            confirm,
+            Some(Arc::new(StoreCommit)),
+        )
+        .await
+    }
 }
 
 pub(super) async fn direct<F, Fut>(
@@ -64,7 +111,12 @@ where
     };
     let holds = holds.unwrap_or_else(|| super::hub_move::local_holds(&runtime));
     let proof = match before_question(&runtime, &holds, activation).await {
-        Ok(proof) => proof,
+        Ok(BeforeQuestion::Ask(proof)) => *proof,
+        Ok(BeforeQuestion::Resume(resume)) => {
+            return tokio::spawn(async move { resume.run(&runtime.shared, &holds).await })
+                .await
+                .unwrap_or_else(|_| pending());
+        }
         Err(outcome) => return outcome,
     };
     if let Err(refusal) = (HubQuestion::Leave {
@@ -85,7 +137,12 @@ where
             Ok(prepared) => prepared,
             Err(outcome) => return outcome,
         };
-        commit_prepared(&runtime, &holds, prepared, commit, &mut turn).await
+        let saved = match commit_prepared(&runtime, &holds, prepared, commit, &mut turn).await {
+            Ok((role_revision, leave)) => finalize::start(&runtime.shared, role_revision, leave),
+            Err(outcome) => return outcome,
+        };
+        drop(turn);
+        saved.run(&runtime.shared, &holds).await
     })
     .await
     .unwrap_or_else(|_| pending())
@@ -98,17 +155,34 @@ struct Proof {
     ento: Box<dyn PinnedHolds>,
 }
 
+enum BeforeQuestion {
+    Ask(Box<Proof>),
+    Resume(finalize::Finalize),
+}
+
 async fn before_question(
     runtime: &RendezvousRuntime,
     holds: &Arc<dyn MoveHolds>,
     activation: HubLeaveActivation,
-) -> Result<Proof, HandlerOutcome> {
+) -> Result<BeforeQuestion, HandlerOutcome> {
     let store = &runtime.shared.store;
     let target = {
         // A running move can change which computer the leave would cancel.
         // Wait for that move before reading the choice.
         let mut turn = store.hub_move_turn.lock().await;
-        check_outstanding(store, holds, read_status(store, &mut turn).await?).await?;
+        match read_status(store, &mut turn).await? {
+            HubLeaveStatus::Pending {
+                role_revision,
+                leave,
+            } => {
+                return Ok(BeforeQuestion::Resume(finalize::start(
+                    &runtime.shared,
+                    role_revision,
+                    leave,
+                )));
+            }
+            state => check_outstanding(store, holds, state).await?,
+        }
         if !activation.enabled() {
             return Err(error(
                 "hub_leave_unavailable",
@@ -146,12 +220,12 @@ async fn before_question(
     {
         return Err(report_changed());
     }
-    Ok(Proof {
+    Ok(BeforeQuestion::Ask(Box::new(Proof {
         target,
         own,
         preview,
         ento,
-    })
+    })))
 }
 
 fn matches_upstream(target: &HubLeaveTarget, status: &HubStatus) -> bool {
@@ -244,16 +318,22 @@ async fn commit_prepared(
     prepared: PreparedLeave,
     commit: Option<Arc<dyn CommitLeave>>,
     turn: &mut HubMoveTurn,
-) -> HandlerOutcome {
+) -> Result<(u64, PendingHubLeave), HandlerOutcome> {
     let store = &runtime.shared.store;
     let key = prepared.intent.request_key.clone();
     let own = runtime.own_fingerprint();
     let Some(previous_generation) = prove_prepared(store, holds, &own, &prepared.intent).await
     else {
-        return abort_or_refuse(store, holds, &key, report_changed()).await;
+        return Err(abort_or_refuse(store, holds, &key, report_changed()).await);
     };
     let Some(commit) = commit else {
-        return abort_or_refuse(store, holds, &key, report_changed()).await;
+        return Err(abort_or_refuse(store, holds, &key, report_changed()).await);
+    };
+    let role_revision = prepared.intent.target.role_revision + 1;
+    let expected = PendingHubLeave {
+        request_key: key.clone(),
+        reservation_id: prepared.reservation_id.clone(),
+        own_hub_id: prepared.intent.own_hub_id.clone(),
     };
     let store_for_commit = Arc::clone(store);
     match crate::blocking::run_blocking("commit main computer leave", move || {
@@ -261,23 +341,28 @@ async fn commit_prepared(
     })
     .await
     {
-        Ok(Ok(LeaveCommit::Saved)) => pending(),
-        Ok(Ok(LeaveCommit::Changed)) => abort_or_refuse(store, holds, &key, report_changed()).await,
+        Ok(Ok(LeaveCommit::Saved)) => Ok((role_revision, expected)),
+        Ok(Ok(LeaveCommit::Changed)) => {
+            Err(abort_or_refuse(store, holds, &key, report_changed()).await)
+        }
         Ok(Err(why)) => {
             log_store_error(&why);
-            abort_or_refuse(store, holds, &key, store_error()).await
+            Err(abort_or_refuse(store, holds, &key, store_error()).await)
         }
         Ok(Ok(LeaveCommit::SaveUnknown)) | Err(_) => {
             turn.leave_commit_unknown = true;
             match read_status(store, turn).await {
                 Ok(HubLeaveStatus::Intent(saved)) if saved == key => {
                     // The exact intent survived. A committed detachment would have replaced it.
-                    abort_or_refuse(store, holds, &key, store_error()).await
+                    Err(abort_or_refuse(store, holds, &key, store_error()).await)
                 }
-                Ok(HubLeaveStatus::Pending { .. }) => pending(),
+                Ok(HubLeaveStatus::Pending {
+                    role_revision: saved,
+                    leave,
+                }) if saved == role_revision && leave == expected => Ok((saved, leave)),
                 _ => {
                     store.hub_move_wake.notify_one();
-                    pending()
+                    Err(pending())
                 }
             }
         }
@@ -331,15 +416,19 @@ async fn read_status(
     }
 }
 
-pub(super) async fn recover_abort_under_turn(
+pub(super) async fn recover_leave_under_turn(
     store: &Arc<FedStore>,
     holds: &Arc<dyn MoveHolds>,
     turn: &mut HubMoveTurn,
-) -> bool {
+) -> Result<Option<(u64, PendingHubLeave)>, ()> {
     match read_status(store, turn).await {
-        Ok(HubLeaveStatus::Intent(key)) => abort_intent(store, holds, &key).await,
-        Ok(_) => true,
-        Err(_) => false,
+        Ok(HubLeaveStatus::Intent(key)) if abort_intent(store, holds, &key).await => Ok(None),
+        Ok(HubLeaveStatus::Pending {
+            role_revision,
+            leave,
+        }) => Ok(Some((role_revision, leave))),
+        Ok(HubLeaveStatus::None | HubLeaveStatus::Finalized { .. }) => Ok(None),
+        Ok(HubLeaveStatus::Intent(_)) | Err(_) => Err(()),
     }
 }
 
@@ -370,7 +459,7 @@ async fn check_outstanding(
             Err(aborting())
         }
         HubLeaveStatus::Pending { .. } => Err(pending()),
-        HubLeaveStatus::Finalized => Err(HandlerOutcome::Response(b"{}".to_vec())),
+        HubLeaveStatus::Finalized { .. } => Err(success()),
     }
 }
 
@@ -467,7 +556,7 @@ fn log_store_error(why: &StoreError) {
     tracing::warn!(target: "runtime", %why, "could not use the saved state of a main computer leave");
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Program {
     Bus,
     Ento,
@@ -584,9 +673,23 @@ fn aborting() -> HandlerOutcome {
     )
 }
 
+fn success() -> HandlerOutcome {
+    HandlerOutcome::Response(b"{}".to_vec())
+}
+
 fn pending() -> HandlerOutcome {
-    error(
-        "hub_leave_pending",
-        "The cancellation has not finished. Try again later.",
-    )
+    pending_with_detail(None)
+}
+
+fn pending_with_detail(hub_setup_error: Option<String>) -> HandlerOutcome {
+    const CODE: &str = "hub_leave_pending";
+    const MESSAGE: &str = "The cancellation has not finished. Try again later.";
+    match hub_setup_error {
+        Some(text) => HandlerOutcome::ErrorWithDetail {
+            code: CODE.into(),
+            message: MESSAGE.into(),
+            detail: serde_json::json!({"hub_setup_error": text}),
+        },
+        None => error(CODE, MESSAGE),
+    }
 }
