@@ -1626,4 +1626,4 @@ async fn recover_account_move(
 
 #[cfg(test)]
 #[path = "hub_move_tests.rs"]
-mod tests;
+pub(super) mod tests;

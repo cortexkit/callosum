@@ -355,58 +355,96 @@ enum HelloPause {
     AcceptAfterFirstByte,
 }
 
-fn commit_test_detachment(sender: &Node, choice: &HubChoice, rejoin: bool) {
-    let db = rusqlite::Connection::open(store_path(&sender.root)).unwrap();
-    let end = if rejoin {
-        "DELETE FROM hub_detachment;"
-    } else {
-        ""
+fn commit_test_leave(sender: &Node) {
+    use crate::store::{
+        HubLeaveBegin, HubLeaveCommit, HubLeaveIntent, HubLeaveStatus, HubLeaveTargetRead,
     };
-    // Run the detachment triggers inside a real store commit that holds the
-    // hello revision lock. Keep the shared choice byte-for-byte unchanged.
-    db.execute_batch(&format!(
-        "CREATE TRIGGER test_commit_detachment AFTER UPDATE ON hub
-         WHEN NEW.generation > OLD.generation BEGIN
-             UPDATE hub SET generation = OLD.generation WHERE singleton = 1;
-             INSERT INTO hub_detachment (singleton, previous_generation, finalized)
-                 VALUES (1, '007', 1);
-             {end}
-         END;"
-    ))
-    .unwrap();
+
     let store = &sender.shared.store;
-    let revision = store.hub_hello_revision().unwrap();
-    store
-        .hub_set(choice.fingerprint.as_deref(), &choice.set_by, None)
-        .unwrap();
-    assert_eq!(store.hub_hello_revision(), Some(revision + 1));
+    let own = sender.keypair.public().fingerprint();
+    let HubLeaveTargetRead::Remote(target) = store.hub_leave_target(&own).unwrap() else {
+        panic!("a leave needs a paired hub with a pin");
+    };
+    let intent = HubLeaveIntent {
+        request_key: "ab".repeat(16),
+        join_id: "bc".repeat(16),
+        fleet_id: "cd".repeat(16),
+        own_hub_id: "de".repeat(32),
+        own_generation: Some("007".into()),
+        target,
+    };
+    assert_eq!(
+        store.hub_leave_begin(&own, &intent).unwrap(),
+        HubLeaveBegin::Saved
+    );
+    assert_eq!(
+        store
+            .hub_leave_commit(&own, &intent, &"ef".repeat(16), "007")
+            .unwrap(),
+        HubLeaveCommit::Saved
+    );
+    let HubLeaveStatus::Pending {
+        role_revision,
+        leave,
+    } = store.hub_leave_status().unwrap()
+    else {
+        panic!("the committed leave must await finalization");
+    };
+    assert!(store.hub_leave_finish(role_revision, &leave).unwrap());
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DuringHello {
+    Unchanged,
+    MergeClear,
+    SelectAnother,
+    PairAgain,
+    Leave,
+    LeaveAndRejoin,
 }
 
 #[tokio::test]
 async fn hello_send_fence_never_delivers_a_stale_choice_before_the_first_byte() {
+    use DuringHello::*;
     use HelloPause::*;
 
-    for (pause, detachment, rejoin) in [
-        (DialReading, false, false),
-        (DialReading, true, false),
-        (DialReading, true, true),
-        (DialWriting, false, false),
-        (DialWriting, true, false),
-        (DialWriting, true, true),
-        (AcceptWriting, false, false),
-        (AcceptWriting, true, false),
-        (AcceptWriting, true, true),
-        (AcceptAfterFirstByte, true, false),
-    ] {
-        let context = (pause, detachment, rejoin);
+    let cases = [DialReading, DialWriting, AcceptWriting]
+        .into_iter()
+        .flat_map(|pause| {
+            [
+                Unchanged,
+                MergeClear,
+                SelectAnother,
+                PairAgain,
+                Leave,
+                LeaveAndRejoin,
+            ]
+            .map(|change| (pause, change))
+        })
+        .chain([(AcceptAfterFirstByte, Leave)]);
+    for (pause, change) in cases {
+        let context = (pause, change);
         let remote_keys = DeviceKeypair::generate().unwrap();
         let remote_key = remote_keys.public();
+        let hub_keys = DeviceKeypair::generate().unwrap();
+        let hub_key = hub_keys.public();
+        let hub_fp = hub_key.fingerprint();
+        let other_keys = DeviceKeypair::generate().unwrap();
+        let other_key = other_keys.public();
+        let other_fp = other_key.fingerprint();
         let mut sender = node(
             &format!("send-hello-{context:?}"),
             Some(ID_LOCAL),
-            &[(remote_key, None)],
+            &[
+                (remote_key, Some(ID_X)),
+                (hub_key, Some(ID_Y)),
+                (other_key, Some(ID_Z)),
+            ],
         );
-        sender.set_class(remote_key, DeviceClass::Computer);
+        name_hub_computers(
+            &sender,
+            &[(remote_key, "Quay"), (hub_key, "Hub"), (other_key, "Other")],
+        );
         let own_key = sender.keypair.public();
         let own = own_key.fingerprint();
         let peer = node(
@@ -422,10 +460,38 @@ async fn hello_send_fence_never_delivers_a_stale_choice_before_the_first_byte() 
         released_hello::merge(&peer_db, own_key, old.as_ref()).unwrap();
         assert_eq!(peer.shared.store.hub_read().unwrap(), old);
         assert_eq!(peer.shared.store.hub_joined().unwrap(), vec![own_key]);
-        store
-            .hub_set(Some(&remote_key.fingerprint()), &own, None)
-            .unwrap();
-        let would_send = store.hub_read().unwrap();
+        store.hub_set(Some(&hub_fp), &own, None).unwrap();
+        let choice = store.hub_read().unwrap().unwrap().choice;
+        let announced = HubAnnouncement {
+            choice: choice.clone(),
+            pin: Some(HubPin {
+                spki_sha256: "bf".repeat(32),
+                leaf_port: 7422,
+            }),
+        };
+        let hub_manager = sender.manager_for(hub_key);
+        let other_manager = sender.manager_for(other_key);
+        let manager = sender.manager_for(remote_key);
+        prepare_hub_hello(&hub_manager, &hub_keys, Some(announced.clone())).await;
+        let suppressed = matches!(change, MergeClear | SelectAnother | PairAgain);
+        if suppressed {
+            commit_test_leave(&sender);
+            rejoin_for_hello_test(&sender, hub_key, &announced);
+            prepare_hub_hello(&other_manager, &other_keys, Some(announced.clone())).await;
+            let (_, _, bytes) =
+                prepare_hub_hello(&manager, &remote_keys, Some(announced.clone())).await;
+            assert!(released_hello::announcement(&bytes).unwrap().is_none());
+            assert!(store.hub_joined().unwrap().contains(&remote_key));
+            let (_, _, bytes) = prepare_hub_hello(&manager, &remote_keys, None).await;
+            assert_eq!(
+                released_hello::announcement(&bytes)
+                    .unwrap()
+                    .unwrap()
+                    .choice,
+                choice
+            );
+        }
+        let would_send = Some(HubAnnouncement { choice, pin: None });
         let capture = store.hub_hello_attempt(remote_key).unwrap();
 
         let (mut local, mut remote) = tokio::io::duplex(1 << 20);
@@ -440,12 +506,12 @@ async fn hello_send_fence_never_delivers_a_stale_choice_before_the_first_byte() 
         let (local_noise, remote_noise) = if matches!(pause, DialReading | DialWriting) {
             tokio::join!(
                 initiate(&mut local, local_keys, remote_key),
-                respond(&mut remote, remote_keys, &pinned)
+                respond(&mut remote, remote_keys.clone(), &pinned)
             )
         } else {
             tokio::join!(
                 respond(&mut local, local_keys, &pinned),
-                initiate(&mut remote, remote_keys, own_key)
+                initiate(&mut remote, remote_keys.clone(), own_key)
             )
         };
         let mut remote_noise = remote_noise.unwrap();
@@ -471,7 +537,7 @@ async fn hello_send_fence_never_delivers_a_stale_choice_before_the_first_byte() 
             remote_endpoint: RemoteEndpoint::Unknown,
             hub_attempt: capture,
         };
-        let manager = sender.manager_for(remote_key);
+        let sent = matches!(change, Unchanged) || matches!(pause, AcceptAfterFirstByte);
         let remote_side = async {
             let header =
                 fed_core::session::encode_hello(&remote_params(), &HelloAnnouncement::default());
@@ -482,18 +548,66 @@ async fn hello_send_fence_never_delivers_a_stale_choice_before_the_first_byte() 
             waiting
                 .await
                 .unwrap_or_else(|_| panic!("hello never reached {context:?}"));
-            if detachment {
-                commit_test_detachment(&sender, &would_send.as_ref().unwrap().choice, rejoin);
-                assert_eq!(store.hub_read().unwrap(), would_send);
-                assert_eq!(
-                    store.hub_hello_attempt(remote_key).unwrap().role_revision,
-                    capture.role_revision + if rejoin { 2 } else { 1 }
-                );
+            match change {
+                Unchanged => {}
+                MergeClear => {
+                    let clear = HubAnnouncement {
+                        choice: hub_choice(None, announced.choice.generation + 1, &other_fp),
+                        pin: None,
+                    };
+                    prepare_hub_hello(&other_manager, &other_keys, Some(clear.clone())).await;
+                    assert_eq!(store.hub_read().unwrap(), Some(clear));
+                }
+                SelectAnother => {
+                    select_for_hello_test(
+                        &sender,
+                        json!({"fingerprint": other_fp}),
+                        true,
+                        false,
+                        Some(Err(
+                            subc_client_rs::OperatorConfirmError::PresenceUnsupportedPlatform,
+                        )),
+                    )
+                    .await;
+                    assert_eq!(
+                        store.hub_read().unwrap().unwrap().choice.fingerprint,
+                        Some(other_fp.clone())
+                    );
+                }
+                PairAgain => {
+                    // Retire the remote peer through the running store before
+                    // granting a fresh pairing so the pending write sees it.
+                    store.roster_delete(remote_key).unwrap();
+                    pair(&sender.root, remote_key, Some(ID_X));
+                    sender.set_class(remote_key, DeviceClass::Computer);
+                    assert_ne!(
+                        store.hub_hello_attempt(remote_key).unwrap().pairing,
+                        capture.pairing
+                    );
+                }
+                Leave | LeaveAndRejoin => {
+                    commit_test_leave(&sender);
+                    if matches!(change, LeaveAndRejoin) {
+                        rejoin_for_hello_test(&sender, hub_key, &announced);
+                    }
+                    assert_eq!(store.hub_read().unwrap(), Some(announced.clone()));
+                    assert_eq!(
+                        store.hub_hello_attempt(remote_key).unwrap().role_revision,
+                        capture.role_revision
+                            + if matches!(change, LeaveAndRejoin) {
+                                2
+                            } else {
+                                1
+                            }
+                    );
+                }
             }
             if dial_reading {
                 remote_noise.send_all(&mut remote, &frame).await.unwrap();
-            } else {
-                release.send(()).unwrap();
+            } else if release.send(()).is_err() {
+                // A stale sender can already have closed while the selection
+                // was completing. The wire must still contain no bytes.
+                assert!(!sent, "the write gate closed early: {context:?}");
             }
             let mut wire = Vec::new();
             remote.read_to_end(&mut wire).await.unwrap();
@@ -508,7 +622,6 @@ async fn hello_send_fence_never_delivers_a_stale_choice_before_the_first_byte() 
         .await
         .expect("hello send test hung");
 
-        let sent = !detachment || matches!(pause, AcceptAfterFirstByte);
         if sent {
             assert!(prepared, "{context:?}");
             let mut plaintext = Vec::new();
@@ -532,7 +645,30 @@ async fn hello_send_fence_never_delivers_a_stale_choice_before_the_first_byte() 
             if sent { would_send } else { old },
             "{context:?}"
         );
-        drop(manager);
+        if suppressed || matches!(change, Leave | LeaveAndRejoin) {
+            assert!(
+                !store.hub_joined().unwrap().contains(&remote_key),
+                "{context:?}"
+            );
+            let current = store.hub_read().unwrap();
+            let conflict = if matches!(change, PairAgain) {
+                &other_fp
+            } else {
+                &hub_fp
+            };
+            let competing = suppressed.then(|| HubAnnouncement {
+                choice: hub_choice(Some(conflict), 99, &remote_key.fingerprint()),
+                pin: None,
+            });
+            let (_, _, bytes) = prepare_hub_hello(&manager, &remote_keys, competing).await;
+            let hello = receive_quay_hello(&peer, own_key, true, &bytes);
+            assert!(hello.hub.is_none(), "{context:?}");
+            if suppressed {
+                assert_peer_hub_conflict(&sender, remote_key, conflict);
+                assert_eq!(store.hub_read().unwrap(), current);
+            }
+        }
+        drop((manager, hub_manager, other_manager));
         peer.stop();
         sender.stop();
     }
@@ -541,13 +677,13 @@ async fn hello_send_fence_never_delivers_a_stale_choice_before_the_first_byte() 
 #[tokio::test]
 async fn hello_send_fence_builds_the_choice_and_alignment_from_one_snapshot() {
     let remote = DeviceKeypair::generate().unwrap().public();
-    let replacement = DeviceKeypair::generate().unwrap().public().fingerprint();
+    let replacement = DeviceKeypair::generate().unwrap().public();
     let mut sender = node(
         "hello-alignment-snapshot",
         Some(ID_LOCAL),
-        &[(remote, None)],
+        &[(remote, None), (replacement, Some(ID_Y))],
     );
-    sender.set_class(remote, DeviceClass::Computer);
+    name_hub_computers(&sender, &[(remote, "Quay"), (replacement, "Other")]);
     let store = Arc::clone(&sender.shared.store);
     let own = sender.keypair.public().fingerprint();
     store.hub_set(Some(&own), &own, None).unwrap();
@@ -577,27 +713,36 @@ async fn hello_send_fence_builds_the_choice_and_alignment_from_one_snapshot() {
     let (release, released) = std::sync::mpsc::channel();
     store
         .fault_hooks()
-        .arm_callback(crate::store::FaultPoint::HubRead, move || {
+        .arm_callback(crate::store::FaultPoint::HubHelloAfterSnapshot, move || {
             entered.send(()).unwrap();
             released.recv_timeout(Duration::from_secs(30)).unwrap();
         });
     let (built, ()) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(preparation.local_announcement(), async {
             waiting.await.unwrap();
-            store.hub_set(Some(&replacement), &own, None).unwrap();
+            select_for_hello_test(
+                &sender,
+                json!({"fingerprint": replacement.fingerprint()}),
+                true,
+                false,
+                Some(Err(
+                    subc_client_rs::OperatorConfirmError::PresenceUnsupportedPlatform,
+                )),
+            )
+            .await;
             release.send(()).unwrap();
         })
     })
     .await
     .expect("hello build did not reach the hub read");
     let announced = built.unwrap().unwrap().announcement.hub;
-    assert!(
-        announced.is_none() || announced == old,
+    assert_eq!(
+        announced, old,
         "the alignment to the old hub must not authorize the new choice"
     );
     assert_eq!(
         store.hub_read().unwrap().unwrap().choice.fingerprint,
-        Some(replacement)
+        Some(replacement.fingerprint())
     );
     assert!(store.hub_joined().unwrap().is_empty());
     drop((preparation, manager));
@@ -698,6 +843,8 @@ fn name_hub_computers(node: &Node, computers: &[(PublicKey, &str)]) {
     .unwrap();
     for &(key, _) in computers {
         node.set_class(key, DeviceClass::Computer);
+        let row = node.shared.store.roster_entry(key).unwrap().unwrap();
+        node.runtime.publish_roster_entry_startup(key, row);
     }
 }
 
@@ -713,6 +860,18 @@ fn hub_choice(fingerprint: Option<&str>, generation: u64, set_by: &str) -> HubCh
         generation,
         set_by: set_by.into(),
     }
+}
+
+fn assert_peer_hub_conflict(node: &Node, peer: PublicKey, expected: &str) {
+    let actual: String = rusqlite::Connection::open(store_path(&node.root))
+        .unwrap()
+        .query_row(
+            "SELECT fingerprint FROM hub_peer_choices WHERE peer_key_hex = ?1",
+            [peer.to_hex()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(actual, expected);
 }
 
 async fn stage_hub_hello(
@@ -847,6 +1006,275 @@ fn rejoin_for_hello_test(sender: &Node, third: PublicKey, chosen: &HubAnnounceme
             .unwrap(),
         HubMoveWrite::Done
     );
+    if chosen.pin.is_some() {
+        let sent = store.hub_move_recovery().unwrap().notification.unwrap();
+        assert_eq!(
+            sent.target_hub_id.as_deref(),
+            chosen.pin.as_ref().map(|pin| pin.spki_sha256.as_str())
+        );
+        store.hub_move_acknowledge(&sent).unwrap();
+    }
+}
+
+async fn select_for_hello_test(
+    node: &Node,
+    mut params: Value,
+    active: bool,
+    move_call: bool,
+    answer: Option<Result<(), subc_client_rs::OperatorConfirmError>>,
+) {
+    use super::super::hub_move;
+    use crate::hub::HubLeaveActivation;
+    use subc_client_rs::HandlerOutcome;
+    use subc_protocol::Principal;
+
+    let runtime = &node.runtime;
+    let holds = hub_move::tests::timed_holds_for_hello_test();
+    let asked = std::cell::Cell::new(false);
+    let expect_question = answer.is_some();
+    let confirm = |_| {
+        asked.set(true);
+        std::future::ready(answer.expect("unexpected question"))
+    };
+    let activation = HubLeaveActivation::for_test(active);
+    let principal = Some(&Principal::Direct);
+    let outcome = if move_call {
+        params["shown_main"] = json!(hub_move::shown_main(
+            &runtime.own_fingerprint(),
+            &runtime.hub_role().unwrap()
+        ));
+        hub_move::direct(
+            Some((runtime.clone(), holds)),
+            principal,
+            &json!({"params": params}),
+            activation,
+            confirm,
+        )
+        .await
+    } else {
+        crate::hub::set_with_admission(
+            Some(runtime.clone()),
+            principal,
+            &json!({"params": params}),
+            activation,
+            Some(holds),
+            confirm,
+        )
+        .await
+    };
+    assert!(
+        matches!(&outcome, HandlerOutcome::Response(body) if body == b"{}"),
+        "{outcome:?}"
+    );
+    assert_eq!(asked.get(), expect_question);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SuppressedChoice {
+    MergeAnother,
+    SelectWithoutQuestion,
+    Clear,
+    AfterPairing,
+    ConfirmSet,
+    ConfirmMove,
+}
+
+#[tokio::test]
+async fn hub_suppression_changes_only_forward_the_choice_to_currently_aligned_peers() {
+    use SuppressedChoice::*;
+
+    for (change, active) in [
+        (MergeAnother, true),
+        (SelectWithoutQuestion, true),
+        (SelectWithoutQuestion, false),
+        (Clear, true),
+        (Clear, false),
+        (AfterPairing, true),
+        (AfterPairing, false),
+        (ConfirmSet, true),
+        (ConfirmSet, false),
+        (ConfirmMove, true),
+        (ConfirmMove, false),
+    ] {
+        let context = (change, active);
+        let [quay_keys, hub_keys, other_keys] =
+            std::array::from_fn(|_| DeviceKeypair::generate().unwrap());
+        let [quay, hub, other] = [&quay_keys, &hub_keys, &other_keys].map(DeviceKeypair::public);
+        let settings = matches!(change, SelectWithoutQuestion).then(|| {
+            let mut settings = crate::settings::Settings::default();
+            settings.live.access.confirm_hub_change = false;
+            settings
+        });
+        let mut sender = node_with_settings(
+            &format!("hub-suppression-change-{context:?}"),
+            Some(ID_LOCAL),
+            &[(quay, Some(ID_X)), (hub, Some(ID_Y)), (other, Some(ID_Z))],
+            settings,
+        );
+        name_hub_computers(&sender, &[(quay, "Quay"), (hub, "Hub"), (other, "Other")]);
+        let to_quay = sender.manager_for(quay);
+        let to_hub = sender.manager_for(hub);
+        let to_other = sender.manager_for(other);
+        let store = &sender.shared.store;
+        let own = sender.keypair.public().fingerprint();
+        let hub_fp = hub.fingerprint();
+        let other_fp = other.fingerprint();
+        for _ in 0..2 {
+            store.hub_set(Some(&hub_fp), &own, None).unwrap();
+        }
+        let old = HubAnnouncement {
+            choice: hub_choice(Some(&hub_fp), 2, &own),
+            pin: Some(HubPin {
+                spki_sha256: "bf".repeat(32),
+                leaf_port: 7422,
+            }),
+        };
+        prepare_hub_hello(&to_hub, &hub_keys, Some(old.clone())).await;
+        commit_test_leave(&sender);
+        rejoin_for_hello_test(&sender, hub, &old);
+        prepare_hub_hello(&to_quay, &quay_keys, Some(old.clone())).await;
+        let (_, _, bytes) = prepare_hub_hello(&to_quay, &quay_keys, None).await;
+        assert_eq!(
+            released_hello::announcement(&bytes)
+                .unwrap()
+                .unwrap()
+                .choice,
+            old.choice
+        );
+
+        let expected = match change {
+            MergeAnother => {
+                prepare_hub_hello(&to_other, &other_keys, Some(old.clone())).await;
+                let new = HubAnnouncement {
+                    choice: hub_choice(Some(&other_fp), 3, &other_fp),
+                    pin: None,
+                };
+                prepare_hub_hello(&to_other, &other_keys, Some(new)).await;
+                assert_eq!(store.hub_joined().unwrap(), vec![other]);
+                Some(other_fp.as_str())
+            }
+            SelectWithoutQuestion => {
+                select_for_hello_test(
+                    &sender,
+                    json!({"fingerprint": other_fp}),
+                    active,
+                    false,
+                    None,
+                )
+                .await;
+                assert!(store.hub_joined().unwrap().is_empty());
+                Some(other_fp.as_str())
+            }
+            Clear => {
+                select_for_hello_test(
+                    &sender,
+                    json!({"clear": true}),
+                    active,
+                    false,
+                    Some(Err(
+                        subc_client_rs::OperatorConfirmError::PresenceUnsupportedPlatform,
+                    )),
+                )
+                .await;
+                assert!(store.hub_joined().unwrap().is_empty());
+                None
+            }
+            AfterPairing => {
+                // Recreate a simultaneous automatic join: the chosen peer
+                // names us, and our generation-2 choice was made automatically.
+                super::super::hub_move::tests::allow_automatic_hub_choice_for_hello_test(store);
+                rusqlite::Connection::open(store_path(&sender.root)).unwrap().execute_batch(&format!(
+                    "UPDATE hub SET after_pairing = 1;
+                     INSERT INTO cpair_windows (generation, target_pubkey_hex, role, pinned_roster_version,
+                                                 opened_at_ms, expires_at_ms, state, end_detail, ended_at_ms)
+                          VALUES (1, '{key}', 'dialer', 0, 1, 2, 'granted', 'typed', {now});
+                     INSERT INTO cpair_peer_evidence (peer_pubkey_hex, window_id, generation, attempt, roster_version)
+                          SELECT peer_pubkey_hex, last_insert_rowid(), 1, 'attempt', roster_version
+                            FROM roster WHERE peer_pubkey_hex = '{key}';",
+                    key = hub.to_hex(), now = unix_now_ms().saturating_sub(1000),
+                )).unwrap();
+                prepare_hub_hello(
+                    &to_hub,
+                    &hub_keys,
+                    Some(HubAnnouncement {
+                        choice: hub_choice(Some(&own), 2, &hub_fp),
+                        pin: None,
+                    }),
+                )
+                .await;
+                select_for_hello_test(
+                    &sender,
+                    json!({"self": true, "after_pairing": true}),
+                    active,
+                    false,
+                    None,
+                )
+                .await;
+                assert!(store.hub_joined().unwrap().is_empty());
+                Some(own.as_str())
+            }
+            ConfirmSet | ConfirmMove => {
+                select_for_hello_test(
+                    &sender,
+                    json!({"fingerprint": other_fp}),
+                    active,
+                    matches!(change, ConfirmMove),
+                    Some(Ok(())),
+                )
+                .await;
+                Some(other_fp.as_str())
+            }
+        };
+        let chosen = store.hub_read().unwrap().unwrap();
+        assert_eq!(
+            chosen.choice.fingerprint.as_deref(),
+            expected,
+            "{context:?}"
+        );
+        assert!(!store.hub_joined().unwrap().contains(&quay));
+
+        let root = sender.root.clone();
+        let keys = Arc::clone(&sender.keypair);
+        let closed_store = Arc::downgrade(store);
+        drop((to_hub, to_other, to_quay));
+        sender.stop();
+        // A hello publication can still be releasing its store reference on
+        // the blocking pool after the runtime returns the reply.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut delay = Duration::from_millis(5);
+            while closed_store.strong_count() != 0 {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(100));
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the store did not close before restart: {context:?}"));
+        let mut sender = Node::start(&root, keys, &[quay, hub, other]);
+        let to_quay = sender.manager_for(quay);
+        let store = &sender.shared.store;
+        let competing = HubAnnouncement {
+            choice: hub_choice(Some(&hub_fp), 99, &quay.fingerprint()),
+            pin: None,
+        };
+        let (_, _, bytes) = prepare_hub_hello(&to_quay, &quay_keys, Some(competing)).await;
+        let actual = released_hello::announcement(&bytes).unwrap();
+        if matches!(change, ConfirmSet | ConfirmMove) {
+            assert_eq!(actual, Some(chosen.clone()), "{context:?}");
+        } else {
+            assert!(actual.is_none(), "{context:?}");
+        }
+        assert_peer_hub_conflict(&sender, quay, &hub_fp);
+        assert_eq!(store.hub_read().unwrap(), Some(chosen.clone()));
+        if chosen.choice.fingerprint.is_some() && !matches!(change, ConfirmSet | ConfirmMove) {
+            let (_, _, bytes) = prepare_hub_hello(&to_quay, &quay_keys, Some(chosen.clone())).await;
+            assert!(released_hello::announcement(&bytes).unwrap().is_none());
+            assert!(store.hub_joined().unwrap().contains(&quay));
+            let (_, _, bytes) = prepare_hub_hello(&to_quay, &quay_keys, None).await;
+            assert_eq!(released_hello::announcement(&bytes).unwrap(), Some(chosen));
+        }
+        drop(to_quay);
+        sender.stop();
+    }
 }
 
 #[tokio::test]

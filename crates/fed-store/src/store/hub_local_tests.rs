@@ -677,7 +677,16 @@ fn hub_local_trust_import_keeps_local_state_and_restores_only_ordinary_membershi
                     tx.execute("INSERT INTO hub_local_pin VALUES (1, ?1, 7422)", ["cc".repeat(32)])?;
                     if state == "suppressed" {
                         finalize(tx)?;
-                        tx.execute_batch("DELETE FROM hub_detachment")?;
+                        let joined = HubAnnouncement {
+                            choice: HubChoice {
+                                kind: "computer".into(),
+                                fingerprint: Some(peer.fingerprint()),
+                                generation: 2,
+                                set_by: peer.fingerprint(),
+                            },
+                            pin: None,
+                        };
+                        assert!(hub::adopt_rejoined(tx, hub::read(tx)?.as_ref(), &joined, || Ok(true))?);
                     }
                 }
                 "intent" => insert_intent(tx)?,
@@ -742,48 +751,67 @@ fn hub_local_trust_import_keeps_local_state_and_restores_only_ordinary_membershi
             "membership: {state}"
         );
         if state == "suppressed" {
-            let attempt = target.hub_hello_attempt(peer).unwrap();
-            let other = peer.fingerprint();
-            assert!(matches!(
+            let announce = |target: &FedStore, choice| {
+                let attempt = target.hub_hello_attempt(peer).unwrap();
                 target
                     .record_session_facts(
                         peer,
                         attempt.pairing.unwrap(),
                         attempt,
                         &HelloAnnouncement {
-                            hub: Some(HubAnnouncement {
-                                choice: HubChoice {
-                                    kind: "computer".into(),
-                                    fingerprint: Some(other.clone()),
-                                    generation: 99,
-                                    set_by: other.clone(),
-                                },
-                                pin: None,
-                            }),
+                            hub: Some(HubAnnouncement { choice, pin: None }),
                             ..Default::default()
                         },
                         1,
                     )
-                    .unwrap(),
+                    .unwrap()
+            };
+            let old = HubChoice {
+                kind: "computer".into(),
+                fingerprint: Some(REMOTE.into()),
+                generation: 99,
+                set_by: peer.fingerprint(),
+            };
+            let check = |target: &FedStore| {
+                assert!(matches!(
+                    announce(target, old.clone()),
+                    SessionFactsOutcome::Applied {
+                        hub_changed: false,
+                        hub_peer_aligned: false,
+                        ..
+                    }
+                ));
+                assert!(target.hub_read().unwrap().is_none());
+                assert!(target.hub_joined().unwrap().is_empty());
+                let conflict = target
+                    .store
+                    .with_conn(|conn| {
+                        conn.query_row(
+                            "SELECT fingerprint FROM hub_peer_choices WHERE peer_key_hex = ?1",
+                            [peer.to_hex()],
+                            |row| row.get::<_, String>(0),
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(conflict, REMOTE);
+            };
+            check(&target);
+            drop(target);
+            let target = FedStore::open(&desc).unwrap();
+            check(&target);
+            assert!(target.hub_set(Some(&own), &own, None).unwrap());
+            let selected = target.hub_read().unwrap().unwrap().choice;
+            assert!(matches!(
+                announce(&target, selected),
                 SessionFactsOutcome::Applied {
                     hub_changed: false,
-                    hub_peer_aligned: false,
+                    hub_peer_aligned: true,
                     ..
                 }
             ));
-            assert!(target.hub_read().unwrap().is_none());
-            assert!(target.hub_joined().unwrap().is_empty());
-            let conflict = target
-                .store
-                .with_conn(|conn| {
-                    conn.query_row(
-                        "SELECT fingerprint FROM hub_peer_choices WHERE peer_key_hex = ?1",
-                        [peer.to_hex()],
-                        |row| row.get::<_, String>(0),
-                    )
-                })
-                .unwrap();
-            assert_eq!(conflict, other);
+            assert_eq!(target.hub_joined().unwrap(), vec![peer]);
+            assert!(target.hub_inventory(&own).unwrap().conflicts.is_empty());
+            continue;
         }
         let move_state = target.hub_move_recovery().unwrap();
         match state {

@@ -2334,6 +2334,8 @@ pub enum FaultPoint {
     /// that read slow.
     #[cfg(any(test, feature = "fault-hooks"))]
     HubRead,
+    #[cfg(any(test, feature = "fault-hooks"))]
+    HubHelloAfterSnapshot,
 }
 
 #[cfg(feature = "fault-hooks")]

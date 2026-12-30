@@ -214,7 +214,7 @@ impl FedStore {
     ) -> Result<HubHelloSnapshot, StoreError> {
         #[cfg(any(test, feature = "fault-hooks"))]
         self.fault_hooks.check(crate::store::FaultPoint::HubRead);
-        self.store.with_conn(|conn| {
+        let snapshot = self.store.with_conn(|conn| {
             let snapshot = conn.unchecked_transaction()?;
             let role = read_effective(&snapshot, || Ok(own.to_owned()))?;
             let peer_hex = peer.to_hex();
@@ -231,7 +231,11 @@ impl FedStore {
                 outbound_suppressed,
                 aligned,
             })
-        })
+        })?;
+        #[cfg(any(test, feature = "fault-hooks"))]
+        self.fault_hooks
+            .check(crate::store::FaultPoint::HubHelloAfterSnapshot);
+        Ok(snapshot)
     }
 
     /// Sample before beginning the repeated store read. Failure must stop the hello.
