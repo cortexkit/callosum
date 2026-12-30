@@ -67,6 +67,10 @@ impl Holds {
     }
 }
 
+pub(in crate::runtime) fn timed_holds_for_hello_test() -> Arc<dyn MoveHolds> {
+    Arc::new(Holds::default())
+}
+
 #[async_trait::async_trait]
 impl MoveHolds for Holds {
     async fn usable(&self) -> bool {
@@ -2017,6 +2021,10 @@ async fn hub_selection_respects_outstanding_leaves_before_stale_tokens_and_no_op
 }
 
 struct PairingSafety(AtomicBool);
+
+pub(in crate::runtime) fn allow_automatic_hub_choice_for_hello_test(store: &FedStore) {
+    store.install_safety_levels(Arc::new(PairingSafety(AtomicBool::new(false))));
+}
 
 #[async_trait::async_trait]
 impl crate::kept_yes::SafetyLevels for PairingSafety {

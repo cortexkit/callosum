@@ -114,6 +114,15 @@
     impl Node {
         /// Build the process over `root`, whose store already holds its rows.
         fn start(root: &Path, keypair: Arc<DeviceKeypair>, peers: &[PublicKey]) -> Self {
+            Self::start_with_settings(root, keypair, peers, None)
+        }
+
+        fn start_with_settings(
+            root: &Path,
+            keypair: Arc<DeviceKeypair>,
+            peers: &[PublicKey],
+            settings: Option<crate::settings::Settings>,
+        ) -> Self {
             let store = open_store(root);
             let peer_entries: Vec<String> = peers
                 .iter()
@@ -139,7 +148,7 @@
             )
             .unwrap();
             let shared = Arc::new(Shared {
-                settings: None,
+                settings: settings.map(|settings| watch::channel(Some(settings)).1),
                 remote_pairing: Default::default(),
                 secrets: Default::default(),
                 catalog: CatalogClient::scripted(Vec::new()),
@@ -225,6 +234,16 @@
     /// id, if any.
     #[cfg(test)]
     fn node(tag: &str, own_id: Option<&str>, peers: &[(PublicKey, Option<&str>)]) -> Node {
+        node_with_settings(tag, own_id, peers, None)
+    }
+
+    #[cfg(test)]
+    fn node_with_settings(
+        tag: &str,
+        own_id: Option<&str>,
+        peers: &[(PublicKey, Option<&str>)],
+        settings: Option<crate::settings::Settings>,
+    ) -> Node {
         let root = temp_root(tag);
         let store = open_store(&root);
         if let Some(own_id) = own_id {
@@ -237,7 +256,12 @@
             pair(&root, *peer, *bound);
         }
         let keys: Vec<PublicKey> = peers.iter().map(|(peer, _)| *peer).collect();
-        Node::start(&root, Arc::new(DeviceKeypair::generate().unwrap()), &keys)
+        Node::start_with_settings(
+            &root,
+            Arc::new(DeviceKeypair::generate().unwrap()),
+            &keys,
+            settings,
+        )
     }
     #[cfg(test)]
     fn platform_row(peer: PublicKey, platform: &str) -> RegistryRow {
