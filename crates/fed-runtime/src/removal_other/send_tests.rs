@@ -195,9 +195,20 @@ fn assert_no_removal_secrets(
         if file.file_name() == "device-token.json" || !file.file_type().unwrap().is_file() {
             continue;
         }
+        let bytes = match std::fs::read(file.path()) {
+            Ok(bytes) => bytes,
+            // Windows refuses to read a file that is locked by the open store
+            // (ERROR_LOCK_VIOLATION). Those hold no rows; the database and its log can be read.
+            Err(error) if cfg!(windows) && error.raw_os_error() == Some(33) => {
+                let name = file.file_name().to_string_lossy().into_owned();
+                assert!(!name.ends_with(".db") && !name.ends_with("-wal"), "{name}");
+                continue;
+            }
+            Err(error) => panic!("{}: {error}", file.path().display()),
+        };
         assert_clean(
             "a fixture file (including SQLite and its audit rows)",
-            &std::fs::read(file.path()).unwrap(),
+            &bytes,
         );
     }
     assert_clean(
