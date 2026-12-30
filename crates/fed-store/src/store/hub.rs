@@ -209,6 +209,36 @@ pub(super) fn end_outbound_suppression(conn: &rusqlite::Connection) -> rusqlite:
     Ok(())
 }
 
+/// Adopt the already-verified remote choice without generating a choice of our own.
+/// Deleting the detachment also deletes its pin and invalidates selections made
+/// under the detached role. The new choice is announced only to the hub itself and
+/// to peers that subsequently announce they use the same hub.
+pub(super) fn adopt_rejoined(
+    tx: &rusqlite::Transaction<'_>,
+    old: Option<&HubAnnouncement>,
+    remote: &HubAnnouncement,
+    can_write: impl FnOnce() -> rusqlite::Result<bool>,
+) -> rusqlite::Result<bool> {
+    let floor = tx.query_row(
+        "SELECT generation_floor FROM hub_local_state WHERE singleton = 1",
+        [],
+        |row| sql_optional_unsigned(row, 0),
+    )?;
+    if !can_write()? {
+        return Ok(false);
+    }
+    write(tx, remote)?;
+    tx.execute("UPDATE hub SET after_pairing = 0 WHERE singleton = 1", [])?;
+    raise_generation_floor(
+        tx,
+        floor,
+        old.map(|hub| hub.choice.generation),
+        remote.choice.generation,
+    )?;
+    tx.execute("DELETE FROM hub_detachment WHERE finalized = 1", [])?;
+    Ok(true)
+}
+
 /// Whether a person on this computer confirmed the pairing with `peer_key` by
 /// code so lately that the hub between the two needs no second question.
 ///
@@ -327,6 +357,22 @@ fn generation_is_too_far(known: u64, incoming: u64) -> bool {
     known >= RESTARTED_GENERATION && incoming.saturating_sub(known) > MAX_STEP_AFTER_RESTART
 }
 
+fn raise_generation_floor(
+    conn: &rusqlite::Connection,
+    floor: Option<u64>,
+    stored_generation: Option<u64>,
+    incoming: u64,
+) -> rusqlite::Result<()> {
+    let known = floor.unwrap_or(0).max(stored_generation.unwrap_or(0));
+    if floor.is_none_or(|floor| incoming > floor) && !generation_is_too_far(known, incoming) {
+        conn.execute(
+            "UPDATE hub_local_state SET generation_floor = ?1 WHERE singleton = 1",
+            [sql_integer(incoming)?],
+        )?;
+    }
+    Ok(())
+}
+
 /// What one peer's hub announcement did to the stored hub row.
 #[derive(Debug, Default)]
 pub(super) struct HubMerge {
@@ -391,15 +437,7 @@ pub(super) fn record_announcement(
             incoming.and_then(|hub| hub.choice.fingerprint.as_deref()),
         )?;
         if let Some(generation) = incoming.map(|hub| hub.choice.generation) {
-            let known = floor.unwrap_or(0).max(stored_generation.unwrap_or(0));
-            if floor.is_none_or(|floor| generation > floor)
-                && !generation_is_too_far(known, generation)
-            {
-                conn.execute(
-                    "UPDATE hub_local_state SET generation_floor = ?1 WHERE singleton = 1",
-                    [sql_integer(generation)?],
-                )?;
-            }
+            raise_generation_floor(conn, floor, stored_generation, generation)?;
         }
         return Ok(HubMerge::default());
     }

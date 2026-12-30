@@ -3,6 +3,7 @@
 use super::enrollment::{read_field, write_fields};
 use super::*;
 use crate::hub::AfterPairingChoice;
+use fed_core::frame::HubAnnouncement;
 
 pub(super) const ACCOUNT_HUB_MOVE: &str = "account_hub_move";
 
@@ -135,6 +136,7 @@ struct Target {
     pairing: Option<i64>,
     /// The saved name.
     name: Option<String>,
+    name_withheld: bool,
     eligible: bool,
     machine_id: Option<String>,
 }
@@ -151,6 +153,20 @@ impl HubMovePlan {
 
     pub fn target_name(&self) -> Option<&str> {
         self.target.name.as_deref()
+    }
+
+    pub fn target_name_withheld(&self) -> bool {
+        self.target.name_withheld
+    }
+
+    pub fn target_pairing(&self) -> Option<i64> {
+        self.target.pairing
+    }
+
+    pub fn is_rejoin(&self) -> bool {
+        self.targeted
+            && self.wanted.peer().is_some()
+            && matches!(self.role.choice, EffectiveHubChoice::Detached(_))
     }
 
     pub fn target_is_eligible(&self) -> bool {
@@ -207,16 +223,20 @@ impl HubMovePlan {
                 )));
             }
         }
-        // This writer makes a new shared choice. A detached computer must
-        // adopt a choice from its target instead.
-        if matches!(role.choice, EffectiveHubChoice::Detached(_)) {
+        if matches!(role.choice, EffectiveHubChoice::Detached(_))
+            && (!self.is_rejoin() || !self.confirmed)
+        {
             return Ok(Some(HubMoveWrite::Detached));
         }
         let target = target(tx, self.own, self.wanted, self.targeted, incarnation)?;
         Ok(
             if !target.eligible || target.pairing != self.target.pairing {
                 Some(HubMoveWrite::TargetChanged)
-            } else if target.name != self.target.name {
+            } else if target.name != self.target.name
+                || (self.is_rejoin()
+                    && target.name.is_some()
+                    && target.name_withheld != self.target.name_withheld)
+            {
                 Some(HubMoveWrite::NameChanged)
             } else if target.machine_id != self.target.machine_id {
                 Some(HubMoveWrite::MachineChanged)
@@ -299,6 +319,7 @@ fn target(
             } else {
                 rendezvous::own_registry_name_conn(conn, own)?
             },
+            name_withheld: false,
             eligible: clear || !rendezvous::rdv_is_tombstoned_conn(conn, &own.to_hex())?,
             machine_id: if targeted {
                 conn.query_row(
@@ -319,18 +340,20 @@ fn target(
             |row| row.get(0),
         )
         .optional()?;
-    let machine_id = if targeted {
+    let facts = if targeted {
         roster::learned_facts_conn(conn, &hex, incarnation)?
-            .filter(|facts| !facts.name_withheld)
-            .and_then(|facts| facts.bound_machine_id)
     } else {
         None
     };
+    let name_withheld = facts.as_ref().is_some_and(|facts| facts.name_withheld);
     Ok(Target {
         pairing,
         name: paired_devices::paired_device_name_conn(conn, peer)?,
+        name_withheld,
         eligible: hub::may_be_hub(conn, peer)?,
-        machine_id,
+        machine_id: facts
+            .filter(|_| !name_withheld)
+            .and_then(|facts| facts.bound_machine_id),
     })
 }
 
@@ -569,6 +592,16 @@ impl FedStore {
         plan: &HubMovePlan,
         request_key: &str,
     ) -> Result<HubMoveWrite, StoreError> {
+        self.hub_move_begin_checked(plan, request_key, |_, _| false)
+    }
+
+    /// A rejoin must still have the session that supplied the choice when asking for admission.
+    pub fn hub_move_begin_checked(
+        &self,
+        plan: &HubMovePlan,
+        request_key: &str,
+        rejoin_session_current: impl FnOnce(PublicKey, Option<i64>) -> bool,
+    ) -> Result<HubMoveWrite, StoreError> {
         self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             if let Some(blocked) = leave_blocker(&tx)? {
@@ -579,6 +612,11 @@ impl FedStore {
             }
             if !plan.pairing_still_covers(&tx)? {
                 return Ok(HubMoveWrite::ConfirmationRequired);
+            }
+            if let Some(peer) = plan.wanted.peer().filter(|_| plan.is_rejoin()) {
+                if !rejoin_session_current(peer, plan.target.pairing) {
+                    return Ok(HubMoveWrite::ChoiceChanged(plan.role.fingerprint().map(str::to_owned)));
+                }
             }
             let recovery = move_recovery(&tx)?;
             if recovery.notification.is_some()
@@ -610,25 +648,25 @@ impl FedStore {
             plan,
             request_key,
             HubMoveHold::Timed(hold_until_ms),
-            |_, _| None::<((), String)>,
+            |_, _| None::<((), HubAnnouncement)>,
         )
     }
 
     /// Write the choice and remove its pending admission key in one transaction. For a
     /// persistent hold, the same write saves the notification before any send.
-    /// A remote pin must come with a session guard kept until commit.
+    /// A remote announcement must come with a session guard kept until commit.
     pub fn hub_move_commit_hold<G>(
         &self,
         plan: &HubMovePlan,
         request_key: &str,
         hold: HubMoveHold,
-        lock_remote_pin: impl FnOnce(PublicKey, Option<i64>) -> Option<(G, String)>,
+        lock_remote_hub: impl FnOnce(PublicKey, Option<i64>) -> Option<(G, HubAnnouncement)>,
     ) -> Result<HubMoveWrite, StoreError> {
         self.commit_move(
             plan,
             request_key,
             hold,
-            lock_remote_pin,
+            lock_remote_hub,
             fed_core::time::now_ms,
         )
     }
@@ -638,7 +676,7 @@ impl FedStore {
         plan: &HubMovePlan,
         request_key: &str,
         hold: HubMoveHold,
-        lock_remote_pin: impl FnOnce(PublicKey, Option<i64>) -> Option<(G, String)>,
+        lock_remote_hub: impl FnOnce(PublicKey, Option<i64>) -> Option<(G, HubAnnouncement)>,
         clock: impl FnOnce() -> u64,
     ) -> Result<HubMoveWrite, StoreError> {
         let written = self.store.with_conn(|conn| {
@@ -666,38 +704,49 @@ impl FedStore {
             let own = plan.own.fingerprint();
             let wanted = plan.wanted.fingerprint(plan.own);
             let old = hub::read(&tx)?;
-            let remote_pin = match hold {
+            match hold {
                 HubMoveHold::Timed(_) => {
                     if recovery.null_binding || (plan.targeted && plan.target_machine_id().is_none()) {
                         return Ok(HubMoveWrite::PersistentRequired);
                     }
-                    None
                 }
                 HubMoveHold::Persistent => {
                     if !plan.targeted || wanted.is_none() {
                         return Ok(HubMoveWrite::NotPending);
                     }
-                    match plan.wanted {
-                        HubMoveTarget::Peer(peer) => lock_remote_pin(peer, plan.target.pairing),
-                        _ => None,
-                    }
                 }
-            };
+            }
+            let rejoin = plan.is_rejoin();
+            let remote = plan.wanted.peer()
+                .filter(|_| rejoin || matches!(hold, HubMoveHold::Persistent))
+                .and_then(|peer| lock_remote_hub(peer, plan.target.pairing))
+                .filter(|(_, hub)| hub.choice.kind == "computer"
+                    && hub.choice.fingerprint.as_deref() == wanted.as_deref());
+            let remote_hub = remote.as_ref().map(|(_, hub)| hub);
             let exact = match (hold, plan.wanted) {
                 // Only a pin for the choice revalidated in this transaction is usable.
                 (HubMoveHold::Persistent, HubMoveTarget::Own) => old.as_ref().filter(|hub| hub.choice.fingerprint.as_deref() == Some(&own))
                     .and_then(|hub| hub.pin.as_ref()).map(|pin| pin.spki_sha256.clone()),
-                _ => remote_pin.as_ref().map(|(_, pin)| pin.clone()),
+                _ => remote_hub.and_then(|hub| hub.pin.as_ref()).map(|pin| pin.spki_sha256.clone()),
             };
-            if !hub::choose_if(&tx, old, wanted.as_deref(), &own, || match hold {
+            let can_write = || match hold {
                 HubMoveHold::Timed(until_ms) => Ok(sql_integer(clock())? < until_ms),
                 HubMoveHold::Persistent => Ok(true),
-            })? {
+            };
+            let wrote = if rejoin {
+                let Some(remote_hub) = remote_hub else {
+                    return Ok(HubMoveWrite::ChoiceChanged(Some(own)));
+                };
+                hub::adopt_rejoined(&tx, old.as_ref(), remote_hub, can_write)?
+            } else {
+                hub::choose_if(&tx, old, wanted.as_deref(), &own, can_write)?
+            };
+            if !wrote {
                 return Ok(HubMoveWrite::HoldEnded);
             }
             if plan.after_pairing.is_some() {
                 hub::mark_after_pairing(&tx)?;
-            } else if plan.confirmed {
+            } else if plan.confirmed && !rejoin {
                 hub::end_outbound_suppression(&tx)?;
             }
             if plan.account_move.is_some() {

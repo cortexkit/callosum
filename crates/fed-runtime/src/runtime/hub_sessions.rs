@@ -30,12 +30,16 @@ pub struct PeerHubAnnouncement {
 }
 
 impl PeerHubAnnouncement {
-    pub(super) fn own_pin(&self, peer: PublicKey) -> Option<&str> {
+    pub(super) fn own_hub(&self, peer: PublicKey) -> Option<&HubAnnouncement> {
         let hub = self.hub.as_ref()?;
         (!self.detached
             && hub.choice.kind == "computer"
             && hub.choice.fingerprint.as_deref() == Some(&peer.fingerprint()))
-        .then_some(hub.pin.as_ref()?.spki_sha256.as_str())
+        .then_some(hub)
+    }
+
+    pub(super) fn own_pin(&self, peer: PublicKey) -> Option<&str> {
+        Some(self.own_hub(peer)?.pin.as_ref()?.spki_sha256.as_str())
     }
 }
 

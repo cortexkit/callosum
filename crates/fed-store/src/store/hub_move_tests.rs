@@ -109,7 +109,7 @@ fn check_expiry_during_revalidation(wanted: HubMoveTarget) {
                 choice,
                 KEY,
                 HubMoveHold::Timed(1),
-                |_, _| None::<((), String)>,
+                |_, _| None::<((), HubAnnouncement)>,
                 || clock.load(Ordering::SeqCst),
             )
         });
@@ -134,6 +134,94 @@ fn check_expiry_during_revalidation(wanted: HubMoveTarget) {
 }
 
 #[test]
+fn hub_move_rejoin_checks_the_session_inside_the_write_transaction() {
+    use std::{cell::Cell, sync::Mutex};
+
+    let f = Fixture::new();
+    let own = f.local.public();
+    let peer = f.phone;
+    let machine = MachineId::parse(&"ab".repeat(16)).unwrap();
+    rdv_cli_begin_pairing_ceremony_for_machine(
+        &f.path,
+        peer,
+        fed_core::time::now_ms() + 60_000,
+        Some(&machine),
+    )
+    .unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony_for_device(&f.path, peer, Some(&machine), "computer")
+            .unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+    f.store
+        .hub_set(Some(&peer.fingerprint()), &own.fingerprint(), None)
+        .unwrap();
+    let db = rusqlite::Connection::open(&f.path).unwrap();
+    db.execute("INSERT INTO hub_detachment (singleton, previous_generation, finalized) VALUES (1, '007', 1)", []).unwrap();
+    let plan = f
+        .store
+        .hub_targeted_move_plan(own, HubMoveTarget::Peer(peer))
+        .unwrap()
+        .with_confirmation(true);
+    assert_eq!(
+        f.store
+            .hub_move_begin_checked(&plan, KEY, |_, _| true)
+            .unwrap(),
+        HubMoveWrite::Done
+    );
+
+    let sessions = Arc::new(Mutex::new(()));
+    let before_check = sessions.clone();
+    BEFORE_REVALIDATION.set(Some(Box::new(move || {
+        // The SQLite transaction is open, but installing or removing a session can still proceed.
+        assert!(before_check.try_lock().is_ok());
+    })));
+    let closed = Cell::new(true);
+    let announcement = HubAnnouncement {
+        choice: HubChoice {
+            kind: "computer".into(),
+            fingerprint: Some(peer.fingerprint()),
+            generation: 1,
+            set_by: peer.fingerprint(),
+        },
+        pin: None,
+    };
+    let lock_current = |target, pairing| {
+        assert_eq!((target, pairing), (peer, plan.target_pairing()));
+        (!closed.get()).then(|| (sessions.lock().unwrap(), announcement.clone()))
+    };
+    assert_eq!(
+        f.store
+            .commit_move(&plan, KEY, HubMoveHold::Timed(1), lock_current, || panic!(
+                "a closed session must stop the write before the final clock check"
+            ))
+            .unwrap(),
+        HubMoveWrite::ChoiceChanged(Some(own.fingerprint()))
+    );
+    closed.set(false);
+    assert_eq!(
+        f.store
+            .commit_move(&plan, KEY, HubMoveHold::Timed(1), lock_current, || {
+                assert!(sessions.try_lock().is_err());
+                // A driver can stop even while the installed slot is locked. The check has already passed.
+                closed.set(true);
+                0
+            })
+            .unwrap(),
+        HubMoveWrite::Done
+    );
+    assert!(closed.get());
+    assert!(sessions.try_lock().is_ok());
+    assert_eq!(f.store.hub_read().unwrap(), Some(announcement));
+    assert!(
+        f.store
+            .hub_hello_snapshot(&own.fingerprint(), peer)
+            .unwrap()
+            .outbound_suppressed
+    );
+}
+
+#[test]
 fn hub_move_persistent_commit_and_acknowledgment_are_conditional() {
     let f = Fixture::new();
     let own = f.local.public();
@@ -146,7 +234,7 @@ fn hub_move_persistent_commit_and_acknowledgment_are_conditional() {
         .unwrap();
     let other = "fedcba9876543210fedcba9876543210";
     let persistent = HubMoveHold::Persistent;
-    let no_session = |_, _| None::<((), String)>;
+    let no_session = |_, _| None::<((), HubAnnouncement)>;
     assert_eq!(
         f.store.hub_move_begin(&plan, KEY).unwrap(),
         HubMoveWrite::Done
@@ -353,7 +441,7 @@ fn hub_move_refinement_ignores_late_ack_after_detachment_or_merge() {
             f.store
                 .hub_move_commit_hold(&plan, &key, HubMoveHold::Persistent, |_, _| None::<(
                     (),
-                    String
+                    HubAnnouncement
                 )>)
                 .unwrap(),
             HubMoveWrite::Done
