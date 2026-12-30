@@ -2373,7 +2373,9 @@ async fn hub_failed_identity_read_keeps_pin_but_explicit_null_withdraws_and_rota
 
 #[tokio::test]
 async fn hub_detached_readers_and_pin_refresh_use_the_private_role() {
-    use crate::store::{ConnectedHub, HubOwner};
+    use crate::store::{
+        ConnectedHub, HubMoveHold, HubMoveRefinement, HubMoveTarget, HubMoveWrite, HubOwner,
+    };
     use tokio::sync::Notify;
 
     #[derive(Default)]
@@ -2527,6 +2529,73 @@ async fn hub_detached_readers_and_pin_refresh_use_the_private_role() {
     assert_eq!(store.hub_read().unwrap(), retained);
     ended.cancel();
     assert!(matches!(watch.await.unwrap(), HandlerOutcome::Streamed));
+
+    sql.execute("DELETE FROM hub_detachment", []).unwrap();
+    let choose_self = |key| {
+        let plan = store
+            .hub_targeted_move_plan(own_key, HubMoveTarget::Own)
+            .unwrap();
+        assert_eq!(
+            store.hub_move_begin(&plan, key).unwrap(),
+            HubMoveWrite::Done
+        );
+        assert_eq!(
+            store
+                .hub_move_commit_hold(&plan, key, HubMoveHold::Persistent, |_, _| None::<(
+                    (),
+                    String
+                )>)
+                .unwrap(),
+            HubMoveWrite::Done
+        );
+        let sent = store.hub_move_recovery().unwrap().notification.unwrap();
+        assert_eq!(sent.target_hub_id, None);
+        store.hub_move_acknowledge(&sent).unwrap();
+    };
+    let first = "11".repeat(16);
+    let second = "22".repeat(16);
+    choose_self(&first);
+    for replace_bus in [true, false] {
+        let client = Arc::new(PausedPin::default());
+        let refresh = tokio::spawn({
+            let (shared, client) = (f.shared.clone(), client.clone());
+            async move { crate::runtime::refresh_hub_identity(&shared, client.as_ref()).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), client.sent.notified())
+            .await
+            .unwrap();
+        let key = if replace_bus {
+            reregister_ckbus(&f, 3);
+            &first
+        } else {
+            store.hub_set(Some(&remote_fp), &own, None).unwrap();
+            choose_self(&second);
+            &second
+        };
+        client.reply.notify_one();
+        refresh.await.unwrap().unwrap();
+        assert_eq!(f.runtime.hub_read().unwrap()["hub"]["source"], "self");
+        assert!(f.runtime.hub_read().unwrap()["hub"]
+            .get("spki_sha256")
+            .is_none());
+        assert_eq!(
+            store.hub_move_refinement().unwrap(),
+            Some(HubMoveRefinement::WaitingForPin {
+                request_key: key.clone(),
+                target_fingerprint: own.clone(),
+            })
+        );
+    }
+    crate::runtime::refresh_hub_identity(&f.shared, &CkbusFake(Ok(pin().to_wire())))
+        .await
+        .unwrap();
+    let Some(HubMoveRefinement::Saved(sent)) = store.hub_move_refinement().unwrap() else {
+        panic!("a fresh read under the current self role must refine its binding");
+    };
+    assert_eq!(
+        (sent.request_key, sent.target_hub_id),
+        (second, Some(pin().spki_sha256))
+    );
 }
 
 #[test]

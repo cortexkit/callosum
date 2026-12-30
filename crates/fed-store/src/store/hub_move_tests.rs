@@ -1,5 +1,6 @@
 use super::*;
 use crate::fixture::Fixture;
+use fed_core::frame::{HubAnnouncement, HubPin};
 
 const KEY: &str = "0123456789abcdef0123456789abcdef";
 const LIVE: i64 = i64::MAX;
@@ -206,6 +207,17 @@ fn hub_move_persistent_commit_and_acknowledgment_are_conditional() {
     let recovery = f.store.hub_move_recovery().unwrap();
     assert_eq!(recovery.notification, None);
     assert!(recovery.null_binding);
+    let pin = HubPin {
+        spki_sha256: "dd".repeat(32),
+        leaf_port: 7422,
+    };
+    assert!(f
+        .store
+        .hub_update_local_pin(&own.fingerprint(), Some(pin.clone()))
+        .unwrap());
+    let HubMoveRefinement::Saved(refined) = f.store.hub_move_refinement().unwrap().unwrap() else {
+        panic!("a fresh self pin should refine the acknowledged null binding");
+    };
     assert_eq!(
         f.store.hub_move_begin(&plan, other).unwrap(),
         HubMoveWrite::Done
@@ -214,21 +226,160 @@ fn hub_move_persistent_commit_and_acknowledgment_are_conditional() {
         f.store.hub_move_commit(&plan, other, LIVE).unwrap(),
         HubMoveWrite::PersistentRequired
     );
+    f.store.hub_move_forget(other).unwrap();
+    assert_eq!(
+        f.store.hub_move_refinement().unwrap(),
+        Some(HubMoveRefinement::Saved(refined.clone()))
+    );
+    assert_eq!(
+        f.store.hub_move_begin(&plan, other).unwrap(),
+        HubMoveWrite::Done
+    );
     assert_eq!(
         f.store
             .hub_move_commit_hold(&plan, other, persistent, no_session)
             .unwrap(),
         HubMoveWrite::Done
     );
+    f.store.hub_move_acknowledge_refinement(&refined).unwrap();
+    let newer = f.store.hub_move_recovery().unwrap().notification.unwrap();
+    assert_eq!(newer.request_key, other);
     assert_eq!(
-        f.store
-            .hub_move_recovery()
-            .unwrap()
-            .notification
-            .unwrap()
-            .request_key,
-        other
+        newer.target_hub_id.as_deref(),
+        Some(pin.spki_sha256.as_str())
     );
+}
+
+#[test]
+fn hub_move_refinement_ignores_late_ack_after_detachment_or_merge() {
+    let f = Fixture::new();
+    f.store
+        .roster_upsert(f.phone, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    let own = f.local.public();
+    let own_fp = own.fingerprint();
+    let third = PublicKey::from_hex(&"55".repeat(32)).unwrap().fingerprint();
+    let pin = HubPin {
+        spki_sha256: "dd".repeat(32),
+        leaf_port: 7422,
+    };
+    let merge = |fingerprint: Option<&str>, generation| {
+        f.store
+            .store
+            .with_conn(|conn| {
+                let tx =
+                    rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+                hub::record_announcement(
+                    &tx,
+                    f.phone,
+                    &fed_core::frame::HelloAnnouncement {
+                        hub: Some(HubAnnouncement {
+                            choice: HubChoice {
+                                kind: if fingerprint.is_some() {
+                                    "computer"
+                                } else {
+                                    "none"
+                                }
+                                .into(),
+                                fingerprint: fingerprint.map(str::to_owned),
+                                generation,
+                                set_by: f.phone.fingerprint(),
+                            },
+                            pin: None,
+                        }),
+                        ..Default::default()
+                    },
+                )?;
+                tx.commit()
+            })
+            .unwrap();
+    };
+    let acknowledge_null = || {
+        let null = f.store.hub_move_recovery().unwrap().notification.unwrap();
+        assert_eq!(null.target_hub_id, None);
+        f.store.hub_move_acknowledge(&null).unwrap();
+    };
+    for (i, end) in ["third computer", "clear", "detach", "unacknowledged"]
+        .into_iter()
+        .enumerate()
+    {
+        f.store
+            .store
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "DELETE FROM hub_detachment;
+            DELETE FROM hub_move_binding; DELETE FROM hub; DELETE FROM hub_joined",
+                )
+            })
+            .unwrap();
+        let plan = f
+            .store
+            .hub_targeted_move_plan(own, HubMoveTarget::Own)
+            .unwrap();
+        let key = format!("{i:032x}");
+        assert_eq!(
+            f.store.hub_move_begin(&plan, &key).unwrap(),
+            HubMoveWrite::Done
+        );
+        assert_eq!(
+            f.store
+                .hub_move_commit_hold(&plan, &key, HubMoveHold::Persistent, |_, _| None::<(
+                    (),
+                    String
+                )>)
+                .unwrap(),
+            HubMoveWrite::Done
+        );
+        // The sender names the same hub as us, so its later choices can win.
+        // Changing generation and setter alone leaves this key refinable.
+        let generation = f.store.hub_read().unwrap().unwrap().choice.generation + 1;
+        merge(Some(&own_fp), generation);
+        let refined = if end != "unacknowledged" {
+            acknowledge_null();
+            assert!(f
+                .store
+                .hub_update_local_pin(&own_fp, Some(pin.clone()))
+                .unwrap());
+            let HubMoveRefinement::Saved(sent) = f.store.hub_move_refinement().unwrap().unwrap()
+            else {
+                panic!("a fresh pin for the same computer must refine {end}");
+            };
+            Some(sent)
+        } else {
+            None
+        };
+
+        match end {
+            "clear" => merge(None, generation + 1),
+            "detach" => f.store.store.with_conn(|conn| conn.execute_batch(
+                "INSERT INTO hub_detachment (singleton, previous_generation, request_key, reservation_id, own_hub_id)
+                 VALUES (1, '007', 'leave', 'reservation', 'pin')")).unwrap(),
+            _ => merge(Some(&third), generation + 1),
+        }
+        if end != "detach" {
+            merge(Some(&own_fp), generation + 2);
+            assert_eq!(
+                f.store
+                    .hub_read()
+                    .unwrap()
+                    .unwrap()
+                    .choice
+                    .fingerprint
+                    .as_deref(),
+                Some(own_fp.as_str())
+            );
+        }
+        if let Some(sent) = refined {
+            f.store.hub_move_acknowledge_refinement(&sent).unwrap();
+        } else {
+            acknowledge_null();
+            f.store
+                .hub_update_local_pin(&own_fp, Some(pin.clone()))
+                .unwrap();
+        }
+        assert!(f.store.hub_move_refinement().unwrap().is_none(), "{end}");
+        assert!(f.store.hub_move_recovery().unwrap().null_binding, "{end}");
+    }
 }
 
 /// A daemon that doesn't know about move keys can ignore a key for a timed hold.

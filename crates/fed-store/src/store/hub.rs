@@ -399,6 +399,9 @@ fn merge(
     let changed = old.as_ref() != Some(&next);
     if changed {
         write(conn, &next)?;
+        if old.as_ref().map(|hub| &hub.choice.fingerprint) != Some(&next.choice.fingerprint) {
+            hub_move::end_refinement_for_merge(conn, next.choice.fingerprint.as_deref())?;
+        }
     }
     // This computer announces the stored choice, plus the pin only when it is
     // the hub itself (`local_announcement`). A pin learned here always
@@ -648,18 +651,27 @@ impl FedStore {
         pin: Option<HubPin>,
         guard_registration: impl FnOnce() -> Option<G>,
     ) -> Result<bool, StoreError> {
-        let changed = self.store.with_conn(|conn| {
+        let (changed, refined) = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let role = hub_local::read_effective(&tx, || Ok(own.to_owned()))?;
-            if !role.same_choice(expected)
-                || role.fingerprint() != Some(own)
-                || role.pin() == pin.as_ref()
-            {
-                return Ok(false);
+            if !role.same_choice(expected) || role.fingerprint() != Some(own) {
+                return Ok((false, false));
             }
             let Some(_registration) = guard_registration() else {
-                return Ok(false);
+                return Ok((false, false));
             };
+            let refined = match (&role.choice, &pin) {
+                (EffectiveHubChoice::Shared(_), Some(pin)) => {
+                    hub_move::refine_local_pin(&tx, own, &pin.spki_sha256)?
+                }
+                _ => false,
+            };
+            if role.pin() == pin.as_ref() {
+                if refined {
+                    tx.commit()?;
+                }
+                return Ok((false, refined));
+            }
             match role.choice {
                 EffectiveHubChoice::Detached(_) => {
                     if let Some(pin) = pin {
@@ -680,11 +692,11 @@ impl FedStore {
                     write(&tx, &hub)?;
                     self.commit_hub_hello(tx)?;
                 }
-                EffectiveHubChoice::Shared(None) => return Ok(false),
+                EffectiveHubChoice::Shared(None) => return Ok((false, false)),
             }
-            Ok(true)
+            Ok((true, refined))
         })?;
-        if changed {
+        if changed || refined {
             self.management_signals.hub_changed();
         }
         Ok(changed)

@@ -1180,17 +1180,17 @@ async fn hub_move_targeted_settles_only_when_delivery_and_capability_allow_it() 
     );
 }
 
-#[tokio::test]
-async fn hub_move_targeted_saves_the_installed_sessions_exact_pin() {
+async fn announcing_session(
+    rig: &Rig,
+    remote: Arc<DeviceKeypair>,
+    pin: &str,
+    generation: u64,
+) -> ActivePeerSession {
     use fed_core::frame::HubPin;
     use fed_core::session::{exchange_hello, exchange_hello_announcing, SessionDriver};
 
-    let remote = Arc::new(DeviceKeypair::generate().unwrap());
     let peer = remote.public();
-    let rig = Rig::with_peer("hub-move-exact-notification", peer);
-    rig.choose(Some(OTHER));
     let keys = rig.account.local.clone();
-    let pin = "dd".repeat(32);
     let (mut local, mut far) = tokio::io::duplex(16 * 1024);
     let pinned = [keys.public()];
     let (local_noise, far_noise) = tokio::join!(
@@ -1221,11 +1221,11 @@ async fn hub_move_targeted_saves_the_installed_sessions_exact_pin() {
             choice: HubChoice {
                 kind: "computer".into(),
                 fingerprint: Some(peer.fingerprint()),
-                generation: 1,
+                generation,
                 set_by: peer.fingerprint(),
             },
             pin: Some(HubPin {
-                spki_sha256: pin.clone(),
+                spki_sha256: pin.to_owned(),
                 leaf_port: 7422,
             }),
         }),
@@ -1237,27 +1237,38 @@ async fn hub_move_targeted_saves_the_installed_sessions_exact_pin() {
     );
     peer_negotiated.unwrap();
     let negotiated = negotiated.unwrap();
-    let (_driver, handle, _events) =
+    let (driver, handle, _events) =
         SessionDriver::new(local, local_noise, negotiated.clone(), ours);
+    ActivePeerSession {
+        candidate: SessionCandidate {
+            connection_attempt_id_hex: None,
+            initiator_pubkey: keys.public(),
+        },
+        hub_pairing: rig.store().roster_ceremony_counter(peer).unwrap(),
+        carrier: CarrierKind::Tcp,
+        handle,
+        task: tokio::spawn(async move {
+            let reason = std::future::pending().await;
+            drop(driver);
+            reason
+        }),
+        notices: mpsc::channel(1).1,
+        last_heard: super::super::dial::just_heard(),
+        negotiated,
+    }
+}
+
+#[tokio::test]
+async fn hub_move_targeted_saves_the_installed_sessions_exact_pin() {
+    let remote = Arc::new(DeviceKeypair::generate().unwrap());
+    let peer = remote.public();
+    let rig = Rig::with_peer("hub-move-exact-notification", peer);
+    rig.choose(Some(OTHER));
+    let pin = "dd".repeat(32);
+    let active = announcing_session(&rig, remote, &pin, 1).await;
     let sessions = rig.f.shared.health.hub_sessions();
     let mut slot = None;
-    sessions.install(
-        peer,
-        &mut slot,
-        ActivePeerSession {
-            candidate: SessionCandidate {
-                connection_attempt_id_hex: None,
-                initiator_pubkey: keys.public(),
-            },
-            hub_pairing: rig.store().roster_ceremony_counter(peer).unwrap(),
-            carrier: CarrierKind::Tcp,
-            handle,
-            task: tokio::spawn(std::future::pending()),
-            notices: mpsc::channel(1).1,
-            last_heard: super::super::dial::just_heard(),
-            negotiated,
-        },
-    );
+    sessions.install(peer, &mut slot, active);
     rig.holds
         .script(|| Ok(json!({"result": {"admitted": true, "persistent": true}})));
     assert_done(rig.yes_targeted(rig.to_peer()).await);
@@ -1287,6 +1298,116 @@ async fn hub_move_targeted_saves_the_installed_sessions_exact_pin() {
         &["hub.admit_move", "hub.move_committed", "hub.move_committed"],
         "exact pin retry",
     );
+}
+
+#[tokio::test]
+async fn hub_move_refinement_uses_winning_session_and_retries_saved_id_after_import() {
+    use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+    use fed_store::store::{export_trust_document, import_trust_document};
+
+    let remote = Arc::new(DeviceKeypair::generate().unwrap());
+    let peer = remote.public();
+    let rig = Rig::with_peer("hub-move-refinement", peer);
+    rig.choose(Some(OTHER));
+    rig.holds
+        .script(|| Ok(json!({"result": {"admitted": true, "persistent": true}})));
+    assert_done(rig.yes_targeted(rig.to_peer()).await);
+    let key = rig
+        .store()
+        .hub_move_recovery()
+        .unwrap()
+        .notification
+        .unwrap()
+        .request_key;
+    assert!(rig.settle().await);
+
+    let exact = "dd".repeat(32);
+    let winner = announcing_session(&rig, remote.clone(), &exact, 40).await;
+    let loser = announcing_session(&rig, remote, &"ee".repeat(32), 41).await;
+    let record = |session: &ActivePeerSession| {
+        rig.store()
+            .record_session_facts(
+                peer,
+                session.hub_pairing.unwrap(),
+                rig.store().hub_hello_attempt(peer).unwrap(),
+                &session.negotiated.peer_announcement,
+                1,
+            )
+            .unwrap();
+    };
+    let holds: Arc<dyn MoveHolds> = rig.holds.clone();
+    record(&loser);
+    assert!(refine(&rig.f.shared, &holds).await);
+    assert_eq!(
+        rig.holds.methods(),
+        ["hub.admit_move", "hub.move_committed"]
+    );
+    record(&winner);
+    let sessions = rig.f.shared.health.hub_sessions();
+    let mut slot = None;
+    sessions.install(peer, &mut slot, winner);
+    tokio::time::timeout(SOON, sessions.installed_pin.notified())
+        .await
+        .unwrap();
+    record(&loser);
+    let stored = rig.store().hub_read().unwrap().unwrap();
+    assert_eq!(
+        (stored.choice.generation, stored.choice.set_by),
+        (41, peer.fingerprint())
+    );
+    assert_eq!(stored.pin.unwrap().spki_sha256, "ee".repeat(32));
+
+    rig.holds.script(|| Err(refusal(None, Value::Null)));
+    assert!(!refine(&rig.f.shared, &holds).await);
+    assert!(rig.store().hub_move_recovery().unwrap().null_binding);
+    let first = json!({"request_key": SAMPLE_KEY, "target_hub_id": exact});
+    assert_eq!(rig.holds.recorded.lock().unwrap()[2]["params"], first);
+    assert_eq!(rig.holds.calls.lock().unwrap()[2].1, key);
+
+    sessions.take(peer, &mut slot).unwrap().task.abort();
+    loser.task.abort();
+    let restored = rig.account.dir.join("restored");
+    std::fs::create_dir(&restored).unwrap();
+    let restored_path = restored.join("store.db");
+    let descriptor = StorageDescriptor {
+        module_id: "callosum".into(),
+        storage_namespace: "default".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: restored_path.to_string_lossy().into_owned(),
+        },
+    };
+    drop(FedStore::open(&descriptor).unwrap());
+    // Import requires an empty trust store. Copy only the local move binding
+    // and hub projection to the stopped target before importing trust.
+    let snapshot = rusqlite::Connection::open(&restored_path).unwrap();
+    snapshot
+        .execute(
+            "ATTACH DATABASE ?1 AS original",
+            [rig.account.path.to_str().unwrap()],
+        )
+        .unwrap();
+    snapshot
+        .execute_batch(
+            "INSERT INTO main.hub SELECT * FROM original.hub;
+        INSERT INTO main.hub_move_binding SELECT * FROM original.hub_move_binding;",
+        )
+        .unwrap();
+    drop(snapshot);
+    let exported = export_trust_document(&restored_path).unwrap();
+    import_trust_document(&exported.bytes, &restored, None).unwrap();
+    let reopened = Arc::new(FedStore::open(&descriptor).unwrap());
+    let restarted = InventoryFixture::with_store(
+        "hub-refine-import",
+        peer,
+        reopened.clone(),
+        rig.account.local.clone(),
+    );
+    assert!(reopened.hub_read().unwrap().is_none());
+    assert!(refine(&restarted.shared, &holds).await);
+    assert_eq!(rig.holds.recorded.lock().unwrap()[3]["params"], first);
+    assert_eq!(rig.holds.calls.lock().unwrap()[3].1, key);
+    assert_eq!(reopened.hub_move_recovery().unwrap(), Default::default());
 }
 
 const REFUSE_CHOICE: &str = "CREATE TRIGGER refuse_choice BEFORE INSERT ON hub

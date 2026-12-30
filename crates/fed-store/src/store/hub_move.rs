@@ -124,10 +124,19 @@ pub struct PendingHubMove {
     pub target_machine_id: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubMoveNotification {
     pub request_key: String,
     pub target_hub_id: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HubMoveRefinement {
+    WaitingForPin {
+        request_key: String,
+        target_fingerprint: String,
+    },
+    Saved(HubMoveNotification),
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -244,6 +253,75 @@ pub(super) fn move_recovery(conn: &rusqlite::Connection) -> rusqlite::Result<Hub
         notification,
         null_binding,
     })
+}
+
+fn refinement(conn: &rusqlite::Connection) -> rusqlite::Result<Option<HubMoveRefinement>> {
+    conn.query_row(
+        "SELECT b.request_key, b.target_fingerprint, b.target_hub_id
+         FROM hub_move_binding b LEFT JOIN hub h ON h.singleton = b.singleton
+         WHERE b.null_acknowledged = 1 AND b.refinement_state = 'allowed'
+           AND NOT EXISTS (SELECT 1 FROM hub_detachment)
+           AND (b.target_hub_id IS NOT NULL
+                OR (h.kind = 'computer' AND h.fingerprint = b.target_fingerprint))",
+        [],
+        |row| {
+            let request_key = row.get(0)?;
+            Ok(match row.get::<_, Option<String>>(2)? {
+                Some(id) => HubMoveRefinement::Saved(HubMoveNotification {
+                    request_key,
+                    target_hub_id: Some(id),
+                }),
+                None => HubMoveRefinement::WaitingForPin {
+                    request_key,
+                    target_fingerprint: row.get(1)?,
+                },
+            })
+        },
+    )
+    .optional()
+}
+
+/// A merged choice of another computer (or a clear) ends refinement even if
+/// the same computer later becomes the hub again. First notifications are
+/// still delivered and acknowledged independently of refinement's state.
+pub(super) fn end_refinement_for_merge(
+    conn: &rusqlite::Connection,
+    fingerprint: Option<&str>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE hub_move_binding SET refinement_state = 'ended'
+         WHERE refinement_state = 'allowed' AND target_fingerprint IS NOT ?1",
+        [fingerprint],
+    )?;
+    Ok(())
+}
+
+fn save_refinement(conn: &rusqlite::Connection, key: &str, pin: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE hub_move_binding SET target_hub_id = ?2 WHERE request_key = ?1",
+        [key, pin],
+    )?;
+    Ok(())
+}
+
+/// Called only after pin publication has revalidated the self choice, role
+/// revision and registration in its write transaction.
+pub(super) fn refine_local_pin(
+    conn: &rusqlite::Connection,
+    own: &str,
+    pin: &str,
+) -> rusqlite::Result<bool> {
+    if let Some(HubMoveRefinement::WaitingForPin {
+        request_key,
+        target_fingerprint,
+    }) = refinement(conn)?
+    {
+        if target_fingerprint == own {
+            save_refinement(conn, &request_key, pin)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl FedStore {
@@ -432,6 +510,56 @@ impl FedStore {
         self.store.with_conn(|conn| {
             let snapshot = conn.unchecked_transaction()?;
             move_recovery(&snapshot)
+        })
+    }
+
+    /// Refinements don't prevent a later selection or leave from starting.
+    pub fn hub_move_refinement(&self) -> Result<Option<HubMoveRefinement>, StoreError> {
+        self.store.with_conn(refinement)
+    }
+
+    /// The guard compares the candidate with the installed session and its
+    /// current pairing. Take it after SQLite's write lock and keep it through
+    /// commit, so arbitration can continue while we wait for SQLite.
+    pub fn hub_move_refine_peer<G>(
+        &self,
+        request_key: &str,
+        peer: PublicKey,
+        lock_remote_pin: impl FnOnce(Option<i64>) -> Option<(G, String)>,
+    ) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let expected = HubMoveRefinement::WaitingForPin {
+                request_key: request_key.to_owned(),
+                target_fingerprint: peer.fingerprint(),
+            };
+            if refinement(&tx)? != Some(expected) || !hub::may_be_hub(&tx, peer)? {
+                return Ok(());
+            }
+            let pairing = hub_local::pairing(&tx, &peer.to_hex())?;
+            let Some((_session, pin)) = lock_remote_pin(pairing) else {
+                return Ok(());
+            };
+            save_refinement(&tx, request_key, &pin)?;
+            tx.commit()
+        })
+    }
+
+    pub fn hub_move_acknowledge_refinement(
+        &self,
+        sent: &HubMoveNotification,
+    ) -> Result<(), StoreError> {
+        let Some(id) = &sent.target_hub_id else {
+            return Ok(());
+        };
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM hub_move_binding
+                 WHERE request_key = ?1 AND target_hub_id = ?2 AND null_acknowledged = 1
+                   AND refinement_state = 'allowed' AND NOT EXISTS (SELECT 1 FROM hub_detachment)",
+                [&sent.request_key, id],
+            )?;
+            Ok(())
         })
     }
 
