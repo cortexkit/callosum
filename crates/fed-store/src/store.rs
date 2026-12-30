@@ -1961,6 +1961,8 @@ pub struct Computers {
     pub paired: Vec<PairedComputer>,
     /// Read only together with the account's facts, otherwise empty.
     pub removed: Vec<RemovedComputer>,
+    pub own_enrollment_id: Option<String>,
+    pub own_account_name: Option<String>,
 }
 
 /// A computer that is or was paired with this one, and that a person took out of the account.

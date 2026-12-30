@@ -356,7 +356,7 @@ impl FleetCarrier {
     pub(super) fn paired_box_ids(&self) -> Result<Paired, String> {
         let computers = self
             .store
-            .paired_computers(|id| id != self.machine, false)
+            .paired_computers(|id| id != self.machine, None)
             .map_err(|error| error.to_string())?;
         Ok(Paired(
             computers

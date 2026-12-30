@@ -472,21 +472,48 @@ async fn computers_read_vectors_match_production() {
         "every other reply keeps its bytes"
     );
     cases.extend(removed_cases().await);
+    let without_enrollment_ids = |cases: &[Value]| {
+        let mut cases = cases.to_vec();
+        for case in &mut cases {
+            if let Some(removed) = case["reply"].get_mut("removed") {
+                for row in removed.as_array_mut().unwrap() {
+                    row.as_object_mut().unwrap().remove("enrollment_id");
+                }
+            }
+        }
+        cases
+    };
     let published = std::fs::read(vectors.join("computers-read-v1.6/cases.json")).unwrap();
     assert_eq!(
         published,
         format!(
             "{}\n",
-            serde_json::to_string_pretty(&json!({"version":1,"cases":cases})).unwrap()
+            serde_json::to_string_pretty(
+                &json!({"version":1,"cases":without_enrollment_ids(&cases)})
+            )
+            .unwrap()
         )
         .as_bytes(),
     );
     cases.extend(crate::rdv_control::tombstone_self_cases().await);
+    let published = std::fs::read(vectors.join("computers-read-v1.7/cases.json")).unwrap();
+    assert_eq!(
+        published,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(
+                &json!({"version":1,"cases":without_enrollment_ids(&cases)})
+            )
+            .unwrap()
+        )
+        .as_bytes(),
+    );
+    cases.extend(enrollment_cases().await);
     let generated = format!(
         "{}\n",
         serde_json::to_string_pretty(&json!({"version":1,"cases":cases})).unwrap()
     );
-    let path = vectors.join("computers-read-v1.7/cases.json");
+    let path = vectors.join("computers-read-v1.8/cases.json");
     if let Some(output) = std::env::var_os("WRITE_COMPUTERS_READ_VECTORS") {
         std::fs::write(output, generated).unwrap();
     } else {
@@ -555,6 +582,7 @@ async fn removed_cases() -> Vec<Value> {
         "fingerprint": laptop.fingerprint(),
         "removal_id": format!("{SEEN_MS}:10:2"),
         "removed_at_ms": SEEN_MS,
+        "enrollment_id": "synthetic-enrollment",
     }]);
     let mut cases = Vec::new();
 
@@ -595,6 +623,268 @@ async fn removed_cases() -> Vec<Value> {
     assert_eq!(machine_ids(&case), [json!(id(0x33))], "it isn't paired yet");
     assert_eq!(case["reply"]["removed"], json!([]));
     cases.push(case);
+    cases
+}
+
+async fn enrollment_cases() -> Vec<Value> {
+    use fed_core::rdv::{DecimalString, LocalTombstoneRecord};
+
+    let fixture = Fixture::new();
+    let own = fixture.local.public();
+    let own_id = MachineId::from_bytes([0x11; 16]);
+    let binding = fixture.store.qr_account_binding().unwrap().unwrap();
+    fixture.store.record_machine_id(&own_id).unwrap();
+    let engram = Principal::Reserved {
+        module_id: "engram".into(),
+    };
+    let read = |name, expected: Option<&'static str>| {
+        let fixture = &fixture;
+        let engram = &engram;
+        let own_id = &own_id;
+        async move {
+            let value = request(json!({}));
+            let reply = response(
+                handle_value(
+                    Arc::clone(&fixture.store),
+                    Some(&fixture.local),
+                    Some(engram),
+                    &value,
+                    not_started,
+                )
+                .await,
+            );
+            let mut self_row = json!({"machine_id":own_id,"fingerprint":own.fingerprint()});
+            if let Some(id) = expected {
+                self_row["enrollment_id"] = json!(id);
+            }
+            assert_eq!(
+                reply,
+                json!({"self":self_row,"computers":[],"removed":[]}),
+                "{name}"
+            );
+            json!({"name":name,"caller":"reserved:engram","request":value,"reply":reply})
+        }
+    };
+    let list = |rows: &[crate::store::RdvAuthoritativeRegistryRow<'_>], seq, own_enrollment_id| {
+        fixture
+            .store
+            .rdv_apply_authoritative_registry_snapshot_retaining(
+                rows,
+                seq,
+                &[],
+                &[],
+                Some(&binding),
+                &[],
+                Some(own),
+                own_enrollment_id,
+                None,
+                &Default::default(),
+            )
+            .unwrap();
+    };
+    let mut cases = vec![read("engram_own_key_not_in_list", None).await];
+
+    const FIRST: &str = "01KPN6DWE00000000000000001";
+    const NEXT: &str = "01KPN6DWE00000000000000002";
+    list(&[(own, &[], Some(1), Some(FIRST), false)], 2, Some(FIRST));
+    cases.push(read("engram_own_enrollment", Some(FIRST)).await);
+    let direct = handle_value(
+        Arc::clone(&fixture.store),
+        Some(&fixture.local),
+        Some(&Principal::Direct),
+        &request(json!({})),
+        not_started,
+    )
+    .await;
+    let HandlerOutcome::Response(bytes) = direct else {
+        panic!("expected a direct computers_read reply: {direct:?}");
+    };
+    assert_eq!(
+        bytes,
+        legacy_bytes(&json!({"self":{"machine_id":own_id,
+        "fingerprint":own.fingerprint()},"computers":[]}))
+    );
+
+    let conn = rusqlite::Connection::open(&fixture.path).unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE qr_account_snapshot SET binding = 'other-account'",
+            [],
+        )
+        .unwrap(),
+        1
+    );
+    cases.push(read("engram_own_list_from_other_account", None).await);
+    conn.execute("UPDATE qr_account_snapshot SET binding = ?1", [&binding])
+        .unwrap();
+    let saved = fixture
+        .store
+        .enrollment_field("own_listed_enrollment")
+        .unwrap()
+        .unwrap();
+    fixture
+        .store
+        .set_enrollment_field(
+            "own_listed_enrollment",
+            &json!({
+                "binding": "other-account", "own_pubkey_hex": own.to_hex(), "enrollment_id": FIRST,
+            }),
+        )
+        .unwrap();
+    read("saved enrollment from a different list binding", None).await;
+    fixture
+        .store
+        .set_enrollment_field("own_listed_enrollment", &saved)
+        .unwrap();
+    // Keep the selected credential and its signed list while testing the outside-account case.
+    fixture
+        .store
+        .set_enrollment_field("outside_shared_permissions", &json!(true))
+        .unwrap();
+    cases.push(read("engram_own_outside_account", None).await);
+    conn.execute(
+        "DELETE FROM fed_enrollment_state WHERE name = 'outside_shared_permissions'",
+        [],
+    )
+    .unwrap();
+
+    let mut pairing = fixture.store.management_signals.subscribe_pairing();
+    pairing.borrow_and_update();
+    list(&[(own, &[], None, None, false)], 3, Some(""));
+    assert!(
+        !pairing.has_changed().unwrap(),
+        "a change to the own enrollment id alone does not affect pairings"
+    );
+    cases.push(read("engram_own_id_missing_from_list_row", None).await);
+    assert!(fixture
+        .store
+        .enrollment_field("own_listed_enrollment")
+        .unwrap()
+        .is_none());
+    list(&[(own, &[], Some(1), Some(FIRST), false)], 4, Some(FIRST));
+    list(&[], 5, None);
+    assert!(fixture
+        .store
+        .enrollment_field("own_listed_enrollment")
+        .unwrap()
+        .is_none());
+    list(&[(own, &[], Some(1), Some(FIRST), false)], 6, Some(FIRST));
+
+    let observer = Fixture::new();
+    let local =
+        DeviceKeypair::from_secret_bytes(&[vec![1], vec![0xa5; 32], vec![0x5a; 32]].concat())
+            .unwrap();
+    observer
+        .store
+        .record_public_key(local.public(), local.cloud_signing_public_hex())
+        .unwrap();
+    observer
+        .store
+        .record_machine_id(&MachineId::from_bytes([0x22; 16]))
+        .unwrap();
+    let legacy = key(3);
+    let legacy_id = MachineId::from_bytes([0x33; 16]);
+    observer.seed(&[own, legacy]);
+    pair(&observer, own, Some(&own_id), "computer", "Desk");
+    pair(
+        &observer,
+        legacy,
+        Some(&legacy_id),
+        "computer",
+        "Older computer",
+    );
+    let observer_binding = observer.store.qr_account_binding().unwrap().unwrap();
+    for (peer, id, generation) in [(own, FIRST, Some(2)), (legacy, "", None)] {
+        observer
+            .store
+            .rdv_append_tombstone_with_origin(
+                &LocalTombstoneRecord {
+                    x25519_pubkey_hex: peer.to_hex(),
+                    enrollment_id: id.into(),
+                    generation: DecimalString::from(1),
+                    supersession_generation: generation.map(DecimalString::from),
+                    issued_at_ms: DecimalString::from(SEEN_MS),
+                },
+                Some(&observer_binding),
+                Some(false),
+            )
+            .unwrap();
+    }
+    let observe = |name, id: &MachineId| {
+        let store = Arc::clone(&observer.store);
+        let local = &local;
+        let engram = &engram;
+        let value = request(json!({"machine_ids":[id]}));
+        async move {
+            let reply =
+                response(handle_value(store, Some(local), Some(engram), &value, not_started).await);
+            json!({"name":name,"caller":"reserved:engram","request":value,"reply":reply})
+        }
+    };
+    let removal = observe("engram_removal_before_same_key_rejoins", &own_id).await;
+    assert_eq!(
+        removal["reply"]["removed"],
+        json!([{"machine_id":own_id,
+        "fingerprint":own.fingerprint(),"enrollment_id":FIRST,"removal_id":format!("{SEEN_MS}:2:1"),
+        "removed_at_ms":SEEN_MS,"self":false}])
+    );
+    cases.push(removal.clone());
+    let old = observe("engram_legacy_removal_without_enrollment", &legacy_id).await;
+    let row = &old["reply"]["removed"][0];
+    assert_eq!(row["fingerprint"], legacy.fingerprint());
+    assert!(row.get("enrollment_id").is_none());
+    cases.push(old);
+
+    fixture
+        .store
+        .record_sign_out_of_removed_computer("account-a", &json!({}), SEEN_MS, None)
+        .unwrap();
+    let outside = fixture
+        .store
+        .enrollment_field("outside_shared_permissions")
+        .unwrap()
+        .unwrap();
+    assert!(
+        outside["known_computers"].get(own.to_hex()).is_none(),
+        "this computer's own registration cannot be a witness for its return"
+    );
+    let has_own_platform_row: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM rdv_registry_platform WHERE peer_pubkey_hex = ?1)",
+            [own.to_hex()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        !has_own_platform_row,
+        "the peer registry must not contain this computer after removal"
+    );
+    fixture.store.qr_select_credential(None, 0).unwrap();
+    cases.push(read("engram_own_signed_out", None).await);
+    fixture.change_account("account-a", "11");
+    fixture
+        .store
+        .qr_select_credential(Some(&fixture.credential), 0)
+        .unwrap();
+    cases.push(read("engram_own_signed_in_before_list_refresh", None).await);
+    list(&[(own, &[], Some(3), Some(NEXT), false)], 7, Some(NEXT));
+    let returned = read("engram_own_rejoined_same_key", Some(NEXT)).await;
+    assert_eq!(
+        returned["reply"]["self"]["fingerprint"],
+        removal["reply"]["removed"][0]["fingerprint"]
+    );
+    assert_ne!(
+        returned["reply"]["self"]["enrollment_id"],
+        removal["reply"]["removed"][0]["enrollment_id"]
+    );
+    cases.push(returned);
+    assert!(observer
+        .store
+        .rdv_record_supersession(own, 3, NEXT, 5)
+        .unwrap());
+    let after = observe("engram_removal_after_same_key_rejoins", &own_id).await;
+    assert_eq!(after["reply"]["removed"], json!([]));
+    cases.push(after);
     cases
 }
 

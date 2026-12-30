@@ -450,7 +450,8 @@ fn omit_local_enrollment_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) 
         // stands outside the shared permissions, or is catching up after its
         // return, belongs to that removal, too. Its membership marks this
         // store's history of removals, not portable trust. The device list isn't in the
-        // document, so neither is whether it was whole. The known retirements
+        // document, so neither is whether it was whole or which local registration it named.
+        // The known retirements
         // and their versions are lines of the journal beside this store, and the store's id and
         // what its held devices wait for belong to this file. A notice that still waits tells of
         // something that happened on this computer at that time, and so does the mark that a copy
@@ -464,6 +465,7 @@ fn omit_local_enrollment_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) 
                     | super::CATCHING_UP_AFTER_RETURN
                     | super::shared_permissions::RETURNED_COMPUTER_CARDS
                     | super::DEVICE_LIST_IS_WHOLE
+                    | super::pairing::OWN_LISTED_ENROLLMENT
                     | super::replacement::COPY_NOT_TOLD
                     | super::waiting_notices::WAITING_NOTICES
                     | super::instance::STORE_INSTANCE

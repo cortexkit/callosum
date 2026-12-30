@@ -72,6 +72,8 @@ struct Computer {
     connected: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_seen_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enrollment_id: Option<String>,
 }
 
 /// What this process knows about a paired computer's connection.
@@ -91,6 +93,8 @@ struct Removed {
     removed_at_ms: u64,
     #[serde(rename = "self", skip_serializing_if = "Option::is_none")]
     removal_self: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enrollment_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -143,32 +147,41 @@ pub async fn handle_value(
         read_computers(&reader, own_key, ids.as_ref(), members, connection)
     })
     .await;
-    let (own_id, computers, removed) = match result {
+    let snapshot = match result {
         Ok(Ok(Some(snapshot))) => snapshot,
         Ok(Ok(None)) => return not_ready(),
         _ => return error("fed_target_unavailable", "could not read paired computers"),
     };
+    let name = if members == Members::Everything {
+        snapshot.own_account_name
+    } else {
+        resolve_account_name(Some(store), own_key).await
+    };
     let reply = Reply {
         own: Computer {
-            machine_id: own_id,
+            machine_id: snapshot.own_id,
             fingerprint: own_key.fingerprint(),
-            name: resolve_account_name(Some(store), own_key)
-                .await
-                .or(system_name),
+            name: name.or(system_name),
             verified_by_person: None,
             introduced_by: None,
             same_account: None,
             connected: None,
             last_seen_ms: None,
+            enrollment_id: snapshot.own_enrollment_id,
         },
-        computers,
-        removed,
+        computers: snapshot.computers,
+        removed: snapshot.removed,
     };
     HandlerOutcome::Response(serde_json::to_vec(&reply).expect("serialize computers reply"))
 }
 
-/// This computer's id, the paired computers, and the removed ones for a caller that gets them.
-type Snapshot = (String, Vec<Computer>, Option<Vec<Removed>>);
+struct Snapshot {
+    own_id: String,
+    own_account_name: Option<String>,
+    own_enrollment_id: Option<String>,
+    computers: Vec<Computer>,
+    removed: Option<Vec<Removed>>,
+}
 
 fn read_computers(
     store: &FedStore,
@@ -186,7 +199,7 @@ fn read_computers(
     let live = matches!(members, Members::Connection | Members::Everything);
     let read = store.paired_computers(
         |id| id != own_id && ids.is_none_or(|ids| ids.contains(id)),
-        everything,
+        everything.then_some(own_key),
     )?;
     let mut computers: Vec<_> = read
         .paired
@@ -207,13 +220,11 @@ fn read_computers(
                 same_account: peer.same_account,
                 connected: connection.as_ref().map(|live| live.connected),
                 last_seen_ms: connection.and_then(|live| live.last_seen_ms),
+                enrollment_id: None,
             }
         })
         .collect();
     computers.sort_by(|a, b| (&a.machine_id, &a.fingerprint).cmp(&(&b.machine_id, &b.fingerprint)));
-    if !everything {
-        return Ok(Some((own_id, computers, None)));
-    }
     let mut removed = Vec::new();
     for computer in read.removed {
         let removed_at_ms = computer.removal.issued_at_ms.parse_u64();
@@ -226,10 +237,17 @@ fn read_computers(
                 StoreError::Backend(format!("the time of a removal is invalid: {error}"))
             })?,
             removal_self: computer.removal_self,
+            enrollment_id: Some(computer.removal.enrollment_id).filter(|id| !id.is_empty()),
         });
     }
     removed.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
-    Ok(Some((own_id, computers, Some(removed))))
+    Ok(Some(Snapshot {
+        own_id,
+        own_account_name: read.own_account_name,
+        own_enrollment_id: read.own_enrollment_id,
+        computers,
+        removed: everything.then_some(removed),
+    }))
 }
 
 fn bad_request() -> HandlerOutcome {

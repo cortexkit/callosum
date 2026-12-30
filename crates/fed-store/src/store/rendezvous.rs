@@ -676,6 +676,7 @@ impl FedStore {
             ed25519_keys,
             None,
             None,
+            None,
             &Default::default(),
         )
         .map(|applied| applied.reconciliations)
@@ -704,13 +705,14 @@ impl FedStore {
             binding,
             ed25519_keys,
             own,
+            None,
             verified_rows,
             &Default::default(),
         )
     }
 
-    /// Commit the local label with the signed snapshot, without adding a
-    /// local platform hint to the peer pairing picker. `retained` names the
+    /// Commit the local label and exact enrollment id with the signed snapshot
+    /// without adding this computer to the peer metadata. `retained` names the
     /// devices that the list has, but whose rows couldn't be read.
     #[allow(clippy::too_many_arguments)]
     pub fn rdv_apply_authoritative_registry_snapshot_retaining(
@@ -722,6 +724,7 @@ impl FedStore {
         binding: Option<&str>,
         ed25519_keys: &[(PublicKey, &str)],
         own: Option<PublicKey>,
+        own_enrollment_id: Option<&str>,
         verified_rows: Option<&std::collections::HashMap<PublicKey, fed_core::rdv::RegistryRow>>,
         retained: &std::collections::HashSet<PublicKey>,
     ) -> Result<RegistrySnapshotApplied, StoreError> {
@@ -778,7 +781,7 @@ impl FedStore {
                     reset.push((*pubkey, entry));
                 }
             }
-            pairing::snapshot(tx, rows, names, binding)?;
+            pairing::snapshot(tx, rows, names, binding, own.zip(own_enrollment_id))?;
             if pairing::binding_matches(tx, binding)? {
                 shared_permissions::note_device_list(tx, retained.is_empty())?;
             }

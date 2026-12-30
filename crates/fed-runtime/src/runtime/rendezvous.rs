@@ -2745,6 +2745,10 @@ impl RendezvousRuntime {
             .iter()
             .map(|(pubkey, row)| (*pubkey, row.ed25519_pubkey_hex.clone()))
             .collect::<Vec<_>>();
+        let own_enrollment_id = parsed
+            .iter()
+            .rfind(|(key, _)| *key == self.shared.keypair.public())
+            .map(|(_, row)| row.enrollment_id.clone());
         let mut registry_rows = parsed
             .iter()
             .filter(|(key, _)| *key != self.shared.keypair.public())
@@ -2795,6 +2799,7 @@ impl RendezvousRuntime {
                             binding.as_deref(),
                             &ed25519_keys,
                             Some(runtime.shared.keypair.public()),
+                            own_enrollment_id.as_deref(),
                             Some(&registry_rows),
                             &retained,
                         ) {

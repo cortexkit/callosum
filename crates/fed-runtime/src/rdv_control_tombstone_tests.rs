@@ -121,7 +121,8 @@ pub(crate) async fn tombstone_self_cases() -> Vec<serde_json::Value> {
             let reply = read_computers(store, &local, &engram, &request).await;
             let mut rows = vec![];
             if known_pairing {
-                let mut row = json!({"machine_id":peer_id,"fingerprint":target.fingerprint(),"removal_id":"1924779600000:2:1","removed_at_ms":1924779600000u64});
+                let signed: Value = serde_json::from_slice(bytes).unwrap();
+                let mut row = json!({"machine_id":peer_id,"fingerprint":target.fingerprint(),"removal_id":"1924779600000:2:1","removed_at_ms":1924779600000u64,"enrollment_id":signed["payload"]["enrollment_id"].as_str().unwrap()});
                 if let Some(expected) = expected {
                     row["self"] = json!(expected);
                 }

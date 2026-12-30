@@ -1403,13 +1403,13 @@ fingerprint. When `machine_ids` is supplied, the array contains only matching
 paired computers; unknown ids are absent. An empty filter still returns `self`
 and an empty `computers` array. There is no watch.
 
-Three callers receive additional members on `computers` rows, never on `self`:
+Three callers receive additional members:
 
-| Caller | Additional members |
-| --- | --- |
-| `reserved:claustrum` | `connected`, `last_seen_ms` |
-| `reserved:entorhinal` | `verified_by_person`, `introduced_by` |
-| `reserved:engram` | `verified_by_person`, `introduced_by`, `same_account`, `connected`, `last_seen_ms` |
+| Caller | On `computers` rows | Elsewhere in the reply |
+| --- | --- | --- |
+| `reserved:claustrum` | `connected`, `last_seen_ms` | — |
+| `reserved:entorhinal` | `verified_by_person`, `introduced_by` | — |
+| `reserved:engram` | `verified_by_person`, `introduced_by`, `same_account`, `connected`, `last_seen_ms` | Optional `self.enrollment_id` and the `removed` array below |
 
 `verified_by_person` is always present for the last two. It is true only for a
 locally verified pairing with a recorded ceremony; a migrated trust bit or an
@@ -1432,6 +1432,15 @@ that is not a live approved member yields false. If this computer is not
 enrolled, does not have a signed list for the selected credential yet, or cannot
 read the registry, `same_account` is omitted.
 
+`self.enrollment_id` is the string identifying this computer's own registration.
+It comes from the live, approved row for this computer's key in the stored signed
+device list for the currently selected account credential, using the same list
+and membership check as `same_account`. It is omitted if this computer is signed
+out or has been removed from its account, the matching list is not stored, the
+list has no live, approved row for this key, or the id is empty. A pending join
+or a list from another account does not supply the id. A list saved by an older
+Callosum may need to be refreshed before the id is available.
+
 `connected` says whether a session with that computer is up now.
 `last_seen_ms` is when Callosum last heard from it, as a number in Unix
 milliseconds; it's omitted until Callosum has heard from it. The time is not
@@ -1449,6 +1458,12 @@ leaves it out. The `machine_ids` filter applies to it too.
   the service's time in Unix milliseconds, so it's the same on every computer.
   `removal_id` is the one that `device_removed.v1` and the vault's `tombstones`
   carry. A device that is only missing from the account's list never appears here.
+- The optional string `enrollment_id` comes from the signed tombstone and is
+  omitted if empty. A removal ended a registration only if both `fingerprint`
+  and `enrollment_id` are equal. A missing member means unknown and is never a
+  match. Don't compare any generation: the one of a removal counts removals and
+  the one of a device list row rises with ordinary changes. There is no
+  `generation` member.
 - A row can include `"self":true` if the device requested its own removal, or
   `"self":false` if another device did. Only an explicit `false` qualifies as a
   removal by another device for backup deletion. When the signed tombstone has
@@ -1468,7 +1483,7 @@ leaves it out. The `machine_ids` filter applies to it too.
   takes a computer off a list of its own does so only if the computer was put on
   that list before `removed_at_ms`, and acts on each `removal_id` once.
 
-See `test-vectors/computers-read-v1.7/` for samples.
+See `test-vectors/computers-read-v1.8/` for samples.
 
 ## Paired device names by fingerprint: `callosum.device_names`
 
@@ -4749,7 +4764,7 @@ it.
 | --- | --- | --- |
 | `fed.effect_status` | Any local caller (local effect-status consumers; a send-log miss proves non-execution only for change requests, because pure-call effect ids are never logged, fed-wire §8.8) | Never federated |
 | `callosum.identity_read` | Any local caller | Never federated |
-| `callosum.computers_read` | reserved:cingulate, reserved:cerebellum, reserved:claustrum, reserved:plexus, reserved:entorhinal, reserved:engram or direct caller | Never federated |
+| `callosum.computers_read` | reserved:cingulate, reserved:cerebellum, reserved:claustrum, reserved:plexus, reserved:entorhinal, reserved:engram or direct caller | Never federated. Only reserved:engram receives `removed` and the optional `enrollment_id` on `self` and `removed` rows. |
 | `callosum.device_names` | `reserved:cingulate` | Never federated |
 | `callosum.fleet_keybook_read` | nonce-verified `fleet-guard/v1` module, reserved:cingulate or reserved:entorhinal | Never federated |
 | `callosum.fleet_keybook_watch` | nonce-verified `fleet-guard/v1` module, reserved:cingulate or reserved:entorhinal | Never federated |
@@ -7298,6 +7313,7 @@ the test-vector set that publishes them.
 | `join-cancel-v1` | `callosum.join_cancel` takes an optional `enrollment_id` and then stops only the join saved under it. Without the member nothing changed. |
 | `computers-read-v1.6` | The reply of `callosum.computers_read` for `reserved:engram` has the new member `removed`: the computers that were taken out of the account, with the time. Every other reply keeps its bytes. |
 | `computers-read-v1.7` | Only `reserved:engram` can see the optional boolean `self` on `removed` rows. It is omitted unless the signed tombstone establishes the origin. Removal IDs and previous replies are unchanged. |
+| `computers-read-v1.8` | Only `reserved:engram` can see the optional string `enrollment_id` on `self` and on `removed` rows, to distinguish a removed registration from a later registration of the same key. Every other reply keeps its bytes. |
 | `computers-read-v1.5` | The rows of `callosum.computers_read` for `reserved:claustrum` have `connected` and `last_seen_ms`, with the same meaning as for `reserved:engram`. Every other reply keeps its bytes. |
 | `computers-read-v1.4` | The rows of `callosum.computers_read` for `reserved:engram` have the optional member `introduced_by`: the computer whose introduction made the pairing. `verified_by_person` is `false` for such a computer. Two more modules may call it: `reserved:plexus` gets names and ids, and `reserved:entorhinal` gets those with `verified_by_person` and `introduced_by`. Every other reply keeps its bytes. |
 | `introduce-v1` | A computer introduces two of its paired computers to each other: added `callosum.introduce`, `introduced_by` and `missing_links` in `callosum.devices_read` and `callosum.devices_watch`, `also_pairs` in `callosum.pairing_computer_watch`, `allow_introductions` in `callosum.pairing_computer_confirm`, and the optional `computer` in `callosum.remote_pairing_permission_set`. Requests without the new members mean what they meant before. |

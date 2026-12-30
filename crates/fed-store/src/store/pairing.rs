@@ -8,6 +8,7 @@ use fed_core::pairing::typed_words_audit_hash;
 pub const QR_WINDOW_MS: u64 = 300_000;
 pub const QR_PENDING_MS: u64 = 120_000;
 pub const QR_FAILED_TRIAL_CAP: i64 = 64;
+pub(super) const OWN_LISTED_ENROLLMENT: &str = "own_listed_enrollment";
 
 pub(super) fn selected_binding(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
     let selected = conn
@@ -59,6 +60,7 @@ fn invalidate(tx: &rusqlite::Transaction<'_>, now: u64) -> rusqlite::Result<()> 
         tx.execute("DELETE FROM qr_account_devices", [])?;
         tx.execute("DELETE FROM rdv_registry_approval_keys", [])?;
         tx.execute("DELETE FROM rdv_own_registry_name", [])?;
+        clear_own_listed_enrollment(tx)?;
     }
     Ok(())
 }
@@ -68,6 +70,7 @@ pub(super) fn snapshot(
     rows: &[RdvAuthoritativeRegistryRow<'_>],
     names: &[(PublicKey, &str)],
     binding: Option<&str>,
+    own_enrollment: Option<(PublicKey, &str)>,
 ) -> rusqlite::Result<()> {
     invalidate(tx, fed_core::time::now_ms())?;
     if !binding_matches(tx, binding)? {
@@ -94,7 +97,59 @@ pub(super) fn snapshot(
             rusqlite::params![peer.to_hex(), name],
         )?;
     }
+    // Keep the local registration with the list, but out of the peer metadata table.
+    if let Some((key, id)) = own_enrollment
+        .filter(|(key, id)| !id.is_empty() && rows.iter().any(|(listed, ..)| listed == key))
+    {
+        enrollment::write_fields(
+            tx,
+            &[(
+                OWN_LISTED_ENROLLMENT,
+                serde_json::json!({
+                    "binding": binding, "own_pubkey_hex": key.to_hex(), "enrollment_id": id,
+                }),
+            )],
+        )?;
+    } else {
+        clear_own_listed_enrollment(tx)?;
+    }
     Ok(())
+}
+
+fn clear_own_listed_enrollment(tx: &rusqlite::Connection) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM fed_enrollment_state WHERE name = ?1",
+        [OWN_LISTED_ENROLLMENT],
+    )?;
+    Ok(())
+}
+
+/// The local registration from a signed list already checked against the selected credential.
+pub(super) fn own_enrollment_on_bound_list(
+    conn: &rusqlite::Connection,
+    own: PublicKey,
+) -> rusqlite::Result<Option<String>> {
+    if shared_permissions::is_outside(conn)? || live_device_on_bound_list(conn, own)?.is_none() {
+        return Ok(None);
+    }
+    let Some(record) = enrollment::read_field(conn, OWN_LISTED_ENROLLMENT)? else {
+        return Ok(None);
+    };
+    let Some(binding) = record["binding"].as_str() else {
+        return Ok(None);
+    };
+    if record["own_pubkey_hex"] != own.to_hex() {
+        return Ok(None);
+    }
+    let binding_matches = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM qr_account_snapshot WHERE id = 1 AND binding = ?1)",
+        [binding],
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok(record["enrollment_id"]
+        .as_str()
+        .filter(|id| binding_matches && !id.is_empty())
+        .map(str::to_owned))
 }
 
 pub(super) fn registry_row(

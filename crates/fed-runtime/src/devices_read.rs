@@ -578,6 +578,7 @@ mod tests {
                 &[],
                 Some(own),
                 None,
+                None,
                 &Default::default(),
             )
             .unwrap();
@@ -598,6 +599,7 @@ mod tests {
                 &[],
                 Some(own),
                 None,
+                None,
                 &Default::default(),
             )
             .unwrap();
@@ -614,6 +616,7 @@ mod tests {
                 Some(&binding),
                 &[],
                 Some(own),
+                None,
                 None,
                 &Default::default(),
             )
