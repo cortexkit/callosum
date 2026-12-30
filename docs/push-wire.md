@@ -5687,8 +5687,12 @@ as the read. When a later read of the store fails, the watch ends with
 
 ## Local hub discovery and choice
 
-`reserved:ckbus` calls `callosum.hub_read {}` or opens `callosum.hub_watch {}`.
-The watch emits a complete body on open and whenever the projection changes:
+Only `reserved:ckbus` can call `callosum.hub_read` or open `callosum.hub_watch`.
+Both take exactly `{}` or `{"resume_hub":true}`; any other value or extra member
+gets `fed_bad_request`. From ck-bus 0.13.116, the bus sends the opt-in on both
+operations when Connected Devices advertises `hub-leave/v1`. It applies only to
+that read or watch. Normally the watch emits a complete body on open and whenever
+the projection changes:
 
 ```json
 {"hub":null}
@@ -5711,6 +5715,41 @@ unpaired choices. Direct callers find the same `hub` plus the optional
 `hub_conflict` and `unpaired_hub` information in `devices_read` and
 `devices_watch`.
 
+After [leaving](#cancelling-an-unfinished-join-hub-leavev1), this computer uses
+its own hub. The retained shared choice is not followed or advertised, and this
+computer does not serve leaf bridges for other computers. Direct device reads,
+the CLI, the key book and `hub_move_read` use the effective local role without
+waiting for the bus, and don't expose `resume_hub_id`.
+
+While finalization is outstanding, an opted-in read or watch can show this
+computer's own hub only after a pinned `ckbus.own_hub_read {}` on the current bus
+registration confirms the saved own hub ID for this detachment. A read before
+the check succeeds returns retryable `fed_not_ready`, not `{"hub":null}`. An
+opted-in watch, including an already open one, stays open without sending a row
+until the check succeeds or finalization is saved; it sends the state it then
+reads. The pending row has `source: "self"`, this computer's `fingerprint`, the
+saved local `generation` text, `candidates: []`, and `resume_hub_id`, a 64-character
+lowercase hex hub ID. If this computer's private pin is known, the row also has
+`spki_sha256`. For example, before the pin is known:
+
+```json
+{"hub":{"source":"self","fingerprint":"11111111111111111111111111111111","generation":"007","candidates":[],"resume_hub_id":"2222222222222222222222222222222222222222222222222222222222222222"}}
+```
+
+The bus must resume the saved hub, not create a replacement. The pending row
+can be sent even if this computer was removed from its account, so it can
+finish returning to its installed hub. Once finalization is saved, the row
+omits `resume_hub_id` and keeps the generation byte for byte; the ordinary
+account removal rule applies again. Opt-in changes no row outside the pending
+phase.
+
+Requests with `{}` don't get a pending row, even after the bus check succeeds:
+a read or a newly opened watch returns `fed_not_ready`. An already open watch
+with `{}` ends with error code `lagged` as soon as it reads a different local
+role revision, even if a leave has already finished between reads. Losing the
+bus registration invalidates its check and ends the stale watch as `lagged`.
+Open a new watch on the new registration; pending rows require a new check.
+
 Direct callers choose with `callosum.hub_set {"fingerprint":"<32 hex>"}`,
 `{"self":true}` or `{"clear":true}` (exactly one selector). A target must be this
 computer or a currently paired computer-class peer. By default, unless a `self`
@@ -5732,24 +5771,23 @@ name as `target`, or `rejoin_unnamed` or `leave_unnamed` without `target` when
 the name is missing or withheld. These questions say that your other computers
 don't change.
 
-`{"self":true}` skips the first-time prompt if no hub choice has been recorded
-(not even a cleared choice) and there are no computer pairing records. Records
-still awaiting verification or marked as removed count. Phones, simulators and
-desktop apps do not count: hub choices travel only to paired computers. The
-setup or upgrade confirmation is enough when the choice affects only this
-computer. If this computer is already the hub, including when another request
-selects it first, `{"self":true}` returns `{}` without a prompt or write; the
-`fingerprint` selector still requires confirmation by default. If a computer pairing
-record or a different hub choice appears before an unconfirmed write, the call
-returns `fed_hub_confirmation_required` and changes nothing; retry to confirm
-the choice.
+`{"self":true}` skips confirmation and admission on the first standalone
+bootstrap. The write transaction checks that there is no hub choice (not even
+a cleared choice), computer pairing record, detachment, leave intent, move key,
+notification or null binding. Computer records still awaiting verification or
+marked as removed count; phones, simulators and desktop apps do not. Importing
+trust data can remove the shared choice without making this computer new. If
+the standalone check fails, the choice requires the ordinary path. If this
+computer is already the hub, `{"self":true}` is a no-op; the `fingerprint`
+selector still requires confirmation by default, except while detached. An
+outstanding leave refuses either selector before the no-op check.
 
 Setup and upgrade use `{"self":true,"only_if_lone":true}` to avoid promoting
 an existing fleet member. It never prompts. In the same transaction as the
-write, it checks that no hub choice or computer pairing record exists. If
-this computer is already named as the hub, it returns `{}` without writing.
-Otherwise, if any choice or computer record exists, it returns
-`fed_hub_confirmation_required` without writing. `only_if_lone` is valid
+write, it makes the standalone check above. If this computer is already the
+effective hub, it returns `{}` without writing, unless a leave is outstanding.
+Otherwise, if it can't bootstrap, it returns `fed_hub_confirmation_required`
+without writing. `only_if_lone` is valid
 only as `true` with exactly `self: true`; all other uses return `fed_bad_request`.
 
 Right after a pairing, `{"fingerprint":"<32 hex>","after_pairing":true}` joins the
@@ -5780,9 +5818,11 @@ each other at the same moment need the step back: one of them takes it.
 
 `after_pairing` never prompts. If the pairing doesn't cover the choice, the answer is
 `fed_hub_confirmation_required` and nothing changes; the caller can then ask in the
-ordinary way, without `after_pairing`. At the safety level Locked, or if the level
-can't be read, that is always the answer. Otherwise, if the choice is already in
-place, the answer is `{}`. `after_pairing` is valid only as `true` with exactly one of `fingerprint` and
+ordinary way, without `after_pairing`. Outside a detachment, at the safety level
+Locked or if the level can't be read, that is the answer before checking for an
+unchanged choice. While detached, choosing this computer is a no-op even at Locked;
+choosing another computer with `after_pairing` requires confirmation instead.
+`after_pairing` is valid only as `true` with exactly one of `fingerprint` and
 `self: true`; all other uses return `fed_bad_request`. A Connected Devices that takes
 it has `hub-set-after-pairing/v1` in its manifest's `capabilities.provides`. An older
 one refuses it with `fed_bad_request`.
@@ -5792,7 +5832,7 @@ A refusal leaves the choice unchanged. A missing confirmation is refused as in
 refuses without prompting (`operator_presence_unavailable` with reason
 `app_only`); that refusal is `fed_operator_app_only`:
 `This computer's safety level allows this change only from the Alfonso app.`
-An accepted change writes the next
+An ordinary accepted change writes the next
 generation with this computer as setter and rotates computer sessions to
 propagate it. Hosted hubs cannot be set locally.
 The CLI is `ck callosum hub show`, `hub set <name or fingerprint|self>` or
@@ -5813,7 +5853,9 @@ or hub update. The ckbus operation returns `{spki_sha256, leaf_port}`, the SHA-2
 hub's TLS public key (its SubjectPublicKeyInfo) and the local port ckbus
 listens on for leaf links, or `{"hub":null}`. An absent module or operation means no pin yet, not a health
 failure. A failed read retains the last known pin, if any; only an explicit
-`{"hub":null}` withdraws it. ckbus can move its hub to another port while it
+`{"hub":null}` withdraws it. While detached the pin belongs to this detachment
+alone; updates neither change the shared choice nor advance the generation.
+ckbus can move its hub to another port while it
 runs, so Callosum also reads the operation for each leaf bridge, before it
 connects to the hub, and waits up to 2 seconds for the answer. The hub announces its pin in its authenticated hello
 (§6 of fed-wire), and only its own session can withdraw the pin held by a peer.
@@ -5821,17 +5863,19 @@ connects to the hub, and waits up to 2 seconds for the answer. The hub announces
 `reserved:ckbus` also calls `callosum.account_pin_read {}` to obtain
 `{"account_id":"…","account_signing_key":"…"}`: the account and signing key
 pinned by this computer's verified enrollment, never a newly fetched key.
-Without enrollment it refuses `fed_not_ready`. All four operations above are
-local-only; other callers receive `fed_not_authorized` before params are parsed.
+Without enrollment it refuses `fed_not_ready`. `account_pin_read`, `hub_read`
+and `hub_watch` are local and bus-only; other callers receive `fed_not_authorized`
+before params are parsed.
 
 ### Changing the main computer while no Fonso moves: `hub-move/v1`
 
-`callosum.hub_set` only writes the choice. While Fonsos live on several computers,
-one that moves during the change could end up on neither side. `callosum.hub_move`
-therefore asks the local Agents and Projects (`entorhinal`) to hold Fonso moves back
-first. A Connected Devices that serves it has `hub-move/v1` in its manifest's
-`capabilities.provides`. That doesn't say whether Agents and Projects can hold moves
-back at this moment; `hub_move_unavailable` does. `callosum.hub_set` is unchanged.
+While Fonsos live on several computers, one that moves during a change of hub
+could end up on neither side. With activation enabled, `callosum.hub_move` and
+`callosum.hub_set` both ask the local Agents and Projects (`entorhinal`) to admit
+the change, including `after_pairing` and `clear`. Only existing no-ops and the
+first standalone bootstrap skip admission. `hub-move/v1` in Connected Devices'
+`capabilities.provides` advertises the two move operations; it doesn't say that
+Agents and Projects is available or supports target-aware admission right now.
 
 `callosum.hub_move_read {}` returns this computer's effective choice, also if that computer can't
 be used from here, and also while Agents and Projects isn't running:
@@ -5846,101 +5890,272 @@ exactly this choice. Callers pass it back and don't take it apart. It is the low
 hexadecimal SHA-256 of the RFC 8785 JSON of
 
 ```json
-{"computer":"<own fingerprint>","fingerprint":"<fingerprint or null>","generation":"<decimal>","kind":"computer","set_by":"<fingerprint or null>"}
+{"computer":"<own fingerprint>","fingerprint":"<fingerprint or null>","generation":"<generation text>","kind":"computer","set_by":"<fingerprint or null>"}
 ```
 
-`kind` is the one of the shared choice, `none` for a cleared one. Without any choice
-it is `absent`, with generation `"0"` and `fingerprint` and `set_by` both `null`.
+`kind` is the one of the shared choice, `none` for a cleared one. For a shared
+choice, generation is its decimal number as text. Without any choice `kind` is
+`absent`, with generation `"0"` and `fingerprint` and `set_by` both `null`.
 While detached, `kind` is `computer`, `fingerprint` equals `computer`, `generation`
 is the saved local generation verbatim, and `set_by` is `null`. A private role revision
 advances on leave and rejoin. Include it as `role_revision` in decimal text unless it
-is zero. A rejoin to the identical shared choice has a different token. The token
-also differs between computers, so never compare the values of two of them.
+is zero. A token read before a leave stays stale even after a restart or a
+rejoin to the identical shared choice. The token also differs between
+computers, so never compare the values of two of them.
 
 For `computer` `11111111111111111111111111111111`, a shared choice of
 `22222222222222222222222222222222` at generation `"3"` set by that same computer gives:
 
 | State | `generation` | `role_revision` | `shown_main` |
 | --- | --- | --- | --- |
-| Before leaving | `"3"` | omitted | `6553b1c4ab10e6c090677daaafe8d60a2e44fc2c8861cc1e0726e2af75858db1` |
+| Before leaving (revision zero) | `"3"` | omitted | `6553b1c4ab10e6c090677daaafe8d60a2e44fc2c8861cc1e0726e2af75858db1` |
 | Detached with a saved generation of `"007"` | `"007"` | `"1"` | `3e6e07b8d7d295a8ebee683a23f124f650548121f1365caa8f0641a6eeb0d6b4` |
 | Rejoined to the identical shared choice | `"3"` | `"2"` | `d6fd66d89266338ed6a08c14732d720e512d53678af8df74e2d5dfac40706efd` |
 
 `callosum.hub_move` takes exactly two members: `shown_main`, and either
-`"self":true` or `"fingerprint":"<32 hex>"` for a currently paired computer. The
-steps are:
+`"self":true` or `"fingerprint":"<32 hex>"`. The named target must be an eligible
+paired computer, or this computer. `hub_move` takes neither `clear` nor
+`after_pairing`; `hub_set` takes no `shown_main`. For both operations after
+authorization and parameter checks:
 
-1. If `shown_main` isn't the present choice, the answer is `hub_choice_changed`. If the
-   wanted computer is the main one already, it is `{}`, and nothing else happens.
-2. Agents and Projects must be running with `hub-move-callosum/v1`. Otherwise the
-   answer is `hub_move_unavailable`: nobody was asked, and nothing was started or
-   saved. Only then may a caller fall back to `callosum.hub_set`.
-3. The person is asked the same question as for `callosum.hub_set`. Only
-   `/devices/confirm_hub_change` set to `false` skips it. A lone computer, too, asks.
-4. Callosum saves a new random request key and calls
-   `hub.admit_move {"request_key":"<32 hex>"}`. It goes on only with
-   `{"result":{"admitted":true,"hold_until_ms":<ms>}}` and a time that isn't over yet.
-   It never extends the hold.
-5. One transaction checks that the choice, the pairing with the wanted computer, its
-   name and the hold are still what they were, writes the choice and deletes the key.
+1. An outstanding leave takes precedence, even over a no-op. An intent that
+   still needs aborting refuses with `hub_leave_aborting`; an unknown commit or
+   a finalization not known saved refuses with `hub_leave_pending`.
+2. A stale `shown_main` is refused with `hub_choice_changed`, even for this
+   computer while detached. The choice and role revision are checked again
+   before admission starts and in the transaction that commits the choice.
+3. While detached, choosing this computer returns `{}` without a question,
+   admission or write, even at Locked or if this computer was removed from its
+   account. `clear` is refused with `hub_detached`, and `after_pairing` for
+   another computer with `fed_hub_confirmation_required`. A rejoin requires
+   activation and the target's current announcement, as described below.
+4. The usual eligibility, safety and no-op checks still apply. Outside a
+   detachment, `hub_move` to the current main computer and `hub_set` with `self`
+   or `after_pairing` for the current main computer are no-ops after those
+   checks. An ordinary `hub_set` by `fingerprint` for the current main computer and
+   every `clear` (even repeated) take admission and write a new generation.
+5. Before `clear` checks for this computer's bound machine ID, it tries to
+   settle any earlier uncommitted key or unacknowledged notification. If that
+   can't be done, or a persistent binding remains unresolved, `clear` refuses
+   with `hub_move_held`. With no unresolved state, a missing local machine ID
+   is `fed_not_ready` and a failed store read is `fed_target_unavailable`.
+6. Before a question, Agents and Projects must have `hub-admit-target/v1` in
+   its running catalog entry, and the call must be pinned to that registration.
+   If not, the answer is `hub_move_unavailable`. With activation enabled,
+   **do not fall back to `hub_set`** or retry with the old request shape.
+7. An ordinary move or set asks the question described above, unless
+   confirmation is disabled or a no-op or standalone exception applies.
+   `after_pairing` never asks, and a rejoin always requires a fresh yes. An
+   earlier key or notification is settled before admission; `clear` repeats
+   its checks after the question. A refusal of the question can therefore have
+   settled earlier work for `clear`, but starts no new change.
 
-`{}` means that the choice is recorded here. The other computers and the hub itself
-follow later.
+Callosum saves a fresh random 32-lowercase-hex key before calling
+`hub.admit_move {"request_key":"<32 hex>","target_machine_id":…}`. The target ID
+is the bound account machine ID, not the pairing key fingerprint. It is the
+local ID for this computer or `clear`, and the bound peer ID for a paired
+target. For a target without a bound ID, or whose name is withheld because it
+announced a contradictory ID, the value is `null`. Only Agents and Projects
+decides whether the target belongs to the same fleet, from verified active
+membership. An explicit `null` is cross-fleet.
 
-If the choice was certainly not written, Callosum ends its hold with
-`hub.cancel_move {"request_key":"<the same key>"}`, which answers
-`{"result":{"cleared":<bool>}}` and can't end a hold under another key. A key that is
-still saved after a restart belongs to a change that was cut off before step 5, and
-its hold is ended in the same way. If it isn't known whether the choice was written, the hold stays
-until it runs out. A change goes on if its caller goes away after the person's yes,
-and a second change waits for the first.
+The provider admits a move with `{"result":{"admitted":true,"hold_until_ms":<integer>}}`
+or `{"result":{"admitted":true,"persistent":true}}`, never both. A timed hold
+must still be live at the write; it is not accepted for an unbound target or
+when taking over an unresolved persistent binding. `clear` joins no target,
+must not take a persistent hold, and sends no committed notification. If the
+provider grants it a persistent hold, Callosum aborts that key and refuses
+with `hub_move_held`. The commit checks the choice and revision, the target's
+eligibility, pairing, name and machine ID again. `after_pairing` also rechecks
+its automatic-choice conditions, including the safety level immediately before
+the transaction.
+
+`{}` means that the choice was recorded here or that the request was a no-op.
+It does not mean that a new hub is already serving or that Agents and Projects
+has acknowledged the handoff. Ordinary choices propagate later; a rejoin does
+not choose a hub for other computers.
+
+An uncommitted key is settled with `hub.cancel_move {"request_key":"<the same key>"}`;
+either boolean in `{"result":{"cleared":<bool>}}` settles it. A key saved for
+target-aware admission must be settled by a registration that supports that
+admission. If admission was provably never sent, or was refused because of
+archived Fonsos, only the fresh key is forgotten; there is no hold to cancel.
+A lost or malformed reply cannot prove that. If the commit outcome is unclear,
+recovery reads the durable state before deciding which call to make. A change
+goes on if its caller goes away after the person's yes, and a second change
+waits for the first.
+
+A persistent commit replaces the uncommitted key with a saved notification,
+never a cancellation. Recovery sends `hub.move_committed {request_key,target_hub_id}`
+with a verified 64-lowercase-hex hub pin, or `null` until there is one. An exact
+remote pin comes from the chosen computer's current authenticated session,
+not a retained choice. Only `{"result":{}}` for the very key and value sent
+acknowledges the notification. Before acknowledgment, later selections and
+leaves must wait or refuse. After an acknowledged `null`, a move or leave may
+proceed subject to its own checks, but `clear` is still held. The same key can
+be refined from `null` to a verified exact ID; retries send the saved value,
+and only its acknowledgment ends the binding. Acknowledgment records the
+handoff, not installation of the hub.
 
 A caller that gets no answer reads the present choice with `callosum.hub_move_read`.
 It never repeats the change by itself.
 
 | code | meaning |
 | --- | --- |
-| `hub_move_unavailable` | Agents and Projects can't hold Fonso moves back now. Nobody was asked and nothing was started |
-| `hub_choice_changed` | another choice was recorded since the read, maybe of the same computer; `detail.fingerprint` is the present main computer, absent if there is none |
+| `hub_leave_aborting` | an earlier leave's abort or the saving of its completion is outstanding |
+| `hub_leave_pending` | an earlier leave's commit is unknown or its finalization is not known saved |
+| `hub_detached` | `clear` can't withdraw the local role while detached |
+| `hub_leave_unavailable` | activation is disabled for a rejoin: "Update Connected Devices before using another computer's hub." |
+| `fed_hub_confirmation_required` | the automatic choice isn't covered, including `after_pairing` for another computer while detached |
+| `hub_move_unavailable` | target-aware admission is unavailable: "Update Agents and Projects before changing the main computer." Nobody was asked or admitted. In reader-only mode, an unresolved null binding can also prevent another selection |
+| `hub_choice_changed` | the choice or role revision changed; or on rejoin the target's current session or announcement is missing, unsuitable or changed. `detail.fingerprint`, if present, is the effective main computer, so it names this computer while detached |
+| `join_archived_agents_present` | Agents and Projects refused a cross-fleet admission: "Restore the archived Fonsos on this computer before joining another group." |
 | `agent_move_open` | a Fonso is moving; wait until it has arrived |
 | `backfill_incomplete` | this computer hasn't received everything from the present hub yet |
-| `hub_move_held` | another change of the main computer isn't finished; `detail.hold_until_ms` is when its hold runs out, if known |
+| `hub_move_held` | Agents and Projects holds another change; its refusal can carry `detail.hold_until_ms`, also for `clear`. A `clear` that can't settle an earlier key or notification, would leave a binding unresolved, or gets a persistent admission is refused locally without detail |
 | `request_key_reused` | Agents and Projects had ended this request already |
-| `fed_not_paired` | the wanted computer isn't a paired computer, or its pairing changed meanwhile |
-| `fed_not_ready` | Connected Devices is still starting, or this computer was removed from its account |
-| `fed_target_unavailable` | the store or Agents and Projects failed, the hold ran out, or the wanted computer has another name now. `started` in the [cause](#causes) is `no` if the choice is certainly unchanged and `unknown` if it may have been written. For another name there is no cause, and nothing changed |
+| `fed_not_paired` | the remote target isn't an eligible paired computer, or its pairing changed meanwhile |
+| `fed_not_ready` | Connected Devices isn't ready, this computer is the target and was removed from its account (except while detached), or `clear` has no bound local machine ID |
+| `fed_target_unavailable` | the store or Agents and Projects failed, an earlier key or notification couldn't be settled for a choice other than `clear`, or the hold wasn't confirmed, was timed when a persistent hold was required, or expired. This also covers a changed target name or machine ID |
 
-A missing confirmation is refused as for `callosum.hub_set`
-([Why a confirmation is missing](#why-a-confirmation-is-missing)). No other code or text of Agents and
-Projects is passed on. Samples:
-[`hub-move-v1`](../test-vectors/hub-move-v1/README.md).
+A changed name or machine ID returns `fed_target_unavailable` without a cause.
+That includes a machine ID that became known or withheld: "The computer's
+identity has changed. The main computer is unchanged. Check it, then try
+again." For a refusal with a [cause](#causes), `started: "no"` means the choice
+is certainly unchanged (including when admission was provably never sent);
+`started: "unknown"` means it may have been written. A rejoin refusal with
+`hub_choice_changed` distinguishes a target announcing `hub_detached: true`
+(it uses its own hub alone) from a connected target that just announces no
+choice. Re-read the current choice before asking again. The new leave-state
+refusals, `hub_move_unavailable` and `join_archived_agents_present` have no
+`detail`. Unrecognized provider refusals and provider text are not passed on.
+Missing confirmation follows [Why a confirmation is missing](#why-a-confirmation-is-missing).
+See [`hub-move-v2`](../test-vectors/hub-move-v2/README.md) and
+[`hub-set-v5`](../test-vectors/hub-set-v5/README.md) for generated examples.
+
+#### Rejoining another computer's hub
+
+An ordinary selection of another computer while detached requires a current
+authenticated session in which that computer names itself as hub, a fresh yes
+to the rejoin question, and admission. If the session or its announced choice
+changes or disappears before commit, the rejoin is refused. The commit adopts
+the target's exact announced choice and pin, if present, even if its generation
+doesn't win against the retained shared choice. It does not publish a new choice
+of its own. A separate local generation floor protects subsequent choices made
+here from recycling generations seen during detachment.
+
+After rejoining, this computer omits the hub choice from outgoing hellos except
+to the chosen hub and to peers that have announced the same hub in a current
+pairing on a session started after the rejoin. This suppression survives a
+restart or trust import; an automatic choice, no-op, or choice without a real
+question does not end it. Only a later ordinary `hub_move` or `hub_set` that
+commits after confirmation in its own question ends it. If a target is already
+the main computer but isn't announcing its choice to a detached computer, make
+an ordinary `hub_set` **on that main computer** by its own `fingerprint` with
+confirmation enabled, and answer yes. Choosing `self: true` or moving to the
+current main computer just returns `{}` and doesn't lift the suppression. Try
+rejoining once the target announces itself as hub. A computer that is itself
+detached cannot accept a rejoin.
+
+#### Reader-only deployment
+
+With activation disabled, and no new recovery state, ordinary first joins,
+moves, automatic post-pair choices and clears take the legacy path from the
+start. `hub_move` uses the old timed hold under `hub-move-callosum/v1`, without
+`target_machine_id`; `hub_set` doesn't ask for target admission. Nothing falls
+back to this path after trying target admission. See the legacy
+[`hub-move-v1`](../test-vectors/hub-move-v1/README.md) and
+[`hub-set-v4`](../test-vectors/hub-set-v4/README.md) samples.
+
+Saved state still counts. A pending leave excludes selections; new leaves are
+disabled but an existing leave can resume. A finalized detachment continues to
+project this computer's own hub. The stale-token and detached checks still run:
+selecting this computer is a no-op, `clear` returns `hub_detached`, automatic
+selection of another computer requires confirmation, and a rejoin is disabled.
+Outside a detachment, new admission keys and unacknowledged notifications must
+settle before another real selection. If settlement fails, a selection is
+refused with `fed_target_unavailable` or, for `clear`, `hub_move_held`. With a
+remaining acknowledged null binding, the legacy path cannot take it over:
+other selections return `hub_move_unavailable` (update Connected Devices) and
+`clear` returns `hub_move_held`. The generation floor and outbound suppression
+remain in effect. Activation isn't a user setting.
 
 ### Cancelling an unfinished join: `hub-leave/v1`
 
 `callosum.hub_leave {}` returns this computer to its own installed hub after an
 unfinished join. It keeps pairings and the shared choice unchanged, and does not
 move other computers. The operation takes exactly an empty object, checks for a
-direct caller before checking params, and is never federated. `ck hub join --cancel`
-uses this operation, not `callosum.join_cancel` or a change to the shared choice.
+direct caller before checking params, and is never federated. A caller implementing
+`ck hub join --cancel` calls this operation, not `callosum.join_cancel` first or
+a change to the shared choice as a fallback.
 `hub-leave/v1` in Connected Devices' `capabilities.provides` means the operation
 and recovery are supported; it does not mean new cancellations are enabled.
 
-A new cancellation checks the linked hub and this computer's installed hub
-against an unfinished join reported by Agents and Projects. Connected Devices
-then asks one Verify question, even with `/devices/confirm_hub_change` off. It
-requires an actual answer, not a confirmation inferred from the Direct app or a
-platform without a prompt. A refusal here saves nothing. After the person's yes,
-the work continues even if the caller disconnects.
+For a new cancellation, Connected Devices does the following in order:
 
-Connected Devices saves an intent before asking Agents and Projects to reserve the
-confirmed join. If it doesn't commit the local detachment, it aborts that request
-by its saved key before forgetting the intent. If it commits, it keeps the exact
-reservation and waits for the bus to link to the saved own hub before finalizing.
+1. Checks for an outstanding leave, activation and a remote choice, and settles
+   any earlier move key or unacknowledged notification. It requires the operation
+   `ckbus.own_hub_read` in the running bus catalog and `hub-leave/v1` in the
+   running Agents and Projects catalog. Calls use the same pinned registration
+   that advertised the operation or capability.
+2. Reads `ckbus.own_hub_read {}` for `{own_hub:{hub_id,generation}}` or
+   `{own_hub:null}`, and `hub.leave_preview {}` for
+   `{"result":{"fleet_id":…, "hub_id":…, "installed_hub_id":…, "join_id":…}}`.
+   An own hub ID is 64 lowercase hex characters; its generation is text or
+   null. The bus can reply bare or in a `result` envelope. Its `ckbus.hub_status`
+   must report `linked: true`, `hub.id` equal to the selected remote computer's
+   stored pin and the preview's `hub_id`, and `generation` equal to the shared
+   choice's decimal generation. The preview's `installed_hub_id` must match the
+   local bus record. Without that proof, no question is asked.
+3. Asks one Verify question, with the verified pairing name, if available,
+   even with `/devices/confirm_hub_change` off. It requires a real yes, not a
+   confirmation inferred from the Direct app on a platform without a prompt.
+   A refusal here saves no leave intent and sends neither prepare nor abort.
+   After the person's yes, the work continues even if the caller disconnects.
+4. Settles any earlier move again, saves the intent under a random
+   32-lowercase-hex `request_key`, and sends `hub.leave_prepare` with that key
+   and the exact `join_id`, `hub_id`, `installed_hub_id` and `fleet_id` from the
+   confirmed preview. The reply must be `{"result":{"reservation_id":…, "installed_hub_id":…}}`
+   with the same installed ID; `join_id`, `fleet_id` and `reservation_id` are
+   32 lowercase hex characters. No prepare is sent without a confirmed save
+   of the intent. If the save is uncertain, it re-reads the store to find out
+   whether there is an intent to abort.
+5. Proves the hub facts again and compares the saved intent, choice, pairing,
+   pin and verified name (including absence) in the commit. The commit saves
+   the detachment and exact reservation without changing the shared choice.
+   The detached role uses the local hub generation from `own_hub_read` verbatim,
+   falling back to the shared choice's decimal generation only if the local
+   generation is null. It forgets old joined status, keeps the pairings, and
+   rotates computer sessions to announce the detachment.
+6. Waits for the bus to link to the saved own hub. After a successful pinned
+   `own_hub_read` and `hub_status` showing `linked: true` and that exact
+   `hub.id`, sends `hub.leave_finalize {request_key,reservation_id}`. Only
+   `{"result":{}}` acknowledges finalization; the acknowledgment must be saved
+   for that reservation and role revision before it counts as complete.
+
+An intent without a committed detachment is abort-only. Even a refused or lost
+prepare must be settled by `hub.leave_abort {request_key}` with the same key.
+Only `{"result":{}}` acknowledges the abort, and the intent's removal must be
+known saved before another change can start. If the commit outcome is unknown,
+Callosum re-reads the store before aborting or finalizing. Once committed, it
+retries only finalization with the exact reservation, never an abort.
+
 `{}` means finalization was acknowledged **and saved** here, or had already been
 saved for this detachment. Repeating the operation while an intent or finalization
 is outstanding resumes that work without asking a question or starting a new
 cancellation. A call that finds an outstanding abort still answers
 `hub_leave_aborting` even if it completes the abort; the next call starts fresh.
+
+After commit, unavailable programs or registrations, transient refusals such
+as `not_ready`, `hub_not_ready` or `hub_move_held`, a lost or malformed reply, a
+bus not yet linked to the saved hub, and a finalization save that can't be proved
+keep the leave pending. Callosum retries after 1, 2, 4, 8, 16 and 32 seconds,
+then returns `hub_leave_pending` if still pending and retries in the background
+on a new registration or at the recovery interval. If the bus has no own hub
+record or has another ID, a running program lacks the required operation or
+capability, or a program gives a permanent refusal (such as `hub_record_unreadable`
+or `caller_forbidden`), the call returns `hub_leave_pending` at once. Those
+failures retry only on a new registration of the program or another leave call.
 
 | Code | Meaning |
 | --- | --- |
@@ -5965,7 +6180,10 @@ Direct verification and missing answers use the existing refusal codes
 ([Why a confirmation is missing](#why-a-confirmation-is-missing)). Leave refusals
 use local messages, not text from other programs, and omit `detail`. Only after
 commit may `hub_leave_pending` include `detail.hub_setup_error`, from the pinned
-bus: a display-safe single line of at most 512 bytes.
+bus's `hub_status`: a single line of at most 512 bytes that `display_safe` leaves
+unchanged. Otherwise the code and message stay the same without `detail`.
+See [`hub-leave-v1`](../test-vectors/hub-leave-v1/README.md) for generated
+leave, bus-read and detached-hello examples.
 
 ### Leaf bridges: `callosum.leaf_bridge_open`
 
@@ -7474,3 +7692,5 @@ the test-vector set that publishes them.
 | `restore-status-v1` | Added [restore status and to-do tasks](#restore-status-and-to-do-tasks) for release-proven phones and paired Alfonso apps. The state and snapshots come from the CortexKit service. |
 | `computer-page-v1` | Added the [computer page and four actions for paired production phones](#computer-page-and-actions-for-paired-phones), with recorded outcomes in `test-vectors/computer-page-v1/`. Local `callosum.unpair` removes the saved device and retires its roster row in one transaction. |
 | `hub-move-v1`, `hub-move/v1` | Added `callosum.hub_move_read` and `callosum.hub_move` for direct callers: a change of the main computer that holds Fonso moves back until it is recorded ([contract](#changing-the-main-computer-while-no-fonso-moves-hub-movev1), [samples](../test-vectors/hub-move-v1/README.md)). `callosum.hub_set` is unchanged. |
+| `hub-move-v2`, `hub-set-v5` | With activation enabled, both move and set use target-aware admission, including automatic choices and clear. `shown_main` accounts for the private role revision; revision zero keeps its old bytes ([move samples](../test-vectors/hub-move-v2/README.md), [set samples](../test-vectors/hub-set-v5/README.md)). |
+| `hub-leave/v1` | Added direct-only `callosum.hub_leave`, local detachment and recovery, and `resume_hub` opt-in for the bus read and watch ([contract](#cancelling-an-unfinished-join-hub-leavev1), [samples](../test-vectors/hub-leave-v1/README.md)). This capability doesn't mean activation is enabled. |
