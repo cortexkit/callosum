@@ -86,7 +86,10 @@ async fn run_command(
     }
     print("Sign in with ck account login --pair.")?;
     print("Pair your devices again with ck callosum pair --computer <name> or ck callosum pair --qr --class phone.")?;
-    print("On another computer, find this computer's old entry with ck account devices list and remove it with ck account devices remove <key ID>.")
+    // The account key is an item of its own in the vault. It is usually still the one
+    // that this computer uses, so nobody may take it for the old entry.
+    print("Your account still lists this computer's old entry. After you've signed in, run ck callosum devices list: the old entry has this computer's name, but isn't marked as this computer. Remove it with ck callosum devices remove <fingerprint>.")?;
+    print("If ck account devices list names this computer only once, leave that entry there. If it names it twice, remove the one that isn't marked with ck account devices remove <key ID>.")
 }
 
 #[cfg(test)]
