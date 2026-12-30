@@ -3,7 +3,7 @@ use crate::devices_read::fixture::InventoryFixture;
 use crate::roster::{DeviceClass, LocalTrust, RosterEntry};
 use fed_core::frame::{HubAnnouncement, HubChoice};
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 const OTHER: &str = "11111111111111111111111111111111";
 /// Stands for the random request key in the published samples.
@@ -289,6 +289,26 @@ impl Rig {
     async fn yes_targeted(&self, params: Value) -> HandlerOutcome {
         self.ask_with_activation(params, true, |_| async { Ok(()) })
             .await
+    }
+
+    async fn set<Fut>(
+        &self,
+        params: Value,
+        active: bool,
+        confirm: impl FnOnce(Question) -> Fut,
+    ) -> HandlerOutcome
+    where
+        Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
+    {
+        crate::hub::set_with_admission(
+            Some(self.f.runtime.clone()),
+            Some(&Principal::Direct),
+            &json!({"params": params}),
+            HubLeaveActivation::for_test(active),
+            Some(self.holds.clone()),
+            confirm,
+        )
+        .await
     }
 
     async fn settle(&self) -> bool {
@@ -1068,6 +1088,353 @@ async fn hub_move_targeted_recovers_only_the_committed_value() {
     let state = rig.store().hub_move_recovery().unwrap();
     assert!(state.null_binding);
     assert!(state.notification.is_none());
+
+    // Nothing connects to the old target. The next change must still be able
+    // to take over the hold, but a timed reply cannot replace it.
+    let before = rig.choice();
+    assert_eq!(
+        error(rig.yes_targeted(rig.to_self()).await).0,
+        "fed_target_unavailable"
+    );
+    assert_eq!(rig.choice(), before);
+    assert!(rig.store().hub_move_recovery().unwrap().null_binding);
+    rig.holds.script(persistent_hold);
+    assert_done(rig.yes_targeted(rig.to_self()).await);
+    assert_eq!(rig.choice().unwrap().fingerprint, Some(rig.own()));
+    let saved = rig
+        .store()
+        .hub_move_recovery()
+        .unwrap()
+        .notification
+        .unwrap();
+    assert_ne!(saved.request_key, key);
+    assert_eq!(saved.target_hub_id, None);
+}
+
+fn persistent_hold() -> Answer {
+    Ok(json!({"result": {"admitted": true, "persistent": true}}))
+}
+
+#[tokio::test]
+async fn hub_set_active_admits_explicit_reselection_but_not_no_ops_or_legacy_clear() {
+    let rig = Rig::new("hub-set-active");
+    let own = rig.own();
+    let machine = "bc".repeat(16);
+    rig.sql(&format!("UPDATE fed_identity SET machine_id = '{machine}'"));
+    rig.choose(Some(&own));
+    rig.sql("UPDATE hub SET generation = 9223372036854775807");
+    let maximum = rig.choice();
+    let no_question = |_| async { panic!("this selector doesn't ask") };
+    rig.holds.absent.store(true, Ordering::SeqCst);
+    assert_done(
+        rig.ask_with_activation(rig.to_self(), true, no_question)
+            .await,
+    );
+    assert_done(rig.set(json!({"self": true}), true, no_question).await);
+    assert_eq!(rig.choice(), maximum);
+    assert_eq!(
+        error(
+            rig.set(
+                json!({"self": true, "after_pairing": true}),
+                true,
+                no_question
+            )
+            .await
+        )
+        .0,
+        "fed_hub_confirmation_required",
+        "Locked takes precedence over an automatic no-op"
+    );
+    let explicit = json!({"fingerprint": own});
+    assert_eq!(
+        error(rig.set(explicit.clone(), true, no_question).await).0,
+        "hub_move_unavailable"
+    );
+    assert!(rig.holds.methods().is_empty());
+
+    rig.holds.absent.store(false, Ordering::SeqCst);
+    let questions = AtomicUsize::new(0);
+    let confirm = |_| {
+        questions.fetch_add(1, Ordering::SeqCst);
+        async { Ok(()) }
+    };
+    assert_done(rig.set(explicit, true, confirm).await);
+    assert_eq!(questions.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rig.choice().unwrap().fingerprint.as_deref(),
+        Some(own.as_str())
+    );
+    assert!(rig.choice().unwrap().generation < i64::MAX as u64);
+    rig.holds.assert_calls(
+        &["hub.admit_move"],
+        "selecting by fingerprint writes even the same target",
+    );
+    assert_eq!(
+        rig.holds.recorded.lock().unwrap()[0]["params"]["target_machine_id"],
+        machine
+    );
+
+    rig.holds.absent.store(true, Ordering::SeqCst);
+    assert_done(rig.set(json!({"clear": true}), true, confirm).await);
+    assert_eq!(questions.load(Ordering::SeqCst), 2);
+    assert!(rig.choice().unwrap().fingerprint.is_none());
+    rig.holds
+        .assert_calls(&["hub.admit_move"], "legacy clear does not admit a move");
+
+    let remote = json!({"fingerprint": rig.peer.fingerprint()});
+    rig.holds.absent.store(false, Ordering::SeqCst);
+    rig.holds.calls.lock().unwrap().clear();
+    rig.holds.script(|| {
+        Err(refusal(
+            Some("join_archived_agents_present"),
+            json!({"text": "private"}),
+        ))
+    });
+    let before = rig.choice();
+    assert_eq!(
+        error(rig.set(remote.clone(), true, confirm).await),
+        ("join_archived_agents_present".into(), Value::Null)
+    );
+    rig.holds.assert_calls(
+        &["hub.admit_move"],
+        "the archived Fonso refusal does not hold a key",
+    );
+    assert_eq!(rig.choice(), before);
+    assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+
+    rig.holds.calls.lock().unwrap().clear();
+    rig.holds.script(persistent_hold);
+    assert_done(rig.set(remote, true, confirm).await);
+    rig.holds.assert_calls(
+        &["hub.admit_move"],
+        "ordinary set does not wait for notification",
+    );
+    let saved = rig
+        .store()
+        .hub_move_recovery()
+        .unwrap()
+        .notification
+        .unwrap();
+    rig.holds
+        .script(|| Err(refusal(Some("request_key_reused"), Value::Null)));
+    assert_eq!(
+        error(rig.set(json!({"self": true}), true, confirm).await).0,
+        "fed_target_unavailable"
+    );
+    assert_eq!(
+        rig.store().hub_move_recovery().unwrap().notification,
+        Some(saved)
+    );
+    assert!(rig.settle().await);
+}
+
+#[tokio::test]
+async fn hub_selection_respects_outstanding_leaves_before_stale_tokens_and_no_ops() {
+    let rig = Rig::new("hub-selection-leave");
+    rig.choose(Some(&rig.own()));
+    let shown = rig.to_self();
+    let before = rig.choice();
+    let no_question = |_| async { panic!("leave state must be checked before questions") };
+    rig.sql("INSERT INTO hub_leave_intent VALUES (1, 'key', 'join', 'fleet', 'hub', 'local', NULL, 'peer', 1, 'setter', 1, 1, NULL)");
+    for (state, code) in [
+        ("intent", "hub_leave_aborting"),
+        ("detachment", "hub_leave_pending"),
+    ] {
+        if state == "detachment" {
+            rig.sql("DELETE FROM hub_leave_intent;
+                     INSERT INTO hub_detachment (singleton, previous_generation, request_key, reservation_id, own_hub_id)
+                     VALUES (1, '007', 'key', 'reservation', 'local')");
+        }
+        for active in [false, true] {
+            assert_eq!(
+                error(
+                    rig.ask_with_activation(shown.clone(), active, no_question)
+                        .await
+                )
+                .0,
+                code
+            );
+            for selector in [
+                json!({"self": true}),
+                json!({"self": true, "only_if_lone": true}),
+                json!({"fingerprint": rig.own()}),
+                json!({"self": true, "after_pairing": true}),
+                json!({"clear": true}),
+            ] {
+                assert_eq!(error(rig.set(selector, active, no_question).await).0, code);
+            }
+        }
+    }
+    rig.sql("UPDATE hub_detachment SET finalized = 1, request_key = NULL, reservation_id = NULL, own_hub_id = NULL");
+    rig.sql(&format!(
+        "INSERT INTO rdv_tombstones (x25519_pubkey_hex, enrollment_id, generation, issued_at_ms, record_json, created_ms)
+         VALUES ('{}', 'enrollment', '1', '1', '{{}}', 1)",
+        rig.account.local.public().to_hex(),
+    ));
+    for active in [false, true] {
+        assert_eq!(
+            error(
+                rig.ask_with_activation(shown.clone(), active, no_question)
+                    .await
+            ),
+            (
+                "hub_choice_changed".into(),
+                json!({"fingerprint": rig.own()})
+            )
+        );
+        assert_done(
+            rig.ask_with_activation(rig.to_self(), active, no_question)
+                .await,
+        );
+        for selector in [
+            json!({"self": true}),
+            json!({"self": true, "only_if_lone": true}),
+            json!({"fingerprint": rig.own()}),
+            json!({"self": true, "after_pairing": true}),
+        ] {
+            assert_done(rig.set(selector, active, no_question).await);
+        }
+        assert_eq!(
+            error(
+                rig.set(
+                    json!({"fingerprint": rig.peer.fingerprint(), "after_pairing": true}),
+                    active,
+                    no_question
+                )
+                .await
+            )
+            .0,
+            "fed_hub_confirmation_required"
+        );
+        assert_eq!(
+            error(rig.set(json!({"clear": true}), active, no_question).await).0,
+            "hub_detached"
+        );
+    }
+    assert!(rig.holds.methods().is_empty());
+    assert_eq!(rig.choice(), before);
+}
+
+struct PairingSafety(AtomicBool);
+
+#[async_trait::async_trait]
+impl crate::kept_yes::SafetyLevels for PairingSafety {
+    async fn read(&self) -> Result<subc_client_rs::ConfigSafetyLevelsResponse, String> {
+        use subc_client_rs::SafetyLevel::{Balanced, Locked};
+        let level = if self.0.load(Ordering::SeqCst) {
+            Locked
+        } else {
+            Balanced
+        };
+        Ok(subc_client_rs::ConfigSafetyLevelsResponse::new(
+            Vec::new(),
+            true,
+            Some(level),
+            None,
+            Vec::new(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn hub_set_active_automatic_rechecks_pairing_coverage_and_locked_at_commit() {
+    let rig = Arc::new(Rig::new("hub-set-active-after-pairing"));
+    let safety = Arc::new(PairingSafety(AtomicBool::new(false)));
+    rig.store().install_safety_levels(safety.clone());
+    let own = rig.own();
+    let peer = rig.peer.fingerprint();
+    let key = rig.peer.to_hex();
+    rig.choose(Some(&own));
+    let before = rig.choice();
+    let to_peer = json!({"fingerprint": peer, "after_pairing": true});
+    let no_question = |_| async { panic!("the pairing must never open a question") };
+    assert_eq!(
+        error(rig.set(to_peer.clone(), true, no_question).await).0,
+        "fed_hub_confirmation_required"
+    );
+    assert!(rig.holds.methods().is_empty());
+    rig.sql(&format!(
+        "INSERT INTO cpair_windows (generation, target_pubkey_hex, role, pinned_roster_version,
+                                    opened_at_ms, expires_at_ms, state, end_detail, ended_at_ms)
+           VALUES (1, '{key}', 'dialer', 0, 1, 2, 'granted', 'typed', {});
+         INSERT INTO cpair_peer_evidence (peer_pubkey_hex, window_id, generation, attempt, roster_version)
+           SELECT peer_pubkey_hex, last_insert_rowid(), 1, 'attempt', roster_version FROM roster;",
+        fed_core::time::now_ms().saturating_sub(1000),
+    ));
+    let announce_self = format!("INSERT INTO hub_peer_choices VALUES ('{key}', '{peer}')");
+    rig.sql(&announce_self);
+
+    for lock_during_admission in [false, true] {
+        let locked = safety.clone();
+        let fixture = Arc::downgrade(&rig);
+        rig.holds.script(move || {
+            if lock_during_admission {
+                locked.0.store(true, Ordering::SeqCst);
+            } else {
+                fixture
+                    .upgrade()
+                    .unwrap()
+                    .sql("DELETE FROM hub_peer_choices");
+            }
+            persistent_hold()
+        });
+        assert_eq!(
+            error(rig.set(to_peer.clone(), true, no_question).await).0,
+            "fed_hub_confirmation_required"
+        );
+        rig.holds.assert_calls(
+            &["hub.admit_move", "hub.cancel_move"],
+            "a refused automatic write cancels only its hold",
+        );
+        assert_eq!(rig.choice(), before);
+        assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+        rig.holds.calls.lock().unwrap().clear();
+        if lock_during_admission {
+            safety.0.store(false, Ordering::SeqCst);
+        } else {
+            rig.sql(&announce_self);
+        }
+    }
+
+    rig.holds.script(persistent_hold);
+    assert_done(rig.set(to_peer, true, no_question).await);
+    rig.holds.assert_calls(
+        &["hub.admit_move"],
+        "automatic commit does not wait for notification",
+    );
+    assert_eq!(
+        rig.choice().unwrap().fingerprint.as_deref(),
+        Some(peer.as_str())
+    );
+    let saved = rig
+        .store()
+        .hub_move_recovery()
+        .unwrap()
+        .notification
+        .unwrap();
+    rig.holds.script(|| Err(refusal(None, Value::Null)));
+    assert!(!rig.settle().await);
+    assert_eq!(
+        rig.store().hub_move_recovery().unwrap().notification,
+        Some(saved)
+    );
+    assert!(rig.settle().await);
+
+    rig.sql(&format!(
+        "UPDATE hub_peer_choices SET fingerprint = '{own}' WHERE peer_key_hex = '{key}'"
+    ));
+    rig.holds.script(persistent_hold);
+    assert_done(
+        rig.set(
+            json!({"self": true, "after_pairing": true}),
+            true,
+            no_question,
+        )
+        .await,
+    );
+    let stepped_back = rig.choice().unwrap();
+    assert_eq!(stepped_back.fingerprint, Some(own));
+    assert_eq!(stepped_back.generation, 3);
 }
 
 #[tokio::test]

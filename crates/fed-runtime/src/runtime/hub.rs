@@ -501,24 +501,30 @@ impl RendezvousRuntime {
             .hub_can_set_self_unconfirmed(&self.own_fingerprint())
     }
 
-    pub(crate) async fn hub_set_self_unconfirmed(&self) -> subc_client_rs::HandlerOutcome {
+    pub(crate) async fn hub_set_self_unconfirmed(
+        &self,
+        targeted: bool,
+    ) -> subc_client_rs::HandlerOutcome {
         let runtime = self.clone();
         match crate::blocking::run_blocking("self hub choice publication", move || {
-            let outcome = runtime
-                .shared
-                .store
-                .hub_set_self_unconfirmed(&runtime.own_fingerprint())?;
-            if outcome == UnconfirmedSelfChoice::FirstChoice {
+            let store = &runtime.shared.store;
+            let outcome = if targeted {
+                store.hub_set_self_unconfirmed_in_account(runtime.shared.keypair.public())?
+            } else {
+                Some(store.hub_set_self_unconfirmed(&runtime.own_fingerprint())?)
+            };
+            if outcome == Some(UnconfirmedSelfChoice::FirstChoice) {
                 runtime.shared.health.own_record_sessions().record_changed();
             }
             Ok::<_, StoreError>(outcome)
         })
         .await
         {
-            Ok(Ok(UnconfirmedSelfChoice::AlreadySelected | UnconfirmedSelfChoice::FirstChoice)) => {
-                subc_client_rs::HandlerOutcome::Response(b"{}".to_vec())
-            }
-            Ok(Ok(UnconfirmedSelfChoice::ConfirmationRequired)) => crate::sharing::error(
+            Ok(Ok(Some(
+                UnconfirmedSelfChoice::AlreadySelected | UnconfirmedSelfChoice::FirstChoice,
+            ))) => subc_client_rs::HandlerOutcome::Response(b"{}".to_vec()),
+            Ok(Ok(None)) => super::hub_move::outside_account(),
+            Ok(Ok(Some(UnconfirmedSelfChoice::ConfirmationRequired))) => crate::sharing::error(
                 "fed_hub_confirmation_required",
                 "a computer was paired; confirm the hub choice",
             ),
@@ -535,13 +541,9 @@ impl RendezvousRuntime {
     pub(crate) async fn hub_set_after_pairing(
         &self,
         fingerprint: String,
+        holds: &Arc<dyn super::hub_move::MoveHolds>,
     ) -> subc_client_rs::HandlerOutcome {
-        let not_covered = || {
-            crate::sharing::error(
-                "fed_hub_confirmation_required",
-                "the pairing doesn't cover this hub choice; confirm it",
-            )
-        };
+        use super::hub_move::{not_covered, reader_turn};
         if self.shared.store.kept_yeses.locked().await {
             return not_covered();
         }
@@ -557,7 +559,11 @@ impl RendezvousRuntime {
                 return crate::sharing::error("fed_target_unavailable", "could not read hub target")
             }
         };
-        self.commit_target(target, move |store, own, peer| {
+        let _turn = match reader_turn(self, holds, false, target.fingerprint.as_deref()).await {
+            Ok(turn) => turn,
+            Err(answer) => return answer,
+        };
+        self.commit_target(target, true, move |store, own, peer| {
             use crate::hub::AfterPairingChoice;
             match store.hub_set_after_pairing(own, peer, unix_now_ms())? {
                 AfterPairingChoice::AlreadySelected => Ok(Committed::Unchanged),
@@ -650,26 +656,34 @@ impl RendezvousRuntime {
         })
     }
 
-    pub(crate) async fn hub_commit(&self, target: HubTarget) -> subc_client_rs::HandlerOutcome {
+    pub(crate) async fn hub_commit(
+        &self,
+        target: HubTarget,
+        confirmed: bool,
+    ) -> subc_client_rs::HandlerOutcome {
         let fingerprint = target.fingerprint.clone();
-        self.commit_target(target, move |store, own, peer| {
-            Ok(if store.hub_set(fingerprint.as_deref(), own, peer)? {
-                Committed::Changed
-            } else {
-                Committed::Refused(crate::sharing::error(
-                    "fed_not_paired",
-                    "hub is no longer paired",
-                ))
-            })
+        self.commit_target(target, true, move |store, own, peer| {
+            Ok(
+                if store.write_hub_set(fingerprint.as_deref(), own, peer, confirmed)? {
+                    Committed::Changed
+                } else {
+                    Committed::Refused(crate::sharing::error(
+                        "fed_not_paired",
+                        "hub is no longer paired",
+                    ))
+                },
+            )
         })
         .await
     }
 
-    /// Run `write` in step with the target computer's other publications, and
-    /// only if its pairing is still the one that `target` was read from.
+    /// Run `write` in step with the target computer's other publications.
+    /// The legacy writer relies on the roster snapshot; an admission plan checks
+    /// the choice and the specific pairing in its transaction instead.
     pub(super) async fn commit_target(
         &self,
         target: HubTarget,
+        check_roster: bool,
         write: impl FnOnce(&FedStore, &str, Option<PublicKey>) -> Result<Committed, StoreError>
             + Send
             + 'static,
@@ -677,11 +691,12 @@ impl RendezvousRuntime {
         let runtime = self.clone();
         let peer = target.peer.as_ref().map(|peer| peer.key);
         let work = move || {
-            if let Some(changed) = target
-                .peer
-                .filter(|peer| runtime.shared.roster.entry(peer.key).as_ref() != Some(&peer.entry))
-            {
-                return pairing_changed(changed.cause_target);
+            if check_roster {
+                if let Some(changed) = target.peer.filter(|peer| {
+                    runtime.shared.roster.entry(peer.key).as_ref() != Some(&peer.entry)
+                }) {
+                    return pairing_changed(changed.cause_target);
+                }
             }
             match write(&runtime.shared.store, &runtime.own_fingerprint(), peer) {
                 Ok(committed) => {

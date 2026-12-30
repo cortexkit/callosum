@@ -1,6 +1,7 @@
 //! The choice a person was asked about and the durable handoff of its move hold.
 
 use super::*;
+use crate::hub::AfterPairingChoice;
 
 /// The recorded choice and the wanted computer, as they were when the question was
 /// put together. A write goes through only if both are still the same.
@@ -11,6 +12,8 @@ pub struct HubMovePlan {
     role: EffectiveHubRole,
     target: Target,
     targeted: bool,
+    after_pairing: Option<AfterPairingChoice>,
+    confirmed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +29,13 @@ impl HubMoveTarget {
             Self::Own => Some(own.fingerprint()),
             Self::Peer(peer) => Some(peer.fingerprint()),
             Self::Clear => None,
+        }
+    }
+
+    fn peer(self) -> Option<PublicKey> {
+        match self {
+            Self::Peer(peer) => Some(peer),
+            Self::Own | Self::Clear => None,
         }
     }
 }
@@ -55,6 +65,29 @@ impl HubMovePlan {
 
     pub fn target_machine_id(&self) -> Option<&str> {
         self.target.machine_id.as_deref()
+    }
+
+    pub fn after_pairing_choice(&self) -> Option<AfterPairingChoice> {
+        self.after_pairing
+    }
+
+    pub fn with_confirmation(mut self, confirmed: bool) -> Self {
+        self.confirmed = confirmed && self.after_pairing.is_none();
+        self
+    }
+
+    fn pairing_still_covers(&self, conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+        if self.after_pairing.is_none() {
+            return Ok(true);
+        }
+        let old = hub::read(conn)?;
+        Ok(hub::after_pairing_choice(
+            conn,
+            old.as_ref(),
+            &self.own.fingerprint(),
+            self.wanted.peer(),
+            fed_core::time::now_ms(),
+        )? == AfterPairingChoice::Chosen)
     }
 
     /// Why the plan doesn't hold any more, if it doesn't.
@@ -101,6 +134,7 @@ pub enum HubMoveWrite {
     TargetChanged,
     NameChanged,
     MachineChanged,
+    ConfirmationRequired,
     HoldEnded,
     HoldOutstanding,
     PersistentRequired,
@@ -325,6 +359,22 @@ pub(super) fn refine_local_pin(
 }
 
 impl FedStore {
+    /// Check for an outstanding leave before reading the role used by the selection token.
+    pub fn hub_selection_role(
+        &self,
+        own: PublicKey,
+    ) -> Result<Result<EffectiveHubRole, HubMoveWrite>, StoreError> {
+        self.store.with_conn(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            Ok(match leave_blocker(&snapshot)? {
+                Some(blocker) => Err(blocker),
+                None => Ok(hub_local::read_effective(&snapshot, || {
+                    Ok(own.fingerprint())
+                })?),
+            })
+        })
+    }
+
     /// `peer` is the wanted computer, or `None` for this one.
     pub fn hub_move_plan(
         &self,
@@ -335,6 +385,7 @@ impl FedStore {
             own,
             peer.map_or(HubMoveTarget::Own, HubMoveTarget::Peer),
             false,
+            false,
         )
     }
 
@@ -343,7 +394,15 @@ impl FedStore {
         own: PublicKey,
         wanted: HubMoveTarget,
     ) -> Result<HubMovePlan, StoreError> {
-        self.plan_move(own, wanted, true)
+        self.plan_move(own, wanted, true, false)
+    }
+
+    pub fn hub_after_pairing_move_plan(
+        &self,
+        own: PublicKey,
+        wanted: HubMoveTarget,
+    ) -> Result<HubMovePlan, StoreError> {
+        self.plan_move(own, wanted, true, true)
     }
 
     fn plan_move(
@@ -351,15 +410,29 @@ impl FedStore {
         own: PublicKey,
         wanted: HubMoveTarget,
         targeted: bool,
+        after_pairing: bool,
     ) -> Result<HubMovePlan, StoreError> {
         self.store.with_conn(|conn| {
             let snapshot = conn.unchecked_transaction()?;
+            let role = hub_local::read_effective(&snapshot, || Ok(own.fingerprint()))?;
+            let after_pairing = match (&role.choice, after_pairing) {
+                (EffectiveHubChoice::Shared(old), true) => Some(hub::after_pairing_choice(
+                    &snapshot,
+                    old.as_ref(),
+                    &own.fingerprint(),
+                    wanted.peer(),
+                    fed_core::time::now_ms(),
+                )?),
+                _ => None,
+            };
             Ok(HubMovePlan {
                 own,
                 wanted,
-                role: hub_local::read_effective(&snapshot, || Ok(own.fingerprint()))?,
+                role,
                 target: target(&snapshot, own, wanted, targeted, self.incarnation())?,
                 targeted,
+                after_pairing,
+                confirmed: false,
             })
         })
     }
@@ -378,6 +451,9 @@ impl FedStore {
             }
             if let Some(overtaken) = plan.overtaken(&tx, self.incarnation())? {
                 return Ok(overtaken);
+            }
+            if !plan.pairing_still_covers(&tx)? {
+                return Ok(HubMoveWrite::ConfirmationRequired);
             }
             let recovery = move_recovery(&tx)?;
             if recovery.notification.is_some()
@@ -445,6 +521,9 @@ impl FedStore {
             if let Some(overtaken) = plan.overtaken(&tx, self.incarnation())? {
                 return Ok(overtaken);
             }
+            if !plan.pairing_still_covers(&tx)? {
+                return Ok(HubMoveWrite::ConfirmationRequired);
+            }
             let recovery = move_recovery(&tx)?;
             if !recovery.pending.as_ref().is_some_and(|pending| {
                 pending.request_key == request_key
@@ -487,6 +566,11 @@ impl FedStore {
                 HubMoveHold::Persistent => Ok(true),
             })? {
                 return Ok(HubMoveWrite::HoldEnded);
+            }
+            if plan.after_pairing.is_some() {
+                hub::mark_after_pairing(&tx)?;
+            } else if plan.confirmed {
+                hub::end_outbound_suppression(&tx)?;
             }
             tx.execute("DELETE FROM hub_move_pending WHERE request_key = ?1", [request_key])?;
             if let (HubMoveHold::Persistent, Some(wanted)) = (hold, wanted) {
