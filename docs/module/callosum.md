@@ -1437,7 +1437,8 @@ devices still connect directly. Nothing needs to change; you can set
 
 `ck health` says that the database of Connected Devices is damaged, or `ck doctor` says
 that its store can't be read or failed its integrity check. The store holds your paired devices and what each of them may do, but
-no keys, chats or Fonsos. Start with an empty one:
+no keys, chats or Fonsos. Connected Devices looks at the store only when it starts, so
+even a repaired file counts only after a restart. Start with an empty one:
 
 1. Run `ck module stop callosum`.
 2. Move `store.db` out of `~/.local/share/cortexkit/callosum` (on Windows,

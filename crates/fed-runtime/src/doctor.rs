@@ -22,7 +22,7 @@ use rusqlite::{config::DbConfig, Connection, OpenFlags};
 
 use crate::store::{self, AuditChainState, STORE_SCHEMA_VERSION};
 
-const STORE_UNREADABLE_SUMMARY: &str = "Connected Devices' store can't be read, so it won't start. The page about Connected Devices says what to do, under 'Repair a damaged store'.";
+const STORE_UNREADABLE_SUMMARY: &str = "Connected Devices' store can't be read, so your devices can't connect. The page about Connected Devices says what to do, under 'Repair a damaged store'.";
 const STORE_NEWER_SUMMARY: &str = "Connected Devices' store was upgraded by a newer version, so this version won't start on it. Run `ck upgrade` to install the newest release.";
 const STORE_WAL_LARGE_SUMMARY: &str = "Connected Devices' store has a write-ahead log over 256 MiB. Restart it with `ck module restart callosum` to shrink it.";
 const RETIREMENTS_UNREADABLE_SUMMARY: &str = "Connected Devices' record of removed devices is damaged, so restoring paired devices from a backup will fail. Send a doctor report so it can be repaired.";
