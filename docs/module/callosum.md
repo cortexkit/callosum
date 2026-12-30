@@ -358,12 +358,8 @@ computer starts, sign in with `ck account login --pair`. Pair your computers
 with `ck callosum pair --computer <name>` or your phone with
 `ck callosum pair --qr --class phone`.
 
-Your account still lists this computer's old entry. After you've signed in, run
-`ck callosum devices list`: the old entry has this computer's name, but isn't marked
-as this computer. Remove it with `ck callosum devices remove <fingerprint>`. If
-`ck account devices list` names this computer only once, leave that entry there: it's
-the account key that this computer still uses. If it names it twice, remove the one
-that isn't marked with `ck account devices remove <key ID>`.
+Your account still lists this computer's old entry. Leave it there: removing it can
+sign this computer out of your account.
 
 If you find the right identity later, stop Connected Devices and put the files
 from the saved folder back. Restore the old vault, or put back the right item
