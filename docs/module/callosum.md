@@ -392,7 +392,9 @@ to set up that Alfonso separately on each computer. A phone or Alfonso still
 needs its own pairing and approval key to answer questions from another computer.
 
 On each receiving computer, use **Computers** to turn off the other computer's
-permission to add apps. The receiving computer won't take any more grants through
+permission to add apps. On a server without a screen, run
+`ck callosum remote-pair allow <computer> --off`; that takes away its permission to add
+phones and computers, too. The receiving computer won't take any more grants through
 its Alfonso. The same happens if you unpair that computer, if it leaves the
 account, or if its Alfonso stops using its approval key. Permissions the receiving
 computer already accepted stay until you revoke them.
