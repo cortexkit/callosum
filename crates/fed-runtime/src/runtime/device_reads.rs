@@ -202,6 +202,13 @@ impl RendezvousRuntime {
             .map(|row| (row.key, row))
             .collect();
         let mut introduced = self.shared.store.introduced_computers()?;
+        let mut own_apps: HashMap<_, _> = self
+            .shared
+            .store
+            .own_app_keys()?
+            .into_iter()
+            .map(|row| (row.computer, row))
+            .collect();
         let batch_left_out = match self.shared.remote_pairing.get() {
             Some(hub) => hub.batch_left_out()?,
             None => HashMap::new(),
@@ -286,6 +293,14 @@ impl RendezvousRuntime {
             }
             if let Some(left_out) = batch_left_out.get(&key).filter(|_| trust == "verified") {
                 device["batch_left_out"] = serde_json::json!(left_out.as_str());
+            }
+            if trust == "verified" && entry.device_class == Some(DeviceClass::Computer) {
+                if let Some(row) = own_apps.remove(&key) {
+                    device["own_app"] = serde_json::json!({
+                        "approval_key_fingerprint": row.key.fingerprint(),
+                        "since_ms": row.fleet_since_ms,
+                    });
+                }
             }
             if let Some(introduced_by) = introduced.remove(key.as_bytes()) {
                 device["introduced_by"] = serde_json::json!(introduced_by);

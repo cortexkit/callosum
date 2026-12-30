@@ -4503,6 +4503,33 @@ replaces it after a confirmation. No reply says that the vault keeps it. The
 desktop app compares the fingerprint with its own key and with the vault's. See
 `test-vectors/vault-approval-key-v1/`.
 
+### A yes in Alfonso on another computer
+
+When computers are paired and the receiving computer lets the other add apps,
+what the person allows in the other computer's Alfonso for both computers can
+count here, without pairing that Alfonso as an app here. This covers signed
+grants, removals and shared settings only. It never lets that Alfonso answer a
+settings card, a "Verify it's you" request, or a review here. The app still needs
+its own pairing and key to answer. Neither its key nor an answer route is offered
+to Approvals through `approver.*` merely because its computer is paired.
+
+While a key counts this way, the corresponding computer's row of
+`callosum.devices_read` and `callosum.devices_watch` has
+`"own_app":{"approval_key_fingerprint":"<64 lowercase hex>","since_ms":0}`.
+`since_ms` is when this binding starts to count for records. It can be zero; a
+key that returns after no binding was left starts after its last removal. When
+the computer unpairs, leaves the account, loses permission to add apps, or
+withdraws its key, the member is absent.
+As with a removed phone, permissions that a guard or the vault already accepted
+stay until someone revokes them. Grants that were not yet accepted are refused;
+removals and denies still count.
+
+The question when setting a new key in Alfonso on a computer that is paired with
+other computers is: “Let Alfonso use a new approval key? What you allow with it
+can count on your other computers, too. You can switch that off on each of them,
+on the Computers page.” Without another paired computer, the existing question
+stays. See [production samples](../test-vectors/own-app-key-v1/README.md).
+
 ### A second key that signs without asking
 
 A lasting everyday permission counts on all of a person's computers, and a
@@ -6084,6 +6111,23 @@ the device's class, records a fresh ceremony counter in the pairing transaction.
 Re-pairing, even after forgetting the peer, changes the id; a daemon restart
 preserves it.
 
+Only the vault (`reserved:claustrum`) receives `own_apps`, and only when it is
+nonempty. It is an array in the top-level reply (or watch notice), never a key on a
+`computer` row. For example:
+
+```json
+{"own_apps":[{"computer":"<32 lowercase hex>","pairing_id":"<opaque id>","approval_key_fingerprint":"<64 lowercase hex>","approval_public_key_b64url":"<unpadded base64url>","approval_key_form":"p256_sec1","fleet_records":true,"fleet_since_ms":0}]}
+```
+
+`computer` and `pairing_id` identify a `computer` row in the same snapshot.
+`approval_key_form` is `p256_sec1` or `rsa2048_spki`. These keys are for records
+only. If the same key also counts through a paired app, read both bindings from
+that snapshot and use the earlier of their eligible times. Each binding can end
+independently. Removing the paired app records the removal as usual, but a
+surviving `own_apps` binding keeps its original start time. A removal cuts off
+earlier signatures only when no binding continued through the removal.
+Older vaults can ignore the top-level member and still read the other rows.
+
 Every `phone` row of the vault's view carries `attested_by`: which accepted proof
 of the genuine app counts for this phone now. No other row and no row of the
 ck-bus view has it.
@@ -6462,8 +6506,18 @@ wrapper.
   including to a guard that does not advertise `record-hold/v1`.
   [Hold key-book samples](../crates/fed-module/tests/fixtures/permission-recovery-hold-book-v1/cases.json)
   are generated from Connected Devices' handlers, not from a guard's implementation.
-  The device rows are `{fingerprint, public_key_b64url, registered_at_ms, removed_after?}`;
-  the computer rows are `{box_id, public_keys_b64url: [...], paired?}`. `paired: true`
+  The device rows are `{fingerprint, public_key_b64url, registered_at_ms, removed_after?}`.
+  A record-only key of a paired computer's own Alfonso also has `box_id`, the
+  32-lowercase-hex machine id of that computer, including when retained for
+  removals. Guards get these rows. Approvals gets them only when its live manifest
+  provides `own-app-keys/v1`; it must leave out all rows with `box_id` when
+  judging an answer. If the same key counts through a paired app as well, it
+  appears once, as the app's row without `box_id`, using the earlier eligible time.
+  For readers that receive record-only keys, a live binding that started at or
+  before a recorded removal keeps the key counting: its row has no `removed_after`.
+  The cutoff stays if all live bindings started later, or if none is left.
+  The book for an older reader is built without the record-only bindings.
+  The computer rows are `{box_id, public_keys_b64url: [...], paired?}`. `paired: true`
   marks another computer that is paired here now, and that was neither removed
   from the account nor is missing from its list. The other rows are kept for the
   removals that those computers signed, so don't name them in a new permission.

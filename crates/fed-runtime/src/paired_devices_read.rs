@@ -46,6 +46,8 @@ pub(crate) struct PairedDevices {
     returned: Vec<PairedTombstone>,
     #[serde(skip_serializing_if = "Option::is_none")]
     self_app: Option<PairedApprovalKey>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    own_apps: Vec<PairedOwnApp>,
     /// Whether to say that this computer was removed from its account and that
     /// the permissions shared between a person's computers don't count here.
     #[serde(skip)]
@@ -70,6 +72,17 @@ struct PairedApprovalKey {
 struct PairedApprovalPublicKey {
     approval_key_form: &'static str,
     approval_public_key_b64url: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PairedOwnApp {
+    computer: String,
+    pairing_id: String,
+    approval_key_fingerprint: String,
+    #[serde(flatten)]
+    public_key: PairedApprovalPublicKey,
+    fleet_records: bool,
+    fleet_since_ms: u64,
 }
 
 impl PairedApprovalKey {
@@ -204,6 +217,9 @@ async fn read_reply(
     if let Some(self_app) = snapshot.self_app {
         reply["self_app"] = serde_json::json!(self_app);
     }
+    if !snapshot.own_apps.is_empty() {
+        reply["own_apps"] = serde_json::json!(snapshot.own_apps);
+    }
     if snapshot.removed_from_account {
         reply["self"]["removed_from_account"] = true.into();
     }
@@ -281,6 +297,35 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
             ("claustrum", Some(form), Some(encoded))
                 if valid_approval_public_key(form, encoded) => {}
             _ => return Err("self_app_approval_public_key"),
+        }
+    }
+    if let Some(apps) = reply.get("own_apps") {
+        let apps = apps.as_array().ok_or("own_apps_shape")?;
+        if module_id != "claustrum" || apps.is_empty() {
+            return Err("own_apps_scope");
+        }
+        let mut owners = HashSet::new();
+        for app in apps {
+            let computer = app["computer"].as_str().ok_or("own_app_computer")?;
+            let pairing = app["pairing_id"].as_str().ok_or("own_app_pairing")?;
+            if !owners.insert(computer)
+                || !devices.iter().any(|row| {
+                    row["class"] == "computer"
+                        && row["fingerprint"] == computer
+                        && row["pairing_id"] == pairing
+                })
+                || app["fleet_records"] != true
+                || !app["fleet_since_ms"].is_u64()
+                || !app["approval_key_fingerprint"]
+                    .as_str()
+                    .is_some_and(|text| lowercase_hex(text, 64))
+                || !valid_approval_public_key(
+                    &app["approval_key_form"],
+                    &app["approval_public_key_b64url"],
+                )
+            {
+                return Err("own_app_metadata");
+            }
         }
     }
 
@@ -531,6 +576,34 @@ pub(crate) fn read_devices(
         });
     }
     devices.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
+    let mut own_apps: Vec<_> = snapshot
+        .own_app_keys
+        .into_iter()
+        .filter(|_| module_id == "claustrum")
+        .filter_map(|row| {
+            let computer = row.computer.fingerprint();
+            let device = devices
+                .binary_search_by(|row| row.fingerprint.cmp(&computer))
+                .ok()?;
+            if devices[device].class != "computer"
+                || devices[device].pairing_id.as_deref() != Some(&row.pairing_id)
+            {
+                return None;
+            }
+            Some(PairedOwnApp {
+                computer,
+                pairing_id: row.pairing_id,
+                approval_key_fingerprint: row.key.fingerprint(),
+                public_key: PairedApprovalPublicKey {
+                    approval_key_form: approval_key_form(&row.key),
+                    approval_public_key_b64url: URL_SAFE_NO_PAD.encode(row.key.as_bytes()),
+                },
+                fleet_records: true,
+                fleet_since_ms: row.fleet_since_ms,
+            })
+        })
+        .collect();
+    own_apps.sort_by(|a, b| a.computer.cmp(&b.computer));
     let mut tombstones: Vec<_> = snapshot
         .tombstones
         .into_iter()
@@ -540,6 +613,7 @@ pub(crate) fn read_devices(
     returned.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
     Ok(Some(PairedDevices {
         devices,
+        own_apps,
         tombstones,
         returned,
         self_app: snapshot

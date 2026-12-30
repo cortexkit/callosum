@@ -1,0 +1,105 @@
+{
+  "capable_approvals": {
+    "box_id": "0000000000000000000000000000000a",
+    "computers": [],
+    "devices": [
+      {
+        "box_id": "0000000000000000000000000000000b",
+        "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+        "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+        "registered_at_ms": 0
+      }
+    ],
+    "fleet_id": "abcdef0123456789abcdef0123456789",
+    "membership": "11111111111111111111111111111111"
+  },
+  "guard": {
+    "box_id": "0000000000000000000000000000000a",
+    "computers": [],
+    "devices": [
+      {
+        "box_id": "0000000000000000000000000000000b",
+        "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+        "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+        "registered_at_ms": 0
+      }
+    ],
+    "fleet_id": "abcdef0123456789abcdef0123456789",
+    "membership": "11111111111111111111111111111111"
+  },
+  "older_approvals": {
+    "box_id": "0000000000000000000000000000000a",
+    "computers": [],
+    "devices": [],
+    "fleet_id": "abcdef0123456789abcdef0123456789",
+    "membership": "11111111111111111111111111111111"
+  },
+  "request": {
+    "method": "callosum.fleet_keybook_read",
+    "params": {}
+  },
+  "same_key_continuity": [
+    {
+      "guard": {
+        "box_id": "0000000000000000000000000000000a",
+        "computers": [],
+        "devices": [
+          {
+            "box_id": "0000000000000000000000000000000b",
+            "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+            "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+            "registered_at_ms": 120
+          }
+        ],
+        "fleet_id": "abcdef0123456789abcdef0123456789",
+        "membership": "11111111111111111111111111111111"
+      },
+      "name": "device_removed_at_150",
+      "older_approvals": {
+        "box_id": "0000000000000000000000000000000a",
+        "computers": [],
+        "devices": [
+          {
+            "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+            "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+            "registered_at_ms": 0,
+            "removed_after": 150
+          }
+        ],
+        "fleet_id": "abcdef0123456789abcdef0123456789",
+        "membership": "11111111111111111111111111111111"
+      }
+    },
+    {
+      "guard": {
+        "box_id": "0000000000000000000000000000000a",
+        "computers": [],
+        "devices": [
+          {
+            "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+            "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+            "registered_at_ms": 120
+          }
+        ],
+        "fleet_id": "abcdef0123456789abcdef0123456789",
+        "membership": "11111111111111111111111111111111"
+      },
+      "name": "device_paired_again_at_300",
+      "older_approvals": {
+        "box_id": "0000000000000000000000000000000a",
+        "computers": [],
+        "devices": [
+          {
+            "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+            "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+            "registered_at_ms": 300,
+            "removed_after": 150
+          }
+        ],
+        "fleet_id": "abcdef0123456789abcdef0123456789",
+        "membership": "11111111111111111111111111111111"
+      }
+    }
+  ],
+  "version": 1
+}

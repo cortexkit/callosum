@@ -1117,6 +1117,7 @@ async fn report_links(
         remote_pair: false,
         approval_key: false,
         rsa_approval_key: false,
+        own_app_key: false,
         introduce: true,
         rotate: None,
     };

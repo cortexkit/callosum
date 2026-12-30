@@ -295,6 +295,66 @@ pub(crate) async fn desktop_app_presence_cases() -> Value {
     json!({"notice": shown, "answer": answer})
 }
 
+#[tokio::test]
+async fn own_app_key_cannot_answer_verify_its_you_or_reviews() {
+    use fed_core::approval_key::OwnAppOutcome;
+    let mut g = AnyFixture::new();
+    g.f.configure(|registry| registry.now_ms = || REVIEW_TEST_NOW);
+    rusqlite::Connection::open(g.f.root.join("store.db")).unwrap().execute(
+        "UPDATE roster SET peer_machine_id = '11223344556677889900112233445566' WHERE peer_pubkey_hex = ?1",
+        [g.confirmer.to_hex()],
+    ).unwrap();
+    let key = crate::approval_public_key::ApprovalKey::parse(
+        g.app_key.verifying_key().to_encoded_point(false).as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        g.f.registry
+            .store
+            .own_app_key_receive(g.confirmer, 1, Ok(Some(&key)), || true)
+            .unwrap(),
+        Some(OwnAppOutcome::Kept)
+    );
+    let request = |id| {
+        PresenceRequest::new(
+            format!("{id:032x}"),
+            g.app.fingerprint(),
+            "Confirm this action".into(),
+            "example-module".into(),
+            REVIEW_TEST_EXPIRES,
+        )
+    };
+    let review = |id| review_request(id, Some(g.app.fingerprint()), None);
+    assert_eq!(
+        reply(g.f.start(request(901), CancellationToken::new())).await,
+        unavailable("no_key")
+    );
+    assert_eq!(
+        join_review(start_review(&g, review(902), CancellationToken::new())).await["reason"],
+        "no_key"
+    );
+
+    g.vouch_p256();
+    let mut watch = review_watch(&g, g.app, REVIEW_TEST_CAP).await;
+    let task = g.f.start(request(903), CancellationToken::new());
+    let shown = notice(&mut *watch).await;
+    assert_eq!(
+        g.f.answer_as(g.app, Some(2), signed(&shown, Answer::Approve, &g.app_key))
+            .await,
+        json!({})
+    );
+    assert_eq!(reply(task).await.outcome, PresenceOutcome::Verified);
+    assert_eq!(notice(&mut *watch).await["ended"], "answered");
+    let task = start_review(&g, review(904), CancellationToken::new());
+    let shown = notice(&mut *watch).await;
+    assert_eq!(
+        g.f.answer_as(g.app, Some(2), signed(&shown, Answer::Approve, &g.app_key))
+            .await,
+        json!({})
+    );
+    assert_eq!(join_review(task).await["outcome"], "verified");
+}
+
 fn prepare_app(f: &Fixture, app: PublicKey) -> PublicKey {
     let app_hex = app.to_hex();
     let confirmer = PublicKey::from_hex(&"03".repeat(32)).unwrap();

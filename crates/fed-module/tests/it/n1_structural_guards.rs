@@ -124,6 +124,30 @@ const ALLOWED: &[(&str, &str)] = &[
         "device_removed_outbox_preserves_pairing_box_id_and_publishes_optional_member",
     ),
     ("tests.rs", "device_removed_event_vectors_match_production"),
+    // Test fixtures seed the machine name that the computer pairing would
+    // have bound, so the record-only key can name its supplying computer.
+    (
+        "config_consent_tests.rs",
+        "own_app_key_cannot_sign_a_settings_card_or_a_verified_proof",
+    ),
+    ("own_app_key_tests.rs", "allow"),
+    (
+        "tests.rs",
+        "own_app_key_paired_devices_and_inventory_match_production",
+    ),
+    (
+        "presence_tests.rs",
+        "own_app_key_cannot_answer_verify_its_you_or_reviews",
+    ),
+    (
+        "own_app_key_tests.rs",
+        "own_app_key_frames_match_production",
+    ),
+    (
+        "own_app_key_tests.rs",
+        "own_app_key_checks_app_permission_after_the_frame_is_under_way",
+    ),
+    ("store_consent_key_tests.rs", "own_app_key_computer"),
     (
         "remote_providers_tests.rs",
         "remote_providers_runtime_filters_classes_trust_and_bound_id",

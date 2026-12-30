@@ -69,10 +69,20 @@ pub(super) fn is_or_was_tap(conn: &rusqlite::Connection, key: &[u8]) -> rusqlite
 }
 
 fn is_or_was_first(conn: &rusqlite::Connection, key: &[u8]) -> rusqlite::Result<bool> {
+    let fingerprint = crate::approval_public_key::key_fingerprint(key);
+    if super::table_exists(conn, "own_app_keys")?
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM own_app_keys WHERE fingerprint = ?1)",
+            [&fingerprint],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(true);
+    }
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM consent_keys WHERE public_key = ?1)
              OR EXISTS(SELECT 1 FROM approval_key_removals WHERE fingerprint = ?2)",
-        rusqlite::params![key, crate::approval_public_key::key_fingerprint(key)],
+        rusqlite::params![key, fingerprint],
         |row| row.get(0),
     )
 }

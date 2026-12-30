@@ -1,0 +1,313 @@
+{
+  "cases": [
+    {
+      "name": "computer_only",
+      "reply": {
+        "devices": [
+          {
+            "class": "computer",
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+            "shares": []
+          }
+        ],
+        "own_apps": [
+          {
+            "approval_key_fingerprint": "16ae88b8403de2b42369857421e7ad43491657651fc1af301c8cc9a5b74a27d6",
+            "approval_key_form": "p256_sec1",
+            "approval_public_key_b64url": "BAeBDql0zqV3PmO4l_N-O-mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc",
+            "computer": "648aa5c579fb30f38af744d97d6ec840",
+            "fleet_records": true,
+            "fleet_since_ms": 0,
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1"
+          }
+        ],
+        "self": {
+          "membership": "11111111111111111111111111111111",
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        },
+        "tombstones": []
+      }
+    },
+    {
+      "name": "own_app_first",
+      "reply": {
+        "devices": [
+          {
+            "class": "computer",
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+            "shares": []
+          },
+          {
+            "approval_key_fingerprint": "16ae88b8403de2b42369857421e7ad43491657651fc1af301c8cc9a5b74a27d6",
+            "approval_key_form": "p256_sec1",
+            "approval_key_source": "vouched",
+            "approval_public_key_b64url": "BAeBDql0zqV3PmO4l_N-O-mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc",
+            "class": "app",
+            "fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf",
+            "fleet_records": true,
+            "fleet_since_ms": 130,
+            "pairing_id": "11111111-2222-4333-8444-555555555555:2",
+            "shares": []
+          }
+        ],
+        "own_apps": [
+          {
+            "approval_key_fingerprint": "16ae88b8403de2b42369857421e7ad43491657651fc1af301c8cc9a5b74a27d6",
+            "approval_key_form": "p256_sec1",
+            "approval_public_key_b64url": "BAeBDql0zqV3PmO4l_N-O-mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc",
+            "computer": "648aa5c579fb30f38af744d97d6ec840",
+            "fleet_records": true,
+            "fleet_since_ms": 120,
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1"
+          }
+        ],
+        "self": {
+          "membership": "11111111111111111111111111111111",
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        },
+        "tombstones": []
+      }
+    },
+    {
+      "name": "paired_app_first",
+      "reply": {
+        "devices": [
+          {
+            "class": "computer",
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+            "shares": []
+          },
+          {
+            "approval_key_fingerprint": "16ae88b8403de2b42369857421e7ad43491657651fc1af301c8cc9a5b74a27d6",
+            "approval_key_form": "p256_sec1",
+            "approval_key_source": "vouched",
+            "approval_public_key_b64url": "BAeBDql0zqV3PmO4l_N-O-mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc",
+            "class": "app",
+            "fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf",
+            "fleet_records": true,
+            "fleet_since_ms": 100,
+            "pairing_id": "11111111-2222-4333-8444-555555555555:2",
+            "shares": []
+          }
+        ],
+        "own_apps": [
+          {
+            "approval_key_fingerprint": "16ae88b8403de2b42369857421e7ad43491657651fc1af301c8cc9a5b74a27d6",
+            "approval_key_form": "p256_sec1",
+            "approval_public_key_b64url": "BAeBDql0zqV3PmO4l_N-O-mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc",
+            "computer": "648aa5c579fb30f38af744d97d6ec840",
+            "fleet_records": true,
+            "fleet_since_ms": 120,
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1"
+          }
+        ],
+        "self": {
+          "membership": "11111111111111111111111111111111",
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        },
+        "tombstones": []
+      }
+    },
+    {
+      "name": "paired_app_removed",
+      "removed_at_ms": 150,
+      "reply": {
+        "devices": [
+          {
+            "class": "computer",
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+            "shares": []
+          }
+        ],
+        "own_apps": [
+          {
+            "approval_key_fingerprint": "16ae88b8403de2b42369857421e7ad43491657651fc1af301c8cc9a5b74a27d6",
+            "approval_key_form": "p256_sec1",
+            "approval_public_key_b64url": "BAeBDql0zqV3PmO4l_N-O-mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc",
+            "computer": "648aa5c579fb30f38af744d97d6ec840",
+            "fleet_records": true,
+            "fleet_since_ms": 120,
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1"
+          }
+        ],
+        "self": {
+          "membership": "11111111111111111111111111111111",
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        },
+        "tombstones": []
+      }
+    },
+    {
+      "name": "paired_app_returns",
+      "removed_at_ms": 150,
+      "reply": {
+        "devices": [
+          {
+            "class": "computer",
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+            "shares": []
+          },
+          {
+            "approval_key_fingerprint": "16ae88b8403de2b42369857421e7ad43491657651fc1af301c8cc9a5b74a27d6",
+            "approval_key_form": "p256_sec1",
+            "approval_key_source": "vouched",
+            "approval_public_key_b64url": "BAeBDql0zqV3PmO4l_N-O-mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc",
+            "class": "app",
+            "fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf",
+            "fleet_records": true,
+            "fleet_since_ms": 300,
+            "pairing_id": "11111111-2222-4333-8444-555555555555:3",
+            "shares": []
+          }
+        ],
+        "own_apps": [
+          {
+            "approval_key_fingerprint": "16ae88b8403de2b42369857421e7ad43491657651fc1af301c8cc9a5b74a27d6",
+            "approval_key_form": "p256_sec1",
+            "approval_public_key_b64url": "BAeBDql0zqV3PmO4l_N-O-mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc",
+            "computer": "648aa5c579fb30f38af744d97d6ec840",
+            "fleet_records": true,
+            "fleet_since_ms": 120,
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1"
+          }
+        ],
+        "self": {
+          "membership": "11111111111111111111111111111111",
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        },
+        "tombstones": []
+      }
+    },
+    {
+      "name": "own_app_off",
+      "reply": {
+        "devices": [
+          {
+            "class": "computer",
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+            "shares": []
+          },
+          {
+            "approval_key_fingerprint": "16ae88b8403de2b42369857421e7ad43491657651fc1af301c8cc9a5b74a27d6",
+            "approval_key_form": "p256_sec1",
+            "approval_key_source": "vouched",
+            "approval_public_key_b64url": "BAeBDql0zqV3PmO4l_N-O-mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc",
+            "class": "app",
+            "fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf",
+            "fleet_records": true,
+            "fleet_since_ms": 300,
+            "pairing_id": "11111111-2222-4333-8444-555555555555:3",
+            "shares": []
+          }
+        ],
+        "self": {
+          "membership": "11111111111111111111111111111111",
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        },
+        "tombstones": []
+      }
+    },
+    {
+      "name": "computer_loses_app_permission",
+      "reply": {
+        "devices": [
+          {
+            "class": "computer",
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+            "shares": []
+          },
+          {
+            "approval_key_fingerprint": "16ae88b8403de2b42369857421e7ad43491657651fc1af301c8cc9a5b74a27d6",
+            "approval_key_form": "p256_sec1",
+            "approval_key_source": "vouched",
+            "approval_public_key_b64url": "BAeBDql0zqV3PmO4l_N-O-mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc",
+            "class": "app",
+            "fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf",
+            "fleet_records": false,
+            "fleet_since_ms": null,
+            "pairing_id": "11111111-2222-4333-8444-555555555555:3",
+            "shares": []
+          }
+        ],
+        "self": {
+          "membership": "11111111111111111111111111111111",
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        },
+        "tombstones": []
+      }
+    }
+  ],
+  "ckbus": {
+    "devices": [
+      {
+        "class": "computer",
+        "fingerprint": "648aa5c579fb30f38af744d97d6ec840"
+      }
+    ],
+    "self": {
+      "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+    },
+    "tombstones": []
+  },
+  "request": {
+    "method": "callosum.paired_devices_read",
+    "params": {}
+  },
+  "version": 1,
+  "watch": {
+    "notices": [
+      {
+        "devices": [
+          {
+            "class": "computer",
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+            "shares": []
+          }
+        ],
+        "self": {
+          "membership": "11111111111111111111111111111111",
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        },
+        "tombstones": []
+      },
+      {
+        "devices": [
+          {
+            "class": "computer",
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+            "shares": []
+          }
+        ],
+        "own_apps": [
+          {
+            "approval_key_fingerprint": "16ae88b8403de2b42369857421e7ad43491657651fc1af301c8cc9a5b74a27d6",
+            "approval_key_form": "p256_sec1",
+            "approval_public_key_b64url": "BAeBDql0zqV3PmO4l_N-O-mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc",
+            "computer": "648aa5c579fb30f38af744d97d6ec840",
+            "fleet_records": true,
+            "fleet_since_ms": 0,
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1"
+          }
+        ],
+        "self": {
+          "membership": "11111111111111111111111111111111",
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        },
+        "tombstones": []
+      }
+    ],
+    "request": {
+      "method": "callosum.paired_devices_watch",
+      "params": {}
+    }
+  }
+}

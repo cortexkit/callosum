@@ -5,7 +5,17 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
+
+pub(crate) struct LocalApprovalChanges(
+    pub(crate) Mutex<broadcast::Sender<Option<crate::approval_public_key::ApprovalKey>>>,
+);
+
+impl Default for LocalApprovalChanges {
+    fn default() -> Self {
+        Self(Mutex::new(broadcast::channel(64).0))
+    }
+}
 
 /// Revisions carry no account data. They only wake readers after a commit.
 #[derive(Default)]
@@ -14,6 +24,7 @@ pub struct Signals {
     pub account_online: fed_base::account_online::AccountOnline,
     automatic_shares: watch::Sender<Vec<crate::sharing::AutomaticShareDisplay>>,
     pub approvals: watch::Sender<u64>,
+    pub(crate) local_approval_changes: LocalApprovalChanges,
     join_ack_outbox: watch::Sender<u64>,
     hub: watch::Sender<u64>,
     /// This computer began or stopped standing outside the shared permissions.

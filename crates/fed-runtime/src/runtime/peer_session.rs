@@ -406,6 +406,9 @@ pub(super) fn settled_features(negotiated: &NegotiatedSession) -> Vec<&'static s
     if negotiated.peer_supports_rsa_approval_key() {
         features.push(fed_core::approval_key::RSA_FEATURE);
     }
+    if negotiated.peer_supports_own_app_key() {
+        features.push(fed_core::approval_key::OWN_APP_FEATURE);
+    }
     if negotiated.peer_supports_introductions() {
         features.push(fed_core::introduce::FEATURE);
     }
@@ -2896,6 +2899,16 @@ impl PeerSession {
                     return self.begin_protocol_close().await;
                 };
                 if !hub.approval_key_frame(control, frame).await {
+                    return self.begin_protocol_close().await;
+                }
+            }
+            FedHeader::OwnAppKey(frame) => {
+                let (Some(hub), Some(control)) =
+                    (self.shared.remote_pairing.get(), &self.remote_pairing)
+                else {
+                    return self.begin_protocol_close().await;
+                };
+                if !hub.own_app_key_frame(control, frame).await {
                     return self.begin_protocol_close().await;
                 }
             }

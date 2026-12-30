@@ -105,7 +105,7 @@ async fn fleet_carrier_departed_computers_removal_is_delivered_and_its_result_re
         assert!(book.results().computer(OTHER).is_empty());
         assert_eq!(book.records().computer(OTHER), vec![public]);
         assert_eq!(
-            book.wire(false)["computers"],
+            book.wire(false, true)["computers"],
             json!([{"box_id": OTHER, "public_keys_b64url": [URL_SAFE_NO_PAD.encode(public)]}]),
             "a guard verifies the removal for itself"
         );
@@ -129,7 +129,7 @@ async fn a_hub_that_cannot_be_read_never_makes_a_removed_computer_paired() {
     members.set(reply(Some(&spki), false, vec![removed]));
     let carrier = &fixture.carrier;
     carrier.membership.refresh().await;
-    let computers = || Ok::<_, String>(carrier.book()?.wire(false)["computers"].clone());
+    let computers = || Ok::<_, String>(carrier.book()?.wire(false, true)["computers"].clone());
     let listed = computers().unwrap();
     assert_eq!(listed[0]["box_id"], OTHER);
     assert!(listed[0].get("paired").is_none());
@@ -326,7 +326,7 @@ fn keybook_keeps_an_earlier_pairings_key_for_removals_only() {
     assert_eq!(book.records().computer(OTHER), vec![old, new]);
     assert_eq!(book.records().computer(SELF), vec![own]);
     assert_eq!(
-        book.wire(false)["computers"],
+        book.wire(false, true)["computers"],
         json!([
             {"box_id": SELF, "public_keys_b64url": [URL_SAFE_NO_PAD.encode(own)]},
             {"box_id": OTHER, "public_keys_b64url":
@@ -335,9 +335,11 @@ fn keybook_keeps_an_earlier_pairings_key_for_removals_only() {
     );
     // Paired, but its new installation has announced no key yet.
     let book = build(vec![paired(OTHER, 6, None)]);
-    assert_eq!(book.wire(false)["computers"][1]["paired"], true);
+    assert_eq!(book.wire(false, true)["computers"][1]["paired"], true);
     let book = build(vec![]);
-    assert!(book.wire(false)["computers"][1].get("paired").is_none());
+    assert!(book.wire(false, true)["computers"][1]
+        .get("paired")
+        .is_none());
     assert!(book.results().computer(OTHER).is_empty());
     assert_eq!(book.records().computer(OTHER), vec![old, new]);
 }

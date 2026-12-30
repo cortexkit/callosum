@@ -196,10 +196,18 @@ where
         return bad_key();
     };
     let reader = Arc::clone(&store);
-    let Ok(Ok(current)) = run_blocking("local approval key lookup", move || {
-        reader.local_approval_key()
-    })
-    .await
+    let Ok(Ok((current, paired_computers))) =
+        run_blocking("local approval key lookup", move || {
+            Ok::<_, cortexkit_store::StoreError>((
+                reader.local_approval_key()?,
+                reader.paired_devices_snapshot()?.iter().any(|device| {
+                    device.entry.effective_verified()
+                        && !device.tombstoned
+                        && device.entry.device_class == Some(crate::roster::DeviceClass::Computer)
+                }),
+            ))
+        })
+        .await
     else {
         return unavailable();
     };
@@ -226,7 +234,7 @@ where
         status(current.as_ref())
     ])
     .to_string();
-    let summary = approval_key_question(current.is_some());
+    let summary = approval_key_question(current.is_some(), paired_computers);
     let answer = if typed.is_some() {
         Ok(())
     } else {
@@ -262,7 +270,17 @@ where
     }
 }
 
-pub(crate) fn approval_key_question(replace: bool) -> trust_confirmation::Question {
+pub(crate) fn approval_key_question(
+    replace: bool,
+    paired_computers: bool,
+) -> trust_confirmation::Question {
+    if paired_computers {
+        return trust_confirmation::Question::new(
+            "set_local_approval_key_on_computers",
+            "Let Alfonso use a new approval key? What you allow with it can count on your other computers, too. You can switch that off on each of them, on the Computers page.",
+            [],
+        );
+    }
     let (change, english) = if replace {
         (
             "replace",

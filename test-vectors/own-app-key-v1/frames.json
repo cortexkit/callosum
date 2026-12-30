@@ -1,0 +1,63 @@
+{
+  "cases": [
+    {
+      "frame": {
+        "type": "own_app_key"
+      },
+      "name": "hello_with_no_key"
+    },
+    {
+      "frame": {
+        "approval_key": "BAeBDql0zqV3PmO4l/N+O+mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc=",
+        "type": "own_app_key"
+      },
+      "name": "no_permission",
+      "result": {
+        "outcome": "refused",
+        "reason": "not_allowed",
+        "type": "own_app_key_result"
+      }
+    },
+    {
+      "frame": {
+        "approval_key": "not base64",
+        "type": "own_app_key"
+      },
+      "name": "bad_key",
+      "result": {
+        "outcome": "refused",
+        "reason": "bad_key",
+        "type": "own_app_key_result"
+      }
+    },
+    {
+      "frame": {
+        "approval_key": "BAeBDql0zqV3PmO4l/N+O+mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc=",
+        "type": "own_app_key"
+      },
+      "name": "valid_key",
+      "result": {
+        "outcome": "kept",
+        "type": "own_app_key_result"
+      }
+    },
+    {
+      "frame": {
+        "type": "own_app_key"
+      },
+      "name": "no_key",
+      "result": {
+        "outcome": "none",
+        "type": "own_app_key_result"
+      }
+    },
+    {
+      "frame": {
+        "approval_key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqZbyxTbhvfI9R/cRstzwb0HVZZIzBdvTdrC79oDMLY+3qPaLVuVLiYJtQ1KcxbdAZTG5bwjWFuJdCTCe62LV/Ynwmi+A4uc8ZQgv3ERyHL9325YEY3AWkTjgbP+QTbTw5v+uWsG4KZeA56MicL5yPmYIMLbJGRKqXu/ao2M7nwt9m17LjkmqqRCP0bRwrGppBoH8VpyIZN7HC9fKe616BIggk91wGr1LS3/G8FFQJY0+jPFRtzP/EoUtK/2asSLX53T88XXLkh+e31XM6hCFV4Bb5cB4bdxyPkwwPdJyU6Qv/TN9YmBbuSqyy7GaihPcQHCbH33ALGYYp9BRxC2I5wIDAQAB",
+        "type": "own_app_key"
+      },
+      "name": "replaced_with_rsa"
+    }
+  ],
+  "version": 1
+}

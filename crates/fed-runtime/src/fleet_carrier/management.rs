@@ -491,12 +491,17 @@ impl FleetCarrier {
 
     fn book_for(&self, reader: &Reader) -> Result<(Value, u64), Error> {
         let takes_taps = self.takes_taps(reader)?;
+        let takes_own_apps = match reader {
+            Reader::Guard(_) => true,
+            Reader::Approvals => *self.approvals_takes_own_apps.borrow(),
+            Reader::AgentsAndProjects => false,
+        };
         // Held until the rows are read, so that they and the fleet belong to
         // the same moment, and a change of the fleet is seen as one.
         let fence = self.fence.lock().map_err(|_| Error::not_ready())?;
         let mut book = self
             .book()
-            .map(|book| book.wire(takes_taps))
+            .map(|book| book.wire(takes_taps, takes_own_apps))
             .map_err(Error::backend)?;
         book["box_id"] = json!(self.machine);
         for (field, value) in self.book_scope(&fence) {
@@ -892,6 +897,7 @@ async fn watch(
     let mut pairing = carrier.store.management_signals.subscribe_pairing();
     let mut guards = carrier.guards.clone();
     let mut approvals_takes_taps = carrier.approvals_takes_taps.clone();
+    let mut approvals_takes_own_apps = carrier.approvals_takes_own_apps.clone();
     let mut changes = carrier.changed.subscribe();
     let mut standing = carrier
         .store
@@ -904,6 +910,7 @@ async fn watch(
         // Seen before the read, so that a change during it wakes the loop again.
         guards.borrow_and_update();
         approvals_takes_taps.borrow_and_update();
+        approvals_takes_own_apps.borrow_and_update();
         let read = async {
             match &watched {
                 Watched::Status(reader, records) => carrier
@@ -971,6 +978,7 @@ async fn watch(
             _ = pairing.changed() => {},
             result = guards.changed() => if result.is_err() { return Ok(()); },
             result = approvals_takes_taps.changed() => if result.is_err() { return Ok(()); },
+            result = approvals_takes_own_apps.changed() => if result.is_err() { return Ok(()); },
             _ = changes.changed() => {},
             _ = standing.changed() => {},
         }

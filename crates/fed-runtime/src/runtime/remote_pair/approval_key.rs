@@ -44,7 +44,7 @@ struct Params {
     window_id: Option<i64>,
 }
 
-fn decode_key(encoded: &str) -> Option<ApprovalKey> {
+pub(super) fn decode_key(encoded: &str) -> Option<ApprovalKey> {
     if !matches!(encoded.len(), P256_ENCODED_LEN | RSA_ENCODED_LEN) {
         return None;
     }

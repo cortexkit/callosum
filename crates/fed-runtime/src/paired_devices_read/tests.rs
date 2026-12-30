@@ -1431,6 +1431,171 @@ async fn key_notice(receiver: &mut tokio::sync::mpsc::Receiver<Value>, change: &
         .unwrap_or_else(|| panic!("watch closed after {change}"))
 }
 
+#[tokio::test]
+async fn own_app_key_paired_devices_and_inventory_match_production() {
+    use fed_core::approval_key::{Outcome, OwnAppOutcome};
+
+    let fixture = Fixture::for_vectors();
+    let computer = key(3);
+    let app = key(4);
+    let box_id = "11223344556677889900112233445566";
+    fixture.pair(computer, Some(DeviceClass::Computer));
+    let db = || rusqlite::Connection::open(fixture.root.join("store.db")).unwrap();
+    db().execute(
+        "UPDATE roster SET peer_machine_id = ?1 WHERE peer_pubkey_hex = ?2",
+        rusqlite::params![box_id, computer.to_hex()],
+    )
+    .unwrap();
+    let generation = fixture.counter(computer);
+    let (_, no_permission) = fixture
+        .store
+        .remote_pair_permission(computer)
+        .unwrap()
+        .unwrap();
+    let permission = crate::store::RemotePairPermission {
+        app: true,
+        ..no_permission
+    };
+    assert!(fixture
+        .store
+        .remote_pair_permission_set(computer, generation, no_permission, permission)
+        .unwrap());
+    let approval = ApprovalKey::parse(&phone_approval_key(5)).unwrap();
+    let fingerprint = approval.fingerprint();
+    let receive = |key| {
+        fixture
+            .store
+            .own_app_key_receive(computer, generation, Ok(key), || true)
+            .unwrap()
+    };
+    let (mut notices, ended, task) = watch_approval_keys(&fixture);
+    let before = key_notice(&mut notices, "starting the watch").await;
+    assert!(before.get("own_apps").is_none());
+    assert_eq!(receive(Some(&approval)), Some(OwnAppOutcome::Kept));
+    let after = key_notice(&mut notices, "the own app key").await;
+    let owner = device_row(&after, computer);
+    assert_no_approval_key(owner);
+    assert_eq!(after["own_apps"][0]["computer"], owner["fingerprint"]);
+    assert_eq!(after["own_apps"][0]["pairing_id"], owner["pairing_id"]);
+    assert_eq!(after["own_apps"][0]["fleet_since_ms"], 0);
+    assert_approval_public_key(&after["own_apps"][0], approval.as_bytes(), "p256_sec1");
+    assert_eq!(fixture.read().await, after);
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+    let watch = json!({"request":watch_request(), "notices":[before, after]});
+
+    let runtime = fixture.runtime();
+    let bus = response(
+        handle_value(
+            Some(&runtime),
+            Some(&fixture.keypair),
+            Some(&Principal::Reserved {
+                module_id: "ckbus".into(),
+            }),
+            &request(),
+        )
+        .await,
+    );
+    assert!(bus.get("own_apps").is_none());
+    runtime.refresh_roster_from_store().await;
+    let inventory_request = json!({"method":crate::DEVICES_READ_OPERATION, "params":{}});
+    let inventory = response(
+        crate::devices_read::handle_value(
+            Some(&runtime),
+            Some(&Principal::Direct),
+            &inventory_request,
+            None,
+            Some(Vec::new()),
+        )
+        .await,
+    );
+    assert_eq!(
+        device_row(&inventory, computer)["own_app"],
+        json!({"approval_key_fingerprint":fingerprint,"since_ms":0})
+    );
+    crate::remote_pair_runtime::own_app_key_sample(
+        "devices-read.json",
+        json!({"version":1,"request":inventory_request,"reply":inventory}),
+    );
+
+    let mut cases = vec![json!({"name":"computer_only", "reply":after})];
+    let vouch = || {
+        assert!(matches!(
+            fixture
+                .store
+                .approval_key_vouch(
+                    computer,
+                    generation,
+                    [7; 16],
+                    *app.as_bytes(),
+                    Some(&approval),
+                    || true
+                )
+                .unwrap(),
+            Some(Outcome::Stored { .. })
+        ))
+    };
+    let set_since = |own, device| {
+        db().execute("UPDATE own_app_keys SET fleet_since_ms = ?1", [own])
+            .unwrap();
+        db().execute("UPDATE consent_keys SET registered_ms = ?1, fleet_since_ms = ?1 WHERE peer_pubkey_hex = ?2", rusqlite::params![device, app.to_hex()]).unwrap();
+    };
+    fixture.pair(app, Some(DeviceClass::App));
+    vouch();
+    for (name, own, device) in [("own_app_first", 120, 130), ("paired_app_first", 120, 100)] {
+        set_since(own, device);
+        let reply = fixture.read().await;
+        assert_eq!(device_row(&reply, app)["fleet_since_ms"], device);
+        assert_eq!(reply["own_apps"][0]["fleet_since_ms"], own);
+        cases.push(json!({"name":name, "reply":reply}));
+    }
+    // Load the same fixed history that a vault compares against these rows.
+    let mut write = db();
+    let tx = write.transaction().unwrap();
+    tx.execute(
+        "DELETE FROM consent_keys WHERE peer_pubkey_hex = ?1",
+        [app.to_hex()],
+    )
+    .unwrap();
+    tx.execute("INSERT INTO approval_key_removals (fingerprint, removed_ms, public_key) VALUES (?1, 150, ?2)", rusqlite::params![fingerprint, approval.as_bytes()]).unwrap();
+    tx.commit().unwrap();
+    fixture.store.roster_delete(app).unwrap();
+    let reply = fixture.read().await;
+    assert_eq!(reply["own_apps"][0]["fleet_since_ms"], 120);
+    cases.push(json!({"name":"paired_app_removed", "removed_at_ms":150, "reply":reply}));
+    fixture.pair(app, Some(DeviceClass::App));
+    vouch();
+    set_since(120, 300);
+    let reply = fixture.read().await;
+    assert_eq!(reply["own_apps"][0]["fleet_since_ms"], 120);
+    assert_eq!(device_row(&reply, app)["fleet_since_ms"], 300);
+    cases.push(json!({"name":"paired_app_returns", "removed_at_ms":150, "reply":reply}));
+    assert_eq!(receive(None), Some(OwnAppOutcome::None));
+    assert_eq!(
+        fixture
+            .store
+            .approval_key_removed_after(&fingerprint)
+            .unwrap(),
+        Some(150)
+    );
+    let reply = fixture.read().await;
+    assert!(reply.get("own_apps").is_none());
+    assert_eq!(device_row(&reply, app)["fleet_since_ms"], 300);
+    cases.push(json!({"name":"own_app_off", "reply":reply}));
+    assert_eq!(receive(Some(&approval)), Some(OwnAppOutcome::Kept));
+    assert!(fixture
+        .store
+        .remote_pair_permission_set(computer, generation, permission, no_permission)
+        .unwrap());
+    let reply = fixture.read().await;
+    assert!(reply.get("own_apps").is_none());
+    cases.push(json!({"name":"computer_loses_app_permission", "reply":reply}));
+    crate::remote_pair_runtime::own_app_key_sample(
+        "paired-devices.json",
+        json!({"version":1,"request":request(),"cases":cases,"watch":watch,"ckbus":bus}),
+    );
+}
+
 async fn phone_approval_key_cases() -> [Value; 2] {
     use crate::store::ConsentKeyRegistration;
     use sha2::{Digest, Sha256};

@@ -41,6 +41,8 @@ mod kept_settings_tests;
 mod lanes_tests;
 #[path = "membership_tests.rs"]
 mod membership_tests;
+#[path = "own_app_key_tests.rs"]
+mod own_app_key_tests;
 #[path = "publish_tests.rs"]
 mod publish_tests;
 #[path = "reading_tests.rs"]
@@ -506,6 +508,7 @@ struct Fixture {
     bucket: Arc<MemoryBucket>,
     guards: watch::Sender<Guards>,
     approvals_takes_taps: watch::Sender<bool>,
+    approvals_takes_own_apps: watch::Sender<bool>,
     service_reads: watch::Sender<Option<Reads>>,
     calls: mpsc::UnboundedReceiver<(String, Value)>,
     _dir: TestDir,
@@ -551,6 +554,7 @@ impl Fixture {
             recovery_registration: None,
         };
         let (approvals_takes_taps, approvals_receiver) = watch::channel(false);
+        let (approvals_takes_own_apps, own_apps_receiver) = watch::channel(false);
         let (guards, receiver) = watch::channel(BTreeMap::from([(issuer.to_owned(), guard)]));
         let (service_reads, service_receiver) = watch::channel(None);
         let bucket = Arc::new(MemoryBucket::new());
@@ -562,6 +566,7 @@ impl Fixture {
             connections: Arc::new(NobodyConnected),
             guards: receiver,
             approvals_takes_taps: approvals_receiver,
+            approvals_takes_own_apps: own_apps_receiver,
             service_reads: service_receiver,
             caller: Arc::new(FakeGuard(sender)),
             settings_daemon: None,
@@ -610,6 +615,7 @@ impl Fixture {
             bucket,
             guards,
             approvals_takes_taps,
+            approvals_takes_own_apps,
             service_reads,
             calls,
             _dir: dir,

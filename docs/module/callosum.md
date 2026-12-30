@@ -382,6 +382,19 @@ computer. If you already ran it, do not finish switching back by signing in ther
 Switching back can delete your Fonsos and their chats on the old computer. Keep both
 copies intact and contact [support](https://cortexkit.io/support).
 
+### Let what you allow in Alfonso count on your other computers
+
+When you allow something in Alfonso for all of your computers, it can count on
+the computers that are paired with this one and let it add apps. You don't need
+to set up that Alfonso separately on each computer. A phone or Alfonso still
+needs its own pairing and approval key to answer questions from another computer.
+
+On each receiving computer, use **Computers** to turn off the other computer's
+permission to add apps. The receiving computer won't take any more grants through
+its Alfonso. The same happens if you unpair that computer, if it leaves the
+account, or if its Alfonso stops using its approval key. Permissions the receiving
+computer already accepted stay until you revoke them.
+
 ### See and change your devices from the phone
 
 A paired phone can show what this computer is paired with: each device's name and

@@ -661,3 +661,42 @@ async fn a_guard_that_lists_them_gets_the_records_for_other_computers_after_its_
     stop.cancel();
     run.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn own_app_key_wakes_a_record_waiting_for_its_signer() {
+    use fed_core::approval_key::OwnAppOutcome;
+    let lanes = Lanes::new(Guarded::default());
+    let peer = super::own_app_key_tests::allow(&lanes.fixture);
+    let signer = p256::ecdsa::SigningKey::from_slice(&[43; 32]).unwrap();
+    let record = grant(1, &[SELF], ISSUER);
+    stage_record(&lanes.fixture, &record, &signer);
+    let (stop, run) = lanes.run();
+    let carrier = &lanes.fixture.carrier;
+    let conn = rusqlite::Connection::open(lanes.fixture._dir.join("store.db")).unwrap();
+    until("the record is waiting for its signer", || {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM fleet_containers_seen WHERE record_id = ?1 AND outcome = 'signer_unknown')",
+            [id(&record)],
+            |row| row.get::<_, bool>(0),
+        ).unwrap()
+    }).await;
+    assert!(lanes.guarded.delivered(ISSUER).is_empty());
+
+    let point = signer.verifying_key().to_encoded_point(false);
+    let key = crate::approval_public_key::ApprovalKey::parse(point.as_bytes()).unwrap();
+    assert_eq!(
+        carrier
+            .store
+            .own_app_key_receive(peer, 1, Ok(Some(&key)), || true)
+            .unwrap(),
+        Some(OwnAppOutcome::Kept)
+    );
+    until(
+        "the same record is delivered without resubmitting it",
+        || !lanes.guarded.delivered(ISSUER).is_empty(),
+    )
+    .await;
+    assert_eq!(lanes.guarded.delivered(ISSUER), vec![id(&record)]);
+    stop.cancel();
+    run.await.unwrap();
+}

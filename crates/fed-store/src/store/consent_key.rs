@@ -623,7 +623,11 @@ fn record_removal(
     Ok(())
 }
 
-fn fleet_restart_ms(conn: &rusqlite::Connection, key: &[u8], now_ms: i64) -> rusqlite::Result<i64> {
+pub(super) fn fleet_restart_ms(
+    conn: &rusqlite::Connection,
+    key: &[u8],
+    now_ms: i64,
+) -> rusqlite::Result<i64> {
     let removed: Option<i64> = conn
         .query_row(
             "SELECT removed_ms FROM approval_key_removals WHERE fingerprint = ?1",
@@ -673,6 +677,7 @@ pub(super) fn voucher_after(
     hex: &str,
     before: Option<bool>,
 ) -> rusqlite::Result<()> {
+    super::own_app_key::end_after_standing_change(tx, hex)?;
     let Some(before) = before else { return Ok(()) };
     let after = voucher_can_confirm(tx, hex)?;
     if before == after {
@@ -1129,6 +1134,11 @@ pub(super) fn delete_peer_keys_with_eligibility(
 pub struct FleetKeys {
     /// First keys. Each of their signatures asked the person.
     pub devices: std::collections::BTreeMap<String, cortexkit_fleet_records::DeviceKey>,
+    /// The original device view, when the record book also uses own-app rows.
+    pub devices_without_own_apps:
+        Option<std::collections::BTreeMap<String, cortexkit_fleet_records::DeviceKey>>,
+    /// Record-only device rows and the computer that supplied each key.
+    pub own_app_boxes: std::collections::BTreeMap<String, String>,
     /// Second keys, which asked nobody.
     pub tap_devices: std::collections::BTreeMap<String, cortexkit_fleet_records::DeviceKey>,
 }
@@ -1202,6 +1212,7 @@ impl FedStore {
         self.store.with_read(|conn| {
             let mut devices = EndedKeys::read(conn, "approval_key_removals")?;
             let mut taps = EndedKeys::read(conn, "tap_key_removals")?;
+            let mut paired = std::collections::BTreeMap::<String, u64>::new();
             let mut registrations = conn.prepare("SELECT peer_pubkey_hex, pairing_id, tap_public_key, tap_registered_ms FROM consent_keys ORDER BY peer_pubkey_hex, pairing_id")?;
             let mut rows = registrations.query([])?;
             while let Some(row) = rows.next()? {
@@ -1213,6 +1224,9 @@ impl FedStore {
                 let Some(first_since_ms) = first.fleet.fleet_since_ms else {
                     continue;
                 };
+                paired.entry(first.key.fingerprint())
+                    .and_modify(|since| *since = (*since).min(first_since_ms))
+                    .or_insert(first_since_ms);
                 devices.add_current(first.key.as_bytes().to_vec(), first_since_ms);
                 if let Some(tap) = row.get::<_, Option<Vec<u8>>>(2)? {
                     let registered_ms = nonnegative_i64(row.get(3)?, "tap_registered_ms")?;
@@ -1226,8 +1240,48 @@ impl FedStore {
                     taps.add_current(tap, registered_ms.max(first_since_ms).max(after_removal));
                 }
             }
+            let mut own_app_boxes = std::collections::BTreeMap::new();
+            let mut own_apps = super::own_app_key::read_keys(conn, self.incarnation(), true)?;
+            let devices_without_own_apps = (!own_apps.is_empty()).then(|| devices.keys.clone());
+            // Live rows take precedence. In each group retain the earliest live
+            // start or the latest end, then the first computer in key order.
+            own_apps.sort_by_key(|row| match row.ended_ms {
+                None => (false, row.fleet_since_ms),
+                Some(ended) => (true, u64::MAX - ended),
+            });
+            for row in own_apps {
+                use cortexkit_fleet_records::DeviceKey;
+                let id = row.key.fingerprint();
+                if let Some(paired_since) = paired.get(&id) {
+                    if row.ended_ms.is_none() {
+                        if let Some(key) = devices.keys.get_mut(&id) {
+                            key.registered_at_ms = key.registered_at_ms.min(*paired_since).min(row.fleet_since_ms);
+                            if key.removed_after.is_some_and(|time| key.registered_at_ms <= time) {
+                                // The key stayed live through the removal of one of its rows.
+                                key.removed_after = None;
+                            }
+                        }
+                    }
+                } else if !own_app_boxes.contains_key(&id)
+                    && (row.ended_ms.is_none() || !devices.keys.contains_key(&id))
+                {
+                    let removal = devices.removed_at.get(&id).copied();
+                    let removed_after = match row.ended_ms {
+                        None => removal.filter(|time| *time < row.fleet_since_ms),
+                        Some(ended) => removal.max(Some(ended)),
+                    };
+                    devices.keys.insert(id.clone(), DeviceKey {
+                        public_key: row.key.as_bytes().to_vec(),
+                        registered_at_ms: row.ended_ms.map_or(row.fleet_since_ms, |_| 0),
+                        removed_after,
+                    });
+                    own_app_boxes.insert(id, row.box_id);
+                }
+            }
             Ok(FleetKeys {
                 devices: devices.keys,
+                devices_without_own_apps,
+                own_app_boxes,
                 tap_devices: taps.keys,
             })
         })
@@ -1274,6 +1328,7 @@ impl FedStore {
         now_ms: impl FnOnce() -> u64,
         live: impl Fn() -> bool,
     ) -> Result<LocalKeyRegistration, StoreError> {
+        let changes = crate::lock_poison::lock(&self.management_signals.local_approval_changes.0);
         let saved = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             // A confirmation is for the state the caller saw, not a key that
@@ -1307,6 +1362,9 @@ impl FedStore {
         })?;
         let (written, changed) = saved;
         if changed {
+            if let LocalKeyRegistration::Stored(row) = &written {
+                let _ = changes.send(Some(row.key.clone()));
+            }
             self.management_signals.pairing_changed();
         }
         Ok(written)
@@ -1318,6 +1376,7 @@ impl FedStore {
         only: Option<&str>,
         live: impl Fn() -> bool,
     ) -> Result<Option<bool>, StoreError> {
+        let changes = crate::lock_poison::lock(&self.management_signals.local_approval_changes.0);
         let removed = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             if !live() {
@@ -1342,6 +1401,7 @@ impl FedStore {
             Ok(Some(removed))
         })?;
         if removed == Some(true) {
+            let _ = changes.send(None);
             self.management_signals.pairing_changed();
         }
         Ok(removed)

@@ -7,6 +7,8 @@ use super::*;
 pub(crate) mod approval_key_tests;
 #[path = "desktop_approver_revouch_tests.rs"]
 pub(crate) mod desktop_approver_revouch_tests;
+#[path = "own_app_key_tests.rs"]
+pub(super) mod own_app_key_tests;
 use crate::runtime::qr_pairing_tests::Fixture;
 use fed_core::{
     frame::FedHeader,
@@ -228,6 +230,7 @@ impl Rig {
         let negotiated = tn.unwrap();
         let approval_key = negotiated.peer_supports_approval_key();
         let rsa_approval_key = negotiated.peer_supports_rsa_approval_key();
+        let own_app_key = negotiated.peer_supports_own_app_key();
         let (mut target_driver, handle, target_events) =
             SessionDriver::new(target, ta, negotiated, tp);
         let (confirmer_driver, c_handle, events) =
@@ -246,6 +249,7 @@ impl Rig {
             remote_pair: batch_device.is_none(),
             approval_key,
             rsa_approval_key,
+            own_app_key,
             introduce: false,
             rotate: Some(target_driver.rekey_trigger()),
         };
