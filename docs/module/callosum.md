@@ -318,8 +318,10 @@ If the server is the only device in your account:
    `ck setup operator-prompt` if the refusal names it. Then allow the new device again.
 2. If you can't, and the server has nothing yet that you'd miss, let it leave: run
    `ck callosum devices remove this-computer` and `ck account devices remove` with its
-   key (see "Remove a device"). The new device then joins at once. Add the server again
-   with `ck account login --pair`, and allow it on the new device.
+   key (see "Remove a device"). Both have to be gone **before** you sign in on the new
+   device, which then joins at once: a request that waits already keeps its waiting
+   time. Add the server again with `ck account login --pair`, and allow it on the new
+   device.
 
 If you do nothing, the new device joins by itself after the waiting time that it shows.
 
