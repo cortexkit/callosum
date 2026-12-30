@@ -955,8 +955,7 @@ static BOOT_STORE_OPEN_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> 
 const STORE_DAMAGED: (&str, &str) = (
     "store_damaged",
     "The database of Connected Devices is damaged, so this computer and your paired devices \
-     can't reach each other. The page about Connected Devices says what to do, under 'Repair a \
-     damaged store'.",
+     can't reach each other. Run `ck doctor`.",
 );
 
 /// Why the store didn't open.
@@ -5640,7 +5639,7 @@ mod tests {
         handler.state.set_startup_stage(Some(STORE_DAMAGED));
         let (report, causes) = handler.health_report_and_causes().await;
         assert_eq!(report.status, subc_protocol::session::HealthStatus::Failing);
-        assert!(report.summary.unwrap().contains("'Repair a damaged store'"));
+        assert!(report.summary.unwrap().ends_with("Run `ck doctor`."));
         assert_eq!(causes.unwrap().first(), &fed_core::causes::store_damaged());
     }
 
