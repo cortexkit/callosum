@@ -18,7 +18,9 @@ pub enum HubLeaveStatus {
         role_revision: u64,
         leave: PendingHubLeave,
     },
-    Finalized,
+    Finalized {
+        role_revision: u64,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -58,6 +60,13 @@ pub enum HubLeaveBegin {
     SaveUnknown,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum HubLeaveCommit {
+    Saved,
+    Changed,
+    SaveUnknown,
+}
+
 fn status(conn: &rusqlite::Connection) -> rusqlite::Result<HubLeaveStatus> {
     if let Some(key) = conn
         .query_row("SELECT request_key FROM hub_leave_intent", [], |row| {
@@ -73,7 +82,9 @@ fn status(conn: &rusqlite::Connection) -> rusqlite::Result<HubLeaveStatus> {
         [],
         |row| {
             if row.get::<_, bool>(0)? {
-                Ok(HubLeaveStatus::Finalized)
+                Ok(HubLeaveStatus::Finalized {
+                    role_revision: sql_unsigned(row, 4)?,
+                })
             } else {
                 Ok(HubLeaveStatus::Pending {
                     role_revision: sql_unsigned(row, 4)?,
@@ -205,5 +216,95 @@ impl FedStore {
             )?;
             Ok(deleted == 1)
         })
+    }
+
+    pub fn hub_leave_commit(
+        &self,
+        own: &str,
+        intent: &HubLeaveIntent,
+        reservation_id: &str,
+        previous_generation: &str,
+    ) -> Result<HubLeaveCommit, StoreError> {
+        let written = self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let earlier = hub_move::move_recovery(&tx)?;
+            if earlier.pending.is_some() || earlier.notification.is_some()
+                || !matches!(target(&tx, own, self.incarnation())?, HubLeaveTargetRead::Remote(current) if current == intent.target)
+            {
+                return Ok(HubLeaveCommit::Changed);
+            }
+            let saved = &intent.target;
+            let deleted = tx.execute(
+                "DELETE FROM hub_leave_intent WHERE singleton = 1 AND request_key = ?1
+                    AND join_id = ?2 AND fleet_id = ?3 AND hub_id = ?4 AND own_hub_id = ?5
+                    AND own_generation IS ?6 AND fingerprint = ?7 AND generation = ?8
+                    AND set_by = ?9 AND leaf_port = ?10 AND pairing = ?11 AND target_name IS ?12
+                    AND NOT EXISTS (SELECT 1 FROM hub_detachment)",
+                rusqlite::params![
+                    intent.request_key, intent.join_id, intent.fleet_id, saved.pin.spki_sha256,
+                    intent.own_hub_id, intent.own_generation, saved.fingerprint, sql_integer(saved.generation)?,
+                    saved.set_by, saved.pin.leaf_port, saved.pairing, saved.target_name,
+                ],
+            )?;
+            if deleted != 1 {
+                return Ok(HubLeaveCommit::Changed);
+            }
+            // The insert trigger advances the role revision, remembers the shared
+            // generation for future local choices, and clears the old membership.
+            tx.execute("DELETE FROM hub_local_pin", [])?;
+            tx.execute(
+                "INSERT INTO hub_detachment (singleton, previous_generation, request_key, reservation_id, own_hub_id)
+                 VALUES (1, ?1, ?2, ?3, ?4)",
+                rusqlite::params![previous_generation, intent.request_key, reservation_id, intent.own_hub_id],
+            )?;
+            tx.execute(
+                "UPDATE hub_move_binding SET refinement_state = 'suspended' WHERE null_acknowledged = 1",
+                [],
+            )?;
+            if let Err(error) = self.commit_hub_hello(tx) {
+                tracing::warn!(target: "store", %error, "could not confirm committing the leave of a main computer");
+                return Ok(HubLeaveCommit::SaveUnknown);
+            }
+            Ok(HubLeaveCommit::Saved)
+        });
+        if matches!(
+            written,
+            Ok(HubLeaveCommit::Saved | HubLeaveCommit::SaveUnknown)
+        ) {
+            self.management_signals.hub_changed();
+        }
+        written
+    }
+
+    /// An acknowledgment is only for the detachment that sent it. A retry may
+    /// have finished that leave and the computer may already have left again.
+    pub fn hub_leave_finish(
+        &self,
+        role_revision: u64,
+        leave: &PendingHubLeave,
+    ) -> Result<bool, StoreError> {
+        let written = self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let updated = tx.execute(
+                "UPDATE hub_detachment SET finalized = 1, request_key = NULL, reservation_id = NULL, own_hub_id = NULL
+                 WHERE singleton = 1 AND finalized = 0 AND request_key = ?1 AND reservation_id = ?2 AND own_hub_id = ?3
+                   AND (SELECT role_revision FROM hub_local_state WHERE singleton = 1) = ?4",
+                rusqlite::params![leave.request_key, leave.reservation_id, leave.own_hub_id, sql_integer(role_revision)?],
+            )?;
+            if updated != 1 {
+                return Ok(false);
+            }
+            tx.execute(
+                "DELETE FROM hub_move_binding WHERE null_acknowledged = 1 AND refinement_state = 'suspended'",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        });
+        // A failed COMMIT may have landed, so projections must also reread then.
+        if !matches!(written, Ok(false)) {
+            self.management_signals.hub_changed();
+        }
+        written
     }
 }

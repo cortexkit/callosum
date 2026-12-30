@@ -12,7 +12,7 @@ const HUB_PIN_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 /// after each of these delays in turn, and only then every
 /// [`HUB_PIN_RETRY_INTERVAL`], so the pin is right within seconds of ck-bus
 /// being ready.
-const HUB_PIN_FAST_RETRIES: [Duration; 6] = [
+pub(super) const HUB_PIN_FAST_RETRIES: [Duration; 6] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
     Duration::from_secs(4),
@@ -303,7 +303,9 @@ async fn run_hub_pin_refresh_loop(
     }
 }
 
-fn ckbus_target_pin(catalog: &CatalogWatchValue) -> Option<subc_control::RouteTargetPin> {
+pub(super) fn ckbus_target_pin(
+    catalog: &CatalogWatchValue,
+) -> Option<subc_control::RouteTargetPin> {
     catalog.as_ref()?.as_ref().ok()?.target_pin("ckbus")
 }
 

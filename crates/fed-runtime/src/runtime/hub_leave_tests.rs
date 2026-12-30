@@ -39,6 +39,8 @@ struct Services {
     generation: u64,
     join_id: StdMutex<&'static str>,
     after_prepare: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+    before_finalize_reply: StdMutex<Option<oneshot::Receiver<()>>>,
+    call_times: StdMutex<Vec<tokio::time::Instant>>,
     called: Notify,
 }
 
@@ -52,6 +54,8 @@ impl Services {
             generation: rig.choice().map_or(0, |choice| choice.generation),
             join_id: StdMutex::new(JOIN),
             after_prepare: Default::default(),
+            before_finalize_reply: Default::default(),
+            call_times: Default::default(),
             called: Default::default(),
         })
     }
@@ -124,7 +128,18 @@ impl PinnedHolds for (Arc<Services>, ProviderRequirement) {
             self.1 == ProviderRequirement::OwnHubRead
         );
         services.calls.lock().unwrap().push(value.clone());
+        services
+            .call_times
+            .lock()
+            .unwrap()
+            .push(tokio::time::Instant::now());
         services.called.notify_one();
+        if method == "hub.leave_finalize" {
+            let wait = services.before_finalize_reply.lock().unwrap().take();
+            if let Some(wait) = wait {
+                wait.await.unwrap();
+            }
+        }
         if method == "hub.leave_prepare" {
             let change = services.after_prepare.lock().unwrap().take();
             if let Some(change) = change {
@@ -147,6 +162,7 @@ impl PinnedHolds for (Arc<Services>, ProviderRequirement) {
                     json!({"result":{"reservation_id":RESERVATION,"installed_hub_id":OWN}})
                 }
                 "hub.leave_abort" => json!({"result":{}}),
+                "hub.leave_finalize" => json!({"result":{}}),
                 _ => panic!("unexpected call: {method}"),
             }
         };
@@ -207,6 +223,353 @@ fn provider_refusal(code: &str) -> ProviderError {
         hold_until_ms: None,
         retry_after_ms: None,
     }
+}
+
+fn own_hub(generation: Value) -> Value {
+    json!({"own_hub":{"hub_id":OWN,"generation":generation}})
+}
+
+fn own_linked() -> Value {
+    json!({"linked":true,"generation":"007","hub":{"id":OWN}})
+}
+
+fn script_finalize_bus(services: &Services, own: Value, status: Option<Value>) {
+    for _ in 0..2 {
+        services.script("ckbus.own_hub_read", Ok(own_hub(json!("007"))));
+    }
+    services.script("ckbus.own_hub_read", Ok(own));
+    if let Some(status) = status {
+        services.script("ckbus.hub_status", Ok(status));
+    }
+}
+
+fn seed_binding(rig: &Rig) -> crate::store::HubMoveNotification {
+    let sent = crate::store::HubMoveNotification {
+        request_key: JOIN.into(),
+        target_hub_id: Some(REMOTE.into()),
+    };
+    rig.sql(&format!(
+        "INSERT INTO hub_move_binding (singleton, request_key, target_fingerprint, target_hub_id, null_acknowledged)
+         VALUES (1, '{JOIN}', '{}', '{REMOTE}', 1)", rig.peer.fingerprint()
+    ));
+    sent
+}
+
+async fn leave_for_real(rig: &Rig, services: &Arc<Services>) -> HandlerOutcome {
+    ask_with_commit(
+        rig,
+        services,
+        |_| async { Ok(()) },
+        Some(Arc::new(leave::StoreCommit)),
+    )
+    .await
+}
+
+fn assert_success(outcome: HandlerOutcome) {
+    assert!(matches!(outcome, HandlerOutcome::Response(bytes) if bytes == b"{}"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn hub_leave_commits_atomically_and_waits_for_the_own_link() {
+    let rig = joined("leave-own-link");
+    let services = Services::new(&rig);
+    let sent = seed_binding(&rig);
+    let store = rig.store();
+    let before = rig.choice();
+    let peer = rig.peer.to_hex();
+    rig.sql(&format!(
+        "INSERT OR IGNORE INTO hub_joined (peer_key_hex) VALUES ('{peer}')"
+    ));
+    let hello_revision = store.hub_hello_revision().unwrap();
+    let rotations = rig.f.shared.health.own_record_sessions().generation();
+    let mut hub_changes = store.management_signals.subscribe_hub();
+    script_finalize_bus(
+        &services,
+        own_hub(json!("007")),
+        Some(json!({"linked":false,"generation":"007"})),
+    );
+    services.script("ckbus.hub_status", Ok(own_linked()));
+    services.script(
+        "hub.leave_finalize",
+        Err(provider_refusal("caller_forbidden")),
+    );
+    assert_eq!(
+        error(leave_for_real(&rig, &services).await).0,
+        "hub_leave_pending"
+    );
+    let calls = services.take_calls(
+        &[
+            VERIFY_PREPARED,
+            &[
+                "ckbus.own_hub_read",
+                "ckbus.hub_status",
+                "ckbus.own_hub_read",
+                "ckbus.hub_status",
+                "hub.leave_finalize",
+            ],
+        ]
+        .concat(),
+    );
+    let key = calls[3]["params"]["request_key"].as_str().unwrap();
+    assert_eq!(
+        calls[10]["params"],
+        json!({"request_key":key,"reservation_id":RESERVATION})
+    );
+    {
+        let times = services.call_times.lock().unwrap();
+        assert_eq!(times[8] - times[7], Duration::from_secs(1));
+    }
+    assert_eq!(store.hub_hello_revision(), Some(hello_revision + 1));
+    assert_eq!(
+        rig.f.shared.health.own_record_sessions().generation(),
+        rotations + 1
+    );
+    assert!(hub_changes.has_changed().unwrap());
+    hub_changes.borrow_and_update();
+    assert_eq!(rig.choice(), before);
+    let role = store.hub_effective_role(&rig.own()).unwrap();
+    assert_eq!(role.role_revision, 1);
+    let crate::store::EffectiveHubChoice::Detached(detached) = role.choice else {
+        panic!("expected a detachment")
+    };
+    assert_eq!(detached.generation, "007");
+    assert!(detached.pin.is_none());
+    assert!(detached.pending_leave.is_some());
+    let conn = rusqlite::Connection::open(&rig.account.path).unwrap();
+    let (floor, joined, paired, binding): (i64, i64, i64, String) = conn.query_row(
+        "SELECT generation_floor, (SELECT count(*) FROM hub_joined), (SELECT count(*) FROM roster WHERE peer_pubkey_hex = ?1), (SELECT refinement_state FROM hub_move_binding) FROM hub_local_state",
+        [&peer], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).unwrap();
+    assert_eq!(
+        (floor, joined, paired, binding.as_str()),
+        (
+            i64::try_from(before.unwrap().generation).unwrap(),
+            0,
+            1,
+            "suspended"
+        )
+    );
+    store.hub_move_acknowledge_refinement(&sent).unwrap();
+    assert!(store.hub_move_recovery().unwrap().null_binding);
+
+    services.script("ckbus.hub_status", Ok(own_linked()));
+    assert_success(ask(&rig, &services, no_question).await);
+    let retry = services.take_calls(&[
+        "ckbus.own_hub_read",
+        "ckbus.hub_status",
+        "hub.leave_finalize",
+    ]);
+    assert_eq!(retry[2], calls[10]);
+    assert_eq!(
+        store.hub_leave_status().unwrap(),
+        HubLeaveStatus::Finalized { role_revision: 1 }
+    );
+    assert!(hub_changes.has_changed().unwrap());
+    assert!(!store.hub_move_recovery().unwrap().null_binding);
+    let crate::store::EffectiveHubChoice::Detached(detached) =
+        store.hub_effective_role(&rig.own()).unwrap().choice
+    else {
+        panic!("expected a detachment")
+    };
+    assert_eq!(detached.generation, "007");
+    assert!(detached.pending_leave.is_none());
+    assert_success(ask(&rig, &services, no_question).await);
+    services.take_calls(&[]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn hub_leave_permanent_failure_waits_for_a_new_registration() {
+    let rig = joined("leave-permanent-recovery");
+    // Start from a saved detachment, as a daemon would after a restart.
+    rig.sql(&format!("INSERT INTO hub_detachment (singleton, previous_generation, request_key, reservation_id, own_hub_id)
+                      VALUES (1, '007', '{JOIN}', '{RESERVATION}', '{OWN}')"));
+    let services = Services::new(&rig);
+    services.script("ckbus.hub_status", Ok(own_linked()));
+    services.script(
+        "hub.leave_finalize",
+        Err(provider_refusal("unknown_refusal")),
+    );
+    let holds: Arc<dyn MoveHolds> = services.clone();
+    let (registrations, changes) = watch::channel(Some(json!("initial")));
+    let shared = rig.f.shared.clone();
+    let recovery =
+        tokio::spawn(async move { recover_on_registration(&shared, &holds, false, changes).await });
+    services.wait_for_calls(3).await;
+    let first = services.take_calls(&[
+        "ckbus.own_hub_read",
+        "ckbus.hub_status",
+        "hub.leave_finalize",
+    ]);
+    registrations.send_replace(None);
+    rig.store().hub_move_wake.notify_one();
+    tokio::time::sleep(RECOVERY_INTERVAL * 2).await;
+    services.take_calls(&[]);
+    services.script("ckbus.hub_status", Ok(own_linked()));
+    registrations.send_replace(Some(json!("replacement")));
+    services.wait_for_calls(3).await;
+    let retry = services.take_calls(&[
+        "ckbus.own_hub_read",
+        "ckbus.hub_status",
+        "hub.leave_finalize",
+    ]);
+    assert_eq!(retry[2], first[2]);
+    let mut updates = rig.store().management_signals.subscribe_hub();
+    tokio::time::timeout(SOON, async {
+        loop {
+            if matches!(
+                rig.store().hub_leave_status().unwrap(),
+                HubLeaveStatus::Finalized { .. }
+            ) {
+                break;
+            }
+            updates.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    recovery.abort();
+    assert!(recovery.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn hub_leave_finalization_retries_the_saved_reservation_until_the_save_lands() {
+    let rig = joined("leave-save-finalization");
+    let services = Services::new(&rig);
+    seed_binding(&rig);
+    rig.sql(
+        "CREATE TRIGGER refuse_finalize BEFORE UPDATE OF finalized ON hub_detachment
+             BEGIN SELECT RAISE(FAIL, 'refuse finalization'); END",
+    );
+    for _ in 0..2 {
+        services.script("ckbus.own_hub_read", Ok(own_hub(Value::Null)));
+        services.script("ckbus.hub_status", Ok(json!({"linked":true,"generation":services.generation.to_string(),"hub":{"id":REMOTE}})));
+    }
+    // Keep the successful post-commit provider reply independent of the failing save.
+    for retry in 0..7 {
+        let detail = if retry == 6 {
+            "The hub is still warming up."
+        } else {
+            "Earlier status"
+        };
+        let mut status = own_linked();
+        status["hub_setup_error"] = json!(detail);
+        services.script("ckbus.hub_status", Ok(status));
+    }
+    assert_eq!(
+        error(leave_for_real(&rig, &services).await),
+        (
+            "hub_leave_pending".into(),
+            json!({"hub_setup_error":"The hub is still warming up."})
+        )
+    );
+    let expected = [
+        VERIFY_PREPARED,
+        &[
+            "ckbus.own_hub_read",
+            "ckbus.hub_status",
+            "hub.leave_finalize",
+        ]
+        .repeat(7),
+    ]
+    .concat();
+    let calls = services.take_calls(&expected);
+    let key = calls[3]["params"]["request_key"].as_str().unwrap();
+    for retry in 0..7 {
+        assert_eq!(
+            calls[8 + 3 * retry]["params"],
+            json!({"request_key":key,"reservation_id":RESERVATION})
+        );
+    }
+    {
+        let times = services.call_times.lock().unwrap();
+        assert_eq!(
+            (0..6)
+                .map(|retry| (times[9 + 3 * retry] - times[8 + 3 * retry]).as_secs())
+                .collect::<Vec<_>>(),
+            [1, 2, 4, 8, 16, 32]
+        );
+    }
+    assert!(
+        matches!(rig.store().hub_leave_status().unwrap(), HubLeaveStatus::Pending { leave, .. } if leave.own_hub_id == OWN && leave.reservation_id == RESERVATION)
+    );
+    assert!(rig.store().hub_move_recovery().unwrap().null_binding);
+    let crate::store::EffectiveHubChoice::Detached(detached) =
+        rig.store().hub_effective_role(&rig.own()).unwrap().choice
+    else {
+        panic!("expected a detachment")
+    };
+    assert_eq!(detached.generation, services.generation.to_string());
+
+    rig.sql("DROP TRIGGER refuse_finalize");
+    services.script("ckbus.hub_status", Ok(own_linked()));
+    let holds: Arc<dyn MoveHolds> = services.clone();
+    let now = tokio::time::Instant::now();
+    recover(&rig.f.shared, &holds, true).await;
+    assert_eq!(tokio::time::Instant::now() - now, RECOVERY_INTERVAL);
+    let recovery = services.take_calls(&[
+        "ckbus.own_hub_read",
+        "ckbus.hub_status",
+        "hub.leave_finalize",
+    ]);
+    assert_eq!(recovery[2], calls[8]);
+    assert!(matches!(
+        rig.store().hub_leave_status().unwrap(),
+        HubLeaveStatus::Finalized { .. }
+    ));
+}
+
+#[tokio::test]
+async fn hub_leave_late_finalize_cannot_finish_a_second_detachment() {
+    let rig = joined("leave-late-finalize");
+    let services = Services::new(&rig);
+    let (release, delay) = oneshot::channel();
+    *services.before_finalize_reply.lock().unwrap() = Some(delay);
+    script_finalize_bus(&services, own_hub(json!("007")), Some(own_linked()));
+    let first = leave_for_real(&rig, &services);
+    tokio::pin!(first);
+    tokio::select! {
+        () = services.wait_for_calls(9) => {},
+        outcome = &mut first => panic!("finalization did not wait for ENTO: {outcome:?}"),
+    }
+    let calls = services.take_calls(
+        &[
+            VERIFY_PREPARED,
+            &[
+                "ckbus.own_hub_read",
+                "ckbus.hub_status",
+                "hub.leave_finalize",
+            ],
+        ]
+        .concat(),
+    );
+    services.script("ckbus.hub_status", Ok(own_linked()));
+    assert_success(ask(&rig, &services, no_question).await);
+    assert_eq!(
+        services.take_calls(&[
+            "ckbus.own_hub_read",
+            "ckbus.hub_status",
+            "hub.leave_finalize"
+        ])[2],
+        calls[8]
+    );
+    rig.sql("DELETE FROM hub_detachment");
+    seed_binding(&rig);
+    script_finalize_bus(&services, json!({"own_hub":null}), None);
+    assert_eq!(
+        error(leave_for_real(&rig, &services).await).0,
+        "hub_leave_pending"
+    );
+    let second_key = services.take_calls(&[VERIFY_PREPARED, &["ckbus.own_hub_read"]].concat())[3]
+        ["params"]["request_key"]
+        .clone();
+    assert_ne!(second_key, calls[3]["params"]["request_key"]);
+    release.send(()).unwrap();
+    assert_eq!(error(first.await).0, "hub_leave_pending");
+    assert!(
+        matches!(rig.store().hub_leave_status().unwrap(), HubLeaveStatus::Pending { role_revision: 3, leave }
+        if second_key == leave.request_key && leave.reservation_id == RESERVATION && leave.own_hub_id == OWN)
+    );
+    assert!(rig.store().hub_move_recovery().unwrap().null_binding);
 }
 
 struct CommitFn<F>(F);
@@ -852,9 +1215,10 @@ async fn hub_leave_reconciles_commit_failure_before_aborting() {
     );
 
     rig.sql("DROP TRIGGER refuse_commit");
+    script_finalize_bus(&services, json!({"own_hub":null}), None);
     let answer = ask_with_commit(&rig, &services, |_| async { Ok(()) }, Some(commit)).await;
     assert_eq!(error(answer).0, "hub_leave_pending");
-    let calls = services.take_calls(VERIFY_PREPARED);
+    let calls = services.take_calls(&[VERIFY_PREPARED, &["ckbus.own_hub_read"]].concat());
     let key = calls[3]["params"]["request_key"].as_str().unwrap();
     assert!(
         matches!(rig.store().hub_leave_status().unwrap(), HubLeaveStatus::Pending { leave, .. }
@@ -1152,6 +1516,8 @@ async fn hub_leave_commit_turn_excludes_a_second_leave_selection_and_recovery() 
             .is_err()
     );
     services.take_calls(&[]);
+    services.script("ckbus.own_hub_read", Ok(json!({"own_hub":null})));
+    services.script("ckbus.own_hub_read", Ok(json!({"own_hub":null})));
     resume.send(()).unwrap();
     let (first, second, selection, ()) = tokio::time::timeout(SOON, async {
         tokio::join!(leaving, second_leave, selecting, recovering)
@@ -1161,7 +1527,7 @@ async fn hub_leave_commit_turn_excludes_a_second_leave_selection_and_recovery() 
     for outcome in [first, second, selection] {
         assert_eq!(error(outcome).0, "hub_leave_pending");
     }
-    services.take_calls(&[]);
+    services.take_calls(&["ckbus.own_hub_read", "ckbus.own_hub_read"]);
     rig.holds
         .assert_calls(&[], "selection cannot cancel a running leave");
     assert!(
