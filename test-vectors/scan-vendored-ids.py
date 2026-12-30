@@ -3488,6 +3488,36 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated vault-approval-key-v1 vectors)",
         "source_path": "test-vectors/vault-approval-key-v1/README.md",
     },
+    "test-vectors/own-app-key-v1/README.md": {
+        "sha256": "7cdb0031c63776b9183b86920b8dc869640dbffc9a68f74e37ac129f1b80f6cc",
+        "source_repo": "callosum (production-generated own-app-key-v1 vectors)",
+        "source_path": "test-vectors/own-app-key-v1/README.md",
+    },
+    "test-vectors/own-app-key-v1/SHA256SUMS": {
+        "sha256": "f2221d45519796a831433ca0dc08a1597caaf8ae06390578b490fc1642c73a50",
+        "source_repo": "callosum (production-generated own-app-key-v1 vectors)",
+        "source_path": "test-vectors/own-app-key-v1/SHA256SUMS",
+    },
+    "test-vectors/own-app-key-v1/devices-read.json": {
+        "sha256": "7519646479f07afa669e3f4d538655a48499fab5f57475112707c20d06e67e52",
+        "source_repo": "callosum (production-generated own-app-key-v1 vectors)",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
+    },
+    "test-vectors/own-app-key-v1/frames.json": {
+        "sha256": "85ef067395d4d0112f3ecf6d0d42048051b7a6b9ae794a82392cf3644b936da3",
+        "source_repo": "callosum (production-generated own-app-key-v1 vectors)",
+        "source_path": "crates/fed-runtime/src/runtime/remote_pair/own_app_key_tests.rs",
+    },
+    "test-vectors/own-app-key-v1/key-book.json": {
+        "sha256": "80b8bc6af1cd45de7b23d1c65b970e16974b91a142081f5a0753bd5041f22ccd",
+        "source_repo": "callosum (production-generated own-app-key-v1 vectors)",
+        "source_path": "crates/fed-runtime/src/fleet_carrier/own_app_key_tests.rs",
+    },
+    "test-vectors/own-app-key-v1/paired-devices.json": {
+        "sha256": "86851f97396a7fe6775d15a53127933db3f4e31ddfb019aa6d737fdcf654dab9",
+        "source_repo": "callosum (production-generated own-app-key-v1 vectors)",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
+    },
     "test-vectors/vault-approval-key-v1/SHA256SUMS": {
         "sha256": "24fd89559d42425e2821a054762e0bb7b3365011c4f7a0af12cefda30487ce29",
         "source_repo": "callosum (production-generated vault-approval-key-v1 vectors)",

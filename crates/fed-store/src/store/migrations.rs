@@ -2756,6 +2756,84 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: OWN_APP_KEYS_SCHEMA,
+        statements: "
+            CREATE TABLE own_app_keys (
+                computer TEXT NOT NULL CHECK (length(computer) = 64 AND computer NOT GLOB '*[^0-9a-f]*'),
+                fingerprint TEXT NOT NULL CHECK (length(fingerprint) = 64 AND fingerprint NOT GLOB '*[^0-9a-f]*'),
+                pairing_id TEXT NOT NULL,
+                box_id TEXT NOT NULL CHECK (length(box_id) = 32 AND box_id NOT GLOB '*[^0-9a-f]*'),
+                public_key BLOB NOT NULL CHECK (typeof(public_key) = 'blob' AND length(public_key) IN (65, 294)),
+                fleet_since_ms INTEGER NOT NULL CHECK (fleet_since_ms >= 0),
+                registered_ms INTEGER NOT NULL CHECK (registered_ms >= 0),
+                ended_ms INTEGER CHECK (ended_ms >= 0),
+                PRIMARY KEY (computer, fingerprint)
+            ) WITHOUT ROWID;
+            CREATE UNIQUE INDEX own_app_keys_live ON own_app_keys (computer) WHERE ended_ms IS NULL;
+            CREATE INDEX own_app_keys_signer ON own_app_keys (fingerprint);
+
+            -- The same tombstone evidence as admission uses. A supersession
+            -- must be newer than the greatest removal, in unsigned decimal order.
+            CREATE VIEW own_app_keys_paired_roster AS
+                SELECT r.* FROM roster r
+                LEFT JOIN rdv_tombstone_summary s ON r.peer_pubkey_hex = s.peer_pubkey_hex
+                LEFT JOIN rdv_tombstone_revision h ON r.peer_pubkey_hex = h.peer_pubkey_hex
+                LEFT JOIN rdv_supersession x ON r.peer_pubkey_hex = x.peer_pubkey_hex
+                WHERE r.gone_from_account = 0 AND (
+                    (s.peer_pubkey_hex IS NULL AND h.peer_pubkey_hex IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM rdv_tombstones WHERE x25519_pubkey_hex = r.peer_pubkey_hex))
+                    OR (s.history_revision = h.history_revision AND s.permanently_tombstoned = 0
+                        AND EXISTS (SELECT 1 FROM rdv_tombstones WHERE x25519_pubkey_hex = r.peer_pubkey_hex)
+                        AND (length(s.max_supersession_generation), s.max_supersession_generation)
+                            < (length(x.superseded_through_generation), x.superseded_through_generation))
+                );
+
+            -- The older writer runs these triggers too. Do not copy record-only
+            -- key bytes to a table that its device key book reads.
+            CREATE TRIGGER own_app_keys_permission_update AFTER UPDATE ON remote_pair_permissions
+            WHEN OLD.app = 1 AND (NEW.app = 0 OR NEW.pairing_generation != OLD.pairing_generation
+                 OR NEW.peer_pubkey_hex != OLD.peer_pubkey_hex)
+            BEGIN
+                UPDATE own_app_keys SET ended_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+                 WHERE computer = OLD.peer_pubkey_hex AND ended_ms IS NULL;
+            END;
+            CREATE TRIGGER own_app_keys_permission_delete AFTER DELETE ON remote_pair_permissions
+            WHEN OLD.app = 1
+            BEGIN
+                UPDATE own_app_keys SET ended_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+                 WHERE computer = OLD.peer_pubkey_hex AND ended_ms IS NULL;
+            END;
+            CREATE TRIGGER own_app_keys_account_departure AFTER UPDATE OF gone_from_account ON roster
+            WHEN OLD.gone_from_account = 0 AND NEW.gone_from_account != 0
+            BEGIN
+                UPDATE own_app_keys SET ended_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+                 WHERE computer = OLD.peer_pubkey_hex AND ended_ms IS NULL;
+            END;
+            CREATE TRIGGER own_app_keys_end AFTER UPDATE OF ended_ms ON own_app_keys
+            WHEN OLD.ended_ms IS NULL AND NEW.ended_ms IS NOT NULL
+            BEGIN
+                INSERT INTO approval_key_removals (fingerprint, removed_ms)
+                    SELECT NEW.fingerprint, NEW.ended_ms
+                     WHERE NOT EXISTS (
+                        SELECT 1 FROM consent_keys AS k
+                        JOIN own_app_keys_paired_roster AS d ON d.peer_pubkey_hex = k.peer_pubkey_hex
+                        LEFT JOIN own_app_keys_paired_roster AS v ON v.peer_pubkey_hex = k.vouched_by
+                        LEFT JOIN remote_pair_permissions AS p ON p.peer_pubkey_hex = v.peer_pubkey_hex
+                             AND p.pairing_generation = v.ceremony_counter
+                        WHERE k.public_key = NEW.public_key AND k.fleet_since_ms IS NOT NULL
+                            AND k.pairing_id = (SELECT incarnation FROM fed_identity WHERE id = 0)
+                                || ':' || d.ceremony_counter
+                            AND d.provenance IN ('local_verified', 'org_member')
+                            AND ((k.source = 'self' AND d.device_class = 'phone')
+                                OR (k.source = 'vouched' AND d.device_class = 'app'
+                                    AND v.device_class = 'computer' AND v.provenance = 'local_verified'
+                                    AND v.gone_from_account = 0 AND v.resync_required = 0 AND p.app = 1))
+                    )
+                    ON CONFLICT(fingerprint) DO UPDATE SET removed_ms = MAX(removed_ms, excluded.removed_ms);
+            END;
+        ",
+    },
 ];
 
 /// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store
@@ -2795,6 +2873,10 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
     HarmlessStep {
         version: KEPT_SETTINGS_SCHEMA,
         because: "Older programs ignore the separate settings table and still read and write settings on the hub. A newer program can merge what the hub holds with the saved containers. No permission or catch-up decision depends on this table.",
+    },
+    HarmlessStep {
+        version: OWN_APP_KEYS_SCHEMA,
+        because: "Older programs ignore the record-only keys and their bytes never enter the legacy key book. Triggers preserve the cutoff when an older program ends a key by removing its computer's app permission.",
     },
 ];
 

@@ -2914,6 +2914,7 @@ impl ConnectionManager {
         let computer = class == Some(DeviceClass::Computer);
         let remote_pair = computer && negotiated.peer_supports_remote_pairing();
         let approval_key = computer && negotiated.peer_supports_approval_key();
+        let own_app_key = computer && negotiated.peer_supports_own_app_key();
         let introduce = computer && negotiated.peer_supports_introductions();
         if let Some(hub) = self
             .runtime
@@ -2936,6 +2937,7 @@ impl ConnectionManager {
                 (batch_device.is_some() && *generation > 0)
                     || remote_pair
                     || approval_key
+                    || own_app_key
                     || introduce
             })
             .map(|generation| {
@@ -2953,6 +2955,7 @@ impl ConnectionManager {
                     remote_pair,
                     approval_key,
                     rsa_approval_key: approval_key && negotiated.peer_supports_rsa_approval_key(),
+                    own_app_key,
                     introduce,
                     rotate: Some(rotate.clone()),
                 };

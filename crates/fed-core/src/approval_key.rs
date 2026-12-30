@@ -9,6 +9,72 @@ pub const FEATURE: &str = "approval-key-v1";
 pub const RSA_FEATURE: &str = "approval-key-rsa-v1";
 pub const VOUCH: &str = "approval_key_vouch";
 pub const RESULT: &str = "approval_key_result";
+pub const OWN_APP_FEATURE: &str = "own-app-key-v1";
+pub const OWN_APP_KEY: &str = "own_app_key";
+pub const OWN_APP_RESULT: &str = "own_app_key_result";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnAppRefusal {
+    NotAllowed,
+    BadKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnAppOutcome {
+    Kept,
+    None,
+    Refused(OwnAppRefusal),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnAppFrame {
+    Key(Option<String>),
+    Result(OwnAppOutcome),
+}
+
+impl OwnAppFrame {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Self::Key(_) => OWN_APP_KEY,
+            Self::Result(_) => OWN_APP_RESULT,
+        }
+    }
+
+    pub fn header(&self) -> Value {
+        match self {
+            Self::Key(Some(key)) => json!({"type": OWN_APP_KEY, "approval_key": key}),
+            Self::Key(None) => json!({"type": OWN_APP_KEY}),
+            Self::Result(OwnAppOutcome::Kept) => {
+                json!({"type": OWN_APP_RESULT, "outcome": "kept"})
+            }
+            Self::Result(OwnAppOutcome::None) => {
+                json!({"type": OWN_APP_RESULT, "outcome": "none"})
+            }
+            Self::Result(OwnAppOutcome::Refused(reason)) => {
+                json!({"type": OWN_APP_RESULT, "outcome": "refused", "reason": reason})
+            }
+        }
+    }
+
+    pub(crate) fn parse(kind: &str, obj: &Map<String, Value>) -> Option<Self> {
+        match kind {
+            OWN_APP_KEY if obj.len() == 1 => Some(Self::Key(None)),
+            OWN_APP_KEY if obj.len() == 2 => Some(Self::Key(Some(
+                obj.get("approval_key")?.as_str()?.to_owned(),
+            ))),
+            OWN_APP_RESULT => Some(Self::Result(match obj.get("outcome")?.as_str()? {
+                "kept" if obj.len() == 2 => OwnAppOutcome::Kept,
+                "none" if obj.len() == 2 => OwnAppOutcome::None,
+                "refused" if obj.len() == 3 => {
+                    OwnAppOutcome::Refused(serde_json::from_value(obj.get("reason")?.clone()).ok()?)
+                }
+                _ => return None,
+            })),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -130,6 +196,34 @@ impl Frame {
 mod tests {
     use super::*;
     use crate::frame::{parse_header, FedHeader};
+
+    #[test]
+    fn own_app_key_frames_use_closed_shapes() {
+        use OwnAppOutcome::{Kept, Refused};
+        for frame in [
+            OwnAppFrame::Key(Some("base64-checked-by-receiver".into())),
+            OwnAppFrame::Key(None),
+            OwnAppFrame::Result(Kept),
+            OwnAppFrame::Result(OwnAppOutcome::None),
+            OwnAppFrame::Result(Refused(OwnAppRefusal::NotAllowed)),
+            OwnAppFrame::Result(Refused(OwnAppRefusal::BadKey)),
+        ] {
+            let mut value = frame.header();
+            assert_eq!(
+                parse_header(value.to_string().as_bytes()).unwrap(),
+                FedHeader::OwnAppKey(frame)
+            );
+            value["request_id"] = json!("0".repeat(32));
+            assert!(parse_header(value.to_string().as_bytes()).is_err());
+        }
+        for malformed in [
+            json!({"type": OWN_APP_KEY, "approval_key": null}),
+            json!({"type": OWN_APP_RESULT, "outcome": "refused"}),
+            json!({"type": OWN_APP_RESULT, "outcome": "refused", "reason": "not_paired"}),
+        ] {
+            assert!(parse_header(malformed.to_string().as_bytes()).is_err());
+        }
+    }
 
     #[test]
     fn approval_key_result_uses_closed_members_and_outcomes() {

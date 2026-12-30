@@ -23,6 +23,8 @@ use crate::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct FleetKeyBook {
     pub devices: BTreeMap<String, DeviceKey>,
+    pub devices_without_own_apps: Option<BTreeMap<String, DeviceKey>>,
+    pub own_app_boxes: BTreeMap<String, String>,
     /// Keys that sign without asking the person. They count only for a grant,
     /// and only guards that ask for them learn them.
     pub tap_devices: BTreeMap<String, DeviceKey>,
@@ -138,8 +140,17 @@ impl FleetKeyBook {
     /// The book guards read. They check records with it, never results. A reader
     /// that doesn't take second keys must not learn that there are any: it might
     /// refuse the whole book, or take them for keys that ask the person.
-    pub(super) fn wire(&self, takes_taps: bool) -> Value {
-        let devices = device_rows(&self.devices);
+    pub(super) fn wire(&self, takes_taps: bool, takes_own_apps: bool) -> Value {
+        let devices = if takes_own_apps {
+            device_rows(&self.devices, Some(&self.own_app_boxes))
+        } else {
+            device_rows(
+                self.devices_without_own_apps
+                    .as_ref()
+                    .unwrap_or(&self.devices),
+                None,
+            )
+        };
         let ids: BTreeSet<_> = self.computers.keys().chain(self.departed.keys()).collect();
         let computers: Vec<_> = ids
             .into_iter()
@@ -159,16 +170,22 @@ impl FleetKeyBook {
             .collect();
         let mut book = json!({"devices": devices, "computers": computers});
         if takes_taps {
-            book["tap_devices"] = json!(device_rows(&self.tap_devices));
+            book["tap_devices"] = json!(device_rows(&self.tap_devices, None));
         }
         book
     }
 }
 
-fn device_rows(keys: &BTreeMap<String, DeviceKey>) -> Vec<Value> {
+fn device_rows(
+    keys: &BTreeMap<String, DeviceKey>,
+    own_apps: Option<&BTreeMap<String, String>>,
+) -> Vec<Value> {
     keys.iter().map(|(fingerprint, key)| {
         let mut row = json!({"fingerprint":fingerprint,"public_key_b64url":URL_SAFE_NO_PAD.encode(&key.public_key),"registered_at_ms":key.registered_at_ms});
         if let Some(removed_after) = key.removed_after { row["removed_after"] = json!(removed_after); }
+        if let Some(box_id) = own_apps.and_then(|boxes| boxes.get(fingerprint)) {
+            row["box_id"] = json!(box_id);
+        }
         row
     }).collect()
 }
@@ -233,6 +250,8 @@ impl FleetCarrier {
             .map_err(|e| e.to_string())?;
         let mut book = history.build(&self.machine, peers, own, members);
         book.devices = devices.devices;
+        book.devices_without_own_apps = devices.devices_without_own_apps;
+        book.own_app_boxes = devices.own_app_boxes;
         book.tap_devices = devices.tap_devices;
         book.add_departed(&self.machine, seen);
         Ok(book)

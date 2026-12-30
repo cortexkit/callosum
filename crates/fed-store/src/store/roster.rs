@@ -690,6 +690,11 @@ impl FedStore {
             let local_approval_key = super::consent_key::local_approval_key_identity(tx)?;
             Ok(PairedDevicesSnapshot {
                 devices,
+                own_app_keys: if include_approvals {
+                    super::own_app_key::read_keys(tx, self.incarnation(), false)?
+                } else {
+                    Vec::new()
+                },
                 tombstones,
                 local_approval_key,
                 outside_shared_permissions: outside,

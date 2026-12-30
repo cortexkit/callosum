@@ -1475,6 +1475,193 @@ fn allow_vouching(store: &FedStore, computer: PublicKey) {
         .unwrap());
 }
 
+fn own_app_key_computer(store: &FedStore, path: &Path) -> (PublicKey, u64) {
+    let computer = DeviceKeypair::generate().unwrap().public();
+    pair_as(path, computer, "computer");
+    store.store.with_conn(|conn| conn.execute(
+        "UPDATE roster SET peer_machine_id = '11223344556677889900112233445566' WHERE peer_pubkey_hex = ?1",
+        [computer.to_hex()],
+    )).unwrap();
+    allow_vouching(store, computer);
+    (computer, current_counter(store, computer))
+}
+
+#[test]
+fn own_app_key_endings_fail_closed_even_with_an_older_writer() {
+    use fed_core::approval_key::OwnAppOutcome;
+    for ending in ["unpaired", "left", "permission", "none"] {
+        let dir = temp_dir("own-app-key-endings");
+        let path = dir.join("store.db");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let (computer, generation) = own_app_key_computer(&store, &path);
+        let approval = ApprovalKey::parse(&key(1)).unwrap();
+        let fingerprint = approval.fingerprint();
+        assert_eq!(
+            store
+                .own_app_key_receive(computer, generation, Ok(Some(&approval)), || true)
+                .unwrap(),
+            Some(OwnAppOutcome::Kept)
+        );
+        assert_eq!(store.own_app_keys().unwrap()[0].fleet_since_ms, 0);
+        match ending {
+            "unpaired" => {
+                store.roster_delete(computer).unwrap();
+            }
+            "left" => {
+                store
+                    .store
+                    .with_conn(|conn| {
+                        conn.execute(
+                            "UPDATE roster SET gone_from_account = 1 WHERE peer_pubkey_hex = ?1",
+                            [computer.to_hex()],
+                        )
+                    })
+                    .unwrap();
+            }
+            "permission" => {
+                let old = rusqlite::Connection::open(&path).unwrap();
+                for app in [false, true] {
+                    assert_eq!(old.execute("UPDATE remote_pair_permissions SET app = ?1 WHERE peer_pubkey_hex = ?2", rusqlite::params![app, computer.to_hex()]).unwrap(), 1);
+                }
+            }
+            "none" => assert_eq!(
+                store
+                    .own_app_key_receive(computer, generation, Ok(None), || true)
+                    .unwrap(),
+                Some(OwnAppOutcome::None)
+            ),
+            _ => unreachable!(),
+        }
+        assert!(store.own_app_keys().unwrap().is_empty(), "{ending}");
+        let (cutoff, has_bytes) = removals(&store)[&fingerprint];
+        assert!(
+            !has_bytes,
+            "{ending} must not expose key bytes to a legacy reader"
+        );
+        let book = store.fleet_keys().unwrap();
+        assert_eq!(
+            book.devices[&fingerprint].removed_after,
+            Some(cutoff as u64),
+            "{ending}"
+        );
+        assert!(book.own_app_boxes.contains_key(&fingerprint));
+        if ending == "permission" {
+            assert_eq!(
+                store
+                    .own_app_key_receive(computer, generation, Ok(Some(&approval)), || true)
+                    .unwrap(),
+                Some(OwnAppOutcome::Kept)
+            );
+            assert_eq!(
+                store.own_app_keys().unwrap()[0].fleet_since_ms,
+                cutoff as u64 + 1
+            );
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[test]
+fn own_app_key_does_not_make_an_answer_binding_and_is_not_in_trust_backup() {
+    use fed_core::approval_key::{Outcome, OwnAppOutcome};
+    let dir = temp_dir("own-app-key-not-an-answer");
+    let path = dir.join("store.db");
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let (computer, generation) = own_app_key_computer(&store, &path);
+    let app = DeviceKeypair::generate().unwrap().public();
+    pair_as(&path, app, "app");
+    let app_generation = current_counter(&store, app);
+    let app_pairing = pairing_id(store.incarnation(), app_generation);
+    let approval = ApprovalKey::parse(&key(1)).unwrap();
+    let fingerprint = approval.fingerprint();
+    assert_eq!(
+        store
+            .own_app_key_receive(computer, generation, Ok(Some(&approval)), || true)
+            .unwrap(),
+        Some(OwnAppOutcome::Kept)
+    );
+    assert!(store
+        .fleet_keys()
+        .unwrap()
+        .own_app_boxes
+        .contains_key(&fingerprint));
+    assert!(store.local_approval_key().unwrap().is_none());
+    assert!(store
+        .consent_key(computer, &pairing_id(store.incarnation(), generation))
+        .unwrap()
+        .is_none());
+    assert!(store.consent_key(app, &app_pairing).unwrap().is_none());
+    assert!(store.consent_key_owners().unwrap().is_empty());
+    let snapshot = store.approver_snapshot().unwrap();
+    assert!(snapshot.own_key.is_none());
+    assert_eq!(snapshot.devices.len(), 1);
+    assert_eq!(snapshot.devices[0].peer, app);
+    assert!(snapshot.devices[0].key.is_none());
+    assert!(store
+        .presence_device(computer, generation)
+        .unwrap()
+        .is_none());
+    assert!(store
+        .presence_device(app, app_generation)
+        .unwrap()
+        .unwrap()
+        .key
+        .is_none());
+    assert!(store.presence_candidates(None).unwrap().is_empty());
+
+    drop(store);
+    let artifact = export_trust_document(&path).unwrap();
+    let target = temp_dir("own-app-key-restored");
+    import_trust_document(&artifact.bytes, &target, None).unwrap();
+    let restored = FedStore::open(&descriptor(&target)).unwrap();
+    assert!(restored.own_app_keys().unwrap().is_empty());
+    assert!(!restored
+        .fleet_keys()
+        .unwrap()
+        .devices
+        .contains_key(&fingerprint));
+
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    assert!(matches!(
+        store
+            .approval_key_vouch(
+                computer,
+                generation,
+                [7; 16],
+                *app.as_bytes(),
+                Some(&approval),
+                || true
+            )
+            .unwrap(),
+        Some(Outcome::Stored { .. })
+    ));
+    let book = store.fleet_keys().unwrap();
+    assert_eq!(book.devices[&fingerprint].registered_at_ms, 0);
+    assert!(!book.own_app_boxes.contains_key(&fingerprint));
+    assert_eq!(
+        store.consent_key(app, &app_pairing).unwrap().as_ref(),
+        Some(&approval)
+    );
+    store.roster_delete(app).unwrap();
+    let cutoff = store
+        .approval_key_removed_after(&fingerprint)
+        .unwrap()
+        .unwrap();
+    let book = store.fleet_keys().unwrap();
+    assert_eq!(book.devices[&fingerprint].registered_at_ms, 0);
+    assert_eq!(book.devices[&fingerprint].removed_after, None);
+    assert_eq!(
+        book.devices_without_own_apps.unwrap()[&fingerprint].removed_after,
+        Some(cutoff)
+    );
+    assert!(book.own_app_boxes.contains_key(&fingerprint));
+    assert!(store.consent_key_owners().unwrap().is_empty());
+    drop((store, restored));
+    std::fs::remove_dir_all(dir).ok();
+    std::fs::remove_dir_all(target).ok();
+}
+
 /// Removals can arrive late and in any order. One from before the device was
 /// enrolled and paired again says nothing about its new pairing.
 #[test]

@@ -65,8 +65,11 @@ pub use cpair::{
     GRANT_WITHDRAWN, MACHINE_ALREADY_PAIRED,
 };
 
+#[path = "store/own_app_key.rs"]
+mod own_app_key;
 #[path = "store/remote_pair.rs"]
 mod remote_pair;
+pub use own_app_key::{OwnAppAnnouncements, OwnAppKey};
 #[cfg(any(test, feature = "fault-hooks"))]
 pub use remote_pair::{fixture as remote_pair_fixture, RemotePairProfile};
 pub use remote_pair::{
@@ -244,6 +247,7 @@ const TOMBSTONE_SELF_SCHEMA: u32 = 124;
 const PERMISSION_RECOVERY_SCHEMA: u32 = 125;
 const REMOVAL_OTHER_SCHEMA: u32 = 126;
 const KEPT_SETTINGS_SCHEMA: u32 = 127;
+const OWN_APP_KEYS_SCHEMA: u32 = 128;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -1953,6 +1957,7 @@ pub struct PairedDeviceState {
 
 pub struct PairedDevicesSnapshot {
     pub devices: Vec<PairedDeviceAccountState>,
+    pub own_app_keys: Vec<OwnAppKey>,
     pub tombstones: Vec<(PublicKey, LocalTombstoneRecord)>,
     pub local_approval_key: Option<ApprovalKeyIdentity>,
     pub outside_shared_permissions: bool,

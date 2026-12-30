@@ -166,6 +166,14 @@ pub(crate) fn approvals_takes_taps(entries: &[CatalogEntry]) -> bool {
     })
 }
 
+pub(crate) fn approvals_takes_own_apps(entries: &[CatalogEntry]) -> bool {
+    entries.iter().any(|entry| {
+        entry.module_id == APPROVALS_MODULE
+            && is_live_entry(entry)
+            && provides(entry, "own-app-keys/v1")
+    })
+}
+
 pub(crate) fn guard_registry(entries: &[CatalogEntry]) -> Guards {
     entries
         .iter()
@@ -487,6 +495,7 @@ pub struct FleetCarrier {
     connections: Arc<dyn Connections>,
     guards: watch::Receiver<Guards>,
     approvals_takes_taps: watch::Receiver<bool>,
+    approvals_takes_own_apps: watch::Receiver<bool>,
     /// What the CortexKit service here said last that it can read. `None` until it has.
     service_reads: watch::Receiver<Option<Reads>>,
     caller: Arc<dyn GuardCaller>,
@@ -568,6 +577,7 @@ impl FleetCarrier {
         runtime: Arc<RendezvousRuntime>,
         guards: watch::Receiver<Guards>,
         approvals_takes_taps: watch::Receiver<bool>,
+        approvals_takes_own_apps: watch::Receiver<bool>,
         service_reads: watch::Receiver<Option<Reads>>,
         dispatch: Arc<ConsumerDispatchShared>,
         entorhinal_catalog: watch::Receiver<Option<Value>>,
@@ -588,6 +598,7 @@ impl FleetCarrier {
             runtime: Some(runtime),
             guards,
             approvals_takes_taps,
+            approvals_takes_own_apps,
             service_reads,
             caller: dispatch.clone(),
             settings_daemon: Some(Arc::new(daemon)),

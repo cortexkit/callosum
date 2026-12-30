@@ -168,6 +168,7 @@ pub struct CatalogClient {
     fleet_guards: tokio::sync::watch::Sender<crate::fleet_carrier::Guards>,
     recovery_guards: Option<recovery_guards::GuardCatalog>,
     approvals_takes_taps: tokio::sync::watch::Sender<bool>,
+    approvals_takes_own_apps: tokio::sync::watch::Sender<bool>,
     entorhinal_registration: tokio::sync::watch::Sender<Option<serde_json::Value>>,
     agent_coordination: tokio::sync::watch::Sender<Option<serde_json::Value>>,
     #[cfg(test)]
@@ -718,6 +719,7 @@ impl CatalogClient {
             fleet_guards: Default::default(),
             recovery_guards: None,
             approvals_takes_taps: Default::default(),
+            approvals_takes_own_apps: Default::default(),
             entorhinal_registration: Default::default(),
             agent_coordination: Default::default(),
             #[cfg(test)]
@@ -740,6 +742,7 @@ impl CatalogClient {
             fleet_guards: Default::default(),
             recovery_guards: None,
             approvals_takes_taps: Default::default(),
+            approvals_takes_own_apps: Default::default(),
             entorhinal_registration: Default::default(),
             agent_coordination: Default::default(),
             scripted: Some(ScriptedCatalog {
@@ -877,6 +880,7 @@ impl CatalogClient {
                 Ok(result) => result,
                 Err(error) => {
                     self.publish_approvals_takes_taps(false);
+                    self.publish_approvals_takes_own_apps(false);
                     if self.stream.lock().await.is_none() {
                         *cache = PhoneDeclarationCache::default();
                     }
@@ -884,6 +888,9 @@ impl CatalogClient {
                 }
             };
         self.publish_approvals_takes_taps(crate::fleet_carrier::approvals_takes_taps(&modules));
+        self.publish_approvals_takes_own_apps(crate::fleet_carrier::approvals_takes_own_apps(
+            &modules,
+        ));
         publish_registration(
             &self.entorhinal_registration,
             &modules,
@@ -1088,6 +1095,15 @@ impl CatalogClient {
 
     fn publish_approvals_takes_taps(&self, next: bool) {
         self.approvals_takes_taps
+            .send_if_modified(|previous| std::mem::replace(previous, next) != next);
+    }
+
+    pub fn approvals_takes_own_apps(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.approvals_takes_own_apps.subscribe()
+    }
+
+    fn publish_approvals_takes_own_apps(&self, next: bool) {
+        self.approvals_takes_own_apps
             .send_if_modified(|previous| std::mem::replace(previous, next) != next);
     }
 

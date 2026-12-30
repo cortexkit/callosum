@@ -277,6 +277,14 @@ impl NegotiatedSession {
                 .any(|feature| feature == crate::approval_key::RSA_FEATURE)
     }
 
+    pub fn peer_supports_own_app_key(&self) -> bool {
+        self.peer_session_kind == SessionKind::Ordinary
+            && self
+                .peer_features
+                .iter()
+                .any(|f| f == crate::approval_key::OWN_APP_FEATURE)
+    }
+
     /// Whether this ordinary computer session negotiated leaf bridges. The
     /// feature is kept in `peer_features` only when both hellos listed it.
     pub fn peer_supports_leaf_bridge(&self) -> bool {
@@ -1495,6 +1503,11 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
                             .features
                             .iter()
                             .any(|offered| offered == crate::approval_key::FEATURE))
+                    && (*feature != crate::approval_key::OWN_APP_FEATURE
+                        || ours
+                            .features
+                            .iter()
+                            .any(|f| f == crate::approval_key::OWN_APP_FEATURE))
                     && (*feature != crate::approval_key::RSA_FEATURE
                         || (ours
                             .features
@@ -3261,6 +3274,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             FedHeader::ApprovalKey(_) if !self.negotiated.peer_supports_approval_key() => {
                 Dispatch::Close(CloseReason::Violation {
                     what: "approval key control frame without approval-key-v1".into(),
+                })
+            }
+            FedHeader::OwnAppKey(_) if !self.negotiated.peer_supports_own_app_key() => {
+                Dispatch::Close(CloseReason::Violation {
+                    what: "own app key control frame without own-app-key-v1".into(),
                 })
             }
             FedHeader::Introduce(_) if !self.negotiated.peer_supports_introductions() => {

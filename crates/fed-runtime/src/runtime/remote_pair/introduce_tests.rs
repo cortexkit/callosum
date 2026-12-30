@@ -220,6 +220,7 @@ async fn connect_versions(a: &Node, b: &Node, both_know: bool) -> Link {
         remote_pair: false,
         approval_key: false,
         rsa_approval_key: false,
+        own_app_key: false,
         introduce,
         rotate: Some(rotate),
     };

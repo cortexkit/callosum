@@ -610,6 +610,39 @@ later sessions or give them a `build_class`. B asks its operator nothing at that
 moment. The question with which A got the permission for apps already said that
 such an app can confirm things on B.
 
+**A computer's own Alfonso.** In an ordinary session between two verified
+computers whose hellos both list `own-app-key-v1`, each sends the current state
+of its own Alfonso's approval key after hello, and again when it registers,
+replaces, or removes the key. Neither a phone nor any other kind of session uses
+these bodyless frames. Their headers are closed:
+
+```json
+{"type":"own_app_key","approval_key":"<base64>"}
+{"type":"own_app_key"}
+{"type":"own_app_key_result","outcome":"kept"}
+{"type":"own_app_key_result","outcome":"none"}
+{"type":"own_app_key_result","outcome":"refused","reason":"not_allowed"}
+```
+
+The approval key is in the same form as in `approval_key_vouch`. Send RSA only
+with `approval-key-rsa-v1` negotiated; otherwise send the state without a key
+so that a prior key stops counting. A well-formed RSA key without that feature
+is a protocol violation. Absence of `approval_key` ends the key. B checks A's
+verified computer pairing and current permission to add apps in the same
+transaction that takes or ends the key. Without the permission the reason is
+`not_allowed`; a malformed key or a key that is also a second key is `bad_key`.
+Only `refused` carries `reason`. There is no request id or device key: the
+session identifies the computer, and the frame gives its full state.
+
+B stores the key separately from keys for answers. It counts only for shared
+records. A pairing ending, A leaving the account, permission being switched off,
+or A sending no key ends it, just as a removed device's key ends for records:
+previously accepted grants stay until revoked and removals and denies still count.
+If the key is also the counting key of a device paired to B, that binding
+remains separate and still serves answers from the device's own session.
+[Production frame samples](../test-vectors/own-app-key-v1/frames.json) cover
+both key forms and the result shapes.
+
 **After the computer that added a device is gone.** Here A is the
 computer that added an app or phone, and B the computer that it was added to. The
 app or phone is paired with B in its own right. Unpairing A on B, or withdrawing
@@ -1208,6 +1241,8 @@ Protocol-defined integer fields in fed headers/bodies MUST be non-negative integ
 | `remote_pair_refused` | T → C, ordinary computer session | none | typed open or window failure (§3.10; requires `remote-pair-v1`) |
 | `approval_key_vouch` | A → B, ordinary computer session | none | A vouches for a desktop app approval key (§3.10; requires `approval-key-v1`) |
 | `approval_key_result` | B → A, ordinary computer session | none | recorded key or refusal (§3.10; requires `approval-key-v1`) |
+| `own_app_key` | either direction, ordinary computer session | none | the sender's current Alfonso approval key for records only (§3.10; requires `own-app-key-v1`) |
+| `own_app_key_result` | either direction, ordinary computer session | none | kept, none or refused (§3.10; requires `own-app-key-v1`) |
 | `computer_links` | both, ordinary computer session | none | the computers with which the sender is paired (§3.12; requires `introduce-v1`) |
 | `introduce_open` | introducer → introduced, ordinary computer session | none | introduce a computer, or ask for the present state (§3.12; requires `introduce-v1`) |
 | `introduce_state` | introduced → introducer, ordinary computer session | none | this side's state of one introduction (§3.12; requires `introduce-v1`) |
@@ -1304,6 +1339,7 @@ The responder reads it, logs the reason and closes. If the initiator doesn't lik
   - **`remote-pair-v1`**: this computer understands the §3.10 C↔T control frames. List it only in ordinary hellos to peers whose roster class is `computer`. Both hellos must list it before either side sends any remote-pairing control frame. It does not itself give permission to confirm.
   - **`approval-key-v1`**: this computer understands desktop approval-key vouches and results (§3.10). List it only in ordinary hellos to current verified roster computers. Both hellos must list it; negotiation alone does not grant permission to vouch.
   - **`approval-key-rsa-v1`**: this computer accepts the RSA-2048 SPKI key form in desktop approval-key vouches (§3.10). List it alongside `approval-key-v1`; both hellos must offer both features to send RSA vouches.
+  - **`own-app-key-v1`**: this computer can name and receive the approval key of a paired computer's own Alfonso for shared records (§3.10). List it only to verified computers; both hellos must offer it. It does not confer permission to add apps or grant a key for answers.
   - **`introduce-v1`**: this computer understands the frames with which a computer introduces two of its paired computers to each other (§3.12). List it only in ordinary hellos to current verified roster computers. Both hellos must list it. Negotiation alone gives no permission to introduce.
   - **`framed-calls-v1`**: the peer understands framed management calls: a `call` with `framed: true` whose body is the §8.1 length-prefixed JSON head followed by raw payload bytes (§8.3), and the catalog's operation `payload` declarations (§7.1). It is negotiated only when both hellos list `framed-calls-v1` and `mgmt-v1` (only management operations accept payloads), the same both-sides rule as `subscribe-v1`. An origin (a phone) sends a framed call only on a session where it is negotiated; receiving one on any other session is a §12 protocol violation, closed before anything is admitted or dispatched. On a session without it the serving side shows no `payload` declarations, so the catalog bytes are exactly those of a module that declares none. Callosum lists it in every hello as a serving side; it never originates framed calls.
   - **`echo-v1`**: this side answers echo requests on keepalives (§9). Negotiated only when both hellos list it, and only on ordinary sessions. A share session, a leaf bridge and a pairing session never use it, whatever their hellos list. Without it, both sides ignore the `echo` and `echoed` members like any unknown member.

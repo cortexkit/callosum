@@ -30,6 +30,8 @@ pub(crate) use ceremony::{Accepted, RelayPurpose};
 pub(crate) mod approval_key;
 #[path = "remote_pair/arbiter.rs"]
 mod arbiter;
+#[path = "remote_pair/own_app_key.rs"]
+mod own_app_key;
 #[path = "remote_pair/qr_relay.rs"]
 mod qr_relay;
 pub use approval_key::handle_approval_key_confirm;
@@ -46,6 +48,8 @@ pub mod introduction_question;
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::append_remote_pairing_ops_cases;
+#[cfg(test)]
+pub(crate) use tests::own_app_key_tests::sample as own_app_key_sample;
 
 /// Check Alfonso as `callosum.remote_pairing_batch_open` checks its app, and as
 /// `callosum.approval_key_confirm` checks its app and key. Both also need a
@@ -106,6 +110,7 @@ pub(crate) struct Control {
     pub remote_pair: bool,
     pub approval_key: bool,
     pub rsa_approval_key: bool,
+    pub own_app_key: bool,
     /// Introductions between computers travel on this session.
     pub introduce: bool,
     /// Asks the ordinary session to rotate, when its driver supplied one.
@@ -570,6 +575,10 @@ impl RemotePairHub {
             return false;
         }
         drop(controls);
+        if control.own_app_key && !is_device {
+            let store = Arc::clone(&self.store);
+            self.spawn_tracked(async move { own_app_key::announce(store, control).await });
+        }
         if is_device {
             self.introductions.device_connected();
         } else {

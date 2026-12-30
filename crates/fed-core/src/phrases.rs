@@ -199,6 +199,8 @@ pub static PHRASES: &[Phrase] = &[
     Phrase::new("set_local_approval_key", "sentence",
         "Asked before Alfonso gains a key for answering approval requests from this computer. Yes authorizes that key. Change says whether this is the first key or a replacement for the existing key.")
         .with_values(&[Spec::choice("change", &["register", "replace"])]),
+    Phrase::new("set_local_approval_key_on_computers", "sentence",
+        "Asked before Alfonso gains a new approval key on a computer that is paired with other computers. Yes also lets what the person allows with the key count on those computers that let this computer add apps."),
     Phrase::new("use_shared_permissions_before_sync", "sentence",
         "Asked before a returned computer uses shared permissions without hearing from the other computers. Yes starts using them here again; the warning says that permissions taken away meanwhile can count here temporarily."),
 ];

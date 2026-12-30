@@ -7,7 +7,12 @@ pub(in crate::store) fn undo_paired_device_schema_fixture(
     // Both legacy fixtures begin with the current schema, then rewind the
     // migration log. Undo the schema changes their replay will reapply.
     conn.execute_batch(
-        "DROP TABLE fleet_settings_kept;
+        "DROP TRIGGER own_app_keys_permission_update;
+         DROP TRIGGER own_app_keys_permission_delete;
+         DROP TRIGGER own_app_keys_account_departure;
+         DROP TABLE own_app_keys;
+         DROP VIEW own_app_keys_paired_roster;
+         DROP TABLE fleet_settings_kept;
          DROP TABLE device_removal_other_operations;
          DROP TABLE permission_recovery_questions;
          DROP TABLE permission_recovery_debts;

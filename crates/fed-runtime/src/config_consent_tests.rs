@@ -942,6 +942,45 @@ fn desktop_consent_rejects_an_old_pairing_even_with_a_key() {
     assert!(!directory.any_current_key(false).unwrap());
 }
 
+#[test]
+fn own_app_key_cannot_sign_a_settings_card_or_a_verified_proof() {
+    use fed_core::approval_key::OwnAppOutcome;
+    let fixture = DesktopConsent::new();
+    let computer = DesktopConsent::confirmer();
+    rusqlite::Connection::open(fixture.root.join("store.db")).unwrap().execute(
+        "UPDATE roster SET peer_machine_id = '11223344556677889900112233445566' WHERE peer_pubkey_hex = ?1",
+        [computer.to_hex()],
+    ).unwrap();
+    let bytes = registered_key();
+    let key = ApprovalKey::parse(&bytes).unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .own_app_key_receive(computer, 1, Ok(Some(&key)), || true)
+            .unwrap(),
+        Some(OwnAppOutcome::Kept)
+    );
+    let card = desktop_card(&desktop_request());
+    let statement = desktop_statement(&card);
+    let signature = signed_p256(&statement, &signing_key());
+    let directory = fixture.directory();
+    assert_eq!(
+        verify_desktop(&directory, &card, &statement, &signature),
+        Err(Check::Key)
+    );
+    assert!(matches!(
+        desktop_proof(&directory, &card, &statement, &signature),
+        Err(Check::Key)
+    ));
+    assert!(!directory.any_current_key(true).unwrap());
+    fixture.vouch(&bytes);
+    assert_eq!(
+        verify_desktop(&directory, &card, &statement, &signature),
+        Ok(())
+    );
+    assert!(desktop_proof(&directory, &card, &statement, &signature).is_ok());
+}
+
 #[derive(Clone, Copy)]
 enum DesktopCase {
     P256,
