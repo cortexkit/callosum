@@ -879,8 +879,20 @@ fn stdout_closed_before_the_command_preserves_the_output_contract() {
 }
 
 fn run_with_closed_stdout(args: &[&str]) -> std::process::Output {
-    let (reader, writer) = std::io::pipe().unwrap();
+    use std::io::Write as _;
+
+    let (reader, mut writer) = std::io::pipe().unwrap();
     drop(reader);
+    // macOS can't open a pipe and mark it close-on-exec in one step, so a program
+    // that another test starts in between keeps a copy of the reader until it ends.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while writer.write(b"x").is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "another program still holds the closed pipe"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     cli_command().args(args).stdout(writer).output().unwrap()
 }
 

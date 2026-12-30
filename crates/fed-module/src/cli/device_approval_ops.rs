@@ -729,6 +729,19 @@ mod tests {
         &text[start..]
     }
 
+    /// The output of a command whose reader has gone.
+    struct ClosedOutput;
+
+    impl std::io::Write for ClosedOutput {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn list_shows_this_computer_and_another_device_and_json_keeps_approvals() {
         let f = fed_runtime::fixture::Fixture::new();
@@ -841,9 +854,7 @@ mod tests {
                 calls: Mutex::new(vec![]),
             };
             let args = ["list".into(), "--store".into(), f.path.as_os_str().into()];
-            let (reader, writer) = std::io::pipe().unwrap();
-            drop(reader);
-            let result = execute(&ops, &args, json, &b""[..], writer).await;
+            let result = execute(&ops, &args, json, &b""[..], ClosedOutput).await;
             assert_eq!(
                 ops.calls.into_inner().unwrap()[0].0,
                 crate::device_approvals::READ
