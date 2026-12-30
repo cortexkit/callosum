@@ -96,6 +96,7 @@ pub use fed_store::android_proof;
 #[path = "claim_names.rs"]
 pub mod claims;
 pub mod cli;
+pub mod computer_link;
 pub mod computer_pairing;
 pub mod computers_read;
 pub mod computers_seen;

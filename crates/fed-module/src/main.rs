@@ -921,8 +921,14 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
         REPLACEMENT_KEEP_OPERATION.into(),
     ]);
     manifest.provider_declarations = Some(
-        serde_json::from_value(serde_json::json!({"callosum": restore_status::declaration()}))
-            .expect("restore operation declarations are valid"),
+        serde_json::from_value(serde_json::json!({
+            "callosum": restore_status::declaration(),
+            "claustrum": {"v": 1, "grants": [{
+                "audience": fed_runtime::computer_link::AUDIENCE,
+                "operation": "account_token",
+            }]},
+        }))
+        .expect("provider declarations are valid"),
     );
     for &watch in MANAGEMENT_WATCHES {
         manifest.operation_delivery.insert(
@@ -1526,11 +1532,15 @@ async fn run_module(
         startup_buffer_budget: fed_module::runtime::new_startup_buffer_budget(),
         leaf_bridges: Default::default(),
     });
-    if let Some(renewal) = renewal.as_ref() {
+    let account_client = shared.profile.rendezvous.as_ref().and_then(|config| {
+        cortexkit_fed_client::approvals::removal_other::RemovalClient::new(config).ok()
+    });
+    if let (Some(renewal), Some(client)) = (renewal.as_ref(), account_client.as_ref()) {
         removal_other_surface::install(
             &handler_state,
             &shared,
             secrets.clone(),
+            client.clone(),
             renewal.clone(),
             vault,
             removal_enabled,
@@ -1796,6 +1806,8 @@ async fn run_module(
     let device_removed_publisher = rendezvous_runtime.spawn_device_removed_publisher();
     let wake_checks = rendezvous_runtime.spawn_wake_checks(wakes);
     let copy_hold = rendezvous_runtime.spawn_copy_hold(&secrets);
+    let computer_link = account_client
+        .map(|client| fed_runtime::computer_link::spawn(shared.clone(), secrets.clone(), client));
     let service_for_computers = Arc::clone(&service);
     let copy_report = tokio::spawn({
         let (secrets, shutdown) = (Arc::clone(&secrets), shutdown.clone());
@@ -1881,7 +1893,7 @@ async fn run_module(
     tracing::info!(target: "callosum", detail = %cause, "tearing down");
     shutdown.cancel();
     assertion_grace_sweeper.abort();
-    let tasks = ServeTasks {
+    let mut tasks = ServeTasks {
         listener: listener_task,
         rendezvous: rdv_task,
         background: vec![
@@ -1901,6 +1913,9 @@ async fn run_module(
             ("approval key report", approver_report),
         ],
     };
+    if let Some(computer_link) = computer_link {
+        tasks.background.push(("computer link", computer_link));
+    }
     let mut share_upkeep_stopped = false;
     finish_teardown_or_sigterm(&mut sigterm, async {
         // On shutdown, computer pairing tasks release their holds and fail
@@ -6283,6 +6298,11 @@ mod tests {
             )),
             "callosum must declare claustrum as a consumed service: {:?}",
             manifest.consumes
+        );
+        let serialized = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(
+            serialized["provider_declarations"]["claustrum"],
+            json!({"v":1,"grants":[{"audience":"cortexkit-computer-link","operation":"account_token"}]}),
         );
         let required: Vec<_> = manifest
             .capabilities
