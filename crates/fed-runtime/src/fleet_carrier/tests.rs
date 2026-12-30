@@ -483,6 +483,22 @@ fn store_in(dir: &TestDir) -> StorageDescriptor {
     }
 }
 
+/// Before a restart, a read on a blocking thread can hold the old store for a moment
+/// after its other owners are gone.
+fn open_when_closed(descriptor: &StorageDescriptor) -> FedStore {
+    let started = std::time::Instant::now();
+    loop {
+        match FedStore::open(descriptor) {
+            Err(cortexkit_store::StoreError::Lease(_))
+                if started.elapsed() < Duration::from_secs(30) =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            opened => return opened.unwrap(),
+        }
+    }
+}
+
 struct Fixture {
     carrier: Arc<FleetCarrier>,
     bucket: Arc<MemoryBucket>,
@@ -514,7 +530,7 @@ impl Fixture {
         issuer: &str,
         build: RecoveryMode,
     ) -> Self {
-        let store = Arc::new(FedStore::open(&store_in(&dir)).unwrap());
+        let store = Arc::new(open_when_closed(&store_in(&dir)));
         let recovery_mode =
             RecoveryMode::from_origin(build, store.permission_recovery_reader_mode().ok());
         let (sender, calls) = mpsc::unbounded_channel();

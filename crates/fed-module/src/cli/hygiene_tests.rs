@@ -623,7 +623,7 @@ fn the_page_says_where_to_stop_alerts_after_removing_a_computer_on_a_phone() {
     let (_, unpair) = page.split_once("- **Unpair a device here.**").unwrap();
     let (unpair, _) = unpair.split_once("\n- **").unwrap();
     let advice = unpair.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(advice.contains("If you remove a computer on your phone, that computer still sends alerts to the phone. To stop the alerts, unpair the phone on that computer, too."));
+    assert!(advice.contains("If the phone can't reach the computer, or has an older version of the app, the alerts go on. To stop them, unpair the phone on that computer, too."));
 }
 
 #[test]
