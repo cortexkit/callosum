@@ -1,0 +1,202 @@
+//! The durable intent for cancelling an unfinished join on this computer.
+
+use super::*;
+use fed_core::frame::HubPin;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HubLeaveStatus {
+    None,
+    Intent(String),
+    Pending {
+        role_revision: u64,
+        leave: PendingHubLeave,
+    },
+    Finalized,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HubLeaveTargetRead {
+    NoRemoteChoice,
+    Unproved,
+    Remote(HubLeaveTarget),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubLeaveTarget {
+    pub role_revision: u64,
+    pub fingerprint: String,
+    pub generation: u64,
+    pub set_by: String,
+    pub pin: HubPin,
+    pub pairing: i64,
+    pub target_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubLeaveIntent {
+    pub request_key: String,
+    pub join_id: String,
+    pub fleet_id: String,
+    pub own_hub_id: String,
+    pub own_generation: Option<String>,
+    pub target: HubLeaveTarget,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HubLeaveBegin {
+    Saved,
+    Changed,
+    MoveHeld,
+    Outstanding(HubLeaveStatus),
+    SaveUnknown,
+}
+
+fn status(conn: &rusqlite::Connection) -> rusqlite::Result<HubLeaveStatus> {
+    if let Some(key) = conn
+        .query_row("SELECT request_key FROM hub_leave_intent", [], |row| {
+            row.get(0)
+        })
+        .optional()?
+    {
+        return Ok(HubLeaveStatus::Intent(key));
+    }
+    conn.query_row(
+        "SELECT d.finalized, d.request_key, d.reservation_id, d.own_hub_id, s.role_revision
+         FROM hub_detachment d JOIN hub_local_state s USING (singleton)",
+        [],
+        |row| {
+            if row.get::<_, bool>(0)? {
+                Ok(HubLeaveStatus::Finalized)
+            } else {
+                Ok(HubLeaveStatus::Pending {
+                    role_revision: sql_unsigned(row, 4)?,
+                    leave: PendingHubLeave {
+                        request_key: row.get(1)?,
+                        reservation_id: row.get(2)?,
+                        own_hub_id: row.get(3)?,
+                    },
+                })
+            }
+        },
+    )
+    .optional()
+    .map(|state| state.unwrap_or(HubLeaveStatus::None))
+}
+
+fn target(
+    conn: &rusqlite::Connection,
+    own: &str,
+    incarnation: &str,
+) -> rusqlite::Result<HubLeaveTargetRead> {
+    use HubLeaveTargetRead::*;
+    let Some(hub) = hub::read(conn)? else {
+        return Ok(NoRemoteChoice);
+    };
+    let Some(fingerprint) = hub.choice.fingerprint.filter(|fp| fp != own) else {
+        return Ok(NoRemoteChoice);
+    };
+    if hub.choice.kind != "computer" {
+        return Ok(NoRemoteChoice);
+    }
+    let Some(pin) = hub.pin else {
+        return Ok(Unproved);
+    };
+    // Resolve the fingerprint against the store under the same snapshot as the
+    // choice. A runtime roster entry could describe an earlier pairing.
+    let mut statement = conn.prepare_cached(
+        "SELECT peer_pubkey_hex, ceremony_counter FROM roster WHERE device_class = 'computer'",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let hex: String = row.get(0)?;
+        let Ok(peer) = PublicKey::from_hex(&hex) else {
+            continue;
+        };
+        if peer.fingerprint() != fingerprint {
+            continue;
+        }
+        let name_withheld = roster::learned_facts_conn(conn, &hex, incarnation)?
+            .is_some_and(|facts| facts.name_withheld);
+        let target_name = if name_withheld {
+            None
+        } else {
+            paired_devices::paired_device_name_conn(conn, peer)?
+        };
+        return Ok(Remote(HubLeaveTarget {
+            role_revision: hub_local::hello_role_state(conn)?.0,
+            fingerprint,
+            generation: hub.choice.generation,
+            set_by: hub.choice.set_by,
+            pin,
+            pairing: row.get(1)?,
+            target_name,
+        }));
+    }
+    Ok(Unproved)
+}
+
+impl FedStore {
+    pub fn hub_leave_status(&self) -> Result<HubLeaveStatus, StoreError> {
+        self.store.with_conn(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            status(&snapshot)
+        })
+    }
+
+    pub fn hub_leave_target(&self, own: &str) -> Result<HubLeaveTargetRead, StoreError> {
+        self.store.with_conn(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            target(&snapshot, own, self.incarnation())
+        })
+    }
+
+    /// Only a confirmed save permits a prepare. An error from COMMIT is distinct
+    /// from a failed insert: the caller must reread before touching this key.
+    pub fn hub_leave_begin(
+        &self,
+        own: &str,
+        intent: &HubLeaveIntent,
+    ) -> Result<HubLeaveBegin, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let state = status(&tx)?;
+            if state != HubLeaveStatus::None {
+                return Ok(HubLeaveBegin::Outstanding(state));
+            }
+            let earlier = hub_move::move_recovery(&tx)?;
+            if earlier.pending.is_some() || earlier.notification.is_some() {
+                return Ok(HubLeaveBegin::MoveHeld);
+            }
+            if !matches!(target(&tx, own, self.incarnation())?, HubLeaveTargetRead::Remote(current) if current == intent.target) {
+                return Ok(HubLeaveBegin::Changed);
+            }
+            let saved = &intent.target;
+            tx.execute(
+                "INSERT INTO hub_leave_intent (singleton, request_key, join_id, fleet_id, hub_id,
+                     own_hub_id, own_generation, fingerprint, generation, set_by, leaf_port, pairing, target_name)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                rusqlite::params![
+                    intent.request_key, intent.join_id, intent.fleet_id, saved.pin.spki_sha256,
+                    intent.own_hub_id, intent.own_generation, saved.fingerprint, sql_integer(saved.generation)?,
+                    saved.set_by, saved.pin.leaf_port, saved.pairing, saved.target_name,
+                ],
+            )?;
+            if let Err(error) = tx.commit() {
+                tracing::warn!(target: "store", %error, "could not confirm saving the intent to leave a main computer");
+                return Ok(HubLeaveBegin::SaveUnknown);
+            }
+            Ok(HubLeaveBegin::Saved)
+        })
+    }
+
+    /// Forget only the intent whose exact key Agents and Projects acknowledged.
+    pub fn hub_leave_forget_intent(&self, request_key: &str) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM hub_leave_intent WHERE request_key = ?1",
+                [request_key],
+            )?;
+            Ok(())
+        })
+    }
+}

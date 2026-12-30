@@ -23,7 +23,7 @@ use crate::{
     },
     store::{
         EffectiveHubChoice, EffectiveHubRole, HubMoveHold, HubMoveNotification, HubMovePlan,
-        HubMoveRefinement, HubMoveTarget, HubMoveWrite, PendingHubMove,
+        HubMoveRecovery, HubMoveRefinement, HubMoveTarget, HubMoveWrite, PendingHubMove,
     },
     subc::LocalManagementCallError,
     trust_confirmation::Question,
@@ -1237,6 +1237,16 @@ pub(super) async fn settle_previous(
     let Some(saved) = on_store(store, FedStore::hub_move_recovery).await else {
         return false;
     };
+    settle_saved(store, holds, health, saved).await
+}
+
+/// Settle a move snapshot read while holding the same hub-move lock used for delivery.
+pub(super) async fn settle_saved(
+    store: &Arc<FedStore>,
+    holds: &Arc<dyn MoveHolds>,
+    health: &HealthState,
+    saved: HubMoveRecovery,
+) -> bool {
     if let Some(pending) = saved.pending {
         if !cancel_key(store, holds, pending).await {
             return false;

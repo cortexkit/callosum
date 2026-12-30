@@ -108,6 +108,12 @@ pub use device_access::{DeviceAccessChoices, DeviceAccessEdit, DeviceAccessWrite
 mod hub;
 pub use hub::{hub_cli_chosen_fingerprint, hub_cli_has_paired_computer};
 
+#[path = "store/hub_leave.rs"]
+mod hub_leave;
+pub use hub_leave::{
+    HubLeaveBegin, HubLeaveIntent, HubLeaveStatus, HubLeaveTarget, HubLeaveTargetRead,
+};
+
 #[path = "store/hub_local.rs"]
 mod hub_local;
 pub use hub_local::{

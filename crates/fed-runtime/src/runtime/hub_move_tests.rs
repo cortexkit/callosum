@@ -5,6 +5,9 @@ use fed_core::frame::{HubAnnouncement, HubChoice};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
+#[path = "hub_leave_tests.rs"]
+mod hub_leave;
+
 const OTHER: &str = "11111111111111111111111111111111";
 /// Stands for the random request key in the published samples.
 const SAMPLE_KEY: &str = "0123456789abcdef0123456789abcdef";

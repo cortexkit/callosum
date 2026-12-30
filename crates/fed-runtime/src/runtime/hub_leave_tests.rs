@@ -1,0 +1,770 @@
+use super::*;
+use crate::runtime::hub_leave::{self as leave, AfterPrepare, ContinueLeave, PreparedLeave};
+use crate::store::HubLeaveStatus;
+use std::future::Future;
+
+const REMOTE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const OWN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const JOIN: &str = "cccccccccccccccccccccccccccccccc";
+const FLEET: &str = "dddddddddddddddddddddddddddddddd";
+const RESERVATION: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+const PREFLIGHT: &[&str] = &[
+    "ckbus.own_hub_read",
+    "ckbus.hub_status",
+    "hub.leave_preview",
+];
+
+type Scripted = Result<Value, ProviderError>;
+
+struct Services {
+    moves: Arc<Holds>,
+    calls: StdMutex<Vec<Value>>,
+    scripts: StdMutex<VecDeque<(&'static str, Scripted)>>,
+    requirements: StdMutex<Option<(ProviderRequirement, ProviderError)>>,
+    generation: u64,
+    join_id: StdMutex<&'static str>,
+}
+
+impl Services {
+    fn new(rig: &Rig) -> Arc<Self> {
+        Arc::new(Self {
+            moves: rig.holds.clone(),
+            calls: Default::default(),
+            scripts: Default::default(),
+            requirements: Default::default(),
+            generation: rig.choice().map_or(0, |choice| choice.generation),
+            join_id: StdMutex::new(JOIN),
+        })
+    }
+
+    fn script(&self, method: &'static str, reply: Scripted) {
+        self.scripts.lock().unwrap().push_back((method, reply));
+    }
+
+    fn take_calls(&self, expected: &[&str]) -> Vec<Value> {
+        let calls = std::mem::take(&mut *self.calls.lock().unwrap());
+        let methods: Vec<_> = calls
+            .iter()
+            .map(|call| call["method"].as_str().unwrap())
+            .collect();
+        assert_eq!(methods, expected);
+        calls
+    }
+}
+
+#[async_trait::async_trait]
+impl MoveHolds for Services {
+    async fn usable(&self) -> bool {
+        self.moves.usable().await
+    }
+
+    async fn call(&self, body: Vec<u8>) -> Result<Vec<u8>, LocalManagementCallError> {
+        MoveHolds::call(self.moves.as_ref(), body).await
+    }
+
+    async fn connect(
+        self: Arc<Self>,
+        requirement: ProviderRequirement,
+    ) -> Result<Box<dyn PinnedHolds>, ProviderError> {
+        if matches!(
+            requirement,
+            ProviderRequirement::TargetAdmission | ProviderRequirement::LegacyCancellation
+        ) {
+            return self.moves.clone().connect(requirement).await;
+        }
+        let mut next = self.requirements.lock().unwrap();
+        if next
+            .as_ref()
+            .is_some_and(|(wanted, _)| *wanted == requirement)
+        {
+            return Err(next.take().unwrap().1);
+        }
+        drop(next);
+        Ok(Box::new((self, requirement)))
+    }
+}
+
+#[async_trait::async_trait]
+impl PinnedHolds for (Arc<Services>, ProviderRequirement) {
+    async fn call(&self, request: HubRequest<'_>) -> Result<HubReply, ProviderError> {
+        let services = &self.0;
+        let value: Value = serde_json::from_slice(&request.encode()?).unwrap();
+        let method = value["method"].as_str().unwrap();
+        assert_eq!(
+            method.starts_with("ckbus."),
+            self.1 == ProviderRequirement::OwnHubRead
+        );
+        services.calls.lock().unwrap().push(value.clone());
+        let mut scripts = services.scripts.lock().unwrap();
+        let answer = if scripts.front().is_some_and(|(wanted, _)| *wanted == method) {
+            scripts.pop_front().unwrap().1?
+        } else {
+            match method {
+                "ckbus.own_hub_read" => json!({"own_hub":{"hub_id":OWN,"generation":"007"}}),
+                "ckbus.hub_status" => {
+                    json!({"linked":true,"generation":services.generation.to_string(),"hub":{"id":REMOTE},"unrelated":1})
+                }
+                "hub.leave_preview" => {
+                    json!({"result":{"hub_id":REMOTE,"installed_hub_id":OWN,"join_id":*services.join_id.lock().unwrap(),"fleet_id":FLEET}})
+                }
+                "hub.leave_prepare" => {
+                    json!({"result":{"reservation_id":RESERVATION,"installed_hub_id":OWN}})
+                }
+                "hub.leave_abort" => json!({"result":{}}),
+                _ => panic!("unexpected call: {method}"),
+            }
+        };
+        request.decode_success(&serde_json::to_vec(&answer).unwrap())
+    }
+}
+
+fn joined(tag: &str) -> Rig {
+    let rig = Rig::new(tag);
+    rig.choose(Some(&rig.peer.fingerprint()));
+    rig.sql(
+        "INSERT OR REPLACE INTO paired_devices (public_key_hex, name, bind_session)
+             SELECT peer_pubkey_hex, 'Studio', 'studio' FROM roster",
+    );
+    rig.sql(&format!(
+        "UPDATE hub SET spki_sha256 = '{REMOTE}', leaf_port = 4000"
+    ));
+    rig
+}
+
+async fn ask<F, Fut>(rig: &Rig, services: &Arc<Services>, confirm: F) -> HandlerOutcome
+where
+    F: FnOnce(Question) -> Fut,
+    Fut: Future<Output = Result<(), OperatorConfirmError>>,
+{
+    leave::direct(
+        Some(rig.f.runtime.clone()),
+        Some(&Principal::Direct),
+        &json!({"params":{}}),
+        HubLeaveActivation::for_test(true),
+        Some(services.clone()),
+        confirm,
+        None,
+    )
+    .await
+}
+
+fn no_question(_: Question) -> std::future::Ready<Result<(), OperatorConfirmError>> {
+    panic!("must not ask")
+}
+
+fn provider_refusal(code: &str) -> ProviderError {
+    ProviderError::Refused {
+        code: code.into(),
+        hold_until_ms: None,
+        retry_after_ms: None,
+    }
+}
+
+#[tokio::test]
+async fn hub_leave_requires_one_real_answer_even_when_confirmation_setting_is_off() {
+    let rig = joined("leave-question");
+    let services = Services::new(&rig);
+    rig.f
+        .apply_settings(json!({"devices":{"confirm_hub_change":false}}));
+    for refusal in [
+        OperatorConfirmError::Declined,
+        OperatorConfirmError::PresenceUnsupportedPlatform,
+    ] {
+        let mut questions = 0;
+        let answer = ask(&rig, &services, |question| {
+            questions += 1;
+            assert_eq!(question.english(), "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.");
+            assert_eq!(rig.store().hub_leave_status().unwrap(), HubLeaveStatus::None);
+            services.take_calls(PREFLIGHT);
+            std::future::ready(Err(refusal))
+        }).await;
+        assert_eq!(error(answer).0, crate::trust_confirmation::REFUSED);
+        assert_eq!(questions, 1);
+        services.take_calls(&[]);
+        assert_eq!(
+            rig.store().hub_leave_status().unwrap(),
+            HubLeaveStatus::None
+        );
+    }
+}
+
+#[tokio::test]
+async fn hub_leave_checks_the_complete_proof_before_asking() {
+    let rig = joined("leave-proof");
+    let services = Services::new(&rig);
+    for (method, reply) in [
+        (
+            "ckbus.hub_status",
+            json!({"linked":false,"generation":services.generation.to_string()}),
+        ),
+        (
+            "ckbus.hub_status",
+            json!({"linked":true,"hub":{"id":OWN},"generation":services.generation.to_string()}),
+        ),
+        (
+            "ckbus.hub_status",
+            json!({"linked":true,"hub":{"id":REMOTE},"generation":format!("0{}", services.generation)}),
+        ),
+        (
+            "hub.leave_preview",
+            json!({"result":{"hub_id":OWN,"installed_hub_id":OWN,"join_id":JOIN,"fleet_id":FLEET}}),
+        ),
+        (
+            "hub.leave_preview",
+            json!({"result":{"hub_id":REMOTE,"installed_hub_id":REMOTE,"join_id":JOIN,"fleet_id":FLEET}}),
+        ),
+    ] {
+        services.script(method, Ok(reply));
+        assert_eq!(
+            error(ask(&rig, &services, no_question).await).0,
+            "join_report_changed"
+        );
+        services.take_calls(PREFLIGHT);
+        assert_eq!(
+            rig.store().hub_leave_status().unwrap(),
+            HubLeaveStatus::None
+        );
+    }
+    rig.sql(&format!("INSERT INTO hub_move_binding (singleton, request_key, target_fingerprint, null_acknowledged) VALUES (1, '{JOIN}', '{}', 1);
+        UPDATE hub SET spki_sha256 = NULL, leaf_port = NULL", rig.peer.fingerprint()));
+    assert_eq!(
+        error(ask(&rig, &services, no_question).await).0,
+        "join_report_changed"
+    );
+    services.take_calls(PREFLIGHT);
+    assert!(rig.store().hub_move_recovery().unwrap().null_binding);
+    assert_eq!(
+        rig.store().hub_leave_status().unwrap(),
+        HubLeaveStatus::None
+    );
+    rig.sql(&format!(
+        "UPDATE hub SET spki_sha256 = '{REMOTE}', leaf_port = 4000"
+    ));
+    let answer = ask(&rig, &services, |_| async {
+        Err(OperatorConfirmError::Declined)
+    })
+    .await;
+    assert_eq!(error(answer).0, crate::trust_confirmation::REFUSED);
+    services.take_calls(PREFLIGHT);
+}
+
+#[tokio::test]
+async fn hub_leave_classifies_unavailable_programs_and_refusals() {
+    let rig = joined("leave-refusals");
+    let services = Services::new(&rig);
+    for (requirement, expected_calls, program) in [
+        (
+            ProviderRequirement::OwnHubRead,
+            &PREFLIGHT[..0],
+            "CortexKit",
+        ),
+        (
+            ProviderRequirement::Leave,
+            &PREFLIGHT[..2],
+            "Agents and Projects",
+        ),
+    ] {
+        for (why, expected) in [
+            (ProviderError::Unavailable, "hub_not_ready"),
+            (ProviderError::Unsupported, "hub_leave_unavailable"),
+        ] {
+            *services.requirements.lock().unwrap() = Some((requirement, why));
+            let answer = ask(&rig, &services, no_question).await;
+            if expected == "hub_leave_unavailable" {
+                assert!(
+                    matches!(&answer, HandlerOutcome::Error { message, .. } if message.contains(program))
+                );
+            }
+            assert_eq!(error(answer), (expected.into(), Value::Null));
+            services.take_calls(expected_calls);
+        }
+    }
+
+    for (method, answers, calls, program) in [
+        (
+            PREFLIGHT[0],
+            vec![
+                (Ok(json!({"own_hub":null})), "hub_record_unreadable"),
+                (
+                    Err(provider_refusal("hub_record_unreadable")),
+                    "hub_record_unreadable",
+                ),
+                (
+                    Ok(json!({"own_hub":{"hub_id":OWN,"generation":7}})),
+                    "fed_target_unavailable",
+                ),
+            ],
+            &PREFLIGHT[..1],
+            "CortexKit",
+        ),
+        (
+            PREFLIGHT[2],
+            [
+                "no_join_pending",
+                "join_not_cancellable",
+                "hub_has_other_members",
+                "join_report_changed",
+                "hub_move_held",
+                "request_key_reused",
+                "hub_not_ready",
+            ]
+            .into_iter()
+            .map(|code| (Err(provider_refusal(code)), code))
+            .collect(),
+            PREFLIGHT,
+            "Agents and Projects",
+        ),
+    ] {
+        for (reply, expected) in answers.into_iter().chain([
+            (
+                Err(ProviderError::NotSent(Some("target_changed".into()))),
+                "hub_not_ready",
+            ),
+            (Err(ProviderError::Unclear(None)), "hub_not_ready"),
+            (Err(provider_refusal("not_ready")), "hub_not_ready"),
+            (
+                Err(provider_refusal("remote_secret_code")),
+                "fed_target_unavailable",
+            ),
+            (
+                Err(provider_refusal("caller_forbidden")),
+                "fed_target_unavailable",
+            ),
+            (
+                Err(ProviderError::NotSent(Some("caller_forbidden".into()))),
+                "fed_target_unavailable",
+            ),
+        ]) {
+            services.script(method, reply);
+            let answer = ask(&rig, &services, no_question).await;
+            if expected == "fed_target_unavailable" {
+                assert!(
+                    matches!(&answer, HandlerOutcome::Error { message, .. } if message.contains(program) && !message.contains("remote_secret_code"))
+                );
+            }
+            assert_eq!(error(answer), (expected.into(), Value::Null));
+            services.take_calls(calls);
+            assert_eq!(
+                rig.store().hub_leave_status().unwrap(),
+                HubLeaveStatus::None
+            );
+        }
+    }
+
+    let disabled = leave::direct(
+        Some(rig.f.runtime.clone()),
+        Some(&Principal::Direct),
+        &json!({"params":{}}),
+        HubLeaveActivation::for_test(false),
+        Some(services.clone()),
+        no_question,
+        None,
+    )
+    .await;
+    assert_eq!(error(disabled).0, "hub_leave_unavailable");
+    let absent = leave::direct(
+        None,
+        Some(&Principal::Direct),
+        &json!({"params":{}}),
+        HubLeaveActivation::for_test(true),
+        Some(services.clone()),
+        no_question,
+        None,
+    )
+    .await;
+    assert_eq!(error(absent).0, "fed_not_ready");
+    let unauthorized = leave::direct(
+        Some(rig.f.runtime.clone()),
+        None,
+        &json!({"params":{}}),
+        HubLeaveActivation::for_test(true),
+        Some(services.clone()),
+        no_question,
+        None,
+    )
+    .await;
+    assert_eq!(error(unauthorized).0, "fed_not_authorized");
+    rig.choose(Some(&rig.own()));
+    assert_eq!(
+        error(ask(&rig, &services, no_question).await).0,
+        "no_join_pending"
+    );
+    services.take_calls(&[]);
+    rig.sql("ALTER TABLE hub_leave_intent RENAME TO unreadable_leave_intent");
+    assert_eq!(
+        error(ask(&rig, &services, no_question).await).0,
+        "fed_store_error"
+    );
+    services.take_calls(&[]);
+}
+
+#[tokio::test]
+async fn hub_leave_revalidates_the_confirmed_choice_pin_pairing_and_name_before_preparing() {
+    let rig = joined("leave-race");
+    let services = Services::new(&rig);
+    let peer = rig.peer.to_hex();
+    let fingerprint = rig.peer.fingerprint();
+    for (change, restore) in [
+        (format!("UPDATE paired_devices SET name = 'Renamed' WHERE public_key_hex = '{peer}'"),
+         format!("UPDATE paired_devices SET name = 'Studio' WHERE public_key_hex = '{peer}'")),
+        (format!("UPDATE hub SET spki_sha256 = '{OWN}'"), format!("UPDATE hub SET spki_sha256 = '{REMOTE}'")),
+        (format!("UPDATE hub SET fingerprint = '{}'", rig.own()), format!("UPDATE hub SET fingerprint = '{fingerprint}'")),
+        (format!("UPDATE roster SET ceremony_counter = ceremony_counter + 1 WHERE peer_pubkey_hex = '{peer}'"),
+         String::new()),
+        ("UPDATE hub SET generation = generation + 1".into(), "UPDATE hub SET generation = generation - 1".into()),
+        (format!("UPDATE hub SET set_by = '{JOIN}'"), format!("UPDATE hub SET set_by = '{}'", rig.own())),
+    ] {
+        let answer = ask(&rig, &services, |_| {
+            rig.sql(&change);
+            std::future::ready(Ok(()))
+        }).await;
+        assert_eq!(error(answer).0, "join_report_changed", "{change}");
+        services.take_calls(PREFLIGHT);
+        assert_eq!(rig.store().hub_leave_status().unwrap(), HubLeaveStatus::None);
+        rig.sql(&restore);
+    }
+    rig.bind_peer_machine(JOIN);
+    let withheld = ask(&rig, &services, |question| {
+        assert!(question.english().contains("Studio"));
+        let attempt = rig.store().hub_hello_attempt(rig.peer).unwrap();
+        rig.store()
+            .record_session_facts(
+                rig.peer,
+                attempt.pairing.unwrap(),
+                attempt,
+                &HelloAnnouncement {
+                    machine_id: Some(FLEET.into()),
+                    ..Default::default()
+                },
+                fed_core::time::now_ms(),
+            )
+            .unwrap();
+        std::future::ready(Ok(()))
+    })
+    .await;
+    assert_eq!(error(withheld).0, "join_report_changed");
+    services.take_calls(PREFLIGHT);
+    assert_eq!(
+        rig.store().hub_leave_status().unwrap(),
+        HubLeaveStatus::None
+    );
+    let answer = ask(&rig, &services, |question| {
+        assert_eq!(question.english(), "Stop joining the other computer and use this computer's own hub again? Your other computers don't change.");
+        std::future::ready(Err(OperatorConfirmError::Declined))
+    }).await;
+    assert_eq!(error(answer).0, crate::trust_confirmation::REFUSED);
+    services.take_calls(PREFLIGHT);
+}
+
+#[tokio::test]
+async fn hub_leave_settles_move_work_before_and_after_the_question() {
+    let rig = joined("leave-move-held");
+    let services = Services::new(&rig);
+    let pending = format!("INSERT INTO hub_move_pending (singleton, request_key, target_admission) VALUES (1, '{JOIN}', 1)");
+    rig.sql(&pending);
+    rig.holds.absent.store(true, Ordering::SeqCst);
+    assert_eq!(
+        error(ask(&rig, &services, no_question).await).0,
+        "hub_move_held"
+    );
+    services.take_calls(&[]);
+    rig.holds.absent.store(false, Ordering::SeqCst);
+    let answer = ask(&rig, &services, |_| {
+        rig.holds
+            .assert_calls(&["hub.cancel_move"], "settled before asking");
+        assert!(rig.store().hub_move_recovery().unwrap().pending.is_none());
+        rig.sql(&pending);
+        rig.holds.absent.store(true, Ordering::SeqCst);
+        std::future::ready(Ok(()))
+    })
+    .await;
+    assert_eq!(error(answer).0, "hub_move_held");
+    assert_eq!(
+        rig.store()
+            .hub_move_recovery()
+            .unwrap()
+            .pending
+            .unwrap()
+            .request_key,
+        JOIN
+    );
+    assert_eq!(
+        rig.store().hub_leave_status().unwrap(),
+        HubLeaveStatus::None
+    );
+    services.take_calls(PREFLIGHT);
+    rig.sql(&format!("DELETE FROM hub_move_pending;
+        INSERT INTO hub_move_binding (singleton, request_key, target_fingerprint) VALUES (1, '{JOIN}', '{}')", rig.peer.fingerprint()));
+    assert_eq!(
+        error(ask(&rig, &services, no_question).await).0,
+        "hub_move_held"
+    );
+    assert!(rig
+        .store()
+        .hub_move_recovery()
+        .unwrap()
+        .notification
+        .is_some());
+    services.take_calls(&[]);
+}
+
+#[tokio::test]
+async fn hub_leave_waits_for_a_running_admission_then_uses_its_committed_choice() {
+    let rig = joined("leave-running-move");
+    let services = Services::new(&rig);
+    let gate = Arc::new(Semaphore::new(0));
+    *rig.holds.gate.lock().unwrap() = Some(gate.clone());
+    let moving = rig.start(rig.to_self());
+    tokio::time::timeout(SOON, rig.holds.entered.notified())
+        .await
+        .unwrap();
+    let leaving = ask(&rig, &services, no_question);
+    tokio::pin!(leaving);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), &mut leaving)
+            .await
+            .is_err()
+    );
+    services.take_calls(&[]);
+    gate.add_permits(1);
+    assert_done(tokio::time::timeout(SOON, moving).await.unwrap().unwrap());
+    assert_eq!(
+        error(tokio::time::timeout(SOON, leaving).await.unwrap()).0,
+        "no_join_pending"
+    );
+    services.take_calls(&[]);
+    rig.holds
+        .assert_calls(&["hub.admit_move"], "leave must not abort the running move");
+}
+
+#[derive(Default)]
+struct PreparedProbe {
+    arrived: Notify,
+    resume: Notify,
+}
+
+#[async_trait::async_trait]
+impl ContinueLeave for PreparedProbe {
+    async fn prepared(
+        &self,
+        runtime: &Arc<RendezvousRuntime>,
+        _holds: &Arc<dyn MoveHolds>,
+        prepared: &PreparedLeave<'_>,
+    ) -> AfterPrepare {
+        let store = &runtime.shared.store;
+        assert!(store.hub_move_turn.try_lock().is_err());
+        assert_eq!(
+            store.hub_leave_status().unwrap(),
+            HubLeaveStatus::Intent(prepared.intent.request_key.clone())
+        );
+        assert_eq!(prepared.intent.join_id, JOIN);
+        assert_eq!(prepared.intent.own_generation.as_deref(), Some("007"));
+        assert_eq!(prepared.reservation_id, RESERVATION);
+        self.arrived.notify_one();
+        self.resume.notified().await;
+        AfterPrepare::Abort(crate::sharing::error(
+            "join_report_changed",
+            "The join changed.",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn hub_leave_keeps_the_confirmed_join_and_prepared_work_outlives_the_caller() {
+    let rig = joined("leave-owned-prepare");
+    let services = Services::new(&rig);
+    services.script(
+        "hub.leave_prepare",
+        Err(provider_refusal("join_report_changed")),
+    );
+    let replaced = ask(&rig, &services, |_| {
+        *services.join_id.lock().unwrap() = FLEET;
+        std::future::ready(Ok(()))
+    })
+    .await;
+    assert_eq!(error(replaced).0, "join_report_changed");
+    let calls = services.take_calls(&[
+        PREFLIGHT[0],
+        PREFLIGHT[1],
+        PREFLIGHT[2],
+        "hub.leave_prepare",
+        "hub.leave_abort",
+    ]);
+    assert_eq!(calls[3]["params"]["join_id"], JOIN);
+    assert_eq!(
+        calls[3]["params"]["request_key"],
+        calls[4]["params"]["request_key"]
+    );
+    assert_eq!(
+        rig.store().hub_leave_status().unwrap(),
+        HubLeaveStatus::None
+    );
+    *services.join_id.lock().unwrap() = JOIN;
+
+    let probe = Arc::new(PreparedProbe::default());
+    let joining = tokio::spawn({
+        let runtime = rig.f.runtime.clone();
+        let services = services.clone();
+        let probe = probe.clone();
+        async move {
+            leave::direct(
+                Some(runtime),
+                Some(&Principal::Direct),
+                &json!({"params":{}}),
+                HubLeaveActivation::for_test(true),
+                Some(services.clone()),
+                |_| async { Ok(()) },
+                Some(probe),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(SOON, probe.arrived.notified())
+        .await
+        .unwrap();
+    let calls = services.take_calls(&[
+        PREFLIGHT[0],
+        PREFLIGHT[1],
+        PREFLIGHT[2],
+        "hub.leave_prepare",
+    ]);
+    let sent = &calls[3]["params"];
+    assert_eq!(sent["join_id"], JOIN);
+    let key = sent["request_key"].as_str().unwrap();
+    let conn = rusqlite::Connection::open(&rig.account.path).unwrap();
+    let saved: (String, String, String, String, String, String) = conn.query_row(
+        "SELECT request_key, join_id, fleet_id, hub_id, own_hub_id, own_generation FROM hub_leave_intent",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+    ).unwrap();
+    assert_eq!(
+        (&*saved.0, &*saved.1, &*saved.2, &*saved.3, &*saved.4, &*saved.5),
+        (key, JOIN, FLEET, REMOTE, OWN, "007")
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM hub_detachment", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    joining.abort();
+    assert!(joining.await.unwrap_err().is_cancelled());
+    assert!(rig.store().hub_move_turn.try_lock().is_err());
+    probe.resume.notify_one();
+    let _turn = tokio::time::timeout(SOON, rig.store().hub_move_turn.lock())
+        .await
+        .unwrap();
+    let calls = services.take_calls(&["hub.leave_abort"]);
+    assert_eq!(calls[0]["params"]["request_key"], key);
+    assert_eq!(
+        rig.store().hub_leave_status().unwrap(),
+        HubLeaveStatus::None
+    );
+}
+
+#[tokio::test]
+async fn hub_leave_never_prepares_after_a_failed_or_uncertain_intent_save() {
+    let rig = joined("leave-intent-save");
+    let services = Services::new(&rig);
+    rig.sql(
+        "CREATE TRIGGER refused_intent BEFORE INSERT ON hub_leave_intent
+              BEGIN SELECT RAISE(FAIL, 'refuse intent'); END",
+    );
+    let answer = ask(&rig, &services, |_| async { Ok(()) }).await;
+    assert_eq!(error(answer).0, "fed_store_error");
+    services.take_calls(PREFLIGHT);
+    assert_eq!(
+        rig.store().hub_leave_status().unwrap(),
+        HubLeaveStatus::None
+    );
+
+    // Let the insert succeed but make COMMIT itself return an error.
+    rig.sql("DROP TRIGGER refused_intent;
+        CREATE TABLE leave_test_parent (id INTEGER PRIMARY KEY);
+        CREATE TABLE leave_test_child (id INTEGER REFERENCES leave_test_parent(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER refused_intent AFTER INSERT ON hub_leave_intent
+        BEGIN INSERT INTO leave_test_child VALUES (1); END");
+    let answer = ask(&rig, &services, |_| async { Ok(()) }).await;
+    assert_eq!(error(answer).0, "hub_leave_pending");
+    services.take_calls(PREFLIGHT);
+    assert_eq!(
+        rig.store().hub_leave_status().unwrap(),
+        HubLeaveStatus::None
+    );
+    rig.sql("DROP TRIGGER refused_intent");
+
+    // Once the save is confirmed again, an unusable reservation aborts the
+    // exact key that was prepared, and keeps the shared choice.
+    services.script(
+        "hub.leave_prepare",
+        Ok(json!({"result":{"reservation_id":RESERVATION,"installed_hub_id":REMOTE}})),
+    );
+    let before = rig.choice();
+    let answer = ask(&rig, &services, |_| async { Ok(()) }).await;
+    assert_eq!(error(answer).0, "join_report_changed");
+    let calls = services.take_calls(&[
+        PREFLIGHT[0],
+        PREFLIGHT[1],
+        PREFLIGHT[2],
+        "hub.leave_prepare",
+        "hub.leave_abort",
+    ]);
+    assert_eq!(
+        calls[3]["params"]["request_key"],
+        calls[4]["params"]["request_key"]
+    );
+    assert_eq!(
+        rig.store().hub_leave_status().unwrap(),
+        HubLeaveStatus::None
+    );
+    assert_eq!(rig.choice(), before);
+}
+
+#[tokio::test]
+async fn hub_leave_reconciles_a_landed_save_only_by_its_exact_key() {
+    use crate::store::{HubLeaveBegin, HubLeaveIntent, HubLeaveTargetRead};
+
+    let rig = joined("leave-unknown-save-key");
+    let services = Services::new(&rig);
+    let holds: Arc<dyn MoveHolds> = services.clone();
+    let store = rig.store();
+    let _turn = store.hub_move_turn.lock().await;
+    let own = rig.own();
+    let HubLeaveTargetRead::Remote(target) = store.hub_leave_target(&own).unwrap() else {
+        panic!("expected a remote main computer");
+    };
+    // Simulate the write reaching SQLite but its caller not receiving the result.
+    let intent = HubLeaveIntent {
+        request_key: JOIN.into(),
+        join_id: JOIN.into(),
+        fleet_id: FLEET.into(),
+        own_hub_id: OWN.into(),
+        own_generation: None,
+        target,
+    };
+    assert_eq!(
+        store.hub_leave_begin(&own, &intent).unwrap(),
+        HubLeaveBegin::Saved
+    );
+    leave::reconcile_intent_save(store, &holds, FLEET).await;
+    services.take_calls(&[]);
+    assert_eq!(
+        store.hub_leave_status().unwrap(),
+        HubLeaveStatus::Intent(JOIN.into())
+    );
+    services.script("hub.leave_abort", Ok(json!({}))); // Bare success is not an acknowledgment.
+    leave::reconcile_intent_save(store, &holds, JOIN).await;
+    assert_eq!(
+        services.take_calls(&["hub.leave_abort"])[0]["params"]["request_key"],
+        JOIN
+    );
+    assert_eq!(
+        store.hub_leave_status().unwrap(),
+        HubLeaveStatus::Intent(JOIN.into())
+    );
+    leave::reconcile_intent_save(store, &holds, JOIN).await;
+    assert_eq!(
+        services.take_calls(&["hub.leave_abort"])[0]["params"]["request_key"],
+        JOIN
+    );
+    assert_eq!(store.hub_leave_status().unwrap(), HubLeaveStatus::None);
+}

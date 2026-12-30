@@ -163,27 +163,14 @@ pub(crate) enum HubRequest<'a> {
         request_key: &'a str,
         target_hub_id: Option<&'a str>,
     },
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "The leave workflow will request a preview")
-    )]
     LeavePreview,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "The leave workflow will request a reservation")
-    )]
     LeavePrepare {
         request_key: &'a str,
         preview: &'a LeavePreview,
     },
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "The leave workflow will abort unfinished prepares"
-        )
-    )]
-    LeaveAbort { request_key: &'a str },
+    LeaveAbort {
+        request_key: &'a str,
+    },
     #[cfg_attr(
         not(test),
         expect(
@@ -195,18 +182,7 @@ pub(crate) enum HubRequest<'a> {
         request_key: &'a str,
         reservation_id: &'a str,
     },
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "The leave workflow will prove the installed bus hub"
-        )
-    )]
     OwnHubRead,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "The leave workflow will prove the bus link")
-    )]
     HubStatus,
 }
 

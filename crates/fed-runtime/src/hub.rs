@@ -343,7 +343,6 @@ pub(crate) enum HubQuestion<'a> {
         paired_name: Option<&'a str>,
         name_withheld: bool,
     },
-    #[allow(dead_code, reason = "the leave workflow will ask this question")]
     Leave {
         paired_name: Option<&'a str>,
         name_withheld: bool,
