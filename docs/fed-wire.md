@@ -1614,15 +1614,16 @@ profile load. Computer-class module-route permission is not exposure authority,
 and the never-federate list still applies.
 
 **Callosum's own approval operations.** Callosum serves `callosum.consent_key_register`
-and `callosum.consent_key_remove` (kind `mutate`) and `callosum.consent_key_status`
-(kind `query`) without an entry in the peer's exposure. The call-shape, mgmt-v1,
+and `callosum.consent_key_remove` (kind `mutate`), and `callosum.consent_key_status`
+and `callosum.approval_key_standing` (kind `query`), without an entry in the
+peer's exposure. The call-shape, mgmt-v1,
 never-federate, mutability and ledger rules apply as to any management call.
 Callosum rechecks that the peer is still allowed to call the operation just
-before dispatch. All three are admitted
+before dispatch. All four are admitted
 for a verified roster `phone` whose current session's release-build proof
 verified (§3.6.1; routes carry `build_class: production`). A verified roster
-`app` can call status, remove, and the presence watch and answer (push-wire.md), without
-build proof, but cannot register directly. The operations of a device's second key,
+`app` can call status, remove, standing, and the presence watch and answer
+(push-wire.md), without build proof, but cannot register directly. The operations of a device's second key,
 `callosum.tap_key_register` (kind `mutate`) and `callosum.tap_key_status` (kind
 `query`), are admitted and offered like the status read, so an app can call both.
 The presence request status query
@@ -1702,9 +1703,12 @@ sign the same settings-change statement (`ck-config-consent/v3`; see
   The phone reads it after connecting and registers when it sees `none` or a
   fingerprint that is not its own key's.
 
-  From 0.1.13 a registered key also has `approving`, which says whether the
-  CortexKit service on this computer counts what the key signs. The service keeps
-  its own list of the keys that may approve:
+- `callosum.approval_key_standing {}`: reads whether the CortexKit service on
+  this computer counts what the registered approval key signs. The reply is
+  `{"approving":"<value>","fingerprint":"<64 lowercase hex>"}`, with the
+  fingerprint of the registered key. `no_key` omits `fingerprint`. The local
+  query `callosum.local_approval_key_standing` (push-wire.md) uses the same reply.
+  The service keeps its own list of the keys that may approve:
   - `"counts"`: an approval with this key counts.
   - `"waits"`: a person still has to say yes to this key. The service asks after
     the first approval that this device signs, on the computer and on other
@@ -1713,16 +1717,19 @@ sign the same settings-change statement (`ck-config-consent/v3`; see
   - `"not_listed"`: the service doesn't have the key, for example because a
     person said no to it. Its approvals don't count. The app registers the same
     key again only when the person asks for that, never by itself.
+  - `"not_known"`: the computer can't say, because the service is older,
+    didn't answer in time, or isn't available. Never read this as “doesn't count”.
+  - `"no_key"`: no key is registered, so the computer does not ask the service.
 
-  The service's list never changes `state`: a key that the service doesn't have
-  stays `registered` here, so an app that registers at `none` doesn't bring back
-  a key that a person said no to.
+  The service's list never changes `state` in `callosum.consent_key_status`:
+  a key that the service doesn't have stays `registered` there, so an app that
+  registers at `none` doesn't bring back a key that a person said no to.
 
-  The member is absent when the computer can't say, because its service is older
-  or didn't answer in time. Absent never means that the key doesn't count. The
-  computer asks the service at each read, so an app that shows the state reads it
-  again when its page opens. An app ignores a value it doesn't know, as if the
-  member were absent.
+  An app checks the catalog for this query and reads it when its page opens.
+  The computer asks the service at each read for a registered key. An app treats
+  an unknown `approving` value as `not_known` and ignores unknown reply members.
+  The paired query has the same refusals as `callosum.tap_key_status`.
+  See `test-vectors/approval-key-standing-v1/` for samples.
 - `callosum.consent_key_remove {}`: deletes only the approval key of the calling
   device's current pairing without prompting. It answers `{"state":"removed"}`
   if a key was deleted or `{"state":"none"}` if none was registered. No other

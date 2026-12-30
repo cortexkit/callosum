@@ -844,6 +844,11 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
+                    name: fed_module::local_approval_key::STANDING.into(),
+                    description: Some("Reads whether the service counts the trusted desktop's local approval key.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
                     name: fed_module::local_approval_key::REMOVE.into(),
                     description: Some("Removes the trusted desktop's local approval key.".into()),
                     kind: ManagementOperationKind::Mutate,
@@ -3120,6 +3125,7 @@ impl ModuleHandler for FedModuleHandler {
             }
             fed_module::local_approval_key::REGISTER
             | fed_module::local_approval_key::STATUS
+            | fed_module::local_approval_key::STANDING
             | fed_module::local_approval_key::REMOVE => {
                 let computer = self
                     .state
@@ -5324,6 +5330,11 @@ mod tests {
                 json!({"method": fed_module::tap_key::STATUS, "params": {}}),
                 "fed_bad_request",
             ),
+            (
+                app,
+                json!({"method": fed_module::consent_key::STANDING_OPERATION, "params": {}}),
+                "fed_bad_request",
+            ),
             // A refused remote-providers call is logged like every other.
             (
                 direct,
@@ -5356,6 +5367,11 @@ mod tests {
             ),
             (fed_module::tap_key::REGISTER, "direct", "fed_bad_request"),
             (fed_module::tap_key::STATUS, "direct", "fed_bad_request"),
+            (
+                fed_module::consent_key::STANDING_OPERATION,
+                "direct",
+                "fed_bad_request",
+            ),
             (
                 REMOTE_PROVIDERS_READ_OPERATION,
                 "direct",
@@ -5441,6 +5457,7 @@ mod tests {
         for method in [
             fed_module::local_approval_key::REGISTER,
             fed_module::local_approval_key::STATUS,
+            fed_module::local_approval_key::STANDING,
             fed_module::local_approval_key::REMOVE,
             fed_module::tap_key::LOCAL_REGISTER,
             fed_module::tap_key::LOCAL_STATUS,
@@ -5450,6 +5467,7 @@ mod tests {
         }
         for method in [
             fed_module::local_approval_key::STATUS,
+            fed_module::local_approval_key::STANDING,
             fed_module::local_approval_key::REMOVE,
             fed_module::tap_key::LOCAL_STATUS,
         ] {

@@ -45,14 +45,14 @@ pub const LOCAL_STATUS: &str = "callosum.local_tap_key_status";
 /// A refusal in the words of the wire, before it gets its form for a peer or a
 /// local caller.
 #[derive(Debug, PartialEq, Eq)]
-struct Refused {
+pub(crate) struct Refused {
     code: &'static str,
     message: &'static str,
     reason: Option<&'static str>,
 }
 
 impl Refused {
-    fn invalid(message: &'static str) -> Self {
+    pub(crate) fn invalid(message: &'static str) -> Self {
         Self {
             code: "tap_key_invalid",
             message,
@@ -60,7 +60,7 @@ impl Refused {
         }
     }
 
-    fn unavailable(message: &'static str) -> Self {
+    pub(crate) fn unavailable(message: &'static str) -> Self {
         Self {
             code: "tap_key_unavailable",
             message,
@@ -74,6 +74,14 @@ impl Refused {
             message: "the certificates of this second key were refused",
             reason: Some(reason),
         }
+    }
+
+    pub(crate) fn into_peer_error(self) -> DispatchOutcome {
+        let mut body = json!({"code": self.code, "message": self.message});
+        if let Some(reason) = self.reason {
+            body["detail"] = json!({"reason": reason});
+        }
+        DispatchOutcome::ModuleError(serde_json::to_vec(&body).expect("JSON values serialize"))
     }
 }
 
@@ -144,15 +152,7 @@ pub(crate) async fn serve_peer(
     };
     let mut reply = match served {
         Ok(reply) => reply,
-        Err(refused) => {
-            let mut body = json!({"code": refused.code, "message": refused.message});
-            if let Some(reason) = refused.reason {
-                body["detail"] = json!({"reason": reason});
-            }
-            return DispatchOutcome::ModuleError(
-                serde_json::to_vec(&body).expect("JSON values serialize"),
-            );
-        }
+        Err(refused) => return refused.into_peer_error(),
     };
     reply["computer"] = json!(computer.to_hex());
     reply["device_fingerprint"] = json!(peer.fingerprint());

@@ -533,6 +533,7 @@ async fn a_late_verified_assertion_resends_the_catalog_with_consent_key_and_swit
             {"name": REGISTER_OPERATION, "kind": "mutate"},
             {"name": STATUS_OPERATION, "kind": "query"},
             {"name": REMOVE_OPERATION, "kind": "mutate"},
+            {"name": crate::consent_key::STANDING_OPERATION, "kind": "query"},
             {"name": crate::tap_key::REGISTER, "kind": "mutate"},
             {"name": crate::tap_key::STATUS, "kind": "query"},
             {"name": "callosum.own_declared_operations_read", "kind": "query"},

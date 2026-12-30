@@ -35,9 +35,15 @@ pub const REGISTER_OPERATION: &str = "callosum.consent_key_register";
 pub const STATUS_OPERATION: &str = "callosum.consent_key_status";
 /// Remove the key held by the calling device's current pairing.
 pub const REMOVE_OPERATION: &str = "callosum.consent_key_remove";
+/// Read whether the service counts the registered approval key.
+pub const STANDING_OPERATION: &str = "callosum.approval_key_standing";
 /// The fixed list of operations admitted without an exposure entry.
-pub const PHONE_CONSENT_KEY_OPERATIONS: &[&str] =
-    &[REGISTER_OPERATION, STATUS_OPERATION, REMOVE_OPERATION];
+pub const PHONE_CONSENT_KEY_OPERATIONS: &[&str] = &[
+    REGISTER_OPERATION,
+    STATUS_OPERATION,
+    REMOVE_OPERATION,
+    STANDING_OPERATION,
+];
 
 /// Whether a call names an operation of a device's first or second key.
 pub fn is_phone_consent_key_call(module: &str, surface: CallSurfaceKind, name: &str) -> bool {
@@ -108,7 +114,7 @@ pub(crate) fn add_app_operations_to_snapshot(snapshot: &mut Value, module_versio
     add_key_operations(
         snapshot,
         module_version,
-        &[STATUS_OPERATION, REMOVE_OPERATION],
+        &[STATUS_OPERATION, REMOVE_OPERATION, STANDING_OPERATION],
     );
     add_key_operations(snapshot, module_version, crate::tap_key::PEER_OPERATIONS);
 }
@@ -170,6 +176,22 @@ pub trait LiveApproverOffers: Send + Sync {
     async fn offer_live(&self, device: ApproverKey, live: &(dyn Fn() -> bool + Send + Sync));
     /// See [`crate::approvers::Approvers::standing`].
     async fn standing(&self, key: &str, device: Option<&str>) -> Option<&'static str>;
+}
+
+pub(crate) async fn standing_reply(
+    key: Option<&ApprovalKey>,
+    approvers: Option<&dyn LiveApproverOffers>,
+    device: Option<&str>,
+) -> Value {
+    let Some(key) = key else {
+        return json!({"approving": "no_key"});
+    };
+    let fingerprint = key.fingerprint();
+    let standing = match approvers {
+        Some(approvers) => approvers.standing(&fingerprint, device).await,
+        None => None,
+    };
+    json!({"approving": standing.unwrap_or("not_known"), "fingerprint": fingerprint})
 }
 
 pub(crate) fn approver_alg(key: &ApprovalKey) -> Option<ApproverAlg> {
@@ -258,7 +280,10 @@ impl ConsentKeys {
                 )
                 .await
             }
-            Some(STATUS_OPERATION) => self.status(peer, pairing_counter, params).await,
+            Some(method @ (STATUS_OPERATION | STANDING_OPERATION)) => {
+                self.status(peer, pairing_counter, params, method == STANDING_OPERATION)
+                    .await
+            }
             Some(REMOVE_OPERATION) => remove(peer, pairing_counter, params, presence).await,
             Some(method @ (crate::tap_key::REGISTER | crate::tap_key::STATUS)) => {
                 crate::tap_key::serve_peer(
@@ -456,9 +481,24 @@ impl ConsentKeys {
         peer: PublicKey,
         pairing_counter: u64,
         params: &Value,
+        standing: bool,
     ) -> DispatchOutcome {
+        let refuse = |message, bad_params| {
+            if standing {
+                let refusal = if bad_params {
+                    crate::tap_key::Refused::invalid(message)
+                } else {
+                    crate::tap_key::Refused::unavailable(message)
+                };
+                refusal.into_peer_error()
+            } else if bad_params {
+                invalid(message)
+            } else {
+                unavailable(message)
+            }
+        };
         if !params.as_object().is_some_and(|params| params.is_empty()) {
-            return invalid("params must be {}");
+            return refuse("params must be {}", true);
         }
         let store = Arc::clone(&self.store);
         let pairing = crate::store::pairing_id(store.incarnation(), pairing_counter);
@@ -467,6 +507,17 @@ impl ConsentKeys {
         })
         .await;
         match read {
+            Ok(Ok(Some(key))) if standing => {
+                let device = peer.to_hex();
+                respond(
+                    standing_reply(
+                        key.as_ref().map(|key| &key.key),
+                        self.approvers.as_deref(),
+                        Some(&device),
+                    )
+                    .await,
+                )
+            }
             Ok(Ok(Some(key))) => {
                 let mut reply = json!({
                     "state": if key.is_some() { "registered" } else { "none" },
@@ -475,28 +526,19 @@ impl ConsentKeys {
                     "pairing_id": pairing,
                 });
                 if let Some(key) = key {
-                    let fingerprint = key.key.fingerprint();
-                    if let Some(approvers) = &self.approvers {
-                        let device = peer.to_hex();
-                        if let Some(standing) =
-                            approvers.standing(&fingerprint, Some(&device)).await
-                        {
-                            reply["approving"] = json!(standing);
-                        }
-                    }
-                    reply["fingerprint"] = json!(fingerprint);
+                    reply["fingerprint"] = json!(key.key.fingerprint());
                     reply["fleet_records"] = json!(key.fleet.fleet_records);
                     reply["fleet_since_ms"] = json!(key.fleet.fleet_since_ms);
                 }
                 respond(reply)
             }
-            Ok(Ok(None)) => unavailable("this device is not paired"),
+            Ok(Ok(None)) => refuse("this device is not paired", false),
             Ok(Err(error)) => {
                 tracing::warn!(target: "consent", %error,
                     "could not read the approval key of a device");
-                unavailable("the approval key could not be read")
+                refuse("the approval key could not be read", false)
             }
-            Err(_) => unavailable("the approval key could not be read"),
+            Err(_) => refuse("the approval key could not be read", false),
         }
     }
 }
