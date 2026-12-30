@@ -9,10 +9,11 @@ needs no question. Everything under "Ask first" does.
   filtered test runs, lint and formatting. Set `workdir` to your checkout and
   never `cd` inside the remote command, since an absolute Mac path doesn't exist
   there.
-- **For the library tests of `fed-runtime`, use `runon: "linux,8c,12gb"` and put
+- **For the library tests of `fed-runtime`, use `runon: "linux,8c,16gb"` and put
   `CARGO_PROFILE_DEV_DEBUG=line-tables-only` in front of `cargo test`.** With full
-  debug information, one compiler process needs almost 12 GB, and the build takes
-  an hour instead of minutes.
+  debug information the build takes an hour instead of minutes. Even without it,
+  the build needs almost 14 GB; on a 12 GB runner it only swaps until its time
+  limit. Give the job 45 minutes.
 - **Never run cargo on the Mac.** The only exception is macOS-only code
   (`cfg(target_os = "macos")`), and that needs asking first.
 - **If the build server refuses a job before it starts, retry it.** A refusal
