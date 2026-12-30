@@ -40,7 +40,6 @@ use fed_module::rdv_control::{
 };
 use fed_module::rdv_relay::relay_control_channel;
 use fed_module::runtime::device_access;
-use fed_module::runtime::hub_move;
 #[cfg(test)]
 use fed_module::runtime::PeerKeys;
 use fed_module::runtime::{
@@ -48,6 +47,7 @@ use fed_module::runtime::{
     spawn_audit_retention_task, spawn_catalog_hub, spawn_share_maintenance, AuthorityDomains,
     HealthState, RendezvousHealth, RendezvousRuntime, Shared,
 };
+use fed_module::runtime::{hub_leave, hub_move};
 use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use fed_module::{
@@ -439,6 +439,9 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
         "fleet-record-status-guards/v1".into(),
         fed_module::hub::HUB_SET_AFTER_PAIRING_CAPABILITY.into(),
         hub_move::CAPABILITY.into(),
+        // The bus uses this capability to request the saved hub ID when resuming an
+        // unfinished cancellation, even when new cancellations are disabled.
+        hub_leave::CAPABILITY.into(),
         PRESENCE_REQUEST_CAPABILITY.into(),
         ANY_DEVICE_PRESENCE_CAPABILITY.into(),
         // Whether this computer was replaced can be read and watched locally,
@@ -608,6 +611,11 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
                 ManagementOperation {
                     name: hub_move::MOVE.into(),
                     description: Some("Changes the main computer with operator confirmation while Fonso moves are held back; direct caller only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: hub_leave::LEAVE.into(),
+                    description: Some("Cancels an unfinished join and restores this computer's own hub with operator confirmation; direct caller only.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -2575,6 +2583,14 @@ impl ModuleHandler for FedModuleHandler {
             }
         }
         if self.state.start_anew.active() || self.state.start_anew.blocked().is_some() {
+            if let Ok(request) = &request {
+                if request.method == hub_leave::LEAVE {
+                    finish!(
+                        request.method,
+                        hub_leave::handle(None, caller.as_ref(), &request.value, None, &ctx).await
+                    );
+                }
+            }
             finish!(
                 request.as_ref().map_or("unknown", |r| r.method.as_str()),
                 HandlerOutcome::Error {
@@ -2599,8 +2615,14 @@ impl ModuleHandler for FedModuleHandler {
         let Some(store) = store.clone().filter(|_| self.state.health.identity_ready()) else {
             // Account inventory can run without the pairing runtime. Both the
             // inventory and desktop removal check caller and params even while
-            // the store or identity is opening.
+            // the store or identity is opening, as does leaving a hub.
             let operation = match request {
+                Ok(request) if request.method == hub_leave::LEAVE => {
+                    finish!(
+                        request.method,
+                        hub_leave::handle(None, caller.as_ref(), &request.value, None, &ctx).await
+                    );
+                }
                 Ok(request) if request.method == fed_module::ACCOUNT_DEVICES_READ_OPERATION => {
                     finish!(
                         request.method,
@@ -2754,6 +2776,16 @@ impl ModuleHandler for FedModuleHandler {
                     let handle = self.state.module_handle.get();
                     hub_move::handle(runtime, caller.as_ref(), &request.value, handle, &ctx).await
                 }
+            }
+            hub_leave::LEAVE => {
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let handle = self.state.module_handle.get();
+                hub_leave::handle(runtime, caller.as_ref(), &request.value, handle, &ctx).await
             }
             SHARING_SET_OPERATION => {
                 let runtime = self
@@ -4773,6 +4805,7 @@ mod tests {
             "fleet-record-status-guards/v1",
             "hub-set-after-pairing/v1",
             "hub-move/v1",
+            "hub-leave/v1",
             "presence-request/v1",
             "presence-request-any/v1",
             "replacement/v1",
@@ -4838,6 +4871,7 @@ mod tests {
         assert_eq!(wire["provides"][0]["concurrency"], "module_managed");
         let operations = wire["provides"][0]["operations"].as_array().unwrap();
         for (name, kind) in [
+            (hub_leave::LEAVE, "mutate"),
             (SHARING_SET_OPERATION, "mutate"),
             (device_access::READ, "query"),
             (device_access::WATCH, WATCH),

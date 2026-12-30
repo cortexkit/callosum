@@ -19,8 +19,11 @@ use crate::trust_confirmation::Question;
 use cortexkit_store::StoreError;
 use serde_json::Value;
 use std::{future::Future, sync::Arc};
-use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
+use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
 use subc_protocol::Principal;
+
+pub const LEAVE: &str = "callosum.hub_leave";
+pub const CAPABILITY: &str = "hub-leave/v1";
 
 pub(super) struct PreparedLeave {
     pub(super) intent: HubLeaveIntent,
@@ -61,33 +64,34 @@ impl CommitLeave for StoreCommit {
     }
 }
 
-impl RendezvousRuntime {
-    #[expect(
-        dead_code,
-        reason = "The bus projection gate and operation registration are not wired"
-    )]
-    pub(crate) async fn hub_leave<F, Fut>(
-        self: &Arc<Self>,
-        caller: Option<&Principal>,
-        value: &Value,
-        confirm: F,
-    ) -> HandlerOutcome
-    where
-        F: FnOnce(Question) -> Fut,
-        Fut: Future<Output = Result<(), OperatorConfirmError>>,
-    {
-        // Keep new leaves disabled until the bus can opt in to restoring the saved hub.
-        direct(
-            Some(Arc::clone(self)),
-            caller,
-            value,
-            crate::hub::HUB_LEAVE_ACTIVATION,
-            None,
-            confirm,
-            Some(Arc::new(StoreCommit)),
-        )
-        .await
-    }
+/// Serve `callosum.hub_leave` for a direct caller.
+pub async fn handle(
+    runtime: Option<Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    handle: Option<&ModuleHandle>,
+    ctx: &RequestCtx,
+) -> HandlerOutcome {
+    let route = ctx.route_handle();
+    direct(
+        runtime,
+        caller,
+        value,
+        hub::HUB_LEAVE_ACTIVATION,
+        None,
+        |question| async move {
+            let Some(handle) = handle else {
+                return Err(OperatorConfirmError::ConnectionLost);
+            };
+            tokio::select! {
+                biased;
+                _ = ctx.cancelled() => Err(OperatorConfirmError::OperationInvalid),
+                answer = handle.ask_operator(question.enrollment(), &route) => answer.map(drop),
+            }
+        },
+        Some(Arc::new(StoreCommit)),
+    )
+    .await
 }
 
 pub(super) async fn direct<F, Fut>(
@@ -104,7 +108,7 @@ where
     Fut: Future<Output = Result<(), OperatorConfirmError>>,
 {
     if let Err(refusal) = hub::authorize(caller, true).and_then(|()| hub::empty_params(value)) {
-        return refusal;
+        return without_detail(refusal);
     }
     let Some(runtime) = runtime else {
         return error("fed_not_ready", "The main computer is not ready.");
@@ -126,7 +130,7 @@ where
     .confirm(confirm, "This computer's hub is unchanged.")
     .await
     {
-        return refusal;
+        return without_detail(refusal);
     }
     // Nothing durable was written while the caller could still decline. From here
     // on, a disconnected caller must not interrupt the prepare or its cleanup.
@@ -624,6 +628,15 @@ fn leave_refusal(code: &str) -> Option<HandlerOutcome> {
 
 fn error(code: &'static str, text: &'static str) -> HandlerOutcome {
     crate::sharing::error(code, text)
+}
+
+fn without_detail(refusal: HandlerOutcome) -> HandlerOutcome {
+    match refusal {
+        HandlerOutcome::ErrorWithDetail { code, message, .. } => {
+            HandlerOutcome::Error { code, message }
+        }
+        refusal => refusal,
+    }
 }
 
 fn unusable(program: Program) -> HandlerOutcome {

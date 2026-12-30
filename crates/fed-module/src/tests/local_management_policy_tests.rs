@@ -127,6 +127,82 @@ async fn phone_management_is_unknown_to_local_callers() {
 }
 
 #[tokio::test]
+async fn hub_leave_dispatch_checks_the_caller_and_exact_params_before_runtime() {
+    use subc_client_rs::{test_support::ModuleHarness, RouteBindRequest, RouteHandle};
+    use subc_protocol::{BindIdentity, FrameType, Principal, RouteTarget};
+
+    let handler = test_handler();
+    let state = Arc::clone(&handler.state);
+    let mut module = ModuleHarness::start(|_| handler, vec![]).await;
+    let callers = [
+        Some(Principal::Direct),
+        Some(Principal::Reserved {
+            module_id: "ckbus".into(),
+        }),
+        Some(Principal::Unverified),
+        None,
+    ];
+    let bind = |channel, principal| {
+        let request = RouteBindRequest::new(
+            RouteHandle::detached(channel, 1),
+            RouteTarget::ManagementSurface {
+                module_id: "callosum".into(),
+            },
+            BindIdentity::new("test", "hub-leave"),
+        );
+        match principal {
+            Some(principal) => request.with_principal(principal),
+            None => request,
+        }
+    };
+    let root = temp_dir("hub-leave-local-dispatch");
+    for store_ready in [false, true] {
+        if store_ready {
+            *state.store.lock().unwrap() =
+                Some(Arc::new(FedStore::open(&descriptor(&root)).unwrap()));
+            state.health.clear_identity_error();
+        }
+        for (index, caller) in callers.iter().enumerate() {
+            let channel = 1 + index as u16 + if store_ready { callers.len() as u16 } else { 0 };
+            let route = module.bind_route(bind(channel, caller.clone())).await;
+            for (params, valid) in [
+                (Some(serde_json::json!({})), true),
+                (Some(serde_json::json!({"resume_hub":true})), false),
+                (Some(serde_json::json!(null)), false),
+                (Some(serde_json::json!([])), false),
+                (None, false),
+            ] {
+                let mut request =
+                    serde_json::json!({"method":"callosum.hub_leave", "principal":"direct"});
+                if let Some(params) = params {
+                    request["params"] = params;
+                }
+                let corr = module
+                    .send_request(route, serde_json::to_vec(&request).unwrap())
+                    .await;
+                let reply =
+                    tokio::time::timeout(Duration::from_secs(30), module.read_reply(route, corr))
+                        .await
+                        .expect("management reply within 30 s");
+                assert_eq!(reply.header.ty, FrameType::Error);
+                let body: Value = serde_json::from_slice(&reply.body).unwrap();
+                let expected = match (caller, valid) {
+                    (Some(Principal::Direct), true) => "fed_not_ready",
+                    (Some(Principal::Direct), false) => "fed_bad_request",
+                    _ => "fed_not_authorized",
+                };
+                assert_eq!(body["code"], expected, "{request}: {body}");
+                assert!(body.get("detail").is_none(), "{body}");
+            }
+        }
+    }
+    state.registration_teardown.finished.cancel();
+    module.shutdown().await;
+    drop(state);
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
 async fn push_device_read_requires_prefrontal_before_worker_access() {
     let target = "ab".repeat(32);
     let value: Value = serde_json::from_slice(&push_device_read_request(&target)).unwrap();
@@ -240,6 +316,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.hub_set", "direct caller"),
         ("callosum.hub_move_read", "direct caller"),
         ("callosum.hub_move", "direct caller"),
+        ("callosum.hub_leave", "direct caller"),
         ("callosum.leaf_bridge_open", "reserved:ckbus"),
         ("callosum.peer_keys_read", "any local caller"),
         ("callosum.peer_keys_watch", "any local caller"),
@@ -446,6 +523,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("hub::set(")
                 || body.contains("hub_move::read(")
                 || body.contains("hub_move::handle(")
+                || body.contains("hub_leave::handle(")
                 || body.contains("hub::account_pin_read(")
                 || body.contains("leaf_bridge::open(")
                 || body.contains("computer_pairing::handle_value(")
@@ -523,6 +601,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "HUB_SET_OPERATION" => "callosum.hub_set",
                 "hub_move::READ" => "callosum.hub_move_read",
                 "hub_move::MOVE" => "callosum.hub_move",
+                "hub_leave::LEAVE" => "callosum.hub_leave",
                 "LEAF_BRIDGE_OPEN_OPERATION" => "callosum.leaf_bridge_open",
                 "PEER_KEYS_READ_OPERATION" => "callosum.peer_keys_read",
                 "PEER_KEYS_WATCH_OPERATION" => "callosum.peer_keys_watch",

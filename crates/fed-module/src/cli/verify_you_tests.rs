@@ -194,7 +194,12 @@ fn a_command_that_can_ask_gets_its_terminal_ready_before_it_runs() {
             "{line}"
         );
     }
-    let used: BTreeSet<_> = CONFIRMING.iter().map(|(_, operation)| operation).collect();
+    // The top-level ck CLI owns `hub join --cancel`, not a ck-callosum subcommand.
+    let used: BTreeSet<_> = CONFIRMING
+        .iter()
+        .map(|(_, operation)| operation)
+        .chain([&crate::runtime::hub_leave::LEAVE])
+        .collect();
     assert_eq!(used, ASKING.iter().collect());
 }
 

@@ -4772,6 +4772,7 @@ it.
 | `callosum.hub_set` | Direct caller (desktop app, `ck`), with operator confirmation | Never federated |
 | `callosum.hub_move_read` | Direct caller (`ck`) | Never federated |
 | `callosum.hub_move` | Direct caller (`ck`), with operator confirmation | Never federated |
+| `callosum.hub_leave` | Direct caller (`ck`), with operator confirmation for a new cancellation | Never federated |
 | `callosum.leaf_bridge_open` | `reserved:ckbus` only | Never federated |
 | `callosum.peer_keys_read` | Any local caller; params ignored; vault-only key kinds, `class` and `pairing_id` only for `reserved:claustrum`; bus seal key only for `reserved:ckbus`, `reserved:claustrum` and `reserved:engram` | Never federated |
 | `callosum.peer_keys_watch` | Any local caller; same filtering as `callosum.peer_keys_read`; params ignored | Never federated |
@@ -5853,6 +5854,58 @@ A missing confirmation is refused as for `callosum.hub_set`
 ([Why a confirmation is missing](#why-a-confirmation-is-missing)). No other code or text of Agents and
 Projects is passed on. Samples:
 [`hub-move-v1`](../test-vectors/hub-move-v1/README.md).
+
+### Cancelling an unfinished join: `hub-leave/v1`
+
+`callosum.hub_leave {}` returns this computer to its own installed hub after an
+unfinished join. It keeps pairings and the shared choice unchanged, and does not
+move other computers. The operation takes exactly an empty object, checks for a
+direct caller before checking params, and is never federated. `ck hub join --cancel`
+uses this operation, not `callosum.join_cancel` or a change to the shared choice.
+`hub-leave/v1` in Connected Devices' `capabilities.provides` means the operation
+and recovery are supported; it does not mean new cancellations are enabled.
+
+A new cancellation checks the linked hub and this computer's installed hub
+against an unfinished join reported by Agents and Projects. Connected Devices
+then asks one Verify question, even with `/devices/confirm_hub_change` off. It
+requires an actual answer, not a confirmation inferred from the Direct app or a
+platform without a prompt. A refusal here saves nothing. After the person's yes,
+the work continues even if the caller disconnects.
+
+Connected Devices saves an intent before asking Agents and Projects to reserve the
+confirmed join. If it doesn't commit the local detachment, it aborts that request
+by its saved key before forgetting the intent. If it commits, it keeps the exact
+reservation and waits for the bus to link to the saved own hub before finalizing.
+`{}` means finalization was acknowledged **and saved** here, or had already been
+saved for this detachment. Repeating the operation while an intent or finalization
+is outstanding resumes that work without asking a question or starting a new
+cancellation. A call that finds an outstanding abort still answers
+`hub_leave_aborting` even if it completes the abort; the next call starts fresh.
+
+| Code | Meaning |
+| --- | --- |
+| `fed_not_authorized` | The caller isn't direct |
+| `fed_bad_request` | Params aren't exactly `{}` |
+| `fed_not_ready` | Connected Devices' runtime isn't ready |
+| `hub_leave_unavailable` | New cancellations are disabled ("Update Connected Devices before cancelling this join."), or the running bus or Agents and Projects needs an update |
+| `no_join_pending` | No remote choice or no unfinished join to cancel |
+| `hub_move_held` | An earlier change of main computer couldn't be settled or Agents and Projects still holds the change |
+| `hub_record_unreadable` | The bus couldn't read an installed own hub or has none |
+| `hub_not_ready` | Before the intent, a required program or pinned registration isn't ready or didn't answer in time, or Agents and Projects reports that the hubs aren't ready |
+| `fed_target_unavailable` | Before the intent, a required program sent a malformed reply, refused this caller or gave an unrecognized refusal |
+| `fed_store_error` | The store couldn't be read or a write definitely failed; if an intent had been saved, its abort is complete |
+| `join_report_changed` | The confirmed join, hub, choice or verified name no longer matches or can't be proved, or the prepare reply was unusable or lost; if an intent had been saved, its abort is complete |
+| `join_not_cancellable` | The join can no longer be cancelled |
+| `hub_has_other_members` | Other computers still use this computer's own hub |
+| `request_key_reused` | Agents and Projects couldn't use this cancellation request |
+| `hub_leave_aborting` | The intent still has to be aborted or its removal isn't known saved |
+| `hub_leave_pending` | The result of saving the intent or detachment isn't known, or the committed detachment isn't known finalized |
+
+Direct verification and missing answers use the existing refusal codes
+([Why a confirmation is missing](#why-a-confirmation-is-missing)). Leave refusals
+use local messages, not text from other programs, and omit `detail`. Only after
+commit may `hub_leave_pending` include `detail.hub_setup_error`, from the pinned
+bus: a display-safe single line of at most 512 bytes.
 
 ### Leaf bridges: `callosum.leaf_bridge_open`
 

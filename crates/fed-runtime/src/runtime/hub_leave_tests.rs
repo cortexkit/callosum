@@ -656,8 +656,20 @@ async fn hub_leave_commits_atomically_and_waits_for_the_own_link() {
     store.hub_move_acknowledge_refinement(&sent).unwrap();
     assert!(store.hub_move_recovery().unwrap().null_binding);
 
+    let params = json!({"params":{}});
+    let resume_in_reader_mode = || {
+        leave::direct(
+            Some(rig.f.runtime.clone()),
+            Some(&Principal::Direct),
+            &params,
+            HubLeaveActivation::for_test(false),
+            Some(services.clone()),
+            no_question,
+            None,
+        )
+    };
     services.script("ckbus.hub_status", Ok(own_linked()));
-    assert_success(ask(&rig, &services, no_question).await);
+    assert_success(resume_in_reader_mode().await);
     let retry = services.take_calls(&[
         "ckbus.own_hub_read",
         "ckbus.hub_status",
@@ -677,7 +689,7 @@ async fn hub_leave_commits_atomically_and_waits_for_the_own_link() {
     };
     assert_eq!(detached.generation, "007");
     assert!(detached.pending_leave.is_none());
-    assert_success(ask(&rig, &services, no_question).await);
+    assert_success(resume_in_reader_mode().await);
     services.take_calls(&[]);
 }
 
@@ -940,7 +952,10 @@ async fn hub_leave_requires_one_real_answer_even_when_confirmation_setting_is_of
             services.take_calls(PREFLIGHT);
             std::future::ready(Err(refusal))
         }).await;
-        assert_eq!(error(answer).0, crate::trust_confirmation::REFUSED);
+        assert_eq!(
+            error(answer),
+            (crate::trust_confirmation::REFUSED.into(), Value::Null)
+        );
         assert_eq!(questions, 1);
         services.take_calls(&[]);
         assert_eq!(
@@ -1164,7 +1179,13 @@ async fn hub_leave_classifies_unavailable_programs_and_refusals() {
         None,
     )
     .await;
-    assert_eq!(error(disabled).0, "hub_leave_unavailable");
+    assert!(matches!(disabled, HandlerOutcome::Error { code, message }
+        if code == "hub_leave_unavailable" && message == "Update Connected Devices before cancelling this join."));
+    services.take_calls(&[]);
+    assert_eq!(
+        rig.store().hub_leave_status().unwrap(),
+        HubLeaveStatus::None
+    );
     let absent = leave::direct(
         None,
         Some(&Principal::Direct),
@@ -1186,7 +1207,10 @@ async fn hub_leave_classifies_unavailable_programs_and_refusals() {
         None,
     )
     .await;
-    assert_eq!(error(unauthorized).0, "fed_not_authorized");
+    assert_eq!(
+        error(unauthorized),
+        ("fed_not_authorized".into(), Value::Null)
+    );
     rig.choose(Some(&rig.own()));
     assert_eq!(
         error(ask(&rig, &services, no_question).await).0,

@@ -14,6 +14,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::HUB_SET_OPERATION,
     crate::runtime::hub_move::READ,
     crate::runtime::hub_move::MOVE,
+    crate::runtime::hub_leave::LEAVE,
     crate::LEAF_BRIDGE_OPEN_OPERATION,
     crate::SHARING_SET_OPERATION,
     crate::trust_management::SET_CLASS,

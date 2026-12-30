@@ -2926,7 +2926,7 @@ use health::*;
 
 mod hub;
 pub(crate) use hub::BusHubRead;
-mod hub_leave;
+pub mod hub_leave;
 pub mod hub_move;
 mod hub_notice;
 pub(crate) mod hub_provider;

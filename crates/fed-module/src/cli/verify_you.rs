@@ -23,6 +23,7 @@ use super::*;
 /// more access; [`may_ask`] knows which commands send such a change.
 const ASKING: &[&str] = &[
     crate::HUB_SET_OPERATION,
+    crate::runtime::hub_leave::LEAVE,
     crate::PAIRING_COMPUTER_CONFIRM_OPERATION,
     crate::PAIRING_QR_CONFIRM_OPERATION,
     crate::REMOTE_PAIRING_CONFIRM_OPERATION,
