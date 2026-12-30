@@ -318,12 +318,16 @@ Use the device's name or full fingerprint."),
         ("vault-hold", _) => ("vault-hold", " <command>
 
    clear   Confirm vault access for a remotely paired phone or desktop app."),
-        ("use-shared-permissions", _) => ("use-shared-permissions", " [--account <id>]
+        ("use-shared-permissions", _) => ("use-shared-permissions", " [--account <id>] [--check]
 
 Keep the work on this computer when it moves to another account. Use --account before it joins.
 After returning to your account, use the permissions for all your computers without waiting for the others.
 What you took away on another computer meanwhile is allowed on this computer again until that computer is on.
-The CortexKit service asks you to verify it's you."),
+The CortexKit service asks you to verify it's you.
+
+  --account <id>  Answer for the account that this computer is about to join.
+  --check         Ask nothing and change nothing. Print whether the command would
+                  ask now: {\"will_ask\":true} or {\"will_ask\":false}."),
         ("start-anew", _) => ("start-anew", "
 
 Start over if this computer's identity is missing from Credential Vault.

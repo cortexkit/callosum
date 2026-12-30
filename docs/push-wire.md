@@ -6848,9 +6848,14 @@ paired again or the yes was given before joining. In the latter case the notice 
 sign-in tells the person which devices to pair again. With nothing to confirm the
 reply is `{"changed":false}`, without a question. A refusal or no answer changes nothing.
 
+`{"check":true}`, with or without `account`, asks nothing and changes nothing. It
+replies `{"will_ask":true}` if the same request with `"use":true` would ask now,
+otherwise `{"will_ask":false}`. An older version refuses it with `fed_bad_request`.
+
 The operation requires a direct caller and a passing "Verify it's you" check from the
 CortexKit service whenever it asks a question. It is never federated. The command
-is `ck callosum use-shared-permissions [--account <id>]`.
+is `ck callosum use-shared-permissions [--account <id>] [--check]`. With `--check` it
+prints the reply to `check` as one line of JSON.
 
 #### How a returned computer asks the others
 

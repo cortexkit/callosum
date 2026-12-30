@@ -189,24 +189,35 @@ fn dispatch(args: &[OsString], json: bool) -> Result<(), CliError> {
     }
 }
 
-fn shared_permissions_account(args: &[OsString]) -> Result<Option<&str>, CliError> {
-    let Some(flag) = args.first() else {
-        return Ok(None);
-    };
-    if flag != "--account" {
-        no_extra_arguments(Some(flag))?;
+#[derive(Debug, Default, PartialEq)]
+struct UseSharedPermissions<'a> {
+    account: Option<&'a str>,
+    /// Only say whether the command would ask.
+    check: bool,
+}
+
+fn use_shared_permissions_args(args: &[OsString]) -> Result<UseSharedPermissions<'_>, CliError> {
+    let mut parsed = UseSharedPermissions::default();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg == "--account" && parsed.account.is_none() {
+            let account = rest
+                .next()
+                .and_then(|arg| arg.to_str())
+                .filter(|text| !text.trim().is_empty() && !text.starts_with('-'))
+                .ok_or_else(|| CliError::new(EXIT_FAILURE, "--account needs an account id"))?;
+            parsed.account = Some(account);
+        } else if arg == "--check" && !parsed.check {
+            parsed.check = true;
+        } else {
+            no_extra_arguments(Some(arg))?;
+        }
     }
-    let account = args
-        .get(1)
-        .and_then(|arg| arg.to_str())
-        .filter(|text| !text.trim().is_empty() && !text.starts_with('-'))
-        .ok_or_else(|| CliError::new(EXIT_FAILURE, "--account needs an account id"))?;
-    no_extra_arguments(args.get(2))?;
-    Ok(Some(account))
+    Ok(parsed)
 }
 
 fn cmd_use_shared_permissions(args: &[OsString]) -> Result<(), CliError> {
-    let account = shared_permissions_account(args)?;
+    let UseSharedPermissions { account, check } = use_shared_permissions_args(args)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -216,11 +227,36 @@ fn cmd_use_shared_permissions(args: &[OsString]) -> Result<(), CliError> {
             .await
             .map_err(|error| CliError::new(EXIT_FAILURE, format!("could not reach the CortexKit service: {error}")))?;
         let ops = computer_pair::DaemonOps { consumer: consumer.into() };
-        let params = match account {
-            Some(account) => serde_json::json!({"use":true,"account":account}),
-            None => serde_json::json!({"use":true}),
+        let params = |action: &str| {
+            let mut params = serde_json::json!({ action: true });
+            if let Some(account) = account {
+                params["account"] = account.into();
+            }
+            params
         };
-        let reply = ops.call_management(crate::SHARED_PERMISSIONS_USE_OPERATION, params)
+        let asked = ops.call_management(crate::SHARED_PERMISSIONS_USE_OPERATION, params("check")).await;
+        let will_ask = asked.as_ref().ok().and_then(|reply| reply["will_ask"].as_bool());
+        if check {
+            let error = match (asked, will_ask) {
+                (_, Some(will_ask)) => {
+                    return write_stdout(format_args!("{}\n", serde_json::json!({ "will_ask": will_ask })));
+                }
+                (Err(error), None) => refusal_text(&error.code, &error.message),
+                (Ok(_), None) => "Connected Devices returned no valid answer".into(),
+            };
+            return Err(CliError::new(EXIT_FAILURE, error));
+        }
+        // On a computer without a screen the question has only a field for the password, so say
+        // before it how to answer no.
+        if will_ask == Some(true) {
+            let after_no = if account.is_some() {
+                "This computer then doesn't join the account."
+            } else {
+                "Nothing changes then, and you can run this command again."
+            };
+            errln!("Next you're asked to verify it's you. To say no, press Ctrl-C. {after_no}");
+        }
+        let reply = ops.call_management(crate::SHARED_PERMISSIONS_USE_OPERATION, params("use"))
             .await.map_err(|error| CliError::new(EXIT_FAILURE, refusal_text(&error.code, &error.message)))?;
         match reply["changed"].as_bool() {
             Some(true) if reply.get("pair_again").is_some() => {

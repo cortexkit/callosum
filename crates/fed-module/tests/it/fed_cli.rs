@@ -953,6 +953,13 @@ fn use_shared_permissions_requires_an_account_id_after_the_flag() {
         String::from_utf8_lossy(&output.stderr).lines().next(),
         Some("ck-callosum: --account needs an account id")
     );
+    let twice = cli_command()
+        .args(["use-shared-permissions", "--check", "--check"])
+        .output()
+        .unwrap();
+    assert!(!twice.status.success());
+    assert!(twice.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&twice.stderr).contains("--check"));
 }
 
 fn cli_command() -> Command {

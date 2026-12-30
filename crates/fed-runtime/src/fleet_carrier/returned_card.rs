@@ -642,17 +642,22 @@ pub(super) async fn serve_use<F: Future<Output = Result<(), OperatorConfirmError
             "using shared permissions without the other computers requires a direct caller",
         );
     }
+    // `check` only says whether `use` would ask now.
+    let is_true = |key: &str| value["params"].get(key) == Some(&Value::Bool(true));
+    let check = is_true("check");
     let Some(params) = value["params"].as_object().filter(|params| {
-        params.get("use") == Some(&Value::Bool(true))
+        check != is_true("use")
             && params
                 .keys()
-                .all(|key| matches!(key.as_str(), "use" | "account"))
+                .all(|key| key == "account" || key == if check { "check" } else { "use" })
     }) else {
         return error(
             "fed_bad_request",
-            "expected use: true and optionally an account id",
+            "expected use: true or check: true, and optionally an account id",
         );
     };
+    let will_ask =
+        |asks| HandlerOutcome::Response(json!({"will_ask":asks}).to_string().into_bytes());
     let account = if let Some(value) = params.get("account") {
         let Some(account) = value.as_str().filter(|text| !text.trim().is_empty()) else {
             return error("fed_bad_request", "expected an account id");
@@ -683,16 +688,19 @@ pub(super) async fn serve_use<F: Future<Output = Result<(), OperatorConfirmError
         (account_move_question(), None)
     } else {
         if account.is_some() {
-            return reply(false);
+            return if check { will_ask(false) } else { reply(false) };
         }
         let Ok(footing) = carrier.current_footing().await else {
             return unavailable();
         };
         let Some(nonce) = waiting(&footing).map(str::to_owned) else {
-            return reply(false);
+            return if check { will_ask(false) } else { reply(false) };
         };
         (command_question(), Some(nonce))
     };
+    if check {
+        return will_ask(true);
+    }
     if !allow_widening {
         return crate::settings::app_only_refusal();
     }

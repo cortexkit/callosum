@@ -167,7 +167,38 @@ async fn shared_permissions_use_account_move_vectors_match_production() {
         HandlerOutcome::Response(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap(),
         _ => panic!("expected a reply"),
     };
+    let will_ask = |params| {
+        let request = body(params);
+        let carrier = &fixture.carrier;
+        async move {
+            let outcome = returned_card::serve_use(
+                Some(carrier),
+                Some(&Principal::Direct),
+                &request,
+                true,
+                |_| async { panic!("a check asks nothing") },
+                std::future::pending(),
+            )
+            .await;
+            match outcome {
+                HandlerOutcome::Response(bytes) => {
+                    serde_json::from_slice::<Value>(&bytes).unwrap()["will_ask"].clone()
+                }
+                HandlerOutcome::Error { code, .. } => json!(code),
+                _ => panic!("expected an answer to the check"),
+            }
+        }
+    };
     remove(&fixture);
+    for (params, answer) in [
+        (json!({"check":true}), json!(false)),
+        (json!({"check":true,"account":HOME}), json!(false)),
+        (json!({"check":true,"account":OTHER_ACCOUNT}), json!(true)),
+        (json!({"check":true,"use":true}), json!("fed_bad_request")),
+        (json!({"check":false}), json!("fed_bad_request")),
+    ] {
+        assert_eq!(will_ask(params.clone()).await, answer, "{params}");
+    }
     let before_join = reply(run(advance.clone(), Ok(())).await);
     assert_eq!(before_join, json!({"changed":true,"pair_again":[]}));
     cases.push(json!({"name":"yes_before_join","request":advance,"reply":before_join}));
