@@ -277,7 +277,7 @@ pub(crate) fn approval_key_question(
     if paired_computers {
         return trust_confirmation::Question::new(
             "set_local_approval_key_on_computers",
-            "Let Alfonso use a new approval key? What you allow with it can count on your other computers, too. You can switch that off on each of them, under Computers.",
+            "Let Alfonso use a new approval key? What you allow with it can count on your other computers, too. You can switch that off on each of them.",
             [],
         );
     }

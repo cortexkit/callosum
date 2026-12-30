@@ -4545,8 +4545,7 @@ removals and denies still count.
 
 The question when setting a new key in Alfonso on a computer that is paired with
 other computers is: “Let Alfonso use a new approval key? What you allow with it
-can count on your other computers, too. You can switch that off on each of them,
-under Computers.” Without another paired computer, the existing question
+can count on your other computers, too. You can switch that off on each of them.” Without another paired computer, the existing question
 stays. See [production samples](../test-vectors/own-app-key-v1/README.md).
 
 ### A second key that signs without asking
