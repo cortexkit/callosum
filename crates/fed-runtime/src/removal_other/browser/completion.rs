@@ -223,8 +223,8 @@ impl RemovalOther {
             .await
             {
                 Ok(true) => {
+                    self.note_browser_recovered(&op);
                     self.maintenance_wake.notify_one();
-                    self.sweep_wake.notify_one();
                     return Ok(());
                 }
                 Ok(false) => {

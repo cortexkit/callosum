@@ -102,6 +102,8 @@ struct Pending {
 struct Accepted {
     attempt: String,
     listener: Option<TcpListener>,
+    waiting: Option<Arc<browser::WaitingMaterial>>,
+    browser_unfinished: bool,
     time: ServiceTime,
     listener_bound: bool,
     running: bool,
@@ -114,6 +116,11 @@ impl Accepted {
         Self {
             attempt: op.claim.attempt_id.clone(),
             listener: None,
+            waiting: None,
+            browser_unfinished: matches!(
+                op.step,
+                RemovalOtherStep::Browser { .. } | RemovalOtherStep::Review { .. }
+            ),
             time: ServiceTime::from_stored(op.time, local, tick),
             listener_bound: false,
             running: false,
@@ -169,6 +176,9 @@ pub struct RemovalOther {
     run: Mutex<Run>,
     item_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     maintenance_running: AtomicBool,
+    startup_reconciled: AtomicBool,
+    #[cfg(test)]
+    maintenance_counts: browser::MaintenanceCounts,
     maintenance_errors: AtomicU8,
     maintenance_wake: Notify,
     sweep_wake: Notify,
@@ -196,6 +206,9 @@ impl RemovalOther {
             run: Mutex::new(Run::default()),
             item_locks: Mutex::new(HashMap::new()),
             maintenance_running: AtomicBool::new(false),
+            startup_reconciled: AtomicBool::new(false),
+            #[cfg(test)]
+            maintenance_counts: browser::MaintenanceCounts::default(),
             maintenance_errors: AtomicU8::new(0),
             maintenance_wake: Notify::new(),
             sweep_wake: Notify::new(),
@@ -347,6 +360,15 @@ impl RemovalOther {
                 } else {
                     operation
                 };
+                if matches!(operation.step, RemovalOtherStep::Finished(_)) {
+                    if let Some(slot) = run
+                        .accepted
+                        .get_mut(id)
+                        .filter(|slot| slot.attempt == operation.claim.attempt_id)
+                    {
+                        slot.waiting = None;
+                    }
+                }
                 Ok(self.project(&run, &operation, service_now))
             })
             .map_err(state_credential_error)??;

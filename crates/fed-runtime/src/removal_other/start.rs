@@ -195,7 +195,6 @@ impl RemovalOther {
                 result: Err(failure.error),
                 retry_until: failure.retry_until,
             }));
-            self.maintenance_wake.notify_one();
             self.sweep_wake.notify_one();
         }
     }
@@ -212,9 +211,8 @@ impl RemovalOther {
                 items.erase(vault.as_ref())
             })
             .await;
+            self.sweep_wake.notify_one();
         }
-        self.maintenance_wake.notify_one();
-        self.sweep_wake.notify_one();
     }
 
     async fn perform_start(
@@ -465,6 +463,8 @@ impl RemovalOther {
                 Accepted {
                     attempt: operation.claim.attempt_id.clone(),
                     listener: pending.listener,
+                    waiting: None,
+                    browser_unfinished: true,
                     time,
                     listener_bound: true,
                     running: false,
@@ -473,6 +473,7 @@ impl RemovalOther {
                 },
             );
             pending.result.send_replace(Some(Ok(reply).into()));
+            self.maintenance_wake.notify_one();
         }
         Ok(())
     }
@@ -578,7 +579,7 @@ impl RemovalOther {
     }
 
     async fn put(
-        &self,
+        self: &Arc<Self>,
         slot: &mut Option<WrittenItem>,
         claim: &RemovalOtherClaim,
         kind: ItemKind,
@@ -590,9 +591,22 @@ impl RemovalOther {
             name: name.clone(),
             version: None,
         });
-        let vault = Arc::clone(&self.vault);
+        let this = Arc::clone(self);
+        let (id, attempt) = (claim.id.clone(), claim.attempt_id.clone());
         let version = run_blocking("device removal start vault write", move || {
-            vault.put(&name, bytes.expose(), None, false)
+            let result = this.vault.put(&name, bytes.expose(), None, false);
+            // This blocking call can finish after the start task was aborted
+            // and its claim released. Wake the sweep again if the item is orphaned.
+            let claimed = this.run().is_ok_and(|run| {
+                run.pending
+                    .get(&id)
+                    .and_then(|pending| pending.claim.as_ref())
+                    .is_some_and(|claim| claim.attempt_id == attempt)
+            });
+            if result.is_err() || !claimed {
+                this.sweep_wake.notify_one();
+            }
+            result
         })
         .await
         .map_err(|_| StartReason::Unavailable)?

@@ -169,7 +169,9 @@ impl RemovalOther {
         self: &Arc<Self>,
         op: &RemovalOtherOperation,
     ) -> BrowserResult<()> {
-        let _ = self.usable_proof(op).await?;
+        if !self.browser_recovered(op)? {
+            let _ = self.usable_proof(op).await?;
+        }
         self.browser_pause(op).await;
         Ok(())
     }

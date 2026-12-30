@@ -52,9 +52,23 @@ struct TestVault {
     unavailable_for_delete: AtomicBool,
     unavailable_for_list: AtomicBool,
     failed_listings: AtomicU64,
+    list_calls: AtomicU64,
+    get_calls: Mutex<HashMap<String, u64>>,
     held_write: Mutex<Option<HeldWrite>>,
     held_read: Mutex<Option<HeldWrite>>,
     failed_write: Mutex<Option<(&'static str, bool)>>,
+}
+
+impl TestVault {
+    fn reads_of(&self, suffix: &str) -> u64 {
+        self.get_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name.ends_with(suffix))
+            .map(|(_, count)| count)
+            .sum()
+    }
 }
 
 struct HeldWrite {
@@ -83,6 +97,7 @@ fn wait_on_vault(name: &str, gate: &Mutex<Option<HeldWrite>>) {
 
 impl Vault for TestVault {
     fn list(&self) -> Result<Vec<String>, VaultError> {
+        self.list_calls.fetch_add(1, Ordering::Relaxed);
         if self.unavailable_for_list.load(Ordering::Relaxed) {
             self.failed_listings.fetch_add(1, Ordering::Relaxed);
             return Err(VaultError::Unavailable);
@@ -91,6 +106,12 @@ impl Vault for TestVault {
     }
 
     fn get(&self, name: &str) -> Result<Item, VaultError> {
+        *self
+            .get_calls
+            .lock()
+            .unwrap()
+            .entry(name.to_owned())
+            .or_default() += 1;
         wait_on_vault(name, &self.held_read);
         let items = self.items.lock().unwrap();
         let item = items.get(name).ok_or(VaultError::Absent)?;

@@ -165,11 +165,7 @@ impl RemovalOther {
         {
             return Ok(false);
         }
-        let run = self.run().map_err(|_| BrowserError::Registry)?;
-        Ok(!run
-            .accepted
-            .get(&op.claim.id)
-            .is_some_and(|slot| slot.attempt == op.claim.attempt_id && slot.recovered))
+        self.browser_recovered(op).map(|recovered| !recovered)
     }
 
     pub(super) fn project(
@@ -215,6 +211,9 @@ impl RemovalOther {
     }
 
     async fn url_candidate(self: &Arc<Self>, id: String, attempt: String) -> Option<ApprovalUrl> {
+        if let Some(material) = self.cached_waiting(&id, &attempt) {
+            return Some(ApprovalUrl(material.url.approval_url.clone()));
+        }
         let this = Arc::clone(self);
         run_blocking("device removal browser URL", move || {
             let name = item_name(&id, &attempt, ItemKind::Url);

@@ -132,6 +132,115 @@ async fn abort(task: tokio::task::JoinHandle<()>) {
     assert!(task.await.unwrap_err().is_cancelled());
 }
 
+async fn until(mut condition: impl FnMut() -> bool) {
+    timeout(WAIT, async {
+        while !condition() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn removal_other_idle_maintenance_waits_for_an_accepted_start() {
+    let f = Fixture::with_origin(true, true).await;
+    let task = f.maintain();
+    let counts = &f.removal.maintenance_counts;
+    until(|| counts.sweeps_completed.load(Ordering::Relaxed) == 1).await;
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(counts.reconciles.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.scans.load(Ordering::Relaxed), 1);
+    assert_eq!(f.vault.list_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(f.vault.reads_of(""), 0);
+
+    let (input, port, params) = f.start_browser(391).await;
+    let decline = format!(
+        "/machine-enroll/complete?flow={ACCOUNT}&secret={}&error=declined",
+        params["handoff_secret"].as_str().unwrap()
+    );
+    callback_accepted(port, &decline).await;
+    f.expect_state(&input, State::Cancelled).await;
+    assert_eq!(counts.reconciles.load(Ordering::Relaxed), 1);
+    abort(task).await;
+}
+
+#[tokio::test]
+async fn removal_other_waiting_material_is_cached_and_recovery_wakes_a_deferred_sweep() {
+    let f = Fixture::with_origin(true, true).await;
+    let (input, _, _) = f.start_browser(392).await;
+    let op = f.operation(&input);
+    let worker = f.removal.spawn_browser_for_test(&op);
+    abort(worker).await;
+    let attempt = op.claim.attempt_id;
+    let orphan = super::super::items::item_name(&input.id, &attempt, ItemKind::Code);
+    f.vault
+        .put(&orphan, b"uncommitted code", None, false)
+        .unwrap();
+    let before = (f.vault.reads_of(".hand"), f.vault.reads_of(".url"));
+
+    let task = f.maintain();
+    // Let both the startup sweep and the pending notification from the aborted
+    // worker run while recovery is still waiting for its retry time.
+    until(|| {
+        f.removal
+            .maintenance_counts
+            .sweeps_completed
+            .load(Ordering::Relaxed)
+            >= 2
+    })
+    .await;
+    assert!(f.vault.items.lock().unwrap().contains_key(&orphan));
+    f.clock.0.store(5_001, Ordering::Relaxed);
+    f.removal.maintenance_wake.notify_one();
+    until(|| !f.vault.items.lock().unwrap().contains_key(&orphan)).await;
+
+    for _ in 0..3 {
+        assert!(f
+            .removal
+            .state(APP, &input.id)
+            .await
+            .unwrap()
+            .approval_url
+            .is_some());
+        sleep(Duration::from_millis(800)).await;
+    }
+    assert_eq!(f.vault.reads_of(".hand") - before.0, 1);
+    assert_eq!(f.vault.reads_of(".url") - before.1, 1);
+    abort(task).await;
+}
+
+#[tokio::test]
+async fn removal_other_aborted_start_wakes_sweep_after_a_late_vault_write() {
+    let f = Fixture::with_origin(true, true).await;
+    let maintenance = f.maintain();
+    let counts = &f.removal.maintenance_counts;
+    until(|| counts.sweeps_completed.load(Ordering::Relaxed) == 1).await;
+    let input = Fixture::input(393);
+    let Begin::Reserved(guard, _) = f.removal.begin(APP.into(), input).unwrap() else {
+        panic!("start did not reserve the id")
+    };
+    let (in_write, release_write) = gate(".hand", &f.vault.held_write);
+    let start = f.removal.spawn_start(guard);
+    let (record, _) = f.request(RECORD).await;
+    respond(
+        record,
+        "200 OK",
+        "CK-Account-Features: removals-other\r\n",
+        "{}",
+    )
+    .await;
+    timeout(WAIT, in_write).await.unwrap().unwrap();
+    abort(start).await;
+    until(|| counts.sweeps_completed.load(Ordering::Relaxed) == 2).await;
+    assert!(f.vault.items.lock().unwrap().is_empty());
+    release_write.send(()).unwrap();
+    until(|| counts.sweeps_completed.load(Ordering::Relaxed) == 3).await;
+    assert_eq!(f.vault.sequence.load(Ordering::Relaxed), 1);
+    assert!(f.vault.items.lock().unwrap().is_empty());
+    abort(maintenance).await;
+}
+
 #[tokio::test]
 async fn removal_other_callback_is_exact_and_retryable_until_the_code_step_commits() {
     let f = Fixture::with_origin(true, true).await;
@@ -258,15 +367,16 @@ fn gate(
 async fn removal_other_cancel_does_not_wait_for_code_write_or_url_read() {
     let f = Fixture::with_origin(true, true).await;
     let (input, port, params) = f.start_browser(352).await;
+    // Take the fallback vault read before the browser worker has cached the URL.
+    let (in_read, release_read) = gate(".url", &f.vault.held_read);
+    let (removal, id) = (Arc::clone(&f.removal), input.id.clone());
+    let state = tokio::spawn(async move { removal.state(APP, &id).await });
+    timeout(WAIT, in_read).await.unwrap().unwrap();
     let task = f.maintain();
     let (in_write, release_write) = gate(".code", &f.vault.held_write);
     let query = code_query(&params, &URL_SAFE_NO_PAD.encode([3; 32]));
     let callback = tokio::spawn(async move { browser_get(port, port, &query).await });
     timeout(WAIT, in_write).await.unwrap().unwrap();
-    let (in_read, release_read) = gate(".url", &f.vault.held_read);
-    let (removal, id) = (Arc::clone(&f.removal), input.id.clone());
-    let state = tokio::spawn(async move { removal.state(APP, &id).await });
-    timeout(WAIT, in_read).await.unwrap().unwrap();
     assert_eq!(
         timeout(WAIT, f.removal.cancel(APP, &input.id))
             .await
@@ -612,6 +722,25 @@ async fn removal_other_challenge_with_no_live_list_keeps_only_generation_and_war
     });
     let digest = hex::encode(Sha256::digest(serde_jcs::to_vec(&expected).unwrap()));
     assert_eq!(review.review.as_deref(), Some(digest.as_str()));
+    abort(task).await;
+
+    // Recover the durable review and check the proof once, not on each deadline check.
+    until(|| !f.removal.run().unwrap().accepted[&input.id].running).await;
+    let before = f.vault.reads_of(".proof");
+    f.clock.0.store(12_000, Ordering::Relaxed);
+    let task = f.maintain();
+    until(|| f.vault.reads_of(".proof") > before).await;
+    sleep(Duration::from_millis(2_400)).await;
+    let recovered = f.expect_state(&input, State::Review).await;
+    assert_eq!(recovered.review, review.review);
+    assert_eq!(f.vault.reads_of(".proof") - before, 1);
+    assert_eq!(
+        f.removal
+            .maintenance_counts
+            .reconciles
+            .load(Ordering::Relaxed),
+        1
+    );
     abort(task).await;
 }
 

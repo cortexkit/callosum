@@ -32,6 +32,19 @@ pub(super) enum BrowserError {
 
 type BrowserResult<T> = Result<T, BrowserError>;
 
+pub(super) struct WaitingMaterial {
+    hand: HandItem,
+    pub(super) url: UrlItem,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct MaintenanceCounts {
+    pub(super) reconciles: std::sync::atomic::AtomicUsize,
+    pub(super) scans: std::sync::atomic::AtomicUsize,
+    pub(super) sweeps_completed: std::sync::atomic::AtomicUsize,
+}
+
 struct BrowserGuard {
     removal: Arc<RemovalOther>,
     id: String,
@@ -50,6 +63,7 @@ impl Drop for BrowserGuard {
                 slot.running = false;
                 slot.listener_bound = false;
                 slot.listener = None;
+                slot.waiting = None;
                 if !self.completed {
                     slot.retry_tick = self.removal.clock.now().saturating_add(INITIAL_WAIT);
                     slot.recovered = false;
@@ -89,14 +103,41 @@ impl RemovalOther {
         let _running = MaintenanceGuard(&self.maintenance_running);
         let mut tasks = JoinSet::new();
         let mut sweep_started = false;
+        let mut reconcile_at = Duration::ZERO;
+        let mut reconcile_delay = INITIAL_WAIT;
         loop {
+            if !self.startup_reconciled.load(Ordering::Acquire) && self.clock.now() >= reconcile_at
+            {
+                let this = Arc::clone(self);
+                let before = self.clock.now();
+                // A failed credential read does not stop deadline checks or make
+                // unfinished material eligible for sweeping.
+                match blocking("device removal startup reconciliation", move || {
+                    this.browser_reconcile_startup()
+                })
+                .await
+                {
+                    Ok(()) => {
+                        self.startup_reconciled.store(true, Ordering::Release);
+                        if sweep_started {
+                            self.sweep_wake.notify_one();
+                        }
+                    }
+                    Err(reason) => {
+                        self.log_browser_error(reason);
+                        reconcile_at = before.saturating_add(reconcile_delay);
+                        reconcile_delay = reconcile_delay.saturating_mul(2).min(MAX_WAIT);
+                    }
+                }
+            }
             let this = Arc::clone(self);
             let scan = blocking("device removal browser recovery", move || {
                 this.browser_scan()
             })
             .await;
-            match scan {
+            let scan_delay = match scan {
                 Ok(operations) => {
+                    let delay = (!operations.is_empty()).then_some(INITIAL_WAIT);
                     for op in operations {
                         if let Ok(Some((guard, listener))) = self.browser_slot(&op) {
                             let removal = Arc::clone(self);
@@ -104,22 +145,34 @@ impl RemovalOther {
                                 .spawn(async move { removal.drive_browser(guard, listener).await });
                         }
                     }
+                    delay
                 }
-                Err(reason) => self.log_browser_error(reason),
-            }
+                Err(reason) => {
+                    self.log_browser_error(reason);
+                    Some(INITIAL_WAIT)
+                }
+            };
             if !sweep_started {
                 let removal = Arc::clone(self);
                 tasks.spawn(async move { removal.run_vault_sweep().await });
                 sweep_started = true;
             }
-            tokio::select! {
-                _ = sleep(INITIAL_WAIT) => {},
-                _ = self.maintenance_wake.notified() => {},
-                result = tasks.join_next(), if !tasks.is_empty() => {
-                    match result {
-                        Some(Ok(Err(reason))) => self.log_browser_error(reason),
-                        Some(Err(_)) => self.log_browser_error(BrowserError::Worker),
-                        _ => {},
+            let reconcile_wait = (!self.startup_reconciled.load(Ordering::Acquire))
+                .then(|| reconcile_at.saturating_sub(self.clock.now()));
+            let delay = scan_delay.into_iter().chain(reconcile_wait).min();
+            let timer = sleep(delay.unwrap_or_default());
+            tokio::pin!(timer);
+            loop {
+                tokio::select! {
+                    _ = &mut timer, if delay.is_some() => break,
+                    _ = self.maintenance_wake.notified() => break,
+                    // The worker's guard already wakes the scan on exit.
+                    result = tasks.join_next(), if !tasks.is_empty() => {
+                        match result {
+                            Some(Ok(Err(reason))) => self.log_browser_error(reason),
+                            Some(Err(_)) => self.log_browser_error(BrowserError::Worker),
+                            _ => {},
+                        }
                     }
                 }
             }
@@ -137,8 +190,12 @@ impl RemovalOther {
             .await
             {
                 Ok(()) => {
+                    #[cfg(test)]
+                    self.maintenance_counts
+                        .sweeps_completed
+                        .fetch_add(1, Ordering::Relaxed);
                     delay = INITIAL_WAIT;
-                    tokio::select! { _ = sleep(INITIAL_WAIT) => {}, _ = self.sweep_wake.notified() => {} }
+                    self.sweep_wake.notified().await;
                 }
                 Err(reason) => {
                     self.log_browser_error(reason);
@@ -157,10 +214,24 @@ impl RemovalOther {
         }
     }
 
+    fn browser_reconcile_startup(&self) -> BrowserResult<()> {
+        #[cfg(test)]
+        self.maintenance_counts
+            .reconciles
+            .fetch_add(1, Ordering::Relaxed);
+        self.secrets
+            .removal_other_reconcile_startup(now_ms())
+            .map_err(|error| match error {
+                CredentialError::Store(_) => BrowserError::Store,
+                _ => BrowserError::Credential,
+            })
+    }
+
     fn browser_scan(&self) -> BrowserResult<Vec<RemovalOtherOperation>> {
-        // A temporary credential failure does not stop deadline checks or give
-        // the sweep permission to erase secret material of an unfinished row.
-        let _ = self.secrets.removal_other_reconcile_startup(now_ms());
+        #[cfg(test)]
+        self.maintenance_counts
+            .scans
+            .fetch_add(1, Ordering::Relaxed);
         let ops = self
             .shared
             .store
@@ -177,11 +248,21 @@ impl RemovalOther {
                 .filter(|op| op.claim.attempt_id == slot.attempt)
             else {
                 // Acceptance may have handed over this listener after the store scan.
+                if slot.listener.is_none() && slot.browser_unfinished {
+                    self.sweep_wake.notify_one();
+                }
                 return slot.listener.is_some();
             };
+            let browser_unfinished = browser_deadline(op).is_some();
+            if slot.browser_unfinished && !browser_unfinished {
+                // A sign-in transaction can finish a row with no worker to wake the sweep.
+                self.sweep_wake.notify_one();
+            }
+            slot.browser_unfinished = browser_unfinished;
             if matches!(op.step, RemovalOtherStep::Finished(_)) {
                 slot.listener = None;
                 slot.listener_bound = false;
+                slot.waiting = None;
             }
             true
         });
@@ -341,22 +422,7 @@ impl RemovalOther {
         op: &RemovalOtherOperation,
         listener: &mut Option<TcpListener>,
     ) -> BrowserResult<()> {
-        let (this, observed) = (Arc::clone(self), op.clone());
-        let material = blocking("device removal callback material", move || {
-            let lock = this.item_lock(&observed.claim.id);
-            let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-            let hand: Option<HandItem> = this.get_item(&observed, ItemKind::Hand)?;
-            let url: Option<UrlItem> = this.get_item(&observed, ItemKind::Url)?;
-            Ok(hand.zip(url).filter(|(hand, url)| {
-                hand.port != 0
-                    && loopback::valid_token(&hand.handoff_secret)
-                    && this
-                        .client
-                        .valid_approval_url(&url.approval_url, &url.flow_id)
-            }))
-        })
-        .await;
-        let (hand, url) = match material {
+        let material = match self.waiting_material(op).await {
             Ok(Some(material)) => material,
             Ok(None) => {
                 self.finish_browser(op.clone(), refuse(Refusal::RestartRequired))
@@ -369,8 +435,9 @@ impl RemovalOther {
             }
             Err(error) => return Err(error),
         };
+        let port = material.hand.port;
         if listener.is_none() {
-            *listener = match loopback::bind_listener(hand.port) {
+            *listener = match loopback::bind_listener(port) {
                 Ok(socket) => Some(socket),
                 Err(_) => {
                     self.finish_browser(op.clone(), refuse(Refusal::RestartRequired))
@@ -381,7 +448,7 @@ impl RemovalOther {
             self.note_listener(op, true)?;
         }
         let socket = listener.as_ref().expect("listener was just bound");
-        if socket.local_addr().map(|addr| addr.port()).ok() != Some(hand.port) {
+        if socket.local_addr().map(|addr| addr.port()).ok() != Some(port) {
             self.finish_browser(op.clone(), refuse(Refusal::RestartRequired))
                 .await?;
             return Ok(());
@@ -394,11 +461,16 @@ impl RemovalOther {
             Ok(Err(_)) => return Err(BrowserError::Worker),
             Err(_) => return Ok(()),
         };
-        let callback =
-            loopback::read_callback(&mut stream, hand.port, &url.flow_id, &hand.handoff_secret)
-                .await;
+        let callback = loopback::read_callback(
+            &mut stream,
+            port,
+            &material.url.flow_id,
+            &material.hand.handoff_secret,
+        )
+        .await;
         let accepted = if let Some(callback) = callback {
             let (this, observed) = (Arc::clone(self), op.clone());
+            let flow_id = material.url.flow_id.clone();
             blocking("device removal callback storage", move || match callback {
                 loopback::Callback::Declined => this
                     .browser_commit(&observed, RemovalOtherChange::Cancel, None)
@@ -415,7 +487,7 @@ impl RemovalOther {
                     ItemKind::Code,
                     &CodeItem {
                         v: 1,
-                        flow_id: url.flow_id,
+                        flow_id,
                         code,
                     },
                     RemovalOtherChange::SaveCallback {
@@ -430,18 +502,68 @@ impl RemovalOther {
         };
         if accepted {
             self.note_listener(op, false)?;
+            drop(material);
             self.maintenance_wake.notify_one();
-            self.sweep_wake.notify_one();
             loopback::accepted(
                 stream,
                 listener.take().expect("callback had a listener"),
-                hand.port,
+                port,
             )
             .await;
         } else {
             loopback::refused(&mut stream).await;
         }
         Ok(())
+    }
+
+    pub(super) fn cached_waiting(&self, id: &str, attempt: &str) -> Option<Arc<WaitingMaterial>> {
+        self.run()
+            .ok()?
+            .accepted
+            .get(id)
+            .filter(|slot| slot.attempt == attempt)?
+            .waiting
+            .clone()
+    }
+
+    async fn waiting_material(
+        self: &Arc<Self>,
+        op: &RemovalOtherOperation,
+    ) -> BrowserResult<Option<Arc<WaitingMaterial>>> {
+        if let Some(material) = self.cached_waiting(&op.claim.id, &op.claim.attempt_id) {
+            return Ok(Some(material));
+        }
+        let (this, observed) = (Arc::clone(self), op.clone());
+        blocking("device removal callback material", move || {
+            let lock = this.item_lock(&observed.claim.id);
+            let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let hand: Option<HandItem> = this.get_item(&observed, ItemKind::Hand)?;
+            let url: Option<UrlItem> = this.get_item(&observed, ItemKind::Url)?;
+            let Some((hand, url)) = hand.zip(url).filter(|(hand, url)| {
+                hand.port != 0
+                    && loopback::valid_token(&hand.handoff_secret)
+                    && this
+                        .client
+                        .valid_approval_url(&url.approval_url, &url.flow_id)
+            }) else {
+                return Ok(None);
+            };
+            let mut run = this.run().map_err(|_| BrowserError::Registry)?;
+            if !this.browser_current(&observed)? {
+                return Ok(None);
+            }
+            let Some(slot) = run
+                .accepted
+                .get_mut(&observed.claim.id)
+                .filter(|slot| slot.attempt == observed.claim.attempt_id && slot.running)
+            else {
+                return Ok(None);
+            };
+            let material = Arc::new(WaitingMaterial { hand, url });
+            slot.waiting = Some(Arc::clone(&material));
+            Ok(Some(material))
+        })
+        .await
     }
 
     fn note_listener(&self, op: &RemovalOtherOperation, bound: bool) -> BrowserResult<()> {
@@ -453,6 +575,9 @@ impl RemovalOther {
         {
             if slot.attempt == op.claim.attempt_id {
                 slot.listener_bound = bound;
+                if !bound {
+                    slot.waiting = None;
+                }
             }
         }
         Ok(())
@@ -469,6 +594,14 @@ impl RemovalOther {
                 self.sweep_wake.notify_one();
             }
         }
+    }
+
+    pub(super) fn browser_recovered(&self, op: &RemovalOtherOperation) -> BrowserResult<bool> {
+        let run = self.run().map_err(|_| BrowserError::Registry)?;
+        Ok(run
+            .accepted
+            .get(&op.claim.id)
+            .is_some_and(|slot| slot.attempt == op.claim.attempt_id && slot.recovered))
     }
 
     pub(super) fn browser_current(&self, op: &RemovalOtherOperation) -> BrowserResult<bool> {
@@ -591,6 +724,15 @@ impl RemovalOther {
         schedule: Option<(Request, Schedule)>,
         time: ServiceTime,
     ) -> BrowserResult<Option<RemovalOtherOperation>> {
+        let changes_vault_ownership = matches!(
+            change,
+            RemovalOtherChange::SaveCallback { .. }
+                | RemovalOtherChange::SaveProof { .. }
+                | RemovalOtherChange::CompletionNotSent
+                | RemovalOtherChange::Cancel
+                | RemovalOtherChange::Expire
+                | RemovalOtherChange::Refuse { .. }
+        );
         let result = self
             .shared
             .store
@@ -623,7 +765,13 @@ impl RemovalOther {
             })
             .map_err(|_| BrowserError::Store)?;
         match result {
-            RemovalOtherWriteResult::Applied(operation) => Ok(Some(*operation)),
+            RemovalOtherWriteResult::Applied(operation) => {
+                if changes_vault_ownership {
+                    // The blocking write can commit after its waiting task is gone.
+                    self.sweep_wake.notify_one();
+                }
+                Ok(Some(*operation))
+            }
             RemovalOtherWriteResult::Stale | RemovalOtherWriteResult::InvalidTransition => Ok(None),
             _ => Err(BrowserError::Store),
         }
@@ -655,7 +803,6 @@ impl RemovalOther {
         .await;
         if finished.is_some() {
             self.maintenance_wake.notify_one();
-            self.sweep_wake.notify_one();
         }
         Ok(())
     }
