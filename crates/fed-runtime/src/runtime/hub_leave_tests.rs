@@ -1920,15 +1920,30 @@ async fn hub_leave_reconciles_commit_failure_before_aborting() {
     assert_eq!(error(answer).0, "hub_leave_pending");
     let calls = services.take_calls(VERIFY_PREPARED);
     let key = calls[3]["params"]["request_key"].as_str().unwrap();
-    crate::blocking::fault::arm_panic("main computer move");
-    assert_eq!(
-        error(
-            rig.ask_with_activation(rig.to_peer(), true, no_question)
-                .await
-        )
-        .0,
-        "hub_leave_pending"
-    );
+    for active in [false, true] {
+        crate::blocking::fault::arm_panic("main computer move");
+        assert_eq!(
+            error(
+                rig.ask_with_activation(rig.to_peer(), active, no_question)
+                    .await
+            )
+            .0,
+            "hub_leave_pending"
+        );
+        for selector in [
+            json!({"fingerprint": rig.peer.fingerprint()}),
+            json!({"self": true, "after_pairing": true}),
+            json!({"clear": true}),
+        ] {
+            crate::blocking::fault::arm_panic("main computer move");
+            assert_eq!(
+                error(rig.set(selector, active, no_question).await).0,
+                "hub_leave_pending"
+            );
+        }
+    }
+    crate::blocking::fault::arm_panic("read main computer leave status");
+    assert_eq!(error(reader_leave(&rig).await).0, "hub_leave_pending");
     services.take_calls(&[]);
     let holds: Arc<dyn MoveHolds> = services.clone();
     tokio::time::timeout(SOON, recover(&rig.f.shared, &holds, true))
