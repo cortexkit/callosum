@@ -1131,6 +1131,11 @@ async fn hub_suppression_changes_only_forward_the_choice_to_currently_aligned_pe
         };
         prepare_hub_hello(&to_hub, &hub_keys, Some(old.clone())).await;
         commit_test_leave(&sender);
+        let higher = HubAnnouncement {
+            choice: hub_choice(Some(&other_fp), 42, &other_fp),
+            pin: None,
+        };
+        prepare_hub_hello(&to_other, &other_keys, Some(higher)).await;
         rejoin_for_hello_test(&sender, hub, &old);
         prepare_hub_hello(&to_quay, &quay_keys, Some(old.clone())).await;
         let (_, _, bytes) = prepare_hub_hello(&to_quay, &quay_keys, None).await;
@@ -1231,6 +1236,12 @@ async fn hub_suppression_changes_only_forward_the_choice_to_currently_aligned_pe
             expected,
             "{context:?}"
         );
+        let expected_generation = if matches!(change, MergeAnother) {
+            3
+        } else {
+            43
+        };
+        assert_eq!(chosen.choice.generation, expected_generation, "{context:?}");
         assert!(!store.hub_joined().unwrap().contains(&quay));
 
         let root = sender.root.clone();

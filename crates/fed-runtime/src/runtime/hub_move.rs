@@ -606,6 +606,17 @@ pub(super) async fn reader_turn<'a>(
     if matches!(role.choice, EffectiveHubChoice::Detached(_)) {
         return Err(choice_changed(role.fingerprint().map(str::to_owned)));
     }
+    settle_reader_state(runtime, holds, clear, &mut turn).await?;
+    Ok(turn)
+}
+
+async fn settle_reader_state(
+    runtime: &RendezvousRuntime,
+    holds: &Arc<dyn MoveHolds>,
+    clear: bool,
+    _turn: &mut HubMoveTurn,
+) -> Result<(), HandlerOutcome> {
+    let store = &runtime.shared.store;
     let blocked = || {
         if clear {
             clear_held()
@@ -631,7 +642,7 @@ pub(super) async fn reader_turn<'a>(
     if null_binding {
         return Err(reader_binding(clear));
     }
-    Ok(turn)
+    Ok(())
 }
 
 fn detached_selection(
@@ -717,9 +728,8 @@ where
         Ok(role) => role,
         Err(refusal) => return refusal,
     };
-    let own = runtime.own_fingerprint();
     let fingerprint = match &selector {
-        SetSelector::ThisComputer { .. } => Some(own),
+        SetSelector::ThisComputer { .. } => Some(runtime.own_fingerprint()),
         SetSelector::Fingerprint(fingerprint) | SetSelector::AfterPairing(fingerprint) => {
             Some(fingerprint.clone())
         }
@@ -748,6 +758,14 @@ where
                         activation.enabled(),
                     ) {
                         return answer;
+                    }
+                    // Settle newer move state before testing for a first standalone choice.
+                    if !activation.enabled() && role.fingerprint() != fingerprint.as_deref() {
+                        if let Err(refusal) =
+                            settle_reader_state(&runtime, &holds, false, &mut turn).await
+                        {
+                            return refusal;
+                        }
                     }
                 }
                 Err(refusal) => return refusal,

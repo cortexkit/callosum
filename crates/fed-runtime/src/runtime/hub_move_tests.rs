@@ -1301,9 +1301,27 @@ async fn hub_move_ends_the_hold_of_a_cut_off_change_after_a_start() {
 
     // The next change settles the old key before it asks for a hold of its own.
     cut_off();
+    assert!(
+        !rig.store()
+            .hub_move_recovery()
+            .unwrap()
+            .pending
+            .unwrap()
+            .targeted
+    );
     holds.script(|| Err(refusal(None, Value::Null)));
     assert_eq!(
-        error(rig.yes(rig.to_peer()).await).0,
+        error(
+            rig.ask(rig.to_peer(), |_| {
+                assert!(
+                    holds.methods().is_empty(),
+                    "the old key waits until after the question"
+                );
+                async { Ok(()) }
+            })
+            .await
+        )
+        .0,
         "fed_target_unavailable"
     );
     holds.assert_calls(&["hub.cancel_move"], "not settled");
@@ -1315,6 +1333,10 @@ async fn hub_move_ends_the_hold_of_a_cut_off_change_after_a_start() {
     let calls = holds.calls.lock().unwrap().clone();
     assert_eq!(calls[0].1, SAMPLE_KEY);
     assert_ne!(calls[1].1, SAMPLE_KEY);
+    let recorded = holds.recorded.lock().unwrap();
+    let admission = recorded.last().unwrap();
+    assert_eq!(admission["params"], json!({"request_key": SAMPLE_KEY}));
+    assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
 }
 
 #[tokio::test]
@@ -1934,6 +1956,170 @@ async fn hub_set_active_clear_revalidates_its_choice_and_machine_id() {
 }
 
 #[tokio::test]
+async fn hub_reader_self_setup_settles_targeted_key_before_checking_if_lone() {
+    let rig = Rig::new("hub-reader-self-setup");
+    let plan = rig
+        .store()
+        .hub_targeted_move_plan(rig.account.local.public(), HubMoveTarget::Own)
+        .unwrap();
+    assert_eq!(
+        rig.store().hub_move_begin(&plan, SAMPLE_KEY).unwrap(),
+        HubMoveWrite::Done
+    );
+    rig.store().roster_delete(rig.peer).unwrap();
+    let setup = json!({"self": true, "only_if_lone": true});
+    let no_question = |_| async { panic!("setup must not ask") };
+
+    rig.holds.absent.store(true, Ordering::SeqCst);
+    assert_no_hold(rig.set(setup.clone(), false, no_question).await);
+    assert_eq!(
+        rig.store().hub_move_pending().unwrap().as_deref(),
+        Some(SAMPLE_KEY)
+    );
+    assert!(rig.choice().is_none());
+
+    rig.holds.absent.store(false, Ordering::SeqCst);
+    assert_done(rig.set(setup, false, no_question).await);
+    assert_eq!(
+        *rig.holds.calls.lock().unwrap(),
+        [("hub.cancel_move".into(), SAMPLE_KEY.into())]
+    );
+    let choice = rig.choice().unwrap();
+    assert_eq!(choice.fingerprint, Some(rig.own()));
+    assert_eq!(choice.generation, 1);
+    assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+}
+
+#[tokio::test]
+async fn hub_reader_recovers_notifications_and_superseding_keys_without_losing_null_binding() {
+    let rig = Rig::new("hub-reader-null-binding");
+    allow_automatic_hub_choice_for_hello_test(rig.store());
+    rig.choose(Some(OTHER));
+    let no_question = |_| async { panic!("a reader can't take over a persistent hold") };
+    let reader_selection = async |pending| {
+        let unavailable = |outcome| {
+            if pending {
+                assert_no_hold(outcome);
+            } else {
+                assert_plain(
+                    outcome,
+                    "hub_move_unavailable",
+                    "Update Connected Devices before changing the main computer.",
+                );
+            }
+        };
+        unavailable(rig.ask(rig.to_self(), no_question).await);
+        for selector in [
+            json!({"self": true}),
+            json!({"self": true, "only_if_lone": true}),
+            json!({"fingerprint": rig.own()}),
+            json!({"self": true, "after_pairing": true}),
+        ] {
+            unavailable(rig.set(selector, false, no_question).await);
+        }
+        assert_plain(
+            rig.set(json!({"clear": true}), false, no_question).await,
+            "hub_move_held",
+            "Another change of the main computer isn't finished yet. Try again later.",
+        );
+        assert_reader_leave_unavailable(&rig).await;
+        assert_done(rig.ask(rig.to_peer(), no_question).await);
+        assert_done(
+            rig.set(
+                json!({"fingerprint": rig.peer.fingerprint(), "after_pairing": true}),
+                false,
+                no_question,
+            )
+            .await,
+        );
+    };
+
+    assert_reader_leave_unavailable(&rig).await;
+    rig.holds.script(persistent_hold);
+    assert_done(rig.yes_targeted(rig.to_peer()).await);
+    let before = rig.choice();
+    let saved = rig.store().hub_move_recovery().unwrap();
+    let sent = saved.notification.as_ref().unwrap();
+    assert!(
+        sent.target_hub_id.is_none(),
+        "the target has no usable session"
+    );
+
+    rig.holds.absent.store(true, Ordering::SeqCst);
+    rig.holds.calls.lock().unwrap().clear();
+    reader_selection(true).await;
+    assert!(rig.holds.methods().is_empty());
+    assert_eq!(rig.store().hub_move_recovery().unwrap(), saved);
+
+    rig.holds.absent.store(false, Ordering::SeqCst);
+    assert_plain(
+        rig.ask(rig.to_self(), no_question).await,
+        "hub_move_unavailable",
+        "Update Connected Devices before changing the main computer.",
+    );
+    assert_eq!(
+        *rig.holds.calls.lock().unwrap(),
+        [("hub.move_committed".into(), sent.request_key.clone())]
+    );
+    let binding = rig.store().hub_move_recovery().unwrap();
+    assert!(binding.null_binding && binding.notification.is_none());
+    rig.holds.calls.lock().unwrap().clear();
+    reader_selection(false).await;
+    assert!(rig.holds.methods().is_empty());
+
+    let plan = rig
+        .store()
+        .hub_targeted_move_plan(rig.account.local.public(), HubMoveTarget::Own)
+        .unwrap();
+    assert_eq!(
+        rig.store().hub_move_begin(&plan, SAMPLE_KEY).unwrap(),
+        HubMoveWrite::Done
+    );
+    let superseding = rig.store().hub_move_recovery().unwrap();
+    rig.holds.absent.store(true, Ordering::SeqCst);
+    reader_selection(true).await;
+    assert_eq!(rig.store().hub_move_recovery().unwrap(), superseding);
+    assert!(rig.holds.methods().is_empty());
+
+    rig.holds.absent.store(false, Ordering::SeqCst);
+    let holds: Arc<dyn MoveHolds> = rig.holds.clone();
+    tokio::time::timeout(SOON, recover(&rig.f.shared, &holds, true))
+        .await
+        .unwrap();
+    assert_eq!(
+        *rig.holds.calls.lock().unwrap(),
+        [("hub.cancel_move".into(), SAMPLE_KEY.into())]
+    );
+    assert_eq!(rig.choice(), before);
+    assert_eq!(rig.store().hub_move_recovery().unwrap(), binding);
+    assert!(matches!(
+        rig.store().hub_move_refinement().unwrap(),
+        Some(HubMoveRefinement::WaitingForPin { request_key, .. }) if request_key == sent.request_key
+    ));
+}
+
+async fn reader_leave(rig: &Rig) -> HandlerOutcome {
+    crate::runtime::hub_leave::direct(
+        Some(rig.f.runtime.clone()),
+        Some(&Principal::Direct),
+        &json!({"params": {}}),
+        HubLeaveActivation::for_test(false),
+        Some(rig.holds.clone()),
+        |_| async { panic!("a reader can't start a new leave") },
+        None,
+    )
+    .await
+}
+
+async fn assert_reader_leave_unavailable(rig: &Rig) {
+    assert_plain(
+        reader_leave(rig).await,
+        "hub_leave_unavailable",
+        "Update Connected Devices before cancelling this join.",
+    );
+}
+
+#[tokio::test]
 async fn hub_selection_respects_outstanding_leaves_before_stale_tokens_and_no_ops() {
     let rig = Rig::new("hub-selection-leave");
     rig.choose(Some(&rig.own()));
@@ -1971,6 +2157,19 @@ async fn hub_selection_respects_outstanding_leaves_before_stale_tokens_and_no_op
         }
     }
     rig.sql("UPDATE hub_detachment SET finalized = 1, request_key = NULL, reservation_id = NULL, own_hub_id = NULL");
+    let rejoin = rig
+        .store()
+        .hub_targeted_move_plan(rig.account.local.public(), HubMoveTarget::Peer(rig.peer))
+        .unwrap()
+        .with_confirmation(true);
+    assert!(rejoin.is_rejoin());
+    assert_eq!(
+        rig.store()
+            .hub_move_begin_checked(&rejoin, SAMPLE_KEY, |_, _| true)
+            .unwrap(),
+        HubMoveWrite::Done
+    );
+    rig.holds.absent.store(true, Ordering::SeqCst);
     rig.sql(&format!(
         "INSERT INTO rdv_tombstones (x25519_pubkey_hex, enrollment_id, generation, issued_at_ms, record_json, created_ms)
          VALUES ('{}', 'enrollment', '1', '1', '{{}}', 1)",
@@ -2016,7 +2215,40 @@ async fn hub_selection_respects_outstanding_leaves_before_stale_tokens_and_no_op
             "hub_detached"
         );
     }
+    for outcome in [
+        rig.ask(rig.to_peer(), no_question).await,
+        rig.set(
+            json!({"fingerprint": rig.peer.fingerprint()}),
+            false,
+            no_question,
+        )
+        .await,
+    ] {
+        assert_plain(
+            outcome,
+            "hub_leave_unavailable",
+            "Update Connected Devices before using another computer's hub.",
+        );
+    }
+    assert_done(reader_leave(&rig).await);
     assert!(rig.holds.methods().is_empty());
+    assert_eq!(
+        rig.store().hub_move_pending().unwrap().as_deref(),
+        Some(SAMPLE_KEY)
+    );
+
+    let role = rig.store().hub_leave_status().unwrap();
+    rig.holds.absent.store(false, Ordering::SeqCst);
+    let holds: Arc<dyn MoveHolds> = rig.holds.clone();
+    tokio::time::timeout(SOON, recover(&rig.f.shared, &holds, true))
+        .await
+        .unwrap();
+    assert_eq!(
+        *rig.holds.calls.lock().unwrap(),
+        [("hub.cancel_move".into(), SAMPLE_KEY.into())]
+    );
+    assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+    assert_eq!(rig.store().hub_leave_status().unwrap(), role);
     assert_eq!(rig.choice(), before);
 }
 
@@ -3172,7 +3404,9 @@ async fn hub_move_refinement_uses_winning_session_and_retries_saved_id_after_imp
         rig.account.local.clone(),
     );
     assert!(reopened.hub_read().unwrap().is_none());
-    assert!(refine(&restarted.shared, &holds).await);
+    tokio::time::timeout(SOON, recover(&restarted.shared, &holds, true))
+        .await
+        .unwrap();
     assert_eq!(rig.holds.recorded.lock().unwrap()[3]["params"], first);
     assert_eq!(rig.holds.calls.lock().unwrap()[3].1, key);
     assert_eq!(reopened.hub_move_recovery().unwrap(), Default::default());
