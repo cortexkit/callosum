@@ -8,6 +8,7 @@ use super::RemovalOtherTime;
 pub(crate) struct ServiceTime {
     base_ms: u64,
     base_tick: Duration,
+    last_date: Option<(u64, Duration)>,
 }
 
 impl ServiceTime {
@@ -15,6 +16,7 @@ impl ServiceTime {
         Self {
             base_ms: local_ms,
             base_tick: tick,
+            last_date: None,
         }
     }
 
@@ -27,11 +29,30 @@ impl ServiceTime {
         )
     }
 
-    pub(crate) fn observe_date(&mut self, date_ms: Option<u64>, sent: Duration) {
+    pub(crate) fn observe_date(
+        &mut self,
+        date_ms: Option<u64>,
+        sent: Duration,
+        received: Duration,
+    ) {
         if let Some(date_ms) = date_ms {
             self.base_ms = date_ms.saturating_add(1000);
             self.base_tick = sent;
+            self.last_date = Some((date_ms, received));
         }
+    }
+
+    pub(super) fn mark_at(&self, tick: Duration) -> Option<u64> {
+        let (date, received) = self.last_date?;
+        Some(if tick >= received {
+            date.saturating_add(milliseconds(tick - received))
+        } else {
+            date.saturating_sub(milliseconds(received - tick))
+        })
+    }
+
+    pub(super) fn dated_now(&self, tick: Duration) -> Option<u64> {
+        self.last_date.map(|_| self.now(tick))
     }
 
     pub(crate) fn now(&self, tick: Duration) -> u64 {

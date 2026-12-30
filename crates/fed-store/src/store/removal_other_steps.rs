@@ -207,12 +207,14 @@ pub(super) fn apply(
             let Step::Removing { send, .. } = &mut operation.step else {
                 return Err(InvalidTransition);
             };
-            if !send.open || (send.outcome == Outcome::Unknown && outcome != Outcome::Unknown) {
+            close_attempt(send, outcome)
+        }
+        Change::CloseAttemptWithTime { outcome, time } => {
+            let Step::Removing { send, .. } = &mut operation.step else {
                 return Err(InvalidTransition);
-            }
-            send.open = false;
-            send.outcome = outcome;
-            Ok(())
+            };
+            update_send_time(send, time)?;
+            close_attempt(send, outcome)
         }
         Change::RemovalChanged => removal_changed(operation, now_ms),
         Change::AccountOrActorLeft => {
@@ -233,10 +235,18 @@ pub(super) fn apply(
             finish(operation, Finished::Expired, now_ms);
             Ok(())
         }
-        Change::VerifiedResendExpired
-            if matches!(&operation.step, Step::Removing { send, .. }
-            if send.open && send.outcome == Outcome::Unknown && send.attempt > 1 && send.time.first_service_ms.is_some()) =>
-        {
+        Change::VerifiedResendExpired(time) => {
+            let Step::Removing { send, .. } = &mut operation.step else {
+                return Err(InvalidTransition);
+            };
+            if !send.open
+                || send.outcome != Outcome::Unknown
+                || send.attempt <= 1
+                || time.first_service_ms.is_none()
+            {
+                return Err(InvalidTransition);
+            }
+            update_send_time(send, time)?;
             finish(operation, Finished::Expired, now_ms);
             Ok(())
         }
@@ -357,6 +367,15 @@ fn update_send_time(send: &mut RemovalOtherSend, time: RemovalOtherSendTime) -> 
     Ok(())
 }
 
+fn close_attempt(send: &mut RemovalOtherSend, outcome: Outcome) -> Transition {
+    if !send.open || (send.outcome == Outcome::Unknown && outcome != Outcome::Unknown) {
+        return Err(InvalidTransition);
+    }
+    send.open = false;
+    send.outcome = outcome;
+    Ok(())
+}
+
 fn removal_changed(operation: &mut RemovalOtherOperation, now_ms: u64) -> Transition {
     let Step::Removing {
         proof_expires_at_ms,
@@ -386,6 +405,8 @@ fn removal_changed(operation: &mut RemovalOtherOperation, now_ms: u64) -> Transi
             proof_expires_at_ms: *proof_expires_at_ms,
             current: None,
         };
+        operation.schedules.remove(&RemovalOtherRequest::FinalPost);
+        operation.schedules.remove(&RemovalOtherRequest::TimeCheck);
     }
     Ok(())
 }
@@ -409,7 +430,7 @@ fn finish(operation: &mut RemovalOtherOperation, finished: Finished, now_ms: u64
     operation.finished_at_ms = Some(now_ms);
 }
 
-fn promote(operation: &mut RemovalOtherOperation, view: &RemovalView) -> Transition {
+pub(super) fn promote(operation: &mut RemovalOtherOperation, view: &RemovalView) -> Transition {
     let Step::Finished(Finished::Decided {
         decision,
         removal_id,

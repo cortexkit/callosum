@@ -89,11 +89,13 @@ impl RemovalOther {
             )
             .await;
         let received = self.clock.now();
-        self.note_browser_date(&op, RemovalRoute::RemovalChallenge, &reply, sent);
+        self.note_browser_date(&op, RemovalRoute::RemovalChallenge, &reply, sent, received);
         let wait = self.named_wait(&reply, &op, received);
         match reply.result {
             Ok(challenge) => self.store_review(op, challenge).await,
             Err(Failure::AccountDeleted) => {
+                self.persist_answer(op, Request::RemovalChallenge, None)
+                    .await?;
                 let this = Arc::clone(self);
                 blocking("device removal challenge account deleted", move || {
                     if this

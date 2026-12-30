@@ -25,6 +25,24 @@ enum Candidate {
     Review(Box<RemovalOtherOperation>),
 }
 
+struct SigningOwner(Arc<RemovalOther>, String, String);
+
+impl Drop for SigningOwner {
+    fn drop(&mut self) {
+        if let Ok(mut run) = self.0.run() {
+            if let Some(slot) = run
+                .accepted
+                .get_mut(&self.1)
+                .filter(|s| s.attempt == self.2)
+            {
+                slot.live_confirmation = false;
+            }
+        }
+        self.0.maintenance_wake.notify_one();
+        self.0.sweep_wake.notify_one();
+    }
+}
+
 impl RemovalOther {
     pub async fn confirm(
         self: &Arc<Self>,
@@ -69,7 +87,11 @@ impl RemovalOther {
             if !vault_ready || observed.claim.attempt_id != first.claim.attempt_id {
                 return Err(StateError::Unavailable);
             }
-            match self.reserve_review(&observed)? {
+            let time = self.browser_time(&observed);
+            // Recovery cannot judge a missing body between the reservation and
+            // publication of the sole live signing owner.
+            let mut run = self.run()?;
+            match self.reserve_review(&observed, time)? {
                 RemovalOtherWriteResult::Applied(op) => {
                     let mut reply = StateReply::from_operation(&op, op.time.service_time_ms);
                     if matches!(op.step, RemovalOtherStep::Confirming { .. }) {
@@ -78,7 +100,19 @@ impl RemovalOther {
                         // Spawn inside the blocking job that committed the reservation;
                         // dropping the RPC future can't interrupt this handover.
                         let this = Arc::clone(self);
-                        tokio::spawn(async move { this.drive_confirmation(*op).await });
+                        let slot = run.accepted.entry(op.claim.id.clone()).or_insert_with(|| {
+                            Accepted::from_stored(&op, now_ms(), self.clock.now())
+                        });
+                        slot.live_confirmation = true;
+                        let owner = SigningOwner(
+                            this.clone(),
+                            op.claim.id.clone(),
+                            op.claim.attempt_id.clone(),
+                        );
+                        tokio::spawn(async move {
+                            let _owner = owner;
+                            this.drive_confirmation(*op).await;
+                        });
                     } else {
                         self.sweep_wake.notify_one();
                     }
@@ -139,6 +173,7 @@ impl RemovalOther {
     fn reserve_review(
         &self,
         op: &RemovalOtherOperation,
+        time: ServiceTime,
     ) -> Result<RemovalOtherWriteResult, StateError> {
         let RemovalOtherStep::Review {
             current: Some(review),
@@ -148,7 +183,6 @@ impl RemovalOther {
             return Ok(RemovalOtherWriteResult::Stale);
         };
         let roster = &self.shared.roster;
-        let time = self.browser_time(op);
         for _ in 0..2 {
             let Some(snapshot) = roster.removal_other_snapshot() else {
                 return Ok(RemovalOtherWriteResult::ListUnavailable);
@@ -194,7 +228,6 @@ impl RemovalOther {
         enum Work {
             Sign,
             Save(Arc<Secret<Vec<u8>>>),
-            Wait,
         }
         let mut work = Work::Sign;
         let mut failed_write = 0;
@@ -235,11 +268,7 @@ impl RemovalOther {
                     .await
                     .unwrap_or(Err(ConfirmationStop::Unavailable))
                     {
-                        Ok(saved) => {
-                            op = saved;
-                            work = Work::Wait;
-                            continue;
-                        }
+                        Ok(_) => break,
                         Err(ConfirmationStop::Unavailable) => {
                             retry_at = self.clock.now().saturating_add(retry_delay(failed_write));
                             failed_write = failed_write.saturating_add(1);

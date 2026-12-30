@@ -57,7 +57,13 @@ impl RemovalOther {
             .completion_challenge(&code.flow_id, &code.code)
             .await;
         let received = self.clock.now();
-        self.note_browser_date(&op, RemovalRoute::CompletionChallenge, &reply, sent);
+        self.note_browser_date(
+            &op,
+            RemovalRoute::CompletionChallenge,
+            &reply,
+            sent,
+            received,
+        );
         let wait = self.named_wait(&reply, &op, received);
         let key = SigningKey::from_bytes(&hand.ed25519_seed);
         let challenge = match reply.result {
@@ -143,7 +149,8 @@ impl RemovalOther {
             .client
             .complete(&code.flow_id, &code.code, &challenge, &sig_hex)
             .await;
-        self.note_browser_date(&marked, RemovalRoute::Complete, &reply, sent);
+        let received = self.clock.now();
+        self.note_browser_date(&marked, RemovalRoute::Complete, &reply, sent, received);
         match reply.result {
             Ok(proof) => {
                 self.save_completion_proof(

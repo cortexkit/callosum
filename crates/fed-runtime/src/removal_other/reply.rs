@@ -46,6 +46,8 @@ pub struct StateReply {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub removal_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_absent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<RemovalOtherRefusal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
@@ -83,6 +85,7 @@ impl StateReply {
             last_approver_warning: None,
             review: None,
             removal_id: None,
+            target_absent: None,
             reason: None,
             retry_after_ms: None,
             approval_url: None,

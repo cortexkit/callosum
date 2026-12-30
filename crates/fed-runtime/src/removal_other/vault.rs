@@ -208,6 +208,30 @@ impl RemovalOther {
         {
             reply.update_required = Some(true);
         }
+        if let RemovalOtherStep::Removing { send, .. } = &operation.step {
+            let time_check_blocked = self.route_closed(RemovalRoute::TimeCheck)
+                && send.time.first_service_ms.is_some()
+                && run.accepted.get(&operation.claim.id).is_some_and(|slot| {
+                    slot.attempt == operation.claim.attempt_id
+                        && slot.send_run.is_some_and(|clock| clock.needs_time_check())
+                });
+            reply.update_required =
+                (self.route_closed(RemovalRoute::FinalPost) || time_check_blocked).then_some(true);
+        }
+        if matches!(reply.state, State::Retiring | State::Unconfirmed)
+            && self
+                .shared
+                .removal_other_account_list(&operation.sign_in.account_id)
+                .is_ok_and(|list| {
+                    list.is_some_and(|(_, list)| {
+                        !list.rows.iter().any(|row| {
+                            row.x25519_pubkey_hex == operation.claim.target.keys.x25519_pubkey_hex
+                        })
+                    })
+                })
+        {
+            reply.target_absent = Some(true);
+        }
         reply
     }
 

@@ -110,6 +110,8 @@ struct Accepted {
     running: bool,
     retry_tick: Duration,
     recovered: bool,
+    live_confirmation: bool,
+    send_run: Option<browser::SendRun>,
 }
 
 impl Accepted {
@@ -118,15 +120,14 @@ impl Accepted {
             attempt: op.claim.attempt_id.clone(),
             listener: None,
             waiting: None,
-            browser_unfinished: matches!(
-                op.step,
-                RemovalOtherStep::Browser { .. } | RemovalOtherStep::Review { .. }
-            ),
+            browser_unfinished: !matches!(op.step, RemovalOtherStep::Finished(_)),
             time: ServiceTime::from_stored(op.time, local, tick),
             listener_bound: false,
             running: false,
             retry_tick: Duration::ZERO,
             recovered: false,
+            live_confirmation: false,
+            send_run: browser::SendRun::from_stored(op, local, tick),
         }
     }
 }
@@ -226,6 +227,13 @@ impl RemovalOther {
 
     pub fn route_closed(&self, route: RemovalRoute) -> bool {
         self.closed_routes.load(Ordering::Acquire) & route.bit() != 0
+    }
+
+    /// Observe the same removal views the pending-card read already retrieves.
+    pub fn observe_removal_view(&self, view: &fed_core::rdv::approval_wire::RemovalView) {
+        if self.shared.store.removal_other_observe_view(view).is_err() {
+            self.log_removal_view_error();
+        }
     }
 
     pub fn observe_status(&self, route: RemovalRoute, status: Option<u16>) {

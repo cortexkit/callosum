@@ -470,6 +470,8 @@ impl RemovalOther {
                     running: false,
                     retry_tick: Duration::ZERO,
                     recovered: true,
+                    live_confirmation: false,
+                    send_run: None,
                 },
             );
             pending.result.send_replace(Some(Ok(reply).into()));
@@ -513,7 +515,7 @@ impl RemovalOther {
                 let mut run = self.run().map_err(|_| StartReason::Unavailable)?;
                 let pending = matching(&mut run, ticket)?;
                 self.observe_status(route, reply.status);
-                time.observe_date(reply.date_ms(), sent);
+                time.observe_date(reply.date_ms(), sent, received);
                 pending.time = Some(*time);
             }
             match reply.result {

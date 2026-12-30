@@ -5,6 +5,9 @@ use crate::{
 };
 use fed_core::identity::{CloudSigner, Ed25519Public, ProviderError};
 
+#[path = "send_tests.rs"]
+mod send_tests;
+
 const CHALLENGE: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
 
 struct Signer {
@@ -193,6 +196,8 @@ async fn removal_other_confirm_orders_errors_and_cancel_wins_before_reservation(
 async fn removal_other_confirm_saves_exact_bytes_once_even_if_the_route_ends_or_the_write_fails() {
     let f = Fixture::with_origin(true, true).await;
     let (input, task, value, transcript) = f.review(402).await;
+    // Inspect the reserved body before recovery is allowed to mark it for sending.
+    abort(task).await;
     let signer = f.confirm_signer(None);
     let removal = &f.removal;
     let (entered, release) = gate(".proof", &f.vault.held_read);
@@ -253,13 +258,17 @@ async fn removal_other_confirm_saves_exact_bytes_once_even_if_the_route_ends_or_
         r#"{{"challenge_id":"{CHALLENGE}","signature":"{}"}}"#,
         "00".repeat(64)
     );
-    f.vault
+    let version = f
+        .vault
         .put(&name, invalid_signature.as_bytes(), Some(version), false)
         .unwrap();
     assert!(matches!(
         removal.read_confirmation_body(&stored),
         Err(ConfirmationStop::RestartRequired)
     ));
+    f.vault
+        .put(&name, body.expose(), Some(version), false)
+        .unwrap();
 
     let sql = rusqlite::Connection::open(f.root.join("store.db")).unwrap();
     sql.execute(
@@ -267,6 +276,7 @@ async fn removal_other_confirm_saves_exact_bytes_once_even_if_the_route_ends_or_
         [TARGET],
     )
     .unwrap();
+    let task = f.maintain();
     assert_eq!(
         f.expect_state(&input, State::Refused).await.reason,
         Some(Refusal::TargetChanged)

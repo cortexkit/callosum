@@ -16,7 +16,7 @@ use steps::{apply, leave};
 #[path = "removal_other_tests.rs"]
 mod tests;
 
-const FINISHED_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+pub const FINISHED_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovalOtherSignIn {
@@ -293,6 +293,10 @@ pub enum RemovalOtherChange {
     },
     RecordSendTime(RemovalOtherSendTime),
     CloseAttempt(RemovalOtherOutcome),
+    CloseAttemptWithTime {
+        outcome: RemovalOtherOutcome,
+        time: RemovalOtherSendTime,
+    },
     RemovalChanged,
     AccountOrActorLeft,
     Cancel,
@@ -300,7 +304,7 @@ pub enum RemovalOtherChange {
     /// An authenticated answer can finish an open attempt even after its deadline.
     ExpiredAnswer,
     /// The caller has verified the Date and the answer to an identical resend.
-    VerifiedResendExpired,
+    VerifiedResendExpired(RemovalOtherSendTime),
     Refuse {
         reason: RemovalOtherRefusal,
         retry_at_ms: Option<u64>,
@@ -366,6 +370,28 @@ impl FedStore {
             )?;
             let rows = query.query_map([], decode)?;
             rows.collect()
+        })
+    }
+
+    /// Card reads can confirm cleanup only for an already-decided retirement.
+    pub fn removal_other_observe_view(&self, view: &RemovalView) -> Result<(), StoreError> {
+        if view.state != "removed" || view.validate().is_err() {
+            return Ok(());
+        }
+        with_write_transaction(self, |tx| {
+            let mut query = tx.prepare_cached(
+                "SELECT operation_json FROM device_removal_other_operations
+                 WHERE account_id = ?1 AND target_key = ?2 AND finished_at_ms IS NOT NULL",
+            )?;
+            let rows = query
+                .query_map((&view.account, &view.target_device_id), decode)?
+                .collect::<Result<Vec<_>, _>>()?;
+            for mut operation in rows {
+                if steps::promote(&mut operation, view).is_ok() {
+                    update(tx, &mut operation)?;
+                }
+            }
+            Ok(())
         })
     }
 

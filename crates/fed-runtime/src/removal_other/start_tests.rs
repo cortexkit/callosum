@@ -348,6 +348,16 @@ impl Fixture {
     }
 
     async fn request_with_bearer(&self, path: &str) -> (TcpStream, Value, Option<String>) {
+        let (socket, body, bearer) = self.raw_request(path).await;
+        let body = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap()
+        };
+        (socket, body, bearer)
+    }
+
+    async fn raw_request(&self, path: &str) -> (TcpStream, Vec<u8>, Option<String>) {
         timeout(WAIT, async {
             let (socket, _) = self.service.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
@@ -373,11 +383,6 @@ impl Fixture {
             }
             let mut body = vec![0; len];
             socket.read_exact(&mut body).await.unwrap();
-            let body = if len == 0 {
-                Value::Null
-            } else {
-                serde_json::from_slice(&body).unwrap()
-            };
             (socket.into_inner(), body, bearer)
         })
         .await
@@ -949,9 +954,9 @@ fn removal_other_date_uses_send_tick_and_restart_uses_correction_and_floor() {
     let tick = Duration::from_secs;
     let mut clock = ServiceTime::new(7000, tick(1));
     assert_eq!(clock.now(tick(3)), 9000);
-    clock.observe_date(Some(10_000), tick(3));
+    clock.observe_date(Some(10_000), tick(3), tick(4));
     assert_eq!(clock.now(tick(6)), 14_000);
-    clock.observe_date(None, tick(6));
+    clock.observe_date(None, tick(6), tick(7));
     let time = clock.sample(30_000, tick(8));
     assert_eq!(time.service_time_ms, 16_000);
     assert_eq!(time.correction_ms, -14_000);

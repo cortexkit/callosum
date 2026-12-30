@@ -11,14 +11,16 @@ use super::{
 };
 use crate::store::removal_other::{
     RemovalOtherBrowser as Phase, RemovalOtherRefusal as Refusal, RemovalOtherRequest as Request,
-    RemovalOtherSchedule as Schedule,
+    RemovalOtherSchedule as Schedule, FINISHED_RETENTION_MS,
 };
 
 mod completion;
 mod confirm;
 mod review;
+mod send;
 
 pub use confirm::ConfirmationStop;
+pub(super) use send::SendRun;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const INITIAL_WAIT: Duration = Duration::from_secs(5);
@@ -139,8 +141,12 @@ impl RemovalOther {
             })
             .await;
             let scan_delay = match scan {
-                Ok(operations) => {
-                    let delay = (!operations.is_empty()).then_some(INITIAL_WAIT);
+                Ok((operations, purge_wait)) => {
+                    let delay = (!operations.is_empty())
+                        .then_some(INITIAL_WAIT)
+                        .into_iter()
+                        .chain(purge_wait)
+                        .min();
                     for op in operations {
                         if let Ok(Some((guard, listener))) = self.browser_slot(&op) {
                             let removal = Arc::clone(self);
@@ -230,16 +236,42 @@ impl RemovalOther {
             })
     }
 
-    fn browser_scan(&self) -> BrowserResult<Vec<RemovalOtherOperation>> {
+    fn browser_scan(&self) -> BrowserResult<(Vec<RemovalOtherOperation>, Option<Duration>)> {
         #[cfg(test)]
         self.maintenance_counts
             .scans
             .fetch_add(1, Ordering::Relaxed);
-        let ops = self
+        let mut ops = self
             .shared
             .store
             .removal_other_operations()
             .map_err(|_| BrowserError::Store)?;
+        let local = now_ms();
+        let purge_at = ops
+            .iter()
+            .filter_map(|op| op.finished_at_ms)
+            .map(|finished| finished.saturating_add(FINISHED_RETENTION_MS));
+        let mut wait = None;
+        let mut purge = false;
+        for at in purge_at {
+            if at <= local {
+                purge = true;
+            } else {
+                let until = Duration::from_millis(at - local);
+                wait = Some(wait.map_or(until, |prior: Duration| prior.min(until)));
+            }
+        }
+        if purge {
+            self.shared
+                .store
+                .removal_other_purge(local)
+                .map_err(|_| BrowserError::Store)?;
+            ops.retain(|op| {
+                op.finished_at_ms
+                    .is_none_or(|at| at.saturating_add(FINISHED_RETENTION_MS) > local)
+            });
+            self.sweep_wake.notify_one();
+        }
         let by_id: HashMap<_, _> = ops.iter().map(|op| (&op.claim.id, op)).collect();
         let mut run = self.run().map_err(|_| BrowserError::Registry)?;
         run.accepted.retain(|id, slot| {
@@ -256,7 +288,7 @@ impl RemovalOther {
                 }
                 return slot.listener.is_some();
             };
-            let browser_unfinished = browser_deadline(op).is_some();
+            let browser_unfinished = !matches!(op.step, RemovalOtherStep::Finished(_));
             if slot.browser_unfinished && !browser_unfinished {
                 // A sign-in transaction can finish a row with no worker to wake the sweep.
                 self.sweep_wake.notify_one();
@@ -277,10 +309,12 @@ impl RemovalOther {
                 .entry(op.claim.id.clone())
                 .or_insert_with(|| Accepted::from_stored(op, local, tick));
         }
-        Ok(ops
-            .into_iter()
-            .filter(|op| browser_deadline(op).is_some())
-            .collect())
+        Ok((
+            ops.into_iter()
+                .filter(|op| !matches!(op.step, RemovalOtherStep::Finished(_)))
+                .collect(),
+            wait,
+        ))
     }
 
     fn browser_slot(
@@ -297,7 +331,8 @@ impl RemovalOther {
         {
             return Ok(None);
         }
-        if slot.listener.is_none()
+        if browser_deadline(op).is_some()
+            && slot.listener.is_none()
             && !self.browser_deadline_at(op, slot.time.now(self.clock.now()))
             && !due(
                 op,
@@ -344,8 +379,21 @@ impl RemovalOther {
             else {
                 return Ok(());
             };
-            if op.claim.attempt_id != guard.attempt || browser_deadline(&op).is_none() {
+            if op.claim.attempt_id != guard.attempt
+                || matches!(op.step, RemovalOtherStep::Finished(_))
+            {
                 return Ok(());
+            }
+            match op.step {
+                RemovalOtherStep::Confirming { .. } => {
+                    self.recover_confirmation(op).await?;
+                    continue;
+                }
+                RemovalOtherStep::Removing { .. } => {
+                    self.drive_send(op).await?;
+                    continue;
+                }
+                _ => {}
             }
             if !self.enabled && matches!(op.step, RemovalOtherStep::Browser { .. }) {
                 self.finish_browser(op, refuse(Refusal::RestartRequired))
@@ -650,6 +698,7 @@ impl RemovalOther {
         route: RemovalRoute,
         reply: &cortexkit_fed_client::approvals::removal_other::Reply<impl Sized>,
         sent: Duration,
+        received: Duration,
     ) {
         self.observe_status(route, reply.status);
         if let Ok(mut run) = self.run() {
@@ -658,7 +707,7 @@ impl RemovalOther {
                 .get_mut(&op.claim.id)
                 .filter(|slot| slot.attempt == op.claim.attempt_id)
             {
-                slot.time.observe_date(reply.date_ms(), sent);
+                slot.time.observe_date(reply.date_ms(), sent, received);
             }
         }
     }
@@ -812,6 +861,10 @@ impl RemovalOther {
 }
 
 impl RemovalOther {
+    pub(super) fn log_removal_view_error(&self) {
+        self.log_browser_error(BrowserError::Store);
+    }
+
     fn log_browser_error(&self, reason: BrowserError) {
         let bit = 1 << (reason as u8);
         if self.maintenance_errors.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
