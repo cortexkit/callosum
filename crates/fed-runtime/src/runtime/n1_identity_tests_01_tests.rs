@@ -123,6 +123,24 @@
             peers: &[PublicKey],
             settings: Option<crate::settings::Settings>,
         ) -> Self {
+            Self::start_with_services(
+                root,
+                keypair,
+                peers,
+                settings,
+                CatalogClient::scripted(Vec::new()),
+                ConsumerDispatchShared::disconnected(),
+            )
+        }
+
+        fn start_with_services(
+            root: &Path,
+            keypair: Arc<DeviceKeypair>,
+            peers: &[PublicKey],
+            settings: Option<crate::settings::Settings>,
+            catalog: CatalogClient,
+            dispatch: Arc<ConsumerDispatchShared>,
+        ) -> Self {
             let store = open_store(root);
             let peer_entries: Vec<String> = peers
                 .iter()
@@ -151,7 +169,8 @@
                 settings: settings.map(|settings| watch::channel(Some(settings)).1),
                 remote_pairing: Default::default(),
                 secrets: Default::default(),
-                catalog: CatalogClient::scripted(Vec::new()),
+                catalog,
+                dispatch,
                 connection_file: root.join("unused-connection.json"),
                 own_module_id: "fed-n1-identity".to_string(),
                 ..Shared::for_test(Arc::clone(&keypair), profile, store, root)
