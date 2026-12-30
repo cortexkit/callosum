@@ -1109,8 +1109,10 @@ You can also run each command as `ck-callosum <command>`, for example when
   for all your computers before it hears from the others (see "This computer was away
   from your account" below). The CortexKit service asks you to verify it's you.
 - `ck callosum keep-as-new` keeps a replaced computer as a separate computer.
-- `ck callosum start-anew` starts over when this computer's identity is missing.
   **Do not run it yet.** It can permanently delete Fonsos and chats here.
+- `ck callosum start-anew` starts over when this computer's identity is gone from the
+  vault (see "Start over when this computer's identity is gone" above). The vault asks
+  you to verify it's you.
 - `ck callosum share <fingerprint> <module>/<share> on|off`: turns a sharing
   switch on or off for a paired computer.
 - `ck callosum unpair <device> [--yes] [--json]`: unpairs a paired computer,

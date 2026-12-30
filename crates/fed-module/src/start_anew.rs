@@ -399,7 +399,7 @@ impl Failure {
             ),
             Self::Vault(TooOld) => (
                 "fed_start_anew_vault_upgrade_required",
-                "Update the Credential Vault first",
+                "Update the Credential Vault first.",
             ),
             Self::Vault(Unavailable) => (
                 "fed_start_anew_vault_unavailable",
@@ -621,6 +621,9 @@ pub(super) async fn finish_marked(
                 health.clear_identity_error();
                 if matches!(result, Ok(Resume::WentBack)) {
                     tracing::info!(target: "callosum", "this computer's identity is back; starting with the files it had before");
+                } else {
+                    tracing::info!(target: "callosum", folder = %marker.kept_in,
+                        "starting as a new computer; the files from before are kept in a folder beside the store");
                 }
                 return Ok(());
             }

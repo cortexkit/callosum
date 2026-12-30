@@ -325,9 +325,9 @@ What you took away on another computer meanwhile is allowed on this computer aga
 The CortexKit service asks you to verify it's you."),
         ("start-anew", _) => ("start-anew", "
 
- Start over if this computer's identity is missing from Credential Vault.
- The vault asks whether it's you. This computer gets a new identity and you
- must pair its devices again. The old files are kept in a separate folder."),
+Start over if this computer's identity is missing from Credential Vault.
+The vault asks whether it's you. This computer gets a new identity and you
+must pair its devices again. The old files are kept in a separate folder."),
         ("keep-as-new", _) => ("keep-as-new", "
 
 Keep this computer as a new one when another computer of your account replaced it.

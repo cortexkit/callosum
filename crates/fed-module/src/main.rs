@@ -1164,8 +1164,7 @@ async fn run_module(
                 .parent()
                 .filter(|dir| !dir.as_os_str().is_empty())
                 .unwrap_or_else(|| std::path::Path::new("."));
-            let dir = dir
-                .canonicalize()
+            let dir = std::path::absolute(dir)
                 .map_err(|error| format!("resolve store folder: {error}"))?;
             let db = dir.join(db.file_name().ok_or("the store has no file name")?);
             let marker = start_anew::Marker::read(&dir);

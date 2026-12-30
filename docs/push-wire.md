@@ -2854,11 +2854,23 @@ Other operations return `fed_not_ready`.
 
 The vault must provide `module-secret-set-aside/v1`. The vault verifies the
 person and checks the item's version. A refusal leaves the store in place.
-On success the reply is `{"state":"starting_anew","kept_in":"<folder>"}`. If
+On success the reply is `{"state":"starting_anew","kept_in":"<folder>"}`, with
+the full path of the folder that will hold the old files. If
 the service does not schedule an automatic restart, the reply also has
 `"restart_needed":true`; run `ck module restart callosum`. The restart saves
 the old files before opening the new store. If the correct identity comes
 back before the saved files are committed, the restart puts the old files back.
+
+| Error | When |
+| --- | --- |
+| `fed_not_authorized` | Any caller other than the direct one. |
+| `fed_bad_request` | `params` isn't `{}`. |
+| `fed_start_anew_not_needed` | This computer still has its identity, or it's back. |
+| `fed_start_anew_busy` | Another call is still running, for example while the vault asks the person. |
+| `fed_start_anew_vault_upgrade_required` | The vault doesn't have the capability. |
+| `fed_start_anew_vault_unavailable` | The vault didn't answer, or it couldn't read the item now. |
+| `fed_start_anew_save_failed` | Connected Devices couldn't write what it needs for the restart. The vault may have put the old item aside already; calling again is safe. |
+| `module_secret_version_conflict`, `module_secret_limit`, `module_secret_protected`, `approval_declined`, `approval_unavailable` | The vault's own refusals, passed on with a message of Connected Devices. |
 
 ## Local access change setting
 
