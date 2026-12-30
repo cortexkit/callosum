@@ -110,7 +110,7 @@ fn enrollment_trust_exports_public_pins_and_accepts_pre72_documents() {
 
 #[test]
 fn trust_export_and_legacy_import_omit_local_join_workflow() {
-    use super::shared_permissions::SHARED_MEMBERSHIP;
+    use super::shared_permissions::{ALLOWED_ACCOUNT, CONFIRMED_ACCOUNT, SHARED_MEMBERSHIP};
 
     let source = TestDir::new("trust-local-join-source");
     let directory = TestDir::new("trust-local-join-restore");
@@ -120,19 +120,25 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
     let local_attempt = serde_json::json!({"machine_key_id": "local-vault-id", "push_seal_pubkey_hex": "local-push-seal"});
     let local_result = serde_json::json!({"state": "active"});
     let membership = serde_json::json!("ab".repeat(16));
+    let confirmed = serde_json::json!({"account":"former-account"});
+    let allowed = serde_json::json!({"account":"next-account","until_ms":1});
+    let outside = serde_json::json!({"account_id":"former-account","group":"unknown"});
     let store = FedStore::open(&descriptor(&source)).unwrap();
     store
         .set_enrollment_fields(&[
             ("account_signing_key", pin.clone()),
             ("account_id", account.clone()),
+        ])
+        .unwrap();
+    store
+        .set_enrollment_fields(&[
             (crate::pair_join::ATTEMPT_FIELD, local_attempt.clone()),
             (crate::pair_join::RESULT_FIELD, local_result.clone()),
             (REMOVED_FROM_ACCOUNT, serde_json::json!({"account_id": "a"})),
             (PAIRINGS_BEFORE_REJOIN, serde_json::json!({"key": "id"})),
-            (
-                OUTSIDE_SHARED_PERMISSIONS,
-                serde_json::json!({"account_id": "a", "group": "unknown"}),
-            ),
+            (OUTSIDE_SHARED_PERMISSIONS, outside.clone()),
+            (CONFIRMED_ACCOUNT, confirmed.clone()),
+            (ALLOWED_ACCOUNT, allowed.clone()),
             (CATCHING_UP_AFTER_RETURN, serde_json::json!({"nonce": "n"})),
             (SHARED_MEMBERSHIP, membership.clone()),
             (DEVICE_LIST_IS_WHOLE, true.into()),
@@ -159,6 +165,9 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
             crate::pair_join::ATTEMPT_FIELD,
             crate::pair_join::RESULT_FIELD,
             SHARED_MEMBERSHIP,
+            OUTSIDE_SHARED_PERMISSIONS,
+            CONFIRMED_ACCOUNT,
+            ALLOWED_ACCOUNT,
         ]
         .iter()
         .any(|name| row["name"] == TrustSqlValue::Text((*name).into()))
@@ -167,6 +176,9 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
         (crate::pair_join::ATTEMPT_FIELD, local_attempt),
         (crate::pair_join::RESULT_FIELD, local_result),
         (SHARED_MEMBERSHIP, membership.clone()),
+        (OUTSIDE_SHARED_PERMISSIONS, outside),
+        (CONFIRMED_ACCOUNT, confirmed),
+        (ALLOWED_ACCOUNT, allowed),
     ] {
         rows.push(TrustRow::from([
             ("name".into(), TrustSqlValue::Text(name.into())),
@@ -177,6 +189,17 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
     import_trust_document(&serde_json::to_vec(&legacy).unwrap(), &directory, None).unwrap();
     let restored = FedStore::open(&descriptor(&directory)).unwrap();
     assert_eq!(restored.enrollment_field(SHARED_MEMBERSHIP).unwrap(), None);
+    for name in [
+        OUTSIDE_SHARED_PERMISSIONS,
+        CONFIRMED_ACCOUNT,
+        ALLOWED_ACCOUNT,
+    ] {
+        assert_eq!(
+            restored.enrollment_field(name).unwrap(),
+            None,
+            "restore carried {name}"
+        );
+    }
     assert_ne!(
         restored
             .shared_membership()

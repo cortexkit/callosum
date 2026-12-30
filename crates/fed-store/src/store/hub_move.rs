@@ -1,7 +1,95 @@
 //! The choice a person was asked about and the durable handoff of its move hold.
 
+use super::enrollment::{read_field, write_fields};
 use super::*;
 use crate::hub::AfterPairingChoice;
+
+pub(super) const ACCOUNT_HUB_MOVE: &str = "account_hub_move";
+
+/// A confirmed account move took access away from the chosen main computer. Keep this intent
+/// until the ordinary hub move commits or the choice no longer names that pairing.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AccountHubMove {
+    pub id: String,
+    former_key: String,
+    former_fingerprint: String,
+    generation: u64,
+    set_by: String,
+    role_revision: u64,
+    pub issue: Option<AccountHubMoveIssue>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountHubMoveIssue {
+    AgentMoveOpen,
+    BackfillIncomplete,
+    Unavailable,
+}
+
+fn clear_account_hub_move(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM fed_enrollment_state WHERE name = ?1",
+        [ACCOUNT_HUB_MOVE],
+    )?;
+    Ok(())
+}
+
+pub(super) fn note_account_hub_move(
+    tx: &rusqlite::Connection,
+    formerly_paired: &[(PublicKey, RosterEntry)],
+) -> rusqlite::Result<()> {
+    clear_account_hub_move(tx)?;
+    let role = hub_local::read_effective(tx, || Ok(String::new()))?;
+    let EffectiveHubChoice::Shared(Some(hub)) = role.choice else {
+        return Ok(());
+    };
+    let Some(fingerprint) = hub
+        .choice
+        .fingerprint
+        .filter(|_| hub.choice.kind == "computer")
+    else {
+        return Ok(());
+    };
+    let Some((peer, _)) = formerly_paired
+        .iter()
+        .find(|(peer, _)| peer.fingerprint() == fingerprint)
+    else {
+        return Ok(());
+    };
+    let saved = AccountHubMove {
+        id: uuid::Uuid::new_v4().to_string(),
+        former_key: peer.to_hex(),
+        former_fingerprint: fingerprint,
+        generation: hub.choice.generation,
+        set_by: hub.choice.set_by,
+        role_revision: role.role_revision,
+        issue: None,
+    };
+    write_fields(tx, &[(ACCOUNT_HUB_MOVE, serde_json::json!(saved))])
+}
+
+fn account_hub_move(conn: &rusqlite::Connection) -> rusqlite::Result<Option<AccountHubMove>> {
+    let Some(value) = read_field(conn, ACCOUNT_HUB_MOVE)? else {
+        return Ok(None);
+    };
+    let saved: AccountHubMove = serde_json::from_value(value)
+        .map_err(|_| domain_error(StoreDomain::Roster, "invalid account hub move"))?;
+    let role = hub_local::read_effective(conn, || Ok(String::new()))?;
+    let same_choice = matches!(role.choice, EffectiveHubChoice::Shared(Some(hub)) if
+        role.role_revision == saved.role_revision &&
+        hub.choice.kind == "computer"
+            && hub.choice.fingerprint.as_deref() == Some(saved.former_fingerprint.as_str())
+            && hub.choice.generation == saved.generation
+            && hub.choice.set_by == saved.set_by);
+    if !same_choice
+        || super::shared_permissions::is_outside(conn)?
+        || !super::gone_device::is_gone(conn, &saved.former_key)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(saved))
+}
 
 /// The recorded choice and the wanted computer, as they were when the question was
 /// put together. A write goes through only if both are still the same.
@@ -14,6 +102,7 @@ pub struct HubMovePlan {
     targeted: bool,
     after_pairing: Option<AfterPairingChoice>,
     confirmed: bool,
+    account_move: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +140,11 @@ struct Target {
 }
 
 impl HubMovePlan {
+    pub fn with_confirmed_account_move(mut self, id: String) -> Self {
+        self.account_move = Some(id);
+        self
+    }
+
     pub fn role(&self) -> &EffectiveHubRole {
         &self.role
     }
@@ -103,6 +197,15 @@ impl HubMovePlan {
             return Ok(Some(HubMoveWrite::ChoiceChanged(
                 role.fingerprint().map(str::to_owned),
             )));
+        }
+        if let Some(id) = &self.account_move {
+            if self.wanted != HubMoveTarget::Own
+                || !account_hub_move(tx)?.is_some_and(|pending| pending.id == *id)
+            {
+                return Ok(Some(HubMoveWrite::ChoiceChanged(
+                    role.fingerprint().map(str::to_owned),
+                )));
+            }
         }
         // This writer makes a new shared choice. A detached computer must
         // adopt a choice from its target instead.
@@ -359,6 +462,27 @@ pub(super) fn refine_local_pin(
 }
 
 impl FedStore {
+    pub fn account_hub_move(&self) -> Result<Option<AccountHubMove>, StoreError> {
+        self.store.with_read(account_hub_move)
+    }
+
+    pub fn note_account_hub_move_issue(
+        &self,
+        id: &str,
+        issue: AccountHubMoveIssue,
+    ) -> Result<(), StoreError> {
+        with_maybe_write_transaction(self, |tx| {
+            let Some(mut pending) = account_hub_move(tx)?.filter(|pending| pending.id == id) else {
+                return Ok(((), false));
+            };
+            if pending.issue == Some(issue) {
+                return Ok(((), false));
+            }
+            pending.issue = Some(issue);
+            write_fields(tx, &[(ACCOUNT_HUB_MOVE, serde_json::json!(pending))])?;
+            Ok(((), true))
+        })
+    }
     /// Check for an outstanding leave before reading the role used by the selection token.
     pub fn hub_selection_role(
         &self,
@@ -433,6 +557,7 @@ impl FedStore {
                 targeted,
                 after_pairing,
                 confirmed: false,
+                account_move: None,
             })
         })
     }
@@ -574,6 +699,9 @@ impl FedStore {
                 hub::mark_after_pairing(&tx)?;
             } else if plan.confirmed {
                 hub::end_outbound_suppression(&tx)?;
+            }
+            if plan.account_move.is_some() {
+                clear_account_hub_move(&tx)?;
             }
             tx.execute("DELETE FROM hub_move_pending WHERE request_key = ?1", [request_key])?;
             if let (HubMoveHold::Persistent, Some(wanted)) = (hold, wanted) {

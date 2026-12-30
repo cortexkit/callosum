@@ -535,6 +535,98 @@ async fn hub_move_without_agents_and_projects_asks_and_saves_nothing() {
     assert_done(rig.yes(rig.to_self()).await);
 }
 
+#[tokio::test]
+async fn hub_move_after_account_confirmation_retries_on_registration() {
+    let rig = Rig::new("account-move-own-hub");
+    let store = rig.store();
+    let former = rig.peer.fingerprint();
+    let binding = store.qr_account_binding().unwrap().unwrap();
+    store
+        .rdv_apply_authoritative_registry_snapshot_bound(
+            &[(rig.peer, &[], Some(1), Some("former-enrollment"), false)],
+            1,
+            &[],
+            &[],
+            Some(&binding),
+            &[],
+        )
+        .unwrap();
+    rig.choose(Some(&former));
+    store.vault_answered_group(Some("fleet"), None).unwrap();
+    rig.account.change_account("account-b", "22");
+    assert!(
+        store.account_hub_move().unwrap().is_none(),
+        "there is no move before the yes"
+    );
+    let asked = store.account_move(None).unwrap().unwrap();
+    let crate::store::AccountMoveResult::Moved(former_devices) =
+        store.accept_account_move(&asked).unwrap()
+    else {
+        panic!("expected a confirmed account move");
+    };
+    rig.f.runtime.publish_standing(&former_devices.standing);
+    assert!(store.account_hub_move().unwrap().is_some());
+
+    let (registry, registration) = watch::channel(None);
+    let holds: Arc<dyn MoveHolds> = rig.holds.clone();
+    let runtime = rig.f.runtime.clone();
+    rig.holds.absent.store(true, Ordering::SeqCst);
+    let task = tokio::spawn(async move {
+        recover_moves(&runtime.shared, &holds, false, registration, Some(&runtime)).await;
+    });
+    let expected_issue = |issue| {
+        let rig = &rig;
+        let former = former.as_str();
+        async move {
+            tokio::time::timeout(SOON, async {
+                while store.account_hub_move().unwrap().unwrap().issue != Some(issue) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the reason wasn't saved");
+            assert_eq!(rig.choice().unwrap().fingerprint.as_deref(), Some(former));
+            assert!(!store.work_not_confirmed().unwrap(), "the yes still stands");
+        }
+    };
+    expected_issue(AccountHubMoveIssue::Unavailable).await;
+    assert!(rig.holds.methods().is_empty());
+    rig.holds.absent.store(false, Ordering::SeqCst);
+    for (generation, code, issue) in [
+        (1, "agent_move_open", AccountHubMoveIssue::AgentMoveOpen),
+        (
+            2,
+            "backfill_incomplete",
+            AccountHubMoveIssue::BackfillIncomplete,
+        ),
+    ] {
+        rig.holds
+            .script(move || Err(refusal(Some(code), Value::Null)));
+        registry.send_replace(Some(json!({"registration":generation})));
+        expected_issue(issue).await;
+        assert_eq!(rig.holds.methods().len(), generation);
+    }
+    registry.send_replace(Some(json!({"registration":3})));
+    tokio::time::timeout(SOON, async {
+        while store.account_hub_move().unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the computer did not take its own hub");
+    assert_eq!(rig.choice().unwrap().fingerprint, Some(rig.own()));
+    assert_eq!(rig.holds.methods(), ["hub.admit_move"; 3]);
+    assert!(rig
+        .holds
+        .recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|request| request["params"].get("target_machine_id").is_none()));
+    task.abort();
+    let _ = task.await;
+}
+
 /// A first choice on a computer without paired ones still asks here. The setting
 /// can skip a later question but does not answer one already opened.
 #[tokio::test]

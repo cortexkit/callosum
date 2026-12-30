@@ -205,6 +205,9 @@ impl FedStore {
         if changed.notice {
             self.management_signals.notice_waits();
         }
+        if changed.former.is_some() {
+            self.hub_move_wake.notify_one();
+        }
         changed.former
     }
 

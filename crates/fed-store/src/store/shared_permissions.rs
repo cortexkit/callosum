@@ -12,9 +12,9 @@ use super::*;
 
 /// Kept in the enrollment state table while this computer stands outside.
 pub(crate) const OUTSIDE_SHARED_PERMISSIONS: &str = "outside_shared_permissions";
-const CONFIRMED_ACCOUNT: &str = "confirmed_account";
-const ALLOWED_ACCOUNT: &str = "allowed_account";
-const NOTIFIED_ACCOUNTS: &str = "work_not_confirmed_notices";
+pub(super) const CONFIRMED_ACCOUNT: &str = "confirmed_account";
+pub(super) const ALLOWED_ACCOUNT: &str = "allowed_account";
+pub(super) const NOTIFIED_ACCOUNTS: &str = "work_not_confirmed_notices";
 const ALLOW_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub(super) const SHARED_MEMBERSHIP: &str = "shared_membership";
@@ -693,6 +693,7 @@ fn complete_move(
 ) -> rusqlite::Result<FormerDevices> {
     let binding = super::enrollment::account_binding(tx)?;
     let former = super::gone_device::remove_former_devices_tx(tx, binding.as_deref())?;
+    super::hub_move::note_account_hub_move(tx, &former.standing)?;
     confirm_account(tx, account)?;
     delete(tx, OUTSIDE_SHARED_PERMISSIONS)?;
     delete(tx, ALLOWED_ACCOUNT)?;
@@ -1032,6 +1033,9 @@ impl FedStore {
         })?;
         if changed {
             self.management_signals.shared_permissions_changed();
+        }
+        if matches!(result, AccountMoveResult::Moved(_)) {
+            self.hub_move_wake.notify_one();
         }
         Ok(result)
     }

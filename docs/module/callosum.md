@@ -1221,6 +1221,9 @@ them only if there is no other reason. The sentences are:
   Nothing is deleted if you don't agree, but Fonsos can't use saved keys and
   permissions until you allow it. After you agree, pair the devices from the former
   account again if you want to use them here.
+  If the former main computer loses access, this computer tries to use its own hub.
+  If Agents and Projects cannot confirm the change, Connected Devices keeps the
+  choice and tries again when Agents and Projects next starts. Your yes still counts.
 - **This computer was replaced by another of your computers.** You brought its data
   back onto another computer, and its Fonsos work there now. This isn't an error
   (`ok`). See "You find an old computer that was replaced".

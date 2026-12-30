@@ -455,11 +455,18 @@ fn omit_local_enrollment_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) 
         // what its held devices wait for belong to this file. A notice that still waits tells of
         // something that happened on this computer at that time, and so does the mark that a copy
         // of this computer took over.
+        // Confirming work and moving the hub after that confirmation apply only here. A restore
+        // must check the vault again instead of taking a previous computer's permission to move.
         rows.retain(|row| {
             !matches!(row.get("name"), Some(TrustSqlValue::Text(name)) if
                 matches!(name.as_str(), crate::pair_join::ATTEMPT_FIELD | crate::pair_join::RESULT_FIELD
                     | super::REMOVED_FROM_ACCOUNT
                     | super::OUTSIDE_SHARED_PERMISSIONS
+                    | super::shared_permissions::CONFIRMED_ACCOUNT
+                    | super::shared_permissions::ALLOWED_ACCOUNT
+                    | super::shared_permissions::NOTIFIED_ACCOUNTS
+                    | super::enrollment::SIGN_IN_STAMP
+                    | super::hub_move::ACCOUNT_HUB_MOVE
                     | super::shared_permissions::SHARED_MEMBERSHIP
                     | super::CATCHING_UP_AFTER_RETURN
                     | super::shared_permissions::RETURNED_COMPUTER_CARDS

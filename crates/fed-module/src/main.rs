@@ -1608,7 +1608,6 @@ async fn run_module(
     let _own_key_record_refresh =
         fed_module::runtime::spawn_own_key_record_refresh(Arc::clone(&shared));
     let hub_pin_refresh = fed_module::runtime::spawn_hub_pin_refresh(Arc::clone(&shared));
-    let hub_move_recovery = hub_move::spawn_hub_move_recovery(Arc::clone(&shared));
 
     let audit_retention_task = spawn_audit_retention_task(Arc::clone(&shared));
 
@@ -1642,6 +1641,7 @@ async fn run_module(
         &shared.health,
     )
     .await?;
+    let hub_move_recovery = hub_move::spawn_hub_move_recovery(Arc::clone(&rendezvous_runtime));
     // Only now, with every pairing loaded: until then the local lists of devices
     // and the key book for guards answer that this module isn't ready. Earlier
     // they would name no device as paired, and a reader would take that for the
@@ -2343,7 +2343,7 @@ impl FedModuleHandler {
             if summary.is_none() || status == subc_protocol::session::HealthStatus::Ok {
                 if let Some((note, cause)) = carrier.shared_permissions_health().await {
                     summary = Some(note);
-                    causes = settings_health::prepend(Some(cause), causes);
+                    causes = settings_health::prepend(cause, causes);
                 }
             }
         }

@@ -22,9 +22,9 @@ use crate::{
         AfterPairingChoice, HubConfirmation, HubLeaveActivation, HubQuestion, HUB_LEAVE_ACTIVATION,
     },
     store::{
-        EffectiveHubChoice, EffectiveHubRole, HubMoveHold, HubMoveNotification, HubMovePlan,
-        HubMoveRecovery, HubMoveRefinement, HubMoveTarget, HubMoveTurn, HubMoveWrite,
-        PendingHubMove,
+        AccountHubMoveIssue, EffectiveHubChoice, EffectiveHubRole, HubMoveHold,
+        HubMoveNotification, HubMovePlan, HubMoveRecovery, HubMoveRefinement, HubMoveTarget,
+        HubMoveTurn, HubMoveWrite, PendingHubMove,
     },
     subc::LocalManagementCallError,
     trust_confirmation::Question,
@@ -335,6 +335,7 @@ pub(crate) struct Request {
     /// The wanted main computer, or `None` for this one.
     pub fingerprint: Option<String>,
     pub shown_main: String,
+    account_move: Option<String>,
 }
 
 impl Request {
@@ -356,6 +357,7 @@ impl Request {
         Some(Self {
             fingerprint: fingerprint.map(str::to_owned),
             shown_main: shown_main.to_owned(),
+            account_move: None,
         })
     }
 }
@@ -371,6 +373,7 @@ struct RequestedChoice {
     role: EffectiveHubRole,
     fingerprint: Option<String>,
     selection: Selection,
+    account_move: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -401,6 +404,7 @@ impl RendezvousRuntime {
             role,
             fingerprint,
             selection,
+            account_move,
         } = request;
         let own = self.shared.keypair.public();
         let store = &self.shared.store;
@@ -451,6 +455,10 @@ impl RendezvousRuntime {
             return Err(not_covered());
         }
         let name = plan.target_name().unwrap_or(&target.name).to_owned();
+        let plan = match account_move {
+            Some(id) => plan.with_confirmed_account_move(id),
+            None => plan,
+        };
         Ok(Some(Wanted { target, plan, name }))
     }
 }
@@ -623,6 +631,7 @@ where
             role,
             fingerprint: Some(fingerprint),
             selection: Selection::Move,
+            account_move: request.account_move,
         },
         holds,
         ask,
@@ -723,6 +732,7 @@ where
             role,
             fingerprint,
             selection,
+            account_move: None,
         },
         holds,
         ask,
@@ -1382,16 +1392,19 @@ async fn refine(shared: &Shared, holds: &Arc<dyn MoveHolds>) -> bool {
 }
 
 /// Recover unfinished moves and leaves, regardless of activation.
-pub fn spawn_hub_move_recovery(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
+pub fn spawn_hub_move_recovery(runtime: Arc<RendezvousRuntime>) -> tokio::task::JoinHandle<()> {
+    let shared = Arc::clone(&runtime.shared);
     let holds: Arc<dyn MoveHolds> = Arc::new(LocalHolds(Arc::clone(&shared)));
+    let registration = shared.catalog.entorhinal_registration();
     tokio::spawn(async move {
         tokio::select! {
             () = shared.shutdown.cancelled() => {}
-            () = recover(&shared, &holds, false) => {}
+            () = recover_moves(&shared, &holds, false, registration, Some(&runtime)) => {}
         }
     })
 }
 
+#[cfg(test)]
 async fn recover(shared: &Shared, holds: &Arc<dyn MoveHolds>, stop_when_settled: bool) {
     recover_on_registration(
         shared,
@@ -1402,19 +1415,35 @@ async fn recover(shared: &Shared, holds: &Arc<dyn MoveHolds>, stop_when_settled:
     .await;
 }
 
+#[cfg(test)]
 async fn recover_on_registration(
     shared: &Shared,
     holds: &Arc<dyn MoveHolds>,
     stop_when_settled: bool,
+    registration: watch::Receiver<Option<Value>>,
+) {
+    recover_moves(shared, holds, stop_when_settled, registration, None).await;
+}
+
+async fn recover_moves(
+    shared: &Shared,
+    holds: &Arc<dyn MoveHolds>,
+    stop_when_settled: bool,
     mut registration: watch::Receiver<Option<Value>>,
+    runtime: Option<&Arc<RendezvousRuntime>>,
 ) {
     use super::hub_leave::{recover_finalize, recover_leave_under_turn, Registrations};
     let mut catalog = shared.catalog_tx.subscribe();
     let mut hub_updates = shared.store.management_signals.subscribe_hub();
     let sessions = shared.health.hub_sessions();
+    let mut attempted_account_move = None;
     loop {
         // Mark it seen first, so a restart during the attempt causes another one.
-        let ento = registration.borrow_and_update().clone();
+        if registration.has_changed().unwrap_or(false) {
+            let _ = registration.changed().await;
+            attempted_account_move = None;
+        }
+        let ento = registration.borrow().clone();
         catalog.borrow_and_update();
         let registrations = Registrations::read(shared, ento);
         let bus_registration = registrations.bus.clone();
@@ -1434,6 +1463,11 @@ async fn recover_on_registration(
             None
         };
         let move_settled = moves_settled && refine(shared, holds).await;
+        if move_settled {
+            if let Some(runtime) = runtime {
+                recover_account_move(runtime, holds, &mut attempted_account_move).await;
+            }
+        }
         let retry = !move_settled || abort_unsettled;
         if stop_when_settled && !retry && retry_finalize.is_none() {
             return;
@@ -1443,12 +1477,62 @@ async fn recover_on_registration(
             () = sessions.installed_pin.notified(), if move_settled => {}
             _ = hub_updates.changed(), if move_settled => {}
             // A new registration may have the required capability again.
-            _ = registration.changed() => {}
+            _ = registration.changed() => { attempted_account_move = None; }
             _ = catalog.wait_for(|value| super::hub::ckbus_target_pin(value) != bus_registration) => {}
             () = tokio::time::sleep(RECOVERY_INTERVAL), if retry => {}
             () = tokio::time::sleep_until(retry_finalize.unwrap_or_else(tokio::time::Instant::now)), if retry_finalize.is_some() => {}
         }
     }
+}
+
+/// Try the saved account decision once per registration. The ordinary move journal still
+/// owns the hold and the notification, including when a provider disappears mid-move.
+async fn recover_account_move(
+    runtime: &Arc<RendezvousRuntime>,
+    holds: &Arc<dyn MoveHolds>,
+    attempted: &mut Option<String>,
+) {
+    let store = &runtime.shared.store;
+    let Some(Some(saved)) = on_store(store, FedStore::account_hub_move).await else {
+        return;
+    };
+    if attempted.as_ref() == Some(&saved.id) {
+        return;
+    }
+    let role = match selection_role(runtime).await {
+        Ok(role) => role,
+        Err(_) => return,
+    };
+    *attempted = Some(saved.id.clone());
+    let request = Request {
+        shown_main: shown_main(&runtime.own_fingerprint(), &role),
+        fingerprint: None,
+        account_move: Some(saved.id.clone()),
+    };
+    let issue = match change(
+        Arc::clone(runtime),
+        request,
+        Arc::clone(holds),
+        false,
+        HUB_LEAVE_ACTIVATION,
+        |_| async { Err(OperatorConfirmError::OperationInvalid) },
+    )
+    .await
+    {
+        HandlerOutcome::Response(_) => return,
+        HandlerOutcome::Error { code, .. } | HandlerOutcome::ErrorWithDetail { code, .. } => {
+            match code.as_str() {
+                "agent_move_open" => AccountHubMoveIssue::AgentMoveOpen,
+                "backfill_incomplete" => AccountHubMoveIssue::BackfillIncomplete,
+                _ => AccountHubMoveIssue::Unavailable,
+            }
+        }
+        _ => AccountHubMoveIssue::Unavailable,
+    };
+    on_store(store, move |store| {
+        store.note_account_hub_move_issue(&saved.id, issue)
+    })
+    .await;
 }
 
 #[cfg(test)]
