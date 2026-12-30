@@ -1607,6 +1607,11 @@
       ]
     },
     {
+      "code": "set_local_approval_key_on_computers",
+      "as": "sentence",
+      "about": "Asked before Alfonso gains a new approval key on a computer that is paired with other computers. Yes also lets what the person allows with the key count on those computers that let this computer add apps."
+    },
+    {
       "code": "stop_asking",
       "as": "sentence",
       "about": "What the yes means: Fonsos on this computer no longer ask about what the person allowed for all computers. A line below the button, without a full stop.",
