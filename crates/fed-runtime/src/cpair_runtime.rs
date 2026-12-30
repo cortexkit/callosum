@@ -82,6 +82,8 @@ const RELAY_GRANT_WAIT: Duration = Duration::from_secs(10);
 const DIRECT_DIAL_BUDGET: Duration = Duration::from_secs(5);
 /// A frame write gets this long before the session is treated as lost.
 const WRITE_BUDGET: Duration = Duration::from_secs(5);
+/// After the frame that ends an attempt, the peer gets this long to close first.
+const PEER_READ_BUDGET: Duration = Duration::from_secs(2);
 
 /// What a watcher of a window sees (`callosum.pairing_computer_watch`). The
 /// last four are terminal.
@@ -1765,6 +1767,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         // window never goes back to waiting.
         self.hub
             .settle_terminal(self.id, ended, WatchState::terminal(state, reason));
+        if bye.is_some() {
+            self.let_peer_read().await;
+        }
+    }
+
+    /// Keep the connection until the peer has closed it. Closing it with a frame of
+    /// the peer still unread resets it, and the peer can then lose the frames that
+    /// say why the pairing ended.
+    async fn let_peer_read(&mut self) {
+        let shutdown = self
+            .hub
+            .config
+            .get()
+            .map(|config| config.shutdown.clone())
+            .unwrap_or_default();
+        let mut unread = [0; 256];
+        let drained = async {
+            while matches!(self.stream.read(&mut unread).await, Ok(count) if count > 0) {}
+        };
+        tokio::select! {
+            () = shutdown.cancelled() => {}
+            _ = tokio::time::timeout(PEER_READ_BUDGET, drained) => {}
+        }
     }
 
     /// The window ended under this attempt (cancelled, replaced or past its
@@ -1779,6 +1804,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         let ended = self.hub.read_window_end(self.id).await;
         self.send(CpairFrame::Bye(ByeCode::Expired)).await;
         self.hub.settle_end(self.id, ended);
+        self.let_peer_read().await;
     }
 
     /// The consumed mark wasn't written. If the window ended under this

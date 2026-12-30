@@ -36,7 +36,7 @@ APP_DIRS = {str(parent) for name in APP_FILES for parent in PurePosixPath(name).
 PACKAGE = "fed-module"
 # The crates that the program is made of. Each has the feature `fault-hooks`.
 PROGRAM_CRATES = frozenset({PACKAGE, "fed-base", "fed-store", "fed-runtime"})
-TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+TARGETS = ("darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 SCRIPTS = Path(__file__).resolve().parents[1]
 # Our databases, by their path in the data folder, with the schema this version
@@ -159,7 +159,7 @@ def check_features():
 
 
 def check_ci(jobs):
-    required = {f"Test ({target})": {"Test"} for target in ("darwin-arm64", "linux-arm64")}
+    required = {f"Test ({target})": {"Test"} for target in ("darwin-arm64", "darwin-x64", "linux-arm64")}
     for target in ("windows-x64", "windows-arm64"):
         required[f"Test ({target}, libraries)"] = {"Test"}
         required[f"Test ({target}, programs)"] = {"Clippy", "Test", "Documentation tests"}
@@ -209,7 +209,9 @@ def check_build_paths(executable, checkout):
 
 
 def verify_version(executable, version, revision, label):
-    reported = subprocess.check_output([str(executable), "--version"], text=True, timeout=15).strip()
+    # Rosetta translates the whole Intel program at its first start on an Arm Mac,
+    # which takes about 20 seconds on GitHub's runners.
+    reported = subprocess.check_output([str(executable), "--version"], text=True, timeout=120).strip()
     if reported != f"{BINARY} {version} ({reported_commit(revision)})":
         raise ValueError(f"{label}: unexpected --version for {version} at {revision}: {reported!r}")
     print(f"{label}: {reported}")

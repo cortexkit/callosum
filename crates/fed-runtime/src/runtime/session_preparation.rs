@@ -1,5 +1,48 @@
 use super::*;
-use crate::store::{EffectiveHubChoice, IntroducedMachine};
+use crate::store::{EffectiveHubChoice, HubHelloSnapshot, IntroducedMachine};
+use fed_core::{
+    frame::HubAnnouncement,
+    session::{HelloError, HelloWriteFence},
+};
+
+#[derive(Debug)]
+pub(super) struct PreparedLocalHello {
+    pub(super) announcement: HelloAnnouncement,
+    hub_attempt: Option<HubHelloAttempt>,
+}
+
+fn projected_hub(
+    snapshot: HubHelloSnapshot,
+    own: &str,
+    peer: &str,
+) -> (Option<HubAnnouncement>, bool) {
+    match snapshot.role.choice {
+        EffectiveHubChoice::Detached(_) => (None, true),
+        EffectiveHubChoice::Shared(hub) => {
+            let hub = hub.and_then(|mut hub| {
+                let chosen = hub.choice.fingerprint.as_deref();
+                if snapshot.outbound_suppressed
+                    && (chosen.is_none() || (chosen != Some(peer) && !snapshot.aligned))
+                {
+                    return None;
+                }
+                // Only the hub computer vouches for its own TLS identity.
+                if chosen != Some(own) {
+                    hub.pin = None;
+                }
+                Some(hub)
+            });
+            (hub, false)
+        }
+    }
+}
+
+fn hello_attempt(snapshot: &HubHelloSnapshot) -> HubHelloAttempt {
+    HubHelloAttempt {
+        role_revision: snapshot.role.role_revision,
+        pairing: snapshot.pairing,
+    }
+}
 
 pub(super) struct SettledHelloLog(Arc<PeerAdmission>);
 
@@ -46,7 +89,7 @@ impl SessionPreparation {
     /// computer peer receives the key maps.
     pub(super) async fn local_announcement(
         &self,
-    ) -> Result<HelloAnnouncement, crate::blocking::BlockingTaskFailed> {
+    ) -> Result<Result<PreparedLocalHello, StoreError>, crate::blocking::BlockingTaskFailed> {
         let shared = Arc::clone(&self.shared);
         let peer = self.peer().clone();
         let admission = Arc::clone(&self.admission);
@@ -60,7 +103,7 @@ impl SessionPreparation {
         shared: &Shared,
         peer: &Peer,
         admission: &PeerAdmission,
-    ) -> HelloAnnouncement {
+    ) -> Result<PreparedLocalHello, StoreError> {
         let machine_id = match shared.store.machine_id() {
             Ok(id) => id.map(|id| id.as_str().to_string()),
             Err(error) => {
@@ -77,10 +120,13 @@ impl SessionPreparation {
             .and_then(|entry| entry.device_class)
             != Some(DeviceClass::Computer)
         {
-            return HelloAnnouncement {
-                machine_id,
-                ..HelloAnnouncement::default()
-            };
+            return Ok(PreparedLocalHello {
+                announcement: HelloAnnouncement {
+                    machine_id,
+                    ..HelloAnnouncement::default()
+                },
+                hub_attempt: None,
+            });
         }
         // The stored record is bounded exactly as a hello's is, so its kinds
         // and versions always fit a `key_record_seen`.
@@ -104,28 +150,59 @@ impl SessionPreparation {
             })
         });
         let own = shared.keypair.public().fingerprint();
-        let (hub, hub_detached) = match shared
-            .store
-            .hub_effective_role(&own)
-            .map(|role| role.choice)
-        {
-            Ok(EffectiveHubChoice::Detached(_)) => (None, true),
-            Ok(EffectiveHubChoice::Shared(hub)) => (hub, false),
-            Err(_) => (None, false),
+        let snapshot = shared.store.hub_hello_snapshot(&own, peer.public_key)?;
+        let hub_attempt = Some(hello_attempt(&snapshot));
+        let (hub, hub_detached) = projected_hub(snapshot, &own, &fingerprint);
+        Ok(PreparedLocalHello {
+            announcement: HelloAnnouncement {
+                machine_id,
+                key_record,
+                key_record_seen,
+                hub,
+                hub_detached,
+            },
+            hub_attempt,
+        })
+    }
+
+    async fn check_hello_before_send(
+        &self,
+        prepared: &PreparedLocalHello,
+        pre_noise: HubHelloAttempt,
+    ) -> Result<Option<HelloWriteFence>, HelloError> {
+        let Some(built_with) = prepared.hub_attempt else {
+            // Noncomputer hellos carry no hub facts.
+            return Ok(None);
         };
-        HelloAnnouncement {
-            machine_id,
-            key_record,
-            key_record_seen,
-            hub: hub.map(|mut hub| {
-                // Only the hub computer vouches for its own TLS identity.
-                if hub.choice.fingerprint.as_deref() != Some(&own) {
-                    hub.pin = None;
-                }
-                hub
-            }),
-            hub_detached,
+        let store = Arc::clone(&self.shared.store);
+        let own = self.shared.keypair.public().fingerprint();
+        let peer = self.peer().public_key;
+        let (revision, snapshot) = run_blocking("hub hello before send", move || {
+            // A commit during or after the read must invalidate the first-byte poll.
+            let revision = store.hub_hello_revision()?;
+            Some((revision, store.hub_hello_snapshot(&own, peer).ok()?))
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or(HelloError::StaleAnnouncement)?;
+        let current = hello_attempt(&snapshot);
+        let own = self.shared.keypair.public().fingerprint();
+        let (hub, detached) = projected_hub(snapshot, &own, &peer.fingerprint());
+        if current != built_with
+            || current != pre_noise
+            || hub != prepared.announcement.hub
+            || detached != prepared.announcement.hub_detached
+        {
+            return Err(HelloError::StaleAnnouncement);
         }
+        let store = Arc::clone(&self.shared.store);
+        // The offline CLI can remove this pairing after the read without
+        // advancing the process revision. It cannot change the shared choice,
+        // and the already prepared hello carries only what this peer could see.
+        Ok(Some(Box::new(move |poll| {
+            store.if_hub_hello_revision(revision, poll)
+        })))
     }
 
     /// Act on the peer's hello identity fields: its echo, then its machine id
@@ -135,6 +212,7 @@ impl SessionPreparation {
     async fn record_peer_announcement(
         &self,
         captured_ceremony_counter: Option<i64>,
+        hub_attempt: HubHelloAttempt,
         announced: &HelloAnnouncement,
     ) -> Result<(), crate::blocking::BlockingTaskFailed> {
         let shared = Arc::clone(&self.shared);
@@ -147,6 +225,7 @@ impl SessionPreparation {
                 &peer,
                 &admission,
                 captured_ceremony_counter,
+                hub_attempt,
                 &announced,
             )
         })
@@ -223,6 +302,7 @@ impl SessionPreparation {
         peer: &Peer,
         admission: &PeerAdmission,
         captured_ceremony_counter: Option<i64>,
+        hub_attempt: HubHelloAttempt,
         announced: &HelloAnnouncement,
     ) {
         let fingerprint = peer.public_key.fingerprint();
@@ -260,10 +340,13 @@ impl SessionPreparation {
         let Some(captured) = captured_ceremony_counter else {
             return;
         };
-        match shared
-            .store
-            .record_session_facts(peer.public_key, captured, announced, unix_now_ms())
-        {
+        match shared.store.record_session_facts(
+            peer.public_key,
+            captured,
+            hub_attempt,
+            announced,
+            unix_now_ms(),
+        ) {
             Ok(SessionFactsOutcome::Applied {
                 name_conflict,
                 keys,
@@ -409,6 +492,17 @@ impl SessionPreparation {
                     .map(str::to_owned),
                 )
                 .chain(
+                    (crate::presence::PRESENCE_RESULTS_SERVED
+                        && crate::consent_key::approval_class_admits(
+                            self.admission
+                                .roster_entry()
+                                .and_then(|entry| entry.device_class),
+                            crate::presence::WATCH,
+                        ))
+                    .then_some(fed_core::session::FEATURE_PRESENCE_RESULT_V1)
+                    .map(str::to_owned),
+                )
+                .chain(
                     self.shared
                         .store
                         .share_ready()
@@ -490,7 +584,7 @@ impl SessionPreparation {
         // hello doesn't need the counter, so it isn't read ahead of the rest.
         let (ceremony_counter, announce) =
             tokio::join!(ceremony_counter, self.local_announcement());
-        let announce = announce.ok()?;
+        let announce = announce.ok()?.ok()?;
         let captured_ceremony_counter = match ceremony_counter.ok()? {
             Ok(counter) => counter,
             Err(error) => {
@@ -502,13 +596,13 @@ impl SessionPreparation {
         };
 
         use cortexkit_fed_client::dial::{
-            exchange_admitted_hello, AdmittedHelloError, HelloAdmissionStage,
+            exchange_admitted_hello_checked, AdmittedHelloError, HelloAdmissionStage,
         };
-        let mut negotiated = match exchange_admitted_hello(
+        let mut negotiated = match exchange_admitted_hello_checked(
             &mut raw.stream,
             &mut raw.noise,
             &ours,
-            Some(&announce),
+            Some(&announce.announcement),
             |stage| async move {
                 // Check after hello below, where a connection that was let in
                 // can be told of a removal instead of ending in silence.
@@ -527,10 +621,12 @@ impl SessionPreparation {
                 }
                 admitted
             },
+            self.check_hello_before_send(&announce, raw.hub_attempt),
         )
         .await
         {
             Ok(negotiated) => negotiated,
+            Err(AdmittedHelloError::Hello(HelloError::StaleAnnouncement)) => return None,
             Err(AdmittedHelloError::NotAdmitted) => return None,
             Err(AdmittedHelloError::Hello(error)) => {
                 if matches!(&error, fed_core::session::HelloError::PeerBye { code }
@@ -674,9 +770,13 @@ impl SessionPreparation {
                 return None;
             }
         }
-        self.record_peer_announcement(captured_ceremony_counter, &negotiated.peer_announcement)
-            .await
-            .ok()?;
+        self.record_peer_announcement(
+            captured_ceremony_counter,
+            raw.hub_attempt,
+            &negotiated.peer_announcement,
+        )
+        .await
+        .ok()?;
         self.record_app_version(captured_ceremony_counter, &negotiated)
             .await;
 
@@ -694,7 +794,7 @@ impl SessionPreparation {
             },
         };
 
-        own_record_hello.announced = announce.key_record;
+        own_record_hello.announced = announce.announcement.key_record;
         own_record_hello.seen = negotiated.peer_announcement.key_record_seen.clone();
         Some(PreparedSession {
             limits,
@@ -708,6 +808,7 @@ impl SessionPreparation {
             own_record_hello,
             remote_pairing_generation: captured_ceremony_counter
                 .and_then(|counter| counter.try_into().ok()),
+            hub_pairing: raw.hub_attempt.pairing,
             settled_hello_log: Some(settled_hello_log),
         })
     }

@@ -116,6 +116,9 @@ pub const FEATURE_PRESENCE_MARKS_V1: &str = "presence-marks-v1";
 /// A serving computer accepts `words: true` on `callosum.presence_watch`.
 /// The watching device does not advertise this feature in return.
 pub const FEATURE_PRESENCE_WORDS_V1: &str = "presence-words-v1";
+/// A serving computer accepts `results: true` on `callosum.presence_watch`.
+/// The watching device does not advertise this feature in return.
+pub const FEATURE_PRESENCE_RESULT_V1: &str = "presence-result-v1";
 /// Share sessions (fed-wire §3.7). Not in [`SUPPORTED_FEATURES`]: a side lists
 /// it only while the share serving startup gates are open.
 pub const FEATURE_SHARE_V1: &str = "share-v1";
@@ -1268,12 +1271,35 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
     ours: &HelloParams,
     announce: &HelloAnnouncement,
 ) -> Result<NegotiatedSession, HelloError> {
+    exchange_hello_announcing_checked(stream, noise, ours, announce, std::future::ready(Ok(None)))
+        .await
+}
+
+/// A check around a single poll of the stream, until its first accepted hello byte.
+/// Return `None` without polling the stream if the prepared hello is stale.
+pub type HelloWriteFence =
+    Box<dyn Fn(&mut dyn FnMut() -> HelloWritePoll) -> Option<HelloWritePoll> + Send>;
+
+type HelloWritePoll = std::task::Poll<std::io::Result<usize>>;
+
+/// Exchange an ordinary hello, running `before_send` just before encrypting
+/// ours (after reading the responder hello on the dialing side). A returned
+/// fence guards the stream until the first byte is accepted. A stale hello
+/// closes silently; no refusal may be sent using its advanced send counter.
+pub async fn exchange_hello_announcing_checked<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    ours: &HelloParams,
+    announce: &HelloAnnouncement,
+    before_send: impl std::future::Future<Output = Result<Option<HelloWriteFence>, HelloError>>,
+) -> Result<NegotiatedSession, HelloError> {
     exchange_encoded_hello(
         stream,
         noise,
         ours,
         encode_hello(ours, announce),
         PeerRequirement::Ordinary,
+        before_send,
     )
     .await
 }
@@ -1288,7 +1314,15 @@ pub async fn exchange_leaf_hello<S: AsyncRead + AsyncWrite + Unpin>(
     ours: &HelloParams,
 ) -> Result<NegotiatedSession, HelloError> {
     let hello = ours.encode_with(&HelloAnnouncement::default(), false);
-    exchange_encoded_hello(stream, noise, ours, hello, PeerRequirement::SubscriptionCap).await
+    exchange_encoded_hello(
+        stream,
+        noise,
+        ours,
+        hello,
+        PeerRequirement::SubscriptionCap,
+        std::future::ready(Ok(None)),
+    )
+    .await
 }
 
 /// The hello exchange of the computer that dials a leaf bridge (fed-wire
@@ -1306,6 +1340,7 @@ pub async fn exchange_leaf_bridge_hello<S: AsyncRead + AsyncWrite + Unpin>(
         ours,
         encode_leaf_bridge_hello(ours, bridge_id),
         PeerRequirement::LeafBridge,
+        std::future::ready(Ok(None)),
     )
     .await
 }
@@ -1328,6 +1363,7 @@ pub async fn exchange_share_hello<S: AsyncRead + AsyncWrite + Unpin>(
         ours,
         encode_share_hello(ours, announce),
         PeerRequirement::ServesShares,
+        std::future::ready(Ok(None)),
     )
     .await
 }
@@ -1339,6 +1375,7 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
     ours: &HelloParams,
     our_hello: Vec<u8>,
     require: PeerRequirement,
+    before_send: impl std::future::Future<Output = Result<Option<HelloWriteFence>, HelloError>>,
 ) -> Result<NegotiatedSession, HelloError> {
     // One deadline bounds the whole exchange: sending our hello as well as
     // reading theirs, so a peer that never reads cannot stall the send. A
@@ -1351,7 +1388,16 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
         theirs,
         behind: unread_plaintext,
         quantum_safe,
-    } = exchange_hellos(stream, noise, ours, &our_hello, require, deadline).await?;
+    } = exchange_hellos(
+        stream,
+        noise,
+        ours,
+        &our_hello,
+        require,
+        deadline,
+        before_send,
+    )
+    .await?;
     if quantum_safe && !unread_plaintext.is_empty() {
         // The keys change where the hello ends, so nothing may share its
         // Noise message.
@@ -1494,6 +1540,8 @@ pub enum HelloError {
     Encode(FrameEncodeError),
     Transport(TransportError),
     Timeout,
+    /// Local facts no longer authorize the prepared hello, or cannot be read.
+    StaleAnnouncement,
     Protocol {
         what: String,
         deadline: Instant,
@@ -1542,6 +1590,7 @@ impl HelloError {
             Self::Encode(_)
             | Self::Transport(_)
             | Self::Timeout
+            | Self::StaleAnnouncement
             | Self::Unreadable { .. }
             | Self::PeerBye { .. }
             | Self::ShareUnsupported => None,
@@ -1572,6 +1621,7 @@ impl std::fmt::Display for HelloError {
             Self::Encode(e) => write!(f, "outbound hello: {e}"),
             Self::Transport(e) => write!(f, "transport during hello: {e}"),
             Self::Timeout => f.write_str("hello negotiation timed out"),
+            Self::StaleAnnouncement => f.write_str("outbound hello is no longer current"),
             Self::Protocol { what, .. } => write!(f, "hello protocol violation: {what}"),
             Self::LimitsUnsupported { what, .. } => write!(f, "peer limits unsupported: {what}"),
             Self::VersionUnsupported { .. } => f.write_str("no common inner protocol version"),
@@ -4011,6 +4061,7 @@ mod tests {
     /// it.
     const RAW_WRITE_CALLS: &[&str] = &[
         ".write(",
+        ".poll_write(",
         ".flush(",
         "send_plaintext(",
         ".send_all(",
@@ -4106,7 +4157,7 @@ mod tests {
     ///
     /// - `advance_write` is polled only as a pump arm beside the fence and
     ///   current shared staleness deadline; it never suspends an arm body.
-    /// - `write_hello_records` sends our hello, of any session kind and from
+    /// - `HelloWriter::poll_write` and `write_hello_records` send our hello, of any session kind and from
     ///   either side, inside the one future that `exchange_hellos` races
     ///   against the hello deadline.
     /// - `send_standalone_frame_bounded` writes without a driver under the
@@ -4146,7 +4197,10 @@ mod tests {
         let hello_sites = production_raw_write_sites(hellos);
         assert_eq!(
             hello_sites,
-            ["write_hello_records: write_preframed_outer_record("],
+            [
+                "poll_write: .poll_write(",
+                "write_hello_records: write_preframed_outer_record(",
+            ],
             "the raw hello write set changed: found {hello_sites:?}"
         );
         let race = hellos

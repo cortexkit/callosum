@@ -1,4 +1,5 @@
 //! Local hub discovery and account-wide hub choice.
+use crate::runtime::hub_move::{self, MoveHolds, SetSelector};
 use crate::runtime::RendezvousRuntime;
 pub(crate) use fed_base::hub::{AfterPairingChoice, UnconfirmedSelfChoice};
 use fed_core::frame::{valid_machine_id, HubAnnouncement, HubPin};
@@ -236,20 +237,29 @@ pub async fn set(
     ctx: &RequestCtx,
 ) -> HandlerOutcome {
     let route = ctx.route_handle();
-    set_with(runtime, caller, value, |summary| async move {
-        tokio::select! {
-            biased;
-            _ = ctx.cancelled() => Err(OperatorConfirmError::OperationInvalid),
-            answer = handle.ask_operator(summary.enrollment(), &route) => answer.map(drop),
-        }
-    })
+    set_with_admission(
+        runtime,
+        caller,
+        value,
+        HUB_LEAVE_ACTIVATION,
+        None,
+        |summary| async move {
+            tokio::select! {
+                biased;
+                _ = ctx.cancelled() => Err(OperatorConfirmError::OperationInvalid),
+                answer = handle.ask_operator(summary.enrollment(), &route) => answer.map(drop),
+            }
+        },
+    )
     .await
 }
 
-pub(crate) async fn set_with<F, Fut>(
+pub(crate) async fn set_with_admission<F, Fut>(
     runtime: Option<Arc<RendezvousRuntime>>,
     caller: Option<&Principal>,
     value: &Value,
+    activation: HubLeaveActivation,
+    holds: Option<Arc<dyn MoveHolds>>,
     confirm: F,
 ) -> HandlerOutcome
 where
@@ -290,12 +300,7 @@ where
     let Some(runtime) = runtime else {
         return crate::sharing::error("fed_not_ready", "hub choice is not ready");
     };
-    if only_if_lone {
-        // Setup must not fall through to confirmation. The write transaction
-        // decides whether any computer or hub choice is already recorded.
-        return runtime.hub_set_self_unconfirmed().await;
-    }
-    if after_pairing {
+    let selector = if after_pairing {
         let fingerprint = match params.get("fingerprint") {
             None => runtime.own_fingerprint(),
             Some(fingerprint) => match fingerprint.as_str().filter(|fp| valid_machine_id(fp)) {
@@ -303,58 +308,22 @@ where
                 None => return crate::sharing::error("fed_bad_request", "invalid hub selector"),
             },
         };
-        // Never falls through to the question: a caller that gets the refusal
-        // can ask the person in the ordinary way, and say so first.
-        return runtime.hub_set_after_pairing(fingerprint).await;
-    }
-    let fingerprint = if params.get("clear") == Some(&json!(true)) {
-        None
+        SetSelector::AfterPairing(fingerprint)
+    } else if params.get("clear") == Some(&json!(true)) {
+        SetSelector::Clear
     } else if params.get("self") == Some(&json!(true)) {
-        let lookup = Arc::clone(&runtime);
-        match crate::blocking::run_blocking("self hub choice lookup", move || {
-            lookup.hub_can_set_self_unconfirmed()
-        })
-        .await
-        {
-            Ok(Ok(true)) => return runtime.hub_set_self_unconfirmed().await,
-            Ok(Ok(false)) => {}
-            _ => {
-                return crate::sharing::error(
-                    "fed_target_unavailable",
-                    "could not read hub choice or paired computers",
-                )
-            }
-        }
-        Some(runtime.own_fingerprint())
+        SetSelector::ThisComputer { only_if_lone }
     } else if let Some(fingerprint) = params
         .get("fingerprint")
         .and_then(Value::as_str)
         .filter(|fp| valid_machine_id(fp))
     {
-        Some(fingerprint.into())
+        SetSelector::Fingerprint(fingerprint.into())
     } else {
         return crate::sharing::error("fed_bad_request", "invalid hub selector");
     };
-    let lookup = Arc::clone(&runtime);
-    let target = match crate::blocking::run_blocking("hub target lookup", move || {
-        lookup.hub_target(fingerprint)
-    })
-    .await
-    {
-        Ok(Ok(target)) => target,
-        Ok(Err(refusal)) => return refusal,
-        Err(_) => {
-            return crate::sharing::error("fed_target_unavailable", "could not read hub target")
-        }
-    };
-    let question = HubQuestion::Ordinary {
-        ask: runtime.access_settings().confirm_hub_change,
-        name: target.fingerprint.as_ref().map(|_| target.name.as_str()),
-    };
-    if let Err(refusal) = question.confirm(confirm, "The hub is unchanged.").await {
-        return refusal;
-    }
-    runtime.hub_commit(target).await
+    let holds = holds.unwrap_or_else(|| hub_move::local_holds(&runtime));
+    hub_move::select_set(runtime, selector, holds, activation, confirm).await
 }
 
 /// A selection made without a daemon answer must not count as a fresh yes.

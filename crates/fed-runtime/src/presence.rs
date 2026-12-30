@@ -54,8 +54,9 @@ const MAX_REPLAY_NOTICES: usize = MAX_HELD + MAX_PENDING;
 /// Tells a watch opened with `marks` that every request still open was sent.
 const REPLAYED_MARK: &[u8] = br#"{"replayed":true}"#;
 /// Room for a full replay and the mark after it. The replay is queued in one
-/// go, before anything reads the queue.
-pub(crate) const MAX_QUEUED_NOTICES: usize = MAX_REPLAY_NOTICES + 1;
+/// go, before anything reads the queue. A watch opened with `results` has
+/// room for the replayed verdicts on top.
+const MAX_QUEUED_NOTICES: usize = MAX_REPLAY_NOTICES + 1;
 const MAX_ENDED_REFS: usize = 256;
 const ENDED_REF_TTL_MS: u64 = 300_000;
 const MAX_COMPUTER_NAME_CHARS: usize = 80;
@@ -77,6 +78,10 @@ const REVIEW_RELAY_QUEUE_BYTES: usize =
 pub const REVIEWS_ADVERTISED: bool = true;
 /// Keep the daemon manifest and federation hello in step.
 pub const PRESENCE_WORDS_SERVED: bool = true;
+/// Keep the daemon manifest and federation hello in step.
+pub const PRESENCE_RESULTS_SERVED: bool = true;
+
+mod results;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WatchOptions {
@@ -87,14 +92,18 @@ pub(crate) struct WatchOptions {
     pub(crate) marks: bool,
     /// Send display words if they fit this watch's body cap. Never stored.
     pub(crate) words_cap: Option<u64>,
+    /// Send the service's verdict on this device's signed answers. Never stored.
+    pub(crate) results: bool,
 }
 
-/// `marks` and `words` are known only if our hello listed the respective feature.
+/// `marks`, `words` and `results` are known only if our hello listed the
+/// respective feature.
 pub(crate) fn watch_params(
     params: &Value,
     peer_max_body_bytes: u64,
     marks_advertised: bool,
     words_advertised: bool,
+    results_advertised: bool,
 ) -> WatchOptions {
     parse_watch_params(
         params,
@@ -102,6 +111,7 @@ pub(crate) fn watch_params(
         REVIEWS_ADVERTISED,
         marks_advertised,
         words_advertised,
+        results_advertised,
     )
 }
 
@@ -111,6 +121,7 @@ fn parse_watch_params(
     reviews_advertised: bool,
     marks_advertised: bool,
     words_advertised: bool,
+    results_advertised: bool,
 ) -> WatchOptions {
     let Some(fields) = params.as_object() else {
         return WatchOptions::default();
@@ -120,7 +131,8 @@ fn parse_watch_params(
             || !(name == "any_device"
                 || (reviews_advertised && name == "reviews")
                 || (marks_advertised && name == "marks")
-                || (words_advertised && name == "words"))
+                || (words_advertised && name == "words")
+                || (results_advertised && name == "results"))
     }) {
         return WatchOptions::default();
     }
@@ -129,6 +141,7 @@ fn parse_watch_params(
         review_cap: fields.contains_key("reviews").then_some(cap),
         marks: fields.contains_key("marks"),
         words_cap: fields.contains_key("words").then_some(cap),
+        results: fields.contains_key("results"),
     }
 }
 
@@ -673,6 +686,8 @@ struct Ended {
     request_id: String,
     seen_by: Vec<CurrentPhone>,
     winner: Option<CurrentPhone>,
+    // Set while the service's verdict on the winner's answer can be passed on.
+    signed: Option<results::SignedAnswer>,
     purpose: Purpose,
     end: End,
     forget_at: Instant,
@@ -680,6 +695,13 @@ struct Ended {
     // original request text, answer, signature, or key.
     expires_at_ms: u64,
     digest: String,
+}
+
+/// The device whose answer settled a request, and what it signed.
+struct Winner {
+    owner: CurrentPhone,
+    proof: Option<VerifiedProof>,
+    signed: Option<results::SignedAnswer>,
 }
 
 struct EndedRef {
@@ -719,7 +741,7 @@ impl Ended {
             request_id: &self.request_id,
             digest: &self.digest,
         };
-        if check_answer(params, key, &binding)?.decision() == previous {
+        if check_answer(params, key, &binding)?.decision == previous {
             Ok(())
         } else {
             Err(Refusal::AlreadyAnswered)
@@ -928,18 +950,13 @@ impl State {
         }
     }
 
-    fn finish(
-        &mut self,
-        request_id: &str,
-        end: End,
-        winner: Option<(CurrentPhone, Option<VerifiedProof>)>,
-    ) {
+    fn finish(&mut self, request_id: &str, end: End, winner: Option<Winner>) {
         let Some(pending) = self.pending.remove(request_id) else {
             return;
         };
-        let (winner, proof) = match winner {
-            Some((owner, proof)) => (Some(owner), proof),
-            None => (None, None),
+        let (winner, proof, signed) = match winner {
+            Some(winner) => (Some(winner.owner), winner.proof, winner.signed),
+            None => (None, None, None),
         };
         let purpose = pending.request.purpose();
         self.prune_ended();
@@ -1001,12 +1018,16 @@ impl State {
             request_id: request_id.to_owned(),
             seen_by,
             winner,
+            signed,
             purpose,
             end,
             forget_at: Instant::now() + Duration::from_secs(300),
             expires_at_ms: pending.request.fields().expires_at_ms,
             digest: pending.digest,
         });
+        self.keep_latest_answers();
+        // The service can send its verdict as soon as it has the proof, so
+        // the answer is kept above before the proof goes out.
         let _ = pending.finished.send(reply);
     }
 
@@ -1049,6 +1070,7 @@ impl State {
             self.finish(&id, End::KeyRemoved, None);
         }
         self.withdraw_shared(owner);
+        self.forget_answers_of(owner);
         for watch in &mut self.watches {
             let opted_in = watch.options.any_device || watch.options.review_cap.is_some();
             watch.opt_in_cleared |= opted_in && watch.owner == *owner;
@@ -1060,6 +1082,9 @@ impl State {
     /// shared request. Ending it makes the app open a new one, which records
     /// the opt-in under the new key and replays what is still open.
     fn key_written(&mut self, owner: &CurrentPhone, state: KeyState) {
+        if state != KeyState::AlreadyRegistered {
+            self.forget_answers_of(owner);
+        }
         match state {
             KeyState::AlreadyRegistered => {}
             // The first key of a pairing leaves the opt-in alone. Only a watch
@@ -1918,26 +1943,25 @@ impl PresenceRegistry {
             peer,
             pairing_id: pairing_id(self.store.incarnation(), counter),
         };
-        let binding = if options.any_device || options.review_cap.is_some() {
+        let device = if options.any_device || options.review_cap.is_some() || options.results {
             // Without this record the watch would open and silently leave out
             // every held request, so the device must open it again instead.
-            self.session_device(peer, counter)
-                .map_err(watch_failed)?
-                .and_then(|device| device.candidate)
-                .map(|candidate| {
-                    (
-                        candidate.opted_in,
-                        candidate.review_cap,
-                        DeviceBinding::from(candidate),
-                    )
-                })
+            self.session_device(peer, counter).map_err(watch_failed)?
         } else {
             None
         };
+        let (key, candidate) = device.map_or((None, None), |device| (device.key, device.candidate));
+        let binding = candidate.map(|candidate| {
+            (
+                candidate.opted_in,
+                candidate.review_cap,
+                DeviceBinding::from(candidate),
+            )
+        });
         let mut state = lock_or_refuse(&self.state).map_err(|_| FED_TARGET_UNAVAILABLE)?;
         // A reconnect can replay the whole hold set alongside its own
         // device-route requests before the transport starts reading.
-        let (sender, receiver) = mpsc::channel(MAX_QUEUED_NOTICES);
+        let (sender, receiver) = mpsc::channel(queued_notices(options.results));
         state.next_watch += 1;
         let id = state.next_watch;
         let mut watch = Watching {
@@ -1989,6 +2013,15 @@ impl PresenceRegistry {
                 watch.sent.insert(request_id.clone());
             }
         }
+        if options.results {
+            let key = key.map(|key| fingerprint(key.as_bytes()));
+            for verdict in state.verdicts_for(&watch.owner, key, (self.now_ms)()) {
+                watch
+                    .sender
+                    .try_send(verdict)
+                    .expect("the kept verdicts fit the watch queue after a full replay");
+            }
+        }
         // The state stays locked until the watch is in the list, so a request
         // is either in the replay above or comes after the mark, never both.
         if options.marks {
@@ -2004,6 +2037,7 @@ impl PresenceRegistry {
             receiver,
             reviews: options.review_cap.is_some(),
             words: options.words_cap.is_some(),
+            results: options.results,
         }))
     }
 
@@ -2253,7 +2287,7 @@ impl PresenceRegistry {
                 peer,
                 pairing_id: pairing_id(registry.store.incarnation(), counter),
             };
-            registry.answer(&phone, &device, &id, &call["params"])
+            registry.answer(&phone, counter, &device, &id, &call["params"])
         })
         .await
         {
@@ -2269,6 +2303,7 @@ impl PresenceRegistry {
     fn answer(
         &self,
         phone: &CurrentPhone,
+        counter: u64,
         device: &PresenceDevice,
         id: &str,
         params: &Value,
@@ -2277,6 +2312,7 @@ impl PresenceRegistry {
         let mut state = lock_or_refuse(&self.state)
             .map_err(|_| Refusal::Internal("presence state lock is poisoned".into()))?;
         state.prune_ended();
+        state.forget_old_answers((self.now_ms)());
         if let Some(end) = state.pending.get(id).and_then(|pending| {
             matches!(pending.request.purpose(), Purpose::Review(_))
                 .then(|| pending.due())
@@ -2331,8 +2367,20 @@ impl PresenceRegistry {
         }
         state.finish(
             id,
-            End::Answered(answer.decision()),
-            Some((phone.clone(), answer.into_proof())),
+            End::Answered(answer.decision),
+            Some(Winner {
+                owner: phone.clone(),
+                signed: answer.signed.as_ref().map(|signed| {
+                    results::SignedAnswer::new(
+                        counter,
+                        signed.key,
+                        signed.statement,
+                        &signed.signature,
+                        (self.now_ms)(),
+                    )
+                }),
+                proof: answer.into_proof(),
+            }),
         );
         Ok(())
     }
@@ -2401,36 +2449,27 @@ fn is_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-enum CheckedAnswer<'a> {
-    Approve {
-        statement: &'a [u8],
-        signature: Vec<u8>,
-        key: &'a ApprovalKey,
-    },
-    Decline,
+struct CheckedAnswer<'a> {
+    decision: Answer,
+    /// Absent for a decline that the device sent without a signature.
+    signed: Option<SignedStatement<'a>>,
+}
+
+struct SignedStatement<'a> {
+    statement: &'a [u8],
+    signature: Vec<u8>,
+    key: &'a ApprovalKey,
 }
 
 impl CheckedAnswer<'_> {
-    fn decision(&self) -> Answer {
-        match self {
-            Self::Approve { .. } => Answer::Approve,
-            Self::Decline => Answer::Decline,
-        }
-    }
-
+    /// The service gets proof of a yes only.
     fn into_proof(self) -> Option<VerifiedProof> {
-        match self {
-            Self::Approve {
-                statement,
-                signature,
-                key,
-            } => Some(VerifiedProof {
-                statement: statement.to_vec(),
-                signature,
-                key_sha256: fingerprint(key.as_bytes()),
-            }),
-            Self::Decline => None,
-        }
+        let signed = self.signed.filter(|_| self.decision == Answer::Approve)?;
+        Some(VerifiedProof {
+            statement: signed.statement.to_vec(),
+            signature: signed.signature,
+            key_sha256: fingerprint(signed.key.as_bytes()),
+        })
     }
 }
 
@@ -2442,7 +2481,10 @@ fn check_answer<'a>(
     let fields = params.as_object().ok_or(Check::Members)?;
     if fields.len() == 2 && fields.contains_key("answer") {
         return match params["answer"].as_str() {
-            Some("decline") => Ok(CheckedAnswer::Decline),
+            Some("decline") => Ok(CheckedAnswer {
+                decision: Answer::Decline,
+                signed: None,
+            }),
             Some(_) => Err(Check::Value.into()),
             None => Err(Check::Members.into()),
         };
@@ -2464,14 +2506,15 @@ fn check_answer<'a>(
         .as_str()
         .filter(|text| text.len() <= max_encoded_len)
         .and_then(|text| STANDARD.decode(text).ok());
-    match presence_statement::verify(statement, signature.as_deref(), key, binding)? {
-        Answer::Approve => Ok(CheckedAnswer::Approve {
+    let decision = presence_statement::verify(statement, signature.as_deref(), key, binding)?;
+    Ok(CheckedAnswer {
+        decision,
+        signed: Some(SignedStatement {
             statement,
             signature: signature.ok_or(Check::Signature)?,
             key: key.ok_or(Check::Signature)?,
         }),
-        Answer::Decline => Ok(CheckedAnswer::Decline),
-    }
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2529,6 +2572,16 @@ struct Watch {
     receiver: mpsc::Receiver<Vec<u8>>,
     reviews: bool,
     words: bool,
+    results: bool,
+}
+
+fn queued_notices(results: bool) -> usize {
+    MAX_QUEUED_NOTICES
+        + if results {
+            results::MAX_KEPT_ANSWERS
+        } else {
+            0
+        }
 }
 
 #[async_trait::async_trait]
@@ -2543,7 +2596,15 @@ impl ModuleWatch for Watch {
             WORDS_RELAY_QUEUE_BYTES
         } else {
             0
+        } + if self.results {
+            results::RESULTS_RELAY_QUEUE_BYTES
+        } else {
+            0
         }
+    }
+
+    fn relay_queue_notices(&self) -> usize {
+        queued_notices(self.results)
     }
 
     fn unsubscribe(&mut self) {
@@ -2575,4 +2636,7 @@ pub(crate) use tests::{signed, statement_from_notice, unsigned};
 #[cfg(test)]
 mod tests {
     include!("presence_tests.rs");
+    mod results {
+        include!("presence_result_tests.rs");
+    }
 }

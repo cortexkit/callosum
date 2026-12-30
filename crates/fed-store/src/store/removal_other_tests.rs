@@ -253,10 +253,10 @@ fn mark(
 }
 
 #[test]
-fn removal_other_upgrades_123_and_recovers_unfinished_operation() {
+fn removal_other_upgrades_an_older_store_and_recovers_unfinished_operation() {
     let dir = TestDir::new("removal-other-upgrade");
     let descriptor = trust_store_descriptor(&dir.join("store.db"));
-    let prior = MarkedChain::new(&MIGRATIONS[..MIGRATIONS.len() - 1], HARMLESS);
+    let prior = migrations::chain_before(REMOVAL_OTHER_SCHEMA);
     let sqlite = open_sqlite(&descriptor).unwrap();
     sqlite.migrate_marked("fed", prior).unwrap();
     sqlite
@@ -275,7 +275,8 @@ fn removal_other_upgrades_123_and_recovers_unfinished_operation() {
     store
         .store
         .with_conn(|conn| {
-            assert!(!prior.check(conn, "fed").unwrap().can_serve());
+            // An older program ignores the table and goes on with the store.
+            assert!(prior.check(conn, "fed").unwrap().can_serve());
             Ok(())
         })
         .unwrap();

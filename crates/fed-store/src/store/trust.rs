@@ -859,6 +859,13 @@ fn preflight_target(store_path: &Path) -> Result<(), StoreError> {
         return Ok(());
     }
     let connection = open_read_only_store(store_path)?;
+    if current_schema_version(&connection)
+        .map_err(|error| trust_error(format!("inspect target schema: {error}")))?
+        >= PERMISSION_RECOVERY_SCHEMA
+    {
+        super::permission_recovery::check_trust_import(&connection)
+            .map_err(|error| trust_error(error.to_string()))?;
+    }
     check_never_restore_empty(&connection)?;
     check_trust_tables_empty(&connection)?;
     check_import_not_committed(&connection)
@@ -1432,12 +1439,13 @@ pub(super) fn lock_roster_retirement_journal(store_dir: &Path) -> Result<File, S
     lock_roster_retirement_journal_file(store_dir)
 }
 
-fn lock_roster_retirement_journal_file(store_dir: &Path) -> Result<File, StoreError> {
+pub(super) fn lock_roster_retirement_journal_file(store_dir: &Path) -> Result<File, StoreError> {
     let journal_path = store_dir.join(ROSTER_RETIREMENTS_JOURNAL);
     // Windows LockFileEx needs GENERIC_READ or GENERIC_WRITE; append-only
     // handles have neither. Read access is also needed to import the journal
     // through the same locked handle on every platform.
     let file = roster_retirement_journal_open_options(true)
+        .create(false)
         .open(&journal_path)
         .map_err(|error| {
             StoreError::Backend(format!(
@@ -1463,6 +1471,14 @@ pub(super) fn append_roster_retirement_journal(
 pub(super) fn append_locked_roster_retirement_journal(
     file: &mut File,
     entry: &RosterJournalEntry,
+) -> Result<(), StoreError> {
+    append_locked_roster_retirement_journal_with_start(file, entry, || ())
+}
+
+pub(super) fn append_locked_roster_retirement_journal_with_start(
+    file: &mut File,
+    entry: &RosterJournalEntry,
+    start: impl FnOnce(),
 ) -> Result<(), StoreError> {
     let line = match entry {
         RosterJournalEntry::Retire {
@@ -1507,14 +1523,20 @@ pub(super) fn append_locked_roster_retirement_journal(
             ))
         })?;
     }
-    file.write_all(line.as_bytes())
-        .and_then(|_| file.sync_all())
-        .map_err(|error| {
-            StoreError::Backend(format!(
-                "append and fsync roster retirement journal: {error}"
-            ))
-        })?;
-    Ok(())
+    start();
+    let mut write_and_sync = || {
+        #[cfg(test)]
+        if let Some(result) = super::phone_retirement::faults::journal_write(file, entry, &line) {
+            return result;
+        }
+        file.write_all(line.as_bytes())?;
+        file.sync_all()
+    };
+    write_and_sync().map_err(|error| {
+        StoreError::Backend(format!(
+            "append and fsync roster retirement journal: {error}"
+        ))
+    })
 }
 
 /// How many bytes `repair_journal_tail` reads at a time, walking back from the
@@ -2002,6 +2024,7 @@ pub(super) fn import_trust_document_with_clock(
     let (retirements_reapplied, retired_keys) = store.store.with_conn(|connection| {
         let transaction =
             rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+        super::permission_recovery::check_trust_import(&transaction)?;
         check_never_restore_empty_conn(&transaction)?;
         check_trust_tables_empty_conn(&transaction)?;
         check_import_not_committed(&transaction)?;

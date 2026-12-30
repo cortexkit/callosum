@@ -74,7 +74,7 @@ fn start_reopening_watch(
         let mut tracker = WatchTracker::default();
         let fallback = OwnKeyWatchFallback {
             retry_after,
-            reason: "watch unavailable".into(),
+            category: "open_failed",
         };
         reopen_own_key_watch(&source, task_vault.as_ref(), &mut tracker, &fallback).await;
         panic!("a silent watch cannot finish fallback")

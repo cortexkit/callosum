@@ -267,6 +267,7 @@ impl LocalMembershipAuthority {
 /// can use the same version-fenced authority.
 #[derive(Debug, Default)]
 pub struct RosterAuthority {
+    pub(crate) leave_teardown: Arc<crate::runtime::leave_teardown::LeaveTeardown>,
     entries: Mutex<HashMap<PublicKey, RosterEntry>>,
     entries_poison_logged: AtomicBool,
     reconnect: RwLock<ReconnectFreshness>,

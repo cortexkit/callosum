@@ -31,6 +31,8 @@ mod deny_tests;
 mod departed_tests;
 #[path = "guard_replies_tests.rs"]
 mod guard_replies_tests;
+#[path = "hold_book_tests.rs"]
+mod hold_book_tests;
 #[path = "kept_removals_tests.rs"]
 mod kept_removals_tests;
 #[path = "lanes_tests.rs"]
@@ -41,6 +43,10 @@ mod membership_tests;
 mod publish_tests;
 #[path = "reading_tests.rs"]
 mod reading_tests;
+#[path = "recovery_ack_tests.rs"]
+mod recovery_ack_tests;
+#[path = "recovery_status_tests.rs"]
+mod recovery_status_tests;
 #[path = "removed_tests.rs"]
 mod removed_tests;
 #[path = "service_reads_tests.rs"]
@@ -477,6 +483,22 @@ fn store_in(dir: &TestDir) -> StorageDescriptor {
     }
 }
 
+/// Before a restart, a read on a blocking thread can hold the old store for a moment
+/// after its other owners are gone.
+fn open_when_closed(descriptor: &StorageDescriptor) -> FedStore {
+    let started = std::time::Instant::now();
+    loop {
+        match FedStore::open(descriptor) {
+            Err(cortexkit_store::StoreError::Lease(_))
+                if started.elapsed() < Duration::from_secs(30) =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            opened => return opened.unwrap(),
+        }
+    }
+}
+
 struct Fixture {
     carrier: Arc<FleetCarrier>,
     bucket: Arc<MemoryBucket>,
@@ -498,7 +520,19 @@ impl Fixture {
 
     /// Open the store in `dir`, as a restart does if one is already there.
     fn in_dir(dir: TestDir, fleet: &str, machine: &str, issuer: &str) -> Self {
-        let store = Arc::new(FedStore::open(&store_in(&dir)).unwrap());
+        Self::in_dir_with_recovery_build(dir, fleet, machine, issuer, RecoveryMode::Reader)
+    }
+
+    fn in_dir_with_recovery_build(
+        dir: TestDir,
+        fleet: &str,
+        machine: &str,
+        issuer: &str,
+        build: RecoveryMode,
+    ) -> Self {
+        let store = Arc::new(open_when_closed(&store_in(&dir)));
+        let recovery_mode =
+            RecoveryMode::from_origin(build, store.permission_recovery_reader_mode().ok());
         let (sender, calls) = mpsc::unbounded_channel();
         let guard = Guard {
             module: issuer.into(),
@@ -511,6 +545,8 @@ impl Fixture {
             takes_taps: false,
             takes_others: false,
             takes_shown: false,
+            acknowledges_holds: false,
+            recovery_registration: None,
         };
         let (approvals_takes_taps, approvals_receiver) = watch::channel(false);
         let (guards, receiver) = watch::channel(BTreeMap::from([(issuer.to_owned(), guard)]));
@@ -544,6 +580,10 @@ impl Fixture {
             returned_card: Default::default(),
             broken_reads: Mutex::default(),
             resyncs: Mutex::default(),
+            recovery_mode,
+            recovery_books: Mutex::default(),
+            recovery_run: uuid::Uuid::new_v4(),
+            recovery_status: Mutex::default(),
             lines_wanted: tokio::sync::Notify::new(),
             republish: tokio::sync::Notify::new(),
             records_wanted: watch::Sender::new(0),
@@ -676,6 +716,7 @@ struct MemoryBucket {
     race: Mutex<Option<Vec<u8>>>,
     link: Mutex<HubLink>,
     gets: Mutex<Vec<String>>,
+    pause_next_get: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 impl MemoryBucket {
@@ -691,6 +732,7 @@ impl MemoryBucket {
                 hub: None,
             }),
             gets: Mutex::default(),
+            pause_next_get: Mutex::default(),
         }
     }
 
@@ -774,12 +816,17 @@ impl FleetBucket for MemoryBucket {
             return Err("hub unavailable".into());
         }
         self.gets.lock().unwrap().push(key.into());
-        Ok(self
+        let value = self
             .entries
             .lock()
             .unwrap()
             .get(&(fleet.into(), bucket, key.into()))
-            .cloned())
+            .cloned();
+        let pause = self.pause_next_get.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.await.map_err(|_| "paused hub read abandoned")?;
+        }
+        Ok(value)
     }
     async fn create_or_same(
         &self,

@@ -129,7 +129,12 @@ mod relay_manager_progress {
             .unwrap();
             fixture
                 .accepted_tx
-                .send((Box::new(stream), noise, RemoteEndpoint::Unknown))
+                .send(RawConnection::accepted_tcp(
+                    Box::new(stream),
+                    noise,
+                    RemoteEndpoint::Unknown,
+                    TEST_HUB_ATTEMPT,
+                ))
                 .await
                 .unwrap();
         };
@@ -546,7 +551,12 @@ mod relay_manager_progress {
             .unwrap();
             fixture
                 .accepted_tx
-                .send((Box::new(stream), noise, RemoteEndpoint::Unknown))
+                .send(RawConnection::accepted_tcp(
+                    Box::new(stream),
+                    noise,
+                    RemoteEndpoint::Unknown,
+                    TEST_HUB_ATTEMPT,
+                ))
                 .await
                 .unwrap();
         }
@@ -679,8 +689,9 @@ mod relay_manager_progress {
         let (entered_tx, entered_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         manager.set_before_hello_wait(entered_tx, release_rx);
-        let (stream, noise, _) = manager.runtime.accepted_rx.recv().await.unwrap();
+        let RawConnection { stream, noise, .. } = manager.runtime.accepted_rx.recv().await.unwrap();
         manager.start_preparation(RawConnection {
+            hub_attempt: TEST_HUB_ATTEMPT,
             stream,
             noise,
             local_attempt_id: None,
@@ -718,8 +729,9 @@ mod relay_manager_progress {
             admission: Arc::clone(&manager.runtime.admission),
         };
         let mut wire = unanswered_hello(&fixture, false).await;
-        let (stream, noise, _) = manager.runtime.accepted_rx.recv().await.unwrap();
+        let RawConnection { stream, noise, .. } = manager.runtime.accepted_rx.recv().await.unwrap();
         manager.start_preparation(RawConnection {
+            hub_attempt: TEST_HUB_ATTEMPT,
             stream,
             noise,
             local_attempt_id: None,
@@ -755,8 +767,9 @@ mod relay_manager_progress {
             admission: Arc::clone(&manager.runtime.admission),
         };
         let mut wire = unanswered_hello(&fixture, false).await;
-        let (stream, noise, _) = manager.runtime.accepted_rx.recv().await.unwrap();
+        let RawConnection { stream, noise, .. } = manager.runtime.accepted_rx.recv().await.unwrap();
         manager.start_preparation(RawConnection {
+            hub_attempt: TEST_HUB_ATTEMPT,
             stream,
             noise,
             local_attempt_id: None,
@@ -860,8 +873,9 @@ mod relay_manager_progress {
         let (fixture, mut manager) = idle_fixture();
         let preparation_count = Arc::clone(&manager.test_preparation_count);
         let mut stalled = unanswered_hello(&fixture, false).await;
-        let (stream, noise, _) = manager.runtime.accepted_rx.recv().await.unwrap();
+        let RawConnection { stream, noise, .. } = manager.runtime.accepted_rx.recv().await.unwrap();
         manager.start_preparation(RawConnection {
+            hub_attempt: TEST_HUB_ATTEMPT,
             stream,
             noise,
             local_attempt_id: None,
@@ -1279,6 +1293,13 @@ mod relay_manager_progress {
             };
             let local = async {
                 let (mut stream, _) = listener.accept().await.unwrap();
+                // As the listener does: the greeting is refused if this
+                // pairing changes after the handshake began.
+                let hub_attempt = fixture
+                    .shared
+                    .store
+                    .hub_hello_attempt(fixture.peer_key.public())
+                    .unwrap();
                 let noise = respond(
                     &mut stream,
                     fixture.shared.keypair.clone(),
@@ -1288,7 +1309,12 @@ mod relay_manager_progress {
                 .unwrap();
                 fixture
                     .accepted_tx
-                    .send((Box::new(stream), noise, RemoteEndpoint::Unknown))
+                    .send(RawConnection::accepted_tcp(
+                        Box::new(stream),
+                        noise,
+                        RemoteEndpoint::Unknown,
+                        hub_attempt,
+                    ))
                     .await
                     .unwrap();
             };
@@ -1648,7 +1674,8 @@ mod relay_manager_progress {
         #[tokio::test]
         async fn transfer_key_read_failure_warns_once_and_a_missing_key_is_silent() {
             const FAILURE: &str = "vault route lost 5310773";
-            let mark = crate::rdv_control::install_test_logger();
+            let log = fed_base::test_log::CapturedLog::up_to(tracing::Level::DEBUG);
+            let _capture = log.start();
             let source = VaultOwnKeyRecord::default();
             let vault = Vault::serving(("abcd", 7));
             let transfer_failure = || source.last_transfer_failure.lock().unwrap().clone();
@@ -1670,11 +1697,13 @@ mod relay_manager_progress {
             source.refresh(&vault).await;
             assert_eq!(transfer_failure(), None);
 
-            let warnings: Vec<String> = crate::rdv_control::test_records_since(mark)
+            assert!(!log.text().contains(FAILURE), "the vault's own text is in the log");
+            let warnings: Vec<String> = log
+                .records()
                 .into_iter()
                 .filter(|record| record.level == tracing::Level::WARN)
                 .map(|record| record.message)
-                .filter(|message| message.contains(FAILURE))
+                .filter(|message| message.contains("not announcing one of this machine's keys"))
                 .collect();
             assert_eq!(warnings.len(), 1, "{warnings:?}");
             assert!(warnings[0].contains(VAULT_TRANSFER_KIND), "{warnings:?}");

@@ -24,10 +24,10 @@ members = ["crates/fed-core", "crates/fed-module", "crates/fed-base", "crates/fe
 # cortexkit-store provides the managed sqlite (incarnation uuid, seq/generation
 # block reservation, audit log) delivered via the HELLO_ACK storage descriptor.
 [workspace.dependencies]
-subc-protocol = "=0.40.24"
-subc-transport = "=0.20.4"
-subc-control = "=0.52.33"
-subc-client-rs = "=0.52.42"
+subc-protocol = "=0.40.27"
+subc-transport = "=0.20.5"
+subc-control = "=0.52.34"
+subc-client-rs = "=0.52.45"
 # Commons crates come from crates.io, not the ../commons checkout: a path
 # dependency puts the sibling's exact version in Cargo.lock, so every commons
 # release would break `--locked` gates here until the lock is refreshed. Move
@@ -38,7 +38,7 @@ cortexkit-store-types = "0.2"
 cortexkit-lease = "0.1.16"
 # Verifies CortexKit's signed list of signing keys. It holds no key of its own.
 cortexkit-trust = "0.1.4"
-cortexkit-claustrum-client = { version = "=0.25.0", default-features = false }
+cortexkit-claustrum-client = { version = "=0.27.1", default-features = false }
 cortexkit-bus-client = "=0.7.5"
 # cortexkit-log writes the fleet-format dated log segments under the module's
 # data dir. `store-paths` derives that dir through cortexkit-store-types, the
@@ -86,7 +86,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 [workspace.package]
 # The version of the program `ck-callosum`, shared by the crates it is made of.
 # The published crates keep versions of their own.
-version = "0.1.11"
+version = "0.1.12"
 edition = "2021"
 publish = false
 # The newest API the code relies on, `AtomicU64::try_update`, is stable since

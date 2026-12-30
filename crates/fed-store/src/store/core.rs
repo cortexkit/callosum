@@ -72,7 +72,7 @@ impl FedStore {
             .parent()
             .ok_or_else(|| StoreError::Backend("store path has no directory".into()))?
             .to_path_buf();
-        let outcome = store.migrate_marked("fed", CHAIN)?;
+        let outcome = super::permission_recovery::migrate(&store)?;
         // A newer program may have added steps that this one can go on without, and the
         // store says up to which one it can't. Refuse the rest, naming both versions: the
         // repair is a newer binary, never a store edit.
@@ -190,6 +190,8 @@ impl FedStore {
             first_apps: Default::default(),
             kept_yeses: Default::default(),
             hub_move_turn: Default::default(),
+            hub_move_wake: Default::default(),
+            hub_hello_revision: Default::default(),
             #[cfg(any(test, feature = "fault-hooks"))]
             remote_pair_grant_busy: std::sync::Mutex::default(),
             read_summaries: std::sync::OnceLock::new(),
@@ -553,11 +555,22 @@ pub(super) fn with_write_transaction<T, F>(store: &FedStore, f: F) -> Result<T, 
 where
     F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
 {
+    with_hello_sensitive_write_transaction(store, |tx| Ok((f(tx)?, false)))
+}
+
+pub(super) fn with_hello_sensitive_write_transaction<T>(
+    store: &FedStore,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<(T, bool)>,
+) -> Result<T, StoreError> {
     with_write_connection(&store.store, |conn| {
         let transaction =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-        let value = f(&transaction)?;
-        transaction.commit()?;
+        let (value, hello_changed) = f(&transaction)?;
+        if hello_changed {
+            store.commit_hub_hello(transaction)?;
+        } else {
+            transaction.commit()?;
+        }
         #[cfg(any(test, feature = "fault-hooks"))]
         store
             .durable_transaction_commits
@@ -571,9 +584,21 @@ pub(super) fn with_pairing_write_transaction<T>(
     store: &FedStore,
     f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
 ) -> Result<T, StoreError> {
-    let result = with_write_transaction(store, f)?;
+    let result = with_hello_pairing_transaction(store, f)?;
     store.management_signals.pairing_changed();
     Ok(result)
+}
+
+pub(super) fn with_hello_pairing_transaction<T>(
+    store: &FedStore,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+) -> Result<T, StoreError> {
+    with_hello_sensitive_write_transaction(store, |tx| {
+        let value = f(tx)?;
+        // A new pairing or removal can invalidate one peer's alignment while
+        // the shared choice stays the same.
+        Ok((value, hub_local::hello_role_state(tx)?.1))
+    })
 }
 
 pub(super) fn with_registry_write_transaction<T>(
@@ -751,12 +776,31 @@ pub(super) fn with_maybe_write_transaction<T, F>(store: &FedStore, f: F) -> Resu
 where
     F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<(T, bool)>,
 {
+    with_maybe_write_transaction_inner(store, f, false)
+}
+
+pub(super) fn with_maybe_hello_pairing_transaction<T>(
+    store: &FedStore,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<(T, bool)>,
+) -> Result<T, StoreError> {
+    with_maybe_write_transaction_inner(store, f, true)
+}
+
+fn with_maybe_write_transaction_inner<T>(
+    store: &FedStore,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<(T, bool)>,
+    check_hello: bool,
+) -> Result<T, StoreError> {
     with_write_connection(&store.store, |conn| {
         let transaction =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let (value, commit) = f(&transaction)?;
         if commit {
-            transaction.commit()?;
+            if check_hello && hub_local::hello_role_state(&transaction)?.1 {
+                store.commit_hub_hello(transaction)?;
+            } else {
+                transaction.commit()?;
+            }
             #[cfg(any(test, feature = "fault-hooks"))]
             store
                 .durable_transaction_commits

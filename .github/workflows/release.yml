@@ -109,6 +109,11 @@ jobs:
           - target: darwin-arm64
             runner: macos-latest
             rust_target: aarch64-apple-darwin
+          - target: darwin-x64
+            runner: macos-latest
+            rust_target: x86_64-apple-darwin
+            toolchain_host: aarch64-apple-darwin
+            release_dir: target/x86_64-apple-darwin/release
           - target: linux-x64
             runner: ubuntu-latest
             rust_target: x86_64-unknown-linux-gnu
@@ -127,6 +132,7 @@ jobs:
             rust_target: aarch64-pc-windows-msvc
     env:
       RELEASE_TARGET: ${{ matrix.target }}
+      RELEASE_DIR: ${{ matrix.release_dir || 'target/release' }}
       RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
       RUST_TARGET: ${{ matrix.rust_target }}
@@ -142,7 +148,8 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: 1.100.1-${{ matrix.rust_target }}
+          toolchain: 1.100.1-${{ matrix.toolchain_host || matrix.rust_target }}
+          targets: ${{ matrix.toolchain_host && matrix.rust_target || '' }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
@@ -183,16 +190,42 @@ jobs:
 
       - name: Build and inspect the production binary
         run: |
-          case "${RELEASE_TARGET##*-}:$RUNNER_ARCH" in
-            arm64:ARM64|x64:X64) ;;
-            *) echo "::error::$RELEASE_TARGET cannot be built natively on $RUNNER_ARCH"; exit 1 ;;
-          esac
           rust_host=$(rustc -vV | awk '/^host: / { sub(/\r$/, "", $2); print $2 }')
-          if [[ "$rust_host" != "$RUST_TARGET" ]]; then
-            echo "::error::expected a native $RUST_TARGET toolchain, got $rust_host"
-            exit 1
+          if [[ "$RELEASE_TARGET" == darwin-x64 ]]; then
+            if [[ "$RUNNER_OS:$RUNNER_ARCH:$rust_host:$RUST_TARGET" != macOS:ARM64:aarch64-apple-darwin:x86_64-apple-darwin ]]; then
+              echo "::error::Intel macOS packaging needs an ARM64 macOS runner and compiler targeting x86_64-apple-darwin"
+              exit 1
+            fi
+            # The release checks execute the Intel binary; compilation itself is native ARM64.
+            if ! arch -x86_64 /usr/bin/true; then
+              echo "::error::Rosetta is required to verify the Intel macOS binary; use a runner with Rosetta already available"
+              exit 1
+            fi
+          else
+            case "${RELEASE_TARGET##*-}:$RUNNER_ARCH" in
+              arm64:ARM64|x64:X64) ;;
+              *) echo "::error::$RELEASE_TARGET cannot be built natively on $RUNNER_ARCH"; exit 1 ;;
+            esac
+            if [[ "$rust_host" != "$RUST_TARGET" ]]; then
+              echo "::error::expected a native $RUST_TARGET toolchain, got $rust_host"
+              exit 1
+            fi
           fi
           bash scripts/release-build.sh
+
+      - name: Check macOS binary architecture before signing
+        if: runner.os == 'macOS'
+        run: |
+          case "$RELEASE_TARGET" in
+            darwin-arm64) expected=arm64 ;;
+            darwin-x64) expected=x86_64 ;;
+            *) echo "::error::unknown macOS target $RELEASE_TARGET"; exit 1 ;;
+          esac
+          actual=$(lipo -archs "$RELEASE_DIR/ck-callosum")
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::$RELEASE_TARGET must contain only $expected, found $actual"
+            exit 1
+          fi
 
       - name: Check Windows imports for the Visual C++ runtime
         if: runner.os == 'Windows'
@@ -206,7 +239,7 @@ jobs:
           linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
           no-default-features: 'true'
           program-name: Callosum
-          output: ${{ runner.os == 'Linux' && format('target/{0}/release/THIRD-PARTY-NOTICES.md', matrix.rust_target) || 'target/release/THIRD-PARTY-NOTICES.md' }}
+          output: ${{ runner.os == 'Linux' && format('target/{0}/release/THIRD-PARTY-NOTICES.md', matrix.rust_target) || format('{0}/THIRD-PARTY-NOTICES.md', env.RELEASE_DIR) }}
 
       - name: Import Developer ID certificate
         if: runner.os == 'macOS'
@@ -241,12 +274,12 @@ jobs:
 
       - name: Make, sign and notarize the macOS app
         if: runner.os == 'macOS'
-        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        uses: cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15
         with:
           module-id: callosum
-          program: target/release/ck-callosum
+          program: ${{ env.RELEASE_DIR }}/ck-callosum
           version: ${{ needs.verify.outputs.version }}
-          notices: target/release/THIRD-PARTY-NOTICES.md
+          notices: ${{ env.RELEASE_DIR }}/THIRD-PARTY-NOTICES.md
           output: target/release-assets
           api-key-path: ${{ runner.temp }}/notary-key.p8
           api-key-id: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
@@ -254,13 +287,13 @@ jobs:
 
       - name: Check the finished macOS app
         if: runner.os == 'macOS'
-        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        uses: cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15
         with:
           mode: check
           module-id: callosum
-          archive: target/release-assets/ck-callosum-darwin-arm64.zip
+          archive: target/release-assets/ck-callosum-${{ matrix.target }}.zip
           version: ${{ needs.verify.outputs.version }}
-          notices: target/release/THIRD-PARTY-NOTICES.md
+          notices: ${{ env.RELEASE_DIR }}/THIRD-PARTY-NOTICES.md
           # The ZIP must be signed by this Apple team.
           team-id: 5R5846NBPW
 
@@ -312,29 +345,48 @@ jobs:
           if-no-files-found: error
 
   # The tests run a program that was built on the computer that runs it. This one
-  # starts the finished, signed program on the oldest macOS that CortexKit supports.
+  # starts each finished, signed program on the oldest macOS that CortexKit supports.
   start-on-oldest-macos:
-    name: Start the macOS program on macOS 15
+    name: Start ${{ matrix.target }} on macOS 15
     needs: [verify, build]
-    runs-on: macos-15
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+            arch: ARM64
+          - target: darwin-x64
+            runner: macos-15-intel
+            arch: X64
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: build-darwin-arm64
+          name: build-${{ matrix.target }}
           path: package
 
       - name: Check Apple's approval and start it like a download
         working-directory: package
         shell: bash
         env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          RELEASE_TARGET: ${{ matrix.target }}
           REVISION: ${{ needs.verify.outputs.revision }}
         run: |
           set -euxo pipefail
           sw_vers
-          shasum -a 256 --check ck-callosum-darwin-arm64.zip.sha256
+          [[ "$RUNNER_ARCH" == "$EXPECTED_ARCH" ]]
+          archive="ck-callosum-$RELEASE_TARGET.zip"
+          shasum -a 256 --check "$archive.sha256"
           # `ck setup` uses ditto, too: unzip can lose what the signature covers.
-          ditto -x -k ck-callosum-darwin-arm64.zip .
+          ditto -x -k "$archive" .
           app='Connected Devices.app'
           program="$app/Contents/MacOS/ck-callosum"
           # A browser marks what it downloads. The system then asks Apple about the
@@ -342,6 +394,7 @@ jobs:
           xattr -r -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$app"
           codesign --verify --deep --strict --verbose=2 "$app"
           spctl --assess --type execute --verbose=2 "$app"
+          bash ../scripts/check-release-binaries.sh "$program"
           "$program" --version | grep -F "(${REVISION:0:12})"
           "$program" --manifest | python3 -c 'import json, sys; json.load(sys.stdin)'
           "$program" --help > /dev/null

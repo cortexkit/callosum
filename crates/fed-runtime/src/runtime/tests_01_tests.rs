@@ -77,10 +77,30 @@
         let peer = DeviceKeypair::generate().unwrap();
         let listener_key = Arc::new(DeviceKeypair::generate().unwrap());
         let (root, store) = store_with_reenrolled_peer("listener-outside-count", peer.public());
-        store
+        let entry = store
             .roster_commit(peer.public(), RosterEntry::local(LocalTrust::Verified, 1))
             .unwrap();
+        let database = root.join("store.db");
+        crate::store::roster_cli_set_class(
+            &database,
+            peer.public(),
+            entry.roster_version,
+            None,
+            "computer",
+        )
+        .unwrap();
+        let captured = store.hub_hello_attempt(peer.public()).unwrap();
+        assert!(captured.pairing.is_some());
         let router = Arc::new(AcceptRouter::new(store));
+        *router.inner.before_route_store.lock().unwrap() = Some(Box::new(move || {
+            rusqlite::Connection::open(database)
+                .unwrap()
+                .execute(
+                    "UPDATE hub_local_state SET role_revision = role_revision + 1",
+                    [],
+                )
+                .unwrap();
+        }));
         let (tx, mut rx) = mpsc::channel(1);
         router.register(peer.public(), tx);
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -102,10 +122,18 @@
         let _noise = initiate(&mut stream, Arc::new(peer), listener_public)
             .await
             .unwrap();
-        let (accepted, _, _) = timeout(Duration::from_secs(30), rx.recv())
+        let RawConnection {
+            stream: accepted,
+            hub_attempt,
+            ..
+        } = timeout(Duration::from_secs(30), rx.recv())
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(
+            hub_attempt, captured,
+            "routing cannot resample the handshake's hub facts"
+        );
         assert!(watch.outside_sessions().any());
         drop(accepted);
         assert!(!watch.outside_sessions().any());

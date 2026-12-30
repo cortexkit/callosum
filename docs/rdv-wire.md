@@ -363,7 +363,8 @@ in §3.3, before either step saves anything.
   request wins and the loser gets `enroll_conflict`.
 - Re-enrolling a live pubkey requires a **rotation proof**: the old Ed25519
   key signs the new enrollment's `context_hash` (field `rotation_sig_hex`). An
-  absent or invalid proof gives `enroll_conflict`.
+  invalid `rotation_sig_hex` gives `enroll_conflict`. If the field is absent,
+  first check for a lost reply as below, then for a chosen copy.
 - **Starting over after a lost reply.** A new challenge and valid proofs for the
   same two keys and the same `platform` return the device's latest enrollment
   instead of making another one:
@@ -372,16 +373,29 @@ in §3.3, before either step saves anything.
     the active reply. `device_name`, `capabilities` and `push_seal_pubkey_hex`
     may differ; the newest ones are installed, while the card keeps the name it
     was shown with. If the enrollment replaces a live device,
-    `rotation_sig_hex` is required again.
+    the rotation proof is required again, including the chosen-copy rule below.
   - *Installed less than 24 hours ago:* the stored active reply, only if
     `push_seal_pubkey_hex` is the same, or, if the request has none,
     `device_name`, `platform` and `capabilities` are all the same; and only if
     the request has no `rotation_sig_hex` and the token in the reply is still
     the device's own. A client that lost a reply therefore uses the sealing key
     of that attempt again.
-  - *Otherwise* the rules above apply: a live pubkey answers `enroll_conflict`,
-    and only a rotation proof helps; after a cancellation or a removal, the
-    request makes a new enrollment.
+  - *Otherwise* a live key requires a rotation proof. After cancellation or
+    removal, a new enrollment can start.
+- **A chosen copy signing in again (§3.3).** If both device keys are unchanged,
+  the verified `ed25519_sig_hex` already supplies the stored key's signature
+  over `context_hash`. With no `rotation_sig_hex`, the service may accept it
+  as the rotation proof if this feature is enabled for the account. Otherwise
+  a live key still gives `409 enroll_conflict` after the lost-reply checks.
+  The exception requires a valid `CK-Device-Copy` with positive `counts_since_ms`
+  that passes the copy checks: no choice is stored, the choice is newer,
+  or the same copy is signing in again. A smaller positive number from that
+  same copy does not lower the stored number. An equal number
+  from a different copy does not qualify. This rule also applies to a repeat
+  while approval is pending. It neither grants approval nor changes the
+  device keys. A fresh enrollment replaces the live token only at installation.
+  Without a qualifying proof or a lost-reply match, return `enroll_conflict`
+  unless the earlier copy check already refused the request.
 - Re-enrolling a **tombstoned** pubkey is allowed and lands as first contact.
   Tombstone history is retained, and the new record carries
   `"reenrolled_after_tombstone": true`. Clients MUST surface this in the
@@ -1571,6 +1585,18 @@ issued_at_ms}` is signed. On receipt a device MUST:
 - refuse future handshakes from it, even over a static profile `addr`;
 - invalidate outstanding relay grants toward it.
 
+On the `GET /v1/ws` upgrade a reader can send
+`CK-Rendezvous-Accept: tombstone-self-v1`. Only on that connection, a
+`tombstone` may also carry `self`: `true` if the device removed itself,
+`false` if it was removed elsewhere. Omission means unknown, including for
+records made before the service knew the distinction. This optional boolean
+is not a nullable field. It describes the removal; it changes neither the
+revocation nor its identity. Never infer the answer from a missing device in
+a snapshot. The service sends the tombstone as soon as the removal is decided
+(`retiring`), without waiting for delivery to finish (`removed`). It applies
+the connection's choice to backlog replay too. Without the header it omits
+`self` even if an earlier connection accepted it.
+
 The ack is `tombstone_ack {seq, x25519_pubkey_hex, generation}`, scoped to the
 acking device. A device also acks a tombstone it refuses to store permanently,
 and keeps the refusal in force. That covers a different payload
@@ -2664,7 +2690,7 @@ DO→device, signed (envelope `{type:"signed", key_id, payload, sig_hex}`;
 | `connect_offer` | `{type, server_seq, from, candidates:[<candidate>], offer_nonce, snapshot_hash, issued_at_ms, expires_at_ms}` |
 | `connect_accepted` | `{type, server_seq, from, candidates:[<candidate>], offer_nonce, issued_at_ms}` |
 | `device_joined` | `{type, server_seq, join_event_id, device:<row>, issued_at_ms}` (§5.3) |
-| `tombstone` | `{type, server_seq, x25519_pubkey_hex, enrollment_id, generation, supersession_generation?, issued_at_ms}` |
+| `tombstone` | `{type, server_seq, x25519_pubkey_hex, enrollment_id, generation, supersession_generation?, issued_at_ms, self?}` (see §5.4) |
 | `device_joined_receipt` | `{type, server_seq, join_event_id}` (§5.3; a fresh dispatch per valid ack, never cached bytes) |
 | `resync_required` | `{type, server_seq}` |
 

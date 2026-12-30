@@ -77,6 +77,7 @@ mod local_service;
 mod management_request_pools;
 mod push_submit;
 mod push_targets;
+mod recovery_guard_routes;
 mod removal_other_surface;
 mod settings_health;
 use reqwest::{Client, StatusCode, Url};
@@ -429,6 +430,7 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
         // `fleet.records_caught_up` that answers it carries the same one. A
         // guard sends the name only if this is announced.
         "fleet-resync-request/v1".into(),
+        subc_protocol::peer::CALLER_ATTESTATION_CAPABILITY.into(),
         // `callosum.fleet_computers_read` is served.
         "fleet-computers-read/v1".into(),
         // Guards may read and watch the status of records they issued.
@@ -447,6 +449,9 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
     if fed_module::presence::PRESENCE_WORDS_SERVED {
         provided_capabilities
             .push(subc_protocol::session::PRESENCE_REQUEST_WORDS_CAPABILITY.into());
+    }
+    if fed_module::presence::PRESENCE_RESULTS_SERVED {
+        provided_capabilities.push(subc_protocol::session::PRESENCE_RESULT_CAPABILITY.into());
     }
     if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED || removal_enabled {
         provided_capabilities.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY.into());
@@ -552,6 +557,11 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
                 fleet_operation(fleet_carrier::RESYNC, "Request full fleet record redelivery to the caller.", ManagementOperationKind::Mutate),
                 fleet_operation(fleet_carrier::STATUS, "Read fleet record status.", ManagementOperationKind::Query),
                 fleet_operation(fleet_carrier::STATUS_WATCH, "Watch fleet record status.", ManagementOperationKind::Query),
+                fleet_operation(fleet_carrier::RECOVERY_STATUS, "Read a shared permissions recovery incident.", ManagementOperationKind::Query),
+                fleet_operation(fleet_carrier::RECOVERY_HOLD, "Register a shared permissions recovery hold.", ManagementOperationKind::Mutate),
+                fleet_operation(fleet_carrier::RECOVERY_START, "Register a shared permissions recovery start.", ManagementOperationKind::Mutate),
+                fleet_operation(fleet_carrier::RECOVERY_PREVIEW, "Read the local recovery override preview.", ManagementOperationKind::Query),
+                fleet_operation(fleet_carrier::RECOVERY_OVERRIDE, "Request a local recovery override.", ManagementOperationKind::Mutate),
                 fleet_operation(fleet_carrier::COMPUTERS_READ, "Read which shared settings the CortexKit service of each computer in the account can read.", ManagementOperationKind::Query),
                 ManagementOperation {
                     name: ACCOUNT_READ_OPERATION.to_string(),
@@ -1055,7 +1065,7 @@ async fn run_module(
         store: std::sync::Mutex::new(None),
         push_device_reader: std::sync::Mutex::new(None),
         account_source: std::sync::Mutex::new(None),
-        push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
+        push_callers: recovery_guard_routes::ManagementCallers::default(),
         restore_peer_routes: Default::default(),
         restore_service: Default::default(),
         batch_app_routes: Default::default(),
@@ -1354,8 +1364,9 @@ async fn run_module(
         settings: Some(managed_settings.active.subscribe()),
         remote_pairing: Default::default(),
         secrets: std::sync::OnceLock::from(Arc::clone(&secrets)),
+        local_pairing: handler_state.local_pairing.clone(),
         keypair: Arc::clone(&keypair),
-        catalog: CatalogClient::new(&connection_file),
+        catalog: CatalogClient::new(&connection_file).with_recovery_guards(Arc::clone(&store)),
         catalog_tx: new_catalog_watch(),
         active_peers: Default::default(),
         sharing: Default::default(),
@@ -1365,6 +1376,7 @@ async fn run_module(
         own_module_id: module_id,
         store: Arc::clone(&store),
         roster,
+        transient_tombstones: Arc::default(),
         local_membership: fed_module::roster::LocalMembershipAuthority::new(),
         authority_domains,
         profile,
@@ -1516,6 +1528,12 @@ async fn run_module(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&rendezvous_runtime));
     if let Some(machine_id) = handle.machine_id() {
+        let recovery_store = store.clone();
+        let recovery_mode = run_blocking("permission recovery mode", move || {
+            fleet_carrier::RecoveryMode::for_store(&recovery_store)
+        })
+        .await
+        .unwrap_or(fleet_carrier::RecoveryMode::Reader);
         let carrier = fleet_carrier::FleetCarrier::connected(
             store.clone(),
             machine_id.as_str().into(),
@@ -1527,6 +1545,7 @@ async fn run_module(
             shared.catalog.entorhinal_registration(),
             handle.clone(),
             approvals,
+            recovery_mode,
         );
         let _ = handler_state.fleet_carrier.set(carrier.clone());
         tokio::spawn(carrier.run(shutdown.clone()));
@@ -2009,7 +2028,7 @@ struct FedModuleHandlerState {
     store: std::sync::Mutex<Option<Arc<FedStore>>>,
     push_device_reader: std::sync::Mutex<Option<PushDeviceReader>>,
     account_source: std::sync::Mutex<Option<Arc<fed_module::secret_source::SecretSource>>>,
-    push_callers: std::sync::Mutex<std::collections::HashMap<(u16, u32), subc_protocol::Principal>>,
+    push_callers: recovery_guard_routes::ManagementCallers,
     restore_peer_routes: std::sync::Mutex<std::collections::HashSet<(u16, u32)>>,
     restore_service: std::sync::OnceLock<Arc<dyn restore_status::RestoreService>>,
     batch_app_routes: std::sync::Mutex<std::collections::HashMap<(u16, u32), CancellationToken>>,
@@ -2373,6 +2392,12 @@ impl ModuleHandler for FedModuleHandler {
         (reply, approval_service::proof(supported, proof))
     }
 
+    async fn presence_result(&self, result: subc_protocol::session::PresenceResult) {
+        if let Some(registry) = self.state.presence.get() {
+            registry.relay_result(result).await;
+        }
+    }
+
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         // One DEBUG line per local call (see
         // `log_local_management_call`): whether a local module's call reached
@@ -2382,13 +2407,7 @@ impl ModuleHandler for FedModuleHandler {
         // logged caller is the one that was actually checked.
         let started = std::time::Instant::now();
         let route = ctx.route_handle();
-        let caller = self
-            .state
-            .push_callers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&(route.channel, route.epoch))
-            .cloned();
+        let (caller, guard_route) = self.state.push_callers.get(&route);
         // Every exit below leaves through `finish!`, so the call log sees all
         // paths including the early refusals. A bare `return` here would
         // bypass the log line required for every call.
@@ -2737,10 +2756,16 @@ impl ModuleHandler for FedModuleHandler {
             | fleet_carrier::RESYNC
             | fleet_carrier::STATUS
             | fleet_carrier::STATUS_WATCH
+            | fleet_carrier::RECOVERY_STATUS
+            | fleet_carrier::RECOVERY_HOLD
+            | fleet_carrier::RECOVERY_START
+            | fleet_carrier::RECOVERY_PREVIEW
+            | fleet_carrier::RECOVERY_OVERRIDE
             | fleet_carrier::COMPUTERS_READ => {
-                fleet_carrier::handle(
+                fleet_carrier::handle_registered(
                     self.state.fleet_carrier.get(),
                     caller.as_ref(),
+                    guard_route.as_ref(),
                     &operation,
                     &body,
                     &ctx,
@@ -3015,6 +3040,20 @@ impl ModuleHandler for FedModuleHandler {
                         runtime.as_ref().map(|runtime| runtime.remote_pairing())
                     });
                 fed_module::remote_pair_runtime::introduce::handle_ask(
+                    hub.as_ref(),
+                    caller.as_ref(),
+                    &request.value["params"],
+                    self.state.module_handle.get(),
+                    &ctx,
+                )
+                .await
+            }
+            fed_module::remote_pair_runtime::introduction_question::OPERATION => {
+                let hub =
+                    self.state.peer_keys.lock().ok().and_then(|runtime| {
+                        runtime.as_ref().map(|runtime| runtime.remote_pairing())
+                    });
+                fed_module::remote_pair_runtime::introduction_question::handle(
                     hub.as_ref(),
                     caller.as_ref(),
                     &request.value["params"],
@@ -3382,18 +3421,7 @@ impl ModuleHandler for FedModuleHandler {
                 apps.insert(route, CancellationToken::new());
             }
         }
-        self.state
-            .push_callers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&(req.handle.channel, req.handle.epoch));
-        if let Some(principal) = &req.principal {
-            self.state
-                .push_callers
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert((req.handle.channel, req.handle.epoch), principal.clone());
-        }
+        self.state.push_callers.bind(req);
         subc_client_rs::BindDecision::accept()
     }
 
@@ -3412,11 +3440,7 @@ impl ModuleHandler for FedModuleHandler {
         {
             ended.cancel();
         }
-        self.state
-            .push_callers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&(handle.channel, handle.epoch));
+        self.state.push_callers.remove(handle);
     }
 
     async fn on_connection_end(&self, end: ConnectionEnd) {
@@ -3424,15 +3448,14 @@ impl ModuleHandler for FedModuleHandler {
         for (_, ended) in self.state.batch_app_routes.lock().unwrap().drain() {
             ended.cancel();
         }
-        self.state
-            .push_callers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        self.state.push_callers.clear();
         self.state.registration_teardown.connection_ended(end).await;
     }
 
     async fn on_hello_ack(&self, ack: &subc_protocol::ModuleHelloAckBody) {
+        if let Some(registry) = self.state.presence.get() {
+            registry.registration_changed();
+        }
         let reads = fleet_carrier::Reads::of_service(&ack.subc_capabilities);
         self.state.service_reads.send_replace(Some(reads));
         if let Some(tx) = self
@@ -4584,6 +4607,7 @@ mod tests {
             "push-seal/v3",
             "fleet-deny/v1",
             "fleet-resync-request/v1",
+            subc_protocol::peer::CALLER_ATTESTATION_CAPABILITY,
             "fleet-computers-read/v1",
             "fleet-record-status-guards/v1",
             "hub-set-after-pairing/v1",
@@ -4596,11 +4620,19 @@ mod tests {
         if fed_module::presence::PRESENCE_WORDS_SERVED {
             expected.push("presence-request-words/v1");
         }
+        if fed_module::presence::PRESENCE_RESULTS_SERVED {
+            expected.push("presence-result/v1");
+        }
         if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
             expected.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY);
         }
         let provides = &wire["capabilities"]["provides"];
         assert_eq!(provides, &json!(expected));
+        assert!(!provides
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry == "permission-recovery/v1"));
         assert_eq!(
             provides
                 .as_array()
@@ -4693,6 +4725,10 @@ mod tests {
             (REPLACEMENT_READ_OPERATION, "query"),
             (REPLACEMENT_WATCH_OPERATION, WATCH),
             (REPLACEMENT_KEEP_OPERATION, "mutate"),
+            (fleet_carrier::RECOVERY_HOLD, "mutate"),
+            (fleet_carrier::RECOVERY_START, "mutate"),
+            (fleet_carrier::RECOVERY_PREVIEW, "query"),
+            (fleet_carrier::RECOVERY_OVERRIDE, "mutate"),
             (PAIRING_COMPUTER_OPEN_OPERATION, "mutate"),
             (PAIRING_COMPUTER_WATCH_OPERATION, WATCH),
             (PAIRING_COMPUTER_CONFIRM_OPERATION, "mutate"),
@@ -5031,18 +5067,17 @@ mod tests {
             module_id: "prefrontal".into(),
         });
         handler.on_bind(&req).await;
-        assert_eq!(
-            handler.state.push_callers.lock().unwrap().get(&(7, 3)),
-            req.principal.as_ref()
-        );
-        assert!(!handler
+        let (principal, proof) = handler.state.push_callers.get(&handle);
+        assert_eq!(principal, req.principal);
+        assert!(proof.is_none());
+        assert!(handler
             .state
             .push_callers
-            .lock()
-            .unwrap()
-            .contains_key(&(7, 4)));
+            .get(&subc_client_rs::RouteHandle::detached(7, 4))
+            .0
+            .is_none());
         handler.on_route_gone(&handle).await;
-        assert!(handler.state.push_callers.lock().unwrap().is_empty());
+        assert!(handler.state.push_callers.get(&handle).0.is_none());
     }
 
     #[tokio::test]
@@ -5115,7 +5150,7 @@ mod tests {
             store: std::sync::Mutex::new(Some(Arc::clone(&store))),
             push_device_reader: std::sync::Mutex::new(None),
             account_source: std::sync::Mutex::new(None),
-            push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
+            push_callers: recovery_guard_routes::ManagementCallers::default(),
             restore_peer_routes: Default::default(),
             restore_service: Default::default(),
             batch_app_routes: Default::default(),
@@ -5506,7 +5541,7 @@ mod tests {
                 store: std::sync::Mutex::new(None),
                 push_device_reader: std::sync::Mutex::new(None),
                 account_source: std::sync::Mutex::new(None),
-                push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
+                push_callers: recovery_guard_routes::ManagementCallers::default(),
                 restore_peer_routes: Default::default(),
                 restore_service: Default::default(),
                 batch_app_routes: Default::default(),

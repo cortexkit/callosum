@@ -333,15 +333,35 @@ again. As soon as it's online, it learns that it was replaced and signs itself o
 your account. Its Fonsos stay asleep there, so that nothing is done twice. That stays
 so after a restart, and also if you sign in to your account on it again.
 
-If you don't need it any more, run `ck setup --uninstall` on it. If you want to use it
-as a computer of its own, run `ck callosum keep-as-new` on it and verify it's you. The
-Fonsos and sign-ins that the new computer took over stay there. Then add it to your
-account again with `ck account login --pair`, and pair it with your other computers.
+Keep using the replacement. **Do not run `ck callosum keep-as-new` yet.** It
+can permanently delete Fonsos and their chats on the old computer.
 
-If all its data was copied to the new computer and you want to go on with the old one
-after all, run `ck machine use-again` on it, and then `ck account login --pair`. Until you
-have signed in, the new computer goes on, and your phones and other computers don't
-connect to the old one.
+**If you copied all the data to a new computer and chose it to replace the old
+one, keep using the new computer.** Do not run `ck machine use-again` on the old
+computer. If you already ran it, do not finish switching back by signing in there.
+Switching back can delete your Fonsos and their chats on the old computer. Keep both
+copies intact and contact [support](https://cortexkit.io/support).
+
+### See and change your devices from the phone
+
+A paired phone can show what this computer is paired with: each device's name and
+kind, whether it's connected, and which computer is the main one. It also shows which
+of your computers aren't paired with each other yet. The phone app needs a version that
+has this page. From there you can:
+
+- **Rename this computer.** It must be joined to your account.
+- **Unpair a device from this computer.** If that device can approve things here, you
+  verify it's you on the phone. An app without its own approval key on this computer can't
+  unpair such a device.
+- **Remove this computer from the phone.** The computer unpairs the phone, too, and
+  sends it no more alerts.
+- **Pair two of your computers with each other,** if this one is paired with both. This
+  computer asks you to verify it's you, on its own screen and on every phone or Alfonso
+  that can answer for it. If only the Alfonso app may change access here
+  (`/devices/access_changes_from`), the phone can't start this.
+
+The page shows the main computer but can't change it. Use **Computers** in Alfonso or
+`ck hub move` for that.
 
 ### Remove a device
 
@@ -374,8 +394,10 @@ computer that the notice names at the end.
   says so. On an unpaired computer, unpair this one there too, or pair them
   again. In the desktop app, open **Computers**, expand the computer, and
   press **Unpair**, then **Press again to unpair**.
-  If you remove a computer on your phone, that computer still sends alerts to
-  the phone. To stop the alerts, unpair the phone on that computer, too.
+  If you remove a computer on your phone, the phone tells that computer, which
+  then unpairs the phone and sends it no more alerts. If the phone can't reach the
+  computer, or has an older version of the app, the alerts go on. To stop
+  them, unpair the phone on that computer, too.
 - **Remove a device from your account.** If you're removing your main computer,
   run `ck hub move <a computer that stays>` first. A computer has two keys in
   your account, and neither leaves with the other: its account key, and the key
@@ -576,7 +598,8 @@ router's settings.
 
 ### Platform differences
 
-Connected Devices runs on Windows, Linux and macOS. These parts differ:
+Connected Devices runs on Windows, Linux and macOS. On Mac it runs natively
+on both Apple silicon and Intel, starting with macOS 15. These parts differ:
 
 - **Choosing the main network.** On Linux, Connected Devices reads the default
   route from the kernel's routing table. On macOS, it asks the `route`
@@ -694,7 +717,8 @@ By default, Connected Devices asks you to verify it's you on this computer (see
 effect:
 
 - pairing a phone or desktop app with a QR code, pairing two computers with
-  `pair --computer`, and confirming a remote pairing;
+  `pair --computer`, pairing two of your computers through this one, and confirming a
+  remote pairing;
 - recording a verified phone release build with `pair --qr --attest`;
 - setting a missing device class with `roster set-class`;
 - adding access for a verified device with `expose add` or `peer set-profile`,
@@ -717,7 +741,8 @@ paired phone, which signs your answer after you verify it's you there. Connected
 checks that signature before it accepts the answer.
 
 Removing access, preparing a group for an unpaired device, turning a switch
-off, unpairing, and cancelling a join request don't ask you to verify it's you.
+off, unpairing on this computer, and cancelling a join request don't ask you to verify
+it's you. A phone that unpairs a device that can approve things here does.
 If this computer can't ask you, nothing changes and the command says why. Only
 on an operating system without such a question do these commands ask you to type
 a confirmation instead.
@@ -1044,10 +1069,8 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum use-shared-permissions` lets a returned computer use the permissions
   for all your computers before it hears from the others (see "This computer was away
   from your account" below). The CortexKit service asks you to verify it's you.
-- `ck callosum keep-as-new` keeps this computer as a new one after another computer
-  took its place (see "You find an old computer that was replaced" above). The
-  CortexKit service asks you to verify it's you. If this computer wasn't replaced, it
-  says so and changes nothing.
+- `ck callosum keep-as-new` keeps a replaced computer as a separate computer.
+  **Do not run it yet.** It can permanently delete Fonsos and chats here.
 - `ck callosum share <fingerprint> <module>/<share> on|off`: turns a sharing
   switch on or off for a paired computer.
 - `ck callosum unpair <device> [--yes] [--json]`: unpairs a paired computer,

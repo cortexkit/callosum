@@ -696,9 +696,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-claustrum-client"
-version = "0.25.0"
+version = "0.27.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b0d76e6e608a8dab9d8b647d851303d093ae3647b29389a9fcb80db5b182c7e"
+checksum = "67554fa96057547f27e71843028f75b94b3e13a1b5e07b2ad2cdecbae1b91cbb"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-fed-core"
-version = "0.18.5"
+version = "0.19.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -958,9 +958,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-windows-program-info"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d351be12b12a42d7e71d01f909ba0e2344b4e50d3dfe260d282610664fbab7b"
+checksum = "3bec8a3528ce09d58f93c6de26eaf13ffe54beed88e5b8604e3eadb2eddbdfbd"
 
 [[package]]
 name = "cpufeatures"
@@ -1269,7 +1269,7 @@ dependencies = [
 
 [[package]]
 name = "fed-base"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1298,7 +1298,7 @@ dependencies = [
 
 [[package]]
 name = "fed-module"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "fed-runtime"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -1416,7 +1416,7 @@ dependencies = [
 
 [[package]]
 name = "fed-store"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3170,9 +3170,9 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "subc-client-rs"
-version = "0.52.42"
+version = "0.52.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0268cae23ab538c54ab922fbe438c1f5295bc756911c68cc945344ea0fd2111b"
+checksum = "c254aec45f30eb6855f374dfe8f626a8daeddac87b839155489a3eb091a24fe2"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3205,9 +3205,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.52.33"
+version = "0.52.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5da41c39b984c4e2fe95e0918d04cb70c27246805d8985bcbf44c873a3b52ddd"
+checksum = "ab400d21be682f52acbde2ca1fc6efd952b6c90773859187f26b533348c8e952"
 dependencies = [
  "serde",
  "serde_json",
@@ -3226,9 +3226,9 @@ dependencies = [
 
 [[package]]
 name = "subc-os"
-version = "0.1.100"
+version = "0.1.101"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "faf761d0c790518ac8b77d7798417dc3866ff2cd70c92b29fc289936d78e221b"
+checksum = "2539cbd7c413e16fca6f306787e85d687be82ec245eb47f932b083a7a1647e0f"
 dependencies = [
  "libc",
  "plist",
@@ -3260,9 +3260,9 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.40.24"
+version = "0.40.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f92563bdca0ee1b1d301f7cbf7d937538b89275ecc81042b4e6c68e975124d9d"
+checksum = "496f9ec7eb1aa9b354b7e55fd18b3e22f482535520883e1f7230817d3c30a4af"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",
@@ -3275,9 +3275,9 @@ dependencies = [
 
 [[package]]
 name = "subc-transport"
-version = "0.20.4"
+version = "0.20.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74f7f25e28c5fd81cebe422f689795b24ef6929a15da727f1b7a24303c66e304"
+checksum = "cdb7e3bc860f7bd6c0f6bcbf582e4d0de9da5ee4e531887c8181f6cac131486b"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",

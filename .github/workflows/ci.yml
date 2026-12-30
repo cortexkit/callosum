@@ -209,7 +209,7 @@ jobs:
         # get other features, and they and fed-module would be built again.
         run: 'cargo test --locked --workspace --test it -- --ignored --nocapture two_daemon_e2e::'
 
-  arm64-test:
+  native-test:
     name: Test (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
@@ -226,16 +226,24 @@ jobs:
           - target: darwin-arm64
             runner: macos-latest
             rust_target: aarch64-apple-darwin
+            arch: ARM64
             debug: none
-          # The oldest macOS that CortexKit supports. The release starts its
-          # finished program there, too.
+          # Test both architectures on the oldest supported macOS. The release
+          # also starts the finished packages on these runners.
           - target: macos-15
             runner: macos-15
             rust_target: aarch64-apple-darwin
+            arch: ARM64
+            debug: none
+          - target: darwin-x64
+            runner: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            arch: X64
             debug: none
           - target: linux-arm64
             runner: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-gnu
+            arch: ARM64
             debug: line-tables-only
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -249,10 +257,11 @@ jobs:
       - name: Require a native runner and toolchain
         shell: bash
         env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
           RUST_TARGET: ${{ matrix.rust_target }}
         run: |
           rust_host=$(rustc -vV | awk '/^host: / { print $2 }')
-          if [[ "$RUNNER_ARCH" != ARM64 || "$rust_host" != "$RUST_TARGET" ]]; then
+          if [[ "$RUNNER_ARCH" != "$EXPECTED_ARCH" || "$rust_host" != "$RUST_TARGET" ]]; then
             echo "::error::expected a native $RUST_TARGET runner and toolchain, got $RUNNER_ARCH and $rust_host"
             exit 1
           fi

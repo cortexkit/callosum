@@ -10,6 +10,10 @@ mod membership;
 mod protocol;
 mod publish;
 mod reading;
+mod recovery_ack;
+mod recovery_mode;
+mod recovery_request;
+mod recovery_status;
 mod returned_card;
 #[cfg(test)]
 pub(crate) use returned_card::command_question;
@@ -38,16 +42,24 @@ use crate::{
 };
 
 pub use management::{
-    handle, COMPUTERS_READ, DENY_SIGN, KEYBOOK_READ, KEYBOOK_WATCH, REPORT, RESYNC, REVOKE_SIGN,
-    STATUS, STATUS_WATCH,
+    handle, handle_registered, COMPUTERS_READ, DENY_SIGN, KEYBOOK_READ, KEYBOOK_WATCH,
+    RECOVERY_STATUS, REPORT, RESYNC, REVOKE_SIGN, STATUS, STATUS_WATCH,
 };
 pub(crate) use membership::ENTORHINAL_MODULE;
+pub use recovery_ack::GuardRoute;
+pub use recovery_mode::RecoveryMode;
+pub use recovery_request::{RECOVERY_HOLD, RECOVERY_OVERRIDE, RECOVERY_PREVIEW, RECOVERY_START};
+pub use recovery_status::{
+    RecoveryActivity, RecoveryReceiptStatus, RecoveryStatusCut, RecoveryStatusFacts,
+    RecoveryWitnessStatus,
+};
 pub use returned_card::{
     handle_shared_permissions_use, COMMAND_WARNING as SHARED_PERMISSIONS_USE_WARNING,
 };
 pub use service_reads::Reads;
 
 const ROLE: &str = "fleet-guard/v1";
+const RECORD_HOLD_CAPABILITY: &str = "record-hold/v1";
 /// The capability of a module that tells the second keys of devices, which sign
 /// without asking the person, from the first ones.
 const TAP_CAPABILITY: &str = "fleet-guard-tap/v1";
@@ -76,15 +88,40 @@ pub struct Guard {
     /// Whether it also takes grants and revokes for other computers only.
     takes_others: bool,
     takes_shown: bool,
+    acknowledges_holds: bool,
+    recovery_registration: Option<uuid::Uuid>,
 }
 
 impl Guard {
     fn token(&self) -> String {
         format!("{}:{}", self.pin.incarnation, self.pin.spawn)
     }
+
+    fn debt_guard(&self) -> crate::store::DebtGuard<'_> {
+        crate::store::DebtGuard {
+            module: &self.module,
+            incarnation: &self.pin.incarnation,
+            spawn: self.pin.spawn,
+        }
+    }
 }
 
 pub type Guards = BTreeMap<String, Guard>;
+
+pub(crate) fn keep_continuous_recovery_registrations(previous: &Guards, next: &mut Guards) {
+    for (id, guard) in next
+        .iter_mut()
+        .filter(|(_, guard)| guard.acknowledges_holds)
+    {
+        // Assign continuity at publication so even a loss hidden by watch
+        // coalescing cannot bring an old acknowledgment back into force.
+        guard.recovery_registration = previous
+            .get(id)
+            .filter(|old| old.pin == guard.pin)
+            .and_then(|old| old.recovery_registration)
+            .or_else(|| Some(uuid::Uuid::new_v4()));
+    }
+}
 
 fn is_live_entry(entry: &CatalogEntry) -> bool {
     entry.nonce_verified && matches!(entry.state, None | Some(CatalogState::Running))
@@ -95,6 +132,27 @@ fn provides(entry: &CatalogEntry, capability: &str) -> bool {
         .capabilities
         .as_ref()
         .is_some_and(|caps| caps.provides.iter().any(|name| name == capability))
+}
+
+pub(crate) fn recovery_guard_observations(
+    entries: &[CatalogEntry],
+) -> BTreeMap<String, Option<bool>> {
+    entries
+        .iter()
+        .filter(|entry| {
+            is_live_entry(entry)
+                && entry.incarnation.is_some()
+                && entry.spawn.is_some()
+                && fed_core::profile::valid_identifier(&entry.module_id)
+        })
+        .map(|entry| {
+            let capability = entry
+                .role_declarations
+                .contains_key(ROLE)
+                .then(|| provides(entry, RECORD_HOLD_CAPABILITY));
+            (entry.module_id.clone(), capability)
+        })
+        .collect()
 }
 
 pub(crate) fn approvals_takes_taps(entries: &[CatalogEntry]) -> bool {
@@ -140,6 +198,8 @@ pub(crate) fn guard_registry(entries: &[CatalogEntry]) -> Guards {
                     takes_taps: provides(entry, TAP_CAPABILITY),
                     takes_others: provides(entry, OTHERS_CAPABILITY),
                     takes_shown: provides(entry, SHOWN_CAPABILITY),
+                    acknowledges_holds: provides(entry, RECORD_HOLD_CAPABILITY),
+                    recovery_registration: None,
                     pin: RouteTargetPin {
                         incarnation: entry.incarnation.clone()?,
                         spawn: entry.spawn?,
@@ -376,6 +436,8 @@ struct FleetLease {
 struct Fence {
     /// Counts the fleets so far.
     generation: u64,
+    /// Counts changes to the vault answer, even when no lease can be opened.
+    book_generation: u64,
     /// The vault's last answer: the fleet that this computer is in, or
     /// `Some(None)` for none. `None` until the vault has answered. The lease
     /// can't say this: it also is absent before the first answer and while the
@@ -435,6 +497,10 @@ pub struct FleetCarrier {
     /// The newest name that each guard gave to a question for all its records,
     /// with the process that asked.
     resyncs: Mutex<BTreeMap<String, GuardResync>>,
+    recovery_mode: RecoveryMode,
+    recovery_books: Mutex<recovery_ack::Books>,
+    recovery_run: uuid::Uuid,
+    recovery_status: Mutex<recovery_status::Snapshots>,
     /// Asks for a check of this computer's own lines.
     lines_wanted: tokio::sync::Notify,
     /// Asks for a check that the hub still holds every guard's records.
@@ -480,6 +546,7 @@ impl FleetCarrier {
         entorhinal_catalog: watch::Receiver<Option<Value>>,
         daemon: subc_client_rs::ModuleHandle,
         approvals: Arc<dyn crate::config_consent::ModuleService>,
+        recovery_mode: RecoveryMode,
     ) -> Arc<Self> {
         let hub = dispatch
             .bus_consumer()
@@ -514,6 +581,10 @@ impl FleetCarrier {
             returned_card: returned_card::ReturnedCard::new(approvals),
             broken_reads: Mutex::default(),
             resyncs: Mutex::default(),
+            recovery_mode,
+            recovery_books: Mutex::default(),
+            recovery_run: uuid::Uuid::new_v4(),
+            recovery_status: Mutex::default(),
             lines_wanted: tokio::sync::Notify::new(),
             republish: tokio::sync::Notify::new(),
             changed: watch::Sender::new(0),

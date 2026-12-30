@@ -8,6 +8,7 @@ use subc_protocol::FrameType;
 
 use super::{
     deny_tests::{deny, lift, ScriptedVault},
+    hold_book_tests::add_hold,
     lanes_tests::{id, until},
     status_vectors_tests::{assert_target, grant, list, stage_record, Client, PAYLOAD},
     *,
@@ -20,7 +21,14 @@ const HANG_GUARD: Duration = Duration::from_secs(30);
 
 /// A carrier for one guard and one known device, with fixed times and keys.
 fn fixture(vault: Arc<dyn FleetSigner>) -> (Fixture, p256::ecdsa::SigningKey) {
-    let mut fixture = Fixture::with_ids(FLEET, SELF, GUARD);
+    fixture_for_fleet(FLEET, vault)
+}
+
+fn fixture_for_fleet(
+    fleet: &str,
+    vault: Arc<dyn FleetSigner>,
+) -> (Fixture, p256::ecdsa::SigningKey) {
+    let mut fixture = Fixture::with_ids(fleet, SELF, GUARD);
     let device = p256::ecdsa::SigningKey::from_slice(&[42; 32]).unwrap();
     let point = device.verifying_key().to_encoded_point(false);
     let key = ApprovalKey::parse(point.as_bytes()).unwrap();
@@ -254,6 +262,56 @@ async fn catch_up_samples() -> Vec<Value> {
     guard.module.shutdown().await;
     status.module.shutdown().await;
     cases
+}
+
+#[tokio::test]
+async fn recovery_hold_keeps_deny_signing_publication_and_delivery_running() {
+    let fleet = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let (mut fixture, _) = fixture_for_fleet(fleet, ScriptedVault::new(None));
+    add_hold(&fixture, fleet, fleet);
+    let mut guard = Client::new(&fixture, "reserved:plexus").await;
+    let mut status = Client::new(&fixture, "reserved:cingulate").await;
+    let mut record = deny(1, Computers::Fleet, GUARD);
+    if let Record::Deny(deny) = &mut record {
+        deny.fleet_id = fleet.into();
+    }
+    accepted(
+        &mut guard,
+        "deny under hold",
+        sign_request(&record, PAYLOAD),
+    )
+    .await;
+
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(fixture.carrier.clone().run(stop.clone()));
+    let delivery = sent(&mut fixture, "deny delivered under hold").await;
+    assert_eq!(delivery["request"]["method"], "fleet.record_deliver");
+    assert_sent(&delivery, &record);
+    assert!(fixture
+        .bucket
+        .get(
+            fleet,
+            Bucket::Records,
+            &records::bucket_key(&record).unwrap()
+        )
+        .await
+        .unwrap()
+        .is_some());
+    answered(
+        &mut guard,
+        "deny enforced under hold",
+        &record,
+        1,
+        "removed",
+        None,
+    )
+    .await;
+    status_once(&mut status, "denial is still visible", &record, "removed").await;
+    assert!(!fixture.carrier.try_caught_up_for_test(Some(0)).await);
+    stop.cancel();
+    run.await.unwrap();
+    guard.module.shutdown().await;
+    status.module.shutdown().await;
 }
 
 /// A lift is on the hub before its deny, which this computer then signs.

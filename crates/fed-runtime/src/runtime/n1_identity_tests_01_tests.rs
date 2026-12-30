@@ -386,11 +386,13 @@
     ) -> (bool, Option<Result<NegotiatedSession, HelloError>>) {
         let (mut a, mut b) = tokio::io::duplex(1 << 20);
         let pinned = [local.public()];
+        let hub_attempt = manager.runtime.shared.store.hub_hello_attempt(remote.public()).unwrap();
         let (local_noise, remote_noise) = tokio::join!(
             initiate(&mut a, std::sync::Arc::new(local.clone()), remote.public()),
             respond(&mut b, std::sync::Arc::new(remote.clone()), &pinned),
         );
         let raw = RawConnection {
+            hub_attempt,
             stream: Box::new(a),
             noise: local_noise.unwrap(),
             local_attempt_id: None,
@@ -551,6 +553,10 @@
                 .record_session_facts(
                     remote.public(),
                     1,
+                    fed_store::store::HubHelloAttempt {
+                        role_revision: 0,
+                        pairing: Some(1),
+                    },
                     &announce(None, Some(record.clone()), None),
                     unix_now_ms(),
                 )
@@ -699,17 +705,20 @@
     /// as a `RawConnection`, the remote end as a stream and its session.
     #[cfg(test)]
     async fn connect(
+        store: &FedStore,
         local: &DeviceKeypair,
         remote: &DeviceKeypair,
         capacity: usize,
     ) -> (RawConnection, tokio::io::DuplexStream, NoiseSession) {
         let (mut a, mut b) = tokio::io::duplex(capacity);
         let pinned = [local.public()];
+        let hub_attempt = store.hub_hello_attempt(remote.public()).unwrap();
         let (local_noise, remote_noise) = tokio::join!(
             initiate(&mut a, std::sync::Arc::new(local.clone()), remote.public()),
             respond(&mut b, std::sync::Arc::new(remote.clone()), &pinned),
         );
         let raw = RawConnection {
+            hub_attempt,
             stream: Box::new(a),
             noise: local_noise.unwrap(),
             local_attempt_id: None,
@@ -749,7 +758,8 @@
         remote: &DeviceKeypair,
         first_frame_header: Vec<u8>,
     ) -> (bool, Vec<fed_core::frame::FedHeader>) {
-        let (raw, mut b, mut remote_noise) = connect(local, remote, 1 << 20).await;
+        let (raw, mut b, mut remote_noise) =
+            connect(&manager.runtime.shared.store, local, remote, 1 << 20).await;
         let remote_side = async move {
             remote_noise
                 .send_all(&mut b, &encode_frame(&first_frame_header, &[]).unwrap())
@@ -935,7 +945,8 @@
         let manager = node.manager_for(remote.public());
         // A pipe too small to hold the bye record, so its write blocks until
         // the remote reads, which it never does after taking our hello.
-        let (raw, mut b, mut remote_noise) = connect(&node.keypair, &remote, 64).await;
+        let (raw, mut b, mut remote_noise) =
+            connect(&node.shared.store, &node.keypair, &remote, 64).await;
         let remote_side = async move {
             // The accepting side's hello goes first.
             remote_noise
@@ -1433,6 +1444,10 @@
             .record_session_facts(
                 peer,
                 1,
+                fed_store::store::HubHelloAttempt {
+                    role_revision: 0,
+                    pairing: Some(1),
+                },
                 &announce(None, Some(record(1, "aabb")), None),
                 unix_now_ms(),
             )
@@ -1452,6 +1467,10 @@
                 .record_session_facts(
                     peer,
                     2,
+                    fed_store::store::HubHelloAttempt {
+                        role_revision: 0,
+                        pairing: Some(2),
+                    },
                     &announce(None, Some(record(2, "ccdd")), None),
                     unix_now_ms(),
                 )
@@ -1668,6 +1687,10 @@
             .record_session_facts(
                 peer,
                 captured,
+                fed_store::store::HubHelloAttempt {
+                    role_revision: 0,
+                    pairing: Some(captured),
+                },
                 &announce(Some(ID_X), Some(record(1, "b2b2")), None),
                 unix_now_ms(),
             )
@@ -1803,11 +1826,14 @@
 
         let (mut stream_a, mut stream_b) = tokio::io::duplex(1 << 20);
         let pinned = [key_a.public()];
+        let capture_a = node_a.shared.store.hub_hello_attempt(key_b.public()).unwrap();
+        let capture_b = node_b.shared.store.hub_hello_attempt(key_a.public()).unwrap();
         let (noise_a, noise_b) = tokio::join!(
             initiate(&mut stream_a, std::sync::Arc::new(key_a.clone()), key_b.public()),
             respond(&mut stream_b, std::sync::Arc::new(key_b.clone()), &pinned),
         );
-        let raw = |stream: tokio::io::DuplexStream, noise: NoiseSession| RawConnection {
+        let raw = |stream: tokio::io::DuplexStream, noise: NoiseSession, hub_attempt| RawConnection {
+            hub_attempt,
             stream: Box::new(stream),
             noise,
             local_attempt_id: None,
@@ -1816,8 +1842,8 @@
             remote_endpoint: RemoteEndpoint::Unknown,
         };
         let (prepared_a, prepared_b) = tokio::join!(
-            manager_a.prepare_session(raw(stream_a, noise_a.unwrap())),
-            manager_b.prepare_session(raw(stream_b, noise_b.unwrap())),
+            manager_a.prepare_session(raw(stream_a, noise_a.unwrap(), capture_a)),
+            manager_b.prepare_session(raw(stream_b, noise_b.unwrap(), capture_b)),
         );
         assert!(prepared_a.is_some() && prepared_b.is_some());
         drop((prepared_a, prepared_b, manager_a, manager_b));

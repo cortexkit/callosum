@@ -218,6 +218,7 @@
         });
         assert!(manager
             .prepare_session(RawConnection {
+                hub_attempt: TEST_HUB_ATTEMPT,
                 stream: Box::new(local),
                 noise: local_noise.unwrap(),
                 local_attempt_id: None,

@@ -4,8 +4,9 @@ These local management calls let Alfonso Desktop remove **another** device on th
 computer's current account. They are never federated, even if a peer's exposure
 configuration lists them. The daemon must stamp a live local direct route as
 `alfonso-desktop`.
-Being a direct caller alone is not enough. On Linux the stamp is limited to apps
-the daemon trusts and starts; Windows does not supply it by default. There is no
+Being a direct caller alone is not enough. On Linux and Windows only an app that
+the person trusted and the daemon opened itself gets the stamp
+(`ck app open alfonso-desktop`), not one that was started directly. There is no
 fallback. The app can reconnect on a new stamped route and read the same operation.
 
 The local module manifest lists `device-removal-other/v1` only in builds where

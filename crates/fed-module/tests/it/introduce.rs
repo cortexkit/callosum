@@ -25,6 +25,8 @@ use std::{
 };
 use subc_client_rs::{ConsumerOptions, SubcConsumer};
 
+mod phone;
+
 const WAIT: Duration = Duration::from_secs(60);
 
 /// A computer, as the others pair it.
@@ -95,7 +97,7 @@ async fn start(
     own: &Computer,
     peers: &[(&Computer, Option<&str>)],
     script: &str,
-    extra: Option<Value>,
+    extra: impl IntoIterator<Item = Value>,
     configure_store: impl FnOnce(&Path),
 ) -> (DaemonRig, PathBuf, String, SubcConsumer) {
     let (rig, store, address) = start_computer_configured(
@@ -210,6 +212,42 @@ async fn frame(peer: &mut ConformancePeer, wanted: impl Fn(&FedHeader) -> bool) 
     .expect("the expected frame never came")
 }
 
+fn approval_params(question: &Value, approval: &SigningKey) -> Value {
+    let text = |name: &str| question[name].as_str().unwrap().to_owned();
+    let statement = serde_json::to_string(&BTreeMap::from([
+        ("answer", "approve".to_owned()),
+        ("computer", text("computer")),
+        ("device_fingerprint", text("device_fingerprint")),
+        ("expires_at_ms", question["expires_at_ms"].to_string()),
+        ("pairing_id", text("pairing_id")),
+        ("request_id", text("request_id")),
+        ("summary_sha256", text("summary_sha256")),
+        ("v", "cortexkit-operator-presence-any-v1".to_owned()),
+    ]))
+    .unwrap();
+    let signature: Signature = approval.sign(statement.as_bytes());
+    json!({
+        "request_id": question["request_id"],
+        "statement": statement,
+        "signature": STANDARD.encode(signature.to_der().as_bytes()),
+    })
+}
+
+fn seed_approval(store: &Path, peer: PublicKey, key: &SigningKey, voucher: Option<PublicKey>) {
+    sql(
+        store,
+        "INSERT INTO consent_keys (peer_pubkey_hex, pairing_id, public_key, registered_ms,
+             source, vouched_by, fleet_since_ms)
+         SELECT ?1, incarnation || ':1', ?2, 0, ?3, ?4, 0 FROM fed_identity WHERE id = 0",
+        rusqlite::params![
+            peer.to_hex(),
+            key.verifying_key().to_encoded_point(false).as_bytes(),
+            if voucher.is_some() { "vouched" } else { "self" },
+            voucher.map(|key| key.to_hex()),
+        ],
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires CALLOSUM_OPERATOR_TEST_DAEMON built with subc-core/test-support"]
 async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
@@ -224,7 +262,9 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
     // question that the studio itself raises.
     let den = Computer::new("den");
     let app = DeviceKeypair::generate().unwrap();
+    let excluded_app = DeviceKeypair::generate().unwrap();
     let approval = SigningKey::from_slice(&[0x5a; 32]).unwrap();
+    let excluded_approval = SigningKey::from_slice(&[0x5b; 32]).unwrap();
 
     // Nobody can be asked at the server itself.
     let (server_rig, server_store, server_address, server_client) = start(
@@ -232,25 +272,21 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
         &server,
         &[(&studio, None)],
         "unavailable\n",
-        Some(
+        [
             json!({"name": "Alfonso", "public_key_hex": app.public().to_hex(),
-            "bind_identity": {"session": "alfonso"}}),
-        ),
+                "bind_identity": {"session": "alfonso"}}),
+            json!({"name": "Studio app", "public_key_hex": excluded_app.public().to_hex(),
+                "bind_identity": {"session": "studio-app"}}),
+        ],
         |store| {
-            seed_roster_class(store, app.public(), Some("app"), None);
-            first_pairing(store, app.public());
-            sql(
-                store,
-                "INSERT INTO consent_keys (peer_pubkey_hex, pairing_id, public_key, registered_ms,
-                     source, vouched_by, fleet_since_ms)
-                 SELECT ?1, incarnation || ':1', ?2, 0, 'vouched', ?3, 0
-                 FROM fed_identity WHERE id = 0",
-                rusqlite::params![
-                    app.public().to_hex(),
-                    approval.verifying_key().to_encoded_point(false).as_bytes(),
-                    den.public().to_hex()
-                ],
-            );
+            for (peer, voucher, key) in [
+                (app.public(), den.public(), &approval),
+                (excluded_app.public(), studio.public(), &excluded_approval),
+            ] {
+                seed_roster_class(store, peer, Some("app"), None);
+                first_pairing(store, peer);
+                seed_approval(store, peer, key, Some(voucher));
+            }
         },
     )
     .await;
@@ -290,11 +326,24 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
         op: "callosum.presence_watch".into(),
     })
     .unwrap();
-    alfonso.send_frame(&watch, br#"{"any_device":true}"#).await;
+    alfonso
+        .send_frame(&watch, br#"{"any_device":true,"results":true}"#)
+        .await;
     frame(&mut alfonso, |header| {
         matches!(header, FedHeader::Open { id: 1 })
     })
     .await;
+    let mut excluded = phone::dial(
+        &server_rig,
+        &server_address,
+        &server,
+        &excluded_app,
+        "studio-app",
+        &["mgmt-v1", "subscribe-v1"],
+    )
+    .await;
+    excluded.hello().await;
+    phone::watch(&mut excluded).await;
 
     let (_studio_rig, _, _, studio_client) = start(
         &binary,
@@ -335,24 +384,28 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
         "{question}"
     );
     assert_eq!(question["any_device"], true, "{question}");
+    // The recipient asks the app vouched for by an independent computer. It
+    // leaves out the app vouched for by Studio, which made the introduction.
+    let absence = Duration::from_millis(250);
+    let withheld = tokio::time::timeout(absence, async {
+        loop {
+            match excluded.read(WAIT).await {
+                ReadOutcome::Frame(frame) => assert!(
+                    !matches!(frame.header, FedHeader::Notice { id: 1 }),
+                    "{frame:?}"
+                ),
+                other => panic!("the excluded app's session ended: {other:?}"),
+            }
+        }
+    })
+    .await;
+    assert!(withheld.is_err());
     let on_server = call(&server_client, DEVICES_READ_OPERATION, json!({}))
         .await
         .unwrap();
     assert!(row(&on_server, &laptop).is_none(), "nothing before the yes");
 
-    let text = |name: &str| question[name].as_str().unwrap().to_owned();
-    let statement = serde_json::to_string(&BTreeMap::from([
-        ("answer", "approve".to_owned()),
-        ("computer", text("computer")),
-        ("device_fingerprint", text("device_fingerprint")),
-        ("expires_at_ms", question["expires_at_ms"].to_string()),
-        ("pairing_id", text("pairing_id")),
-        ("request_id", text("request_id")),
-        ("summary_sha256", text("summary_sha256")),
-        ("v", "cortexkit-operator-presence-any-v1".to_owned()),
-    ]))
-    .unwrap();
-    let signature: Signature = approval.sign(statement.as_bytes());
+    let answer = approval_params(&question, &approval);
     alfonso
         .call(
             1,
@@ -361,26 +414,53 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
             Some(true),
             None,
             20_000,
-            &json!({"method": "callosum.presence_answer", "params": {
-                "request_id": question["request_id"],
-                "statement": statement,
-                "signature": STANDARD.encode(signature.to_der().as_bytes()),
-            }}),
+            &json!({"method": "callosum.presence_answer", "params": answer}),
         )
         .await;
-    let answered = frame(&mut alfonso, |header| {
-        matches!(header, FedHeader::CallFrame { effect, last: true, .. } if effect.seq == 1)
-    })
-    .await;
-    assert!(
-        matches!(
-            answered.header,
+    // The local reply and the service verdict travel independently. Only the
+    // two watch notices have a fixed order.
+    let mut notices = Vec::new();
+    let mut answered = false;
+    for _ in 0..3 {
+        let next = frame(&mut alfonso, |header| {
+            matches!(header, FedHeader::CallFrame { effect, last: true, .. } if effect.seq == 1)
+                || matches!(header, FedHeader::Notice { id: 1 })
+        })
+        .await;
+        match next.header {
             FedHeader::CallFrame {
                 kind: CallFrameKind::Response,
                 ..
+            } => {
+                assert!(!answered);
+                answered = true;
             }
-        ),
-        "{answered:?}"
+            FedHeader::Notice { .. } => {
+                notices.push(serde_json::from_slice::<Value>(&next.body).unwrap())
+            }
+            _ => panic!("unexpected answer: {next:?}"),
+        }
+    }
+    assert!(answered);
+    assert_eq!(notices.len(), 2);
+    for notice in &notices {
+        assert_eq!(notice["request_id"], question["request_id"]);
+        assert_eq!(notice["ended"], "answered");
+    }
+    assert!(notices[0].get("result").is_none());
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(answer["statement"].as_str().unwrap())
+        .chain_update([0])
+        .chain_update(
+            STANDARD
+                .decode(answer["signature"].as_str().unwrap())
+                .unwrap(),
+        )
+        .finalize();
+    assert_eq!(
+        notices[1]["result"],
+        json!({"counted":true,"answer_sha256":format!("{digest:x}")})
     );
 
     let through_studio = json!({"fingerprint": studio.fingerprint(), "name": "studio"});

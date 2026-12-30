@@ -1,5 +1,131 @@
 use super::*;
 
+const PHONE_ONLY: &[&str] = &[
+    "callosum.computer_page_read",
+    "callosum.computer_page_watch",
+    "callosum.phone_rename",
+    "callosum.phone_introduce",
+    "callosum.phone_unpair",
+    "callosum.phone_leave",
+];
+
+#[test]
+fn introduction_question_is_local_and_not_a_declared_confirmation() {
+    let question = fed_module::remote_pair_runtime::introduction_question::OPERATION;
+    let manifest = serde_json::to_value(local_manifest("callosum")).unwrap();
+    for list in ["confirm_operations", "routine_operations"] {
+        assert!(
+            manifest[list]
+                .as_array()
+                .is_none_or(|ops| !ops.contains(&serde_json::json!(question))),
+            "{list}"
+        );
+    }
+    assert!(manifest["confirm_operations"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(
+            fed_module::remote_pair_runtime::introduce::ASK_OPERATION
+        )));
+    assert!(
+        !manifest["provider_declarations"]["callosum"]["phone_operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op["name"] == question)
+    );
+}
+
+#[tokio::test]
+async fn phone_management_is_unknown_to_local_callers() {
+    use subc_client_rs::{test_support::ModuleHarness, RouteBindRequest, RouteHandle};
+    use subc_protocol::{BindIdentity, FrameType, Principal, RouteTarget};
+
+    let root = temp_dir("phone-management-local-refusal");
+    let handler = test_handler();
+    *handler.state.store.lock().unwrap() =
+        Some(Arc::new(FedStore::open(&descriptor(&root)).unwrap()));
+    handler.state.health.clear_identity_error();
+    let state = handler.state;
+    let mut module = ModuleHarness::start(
+        move |_| FedModuleHandler {
+            state: Arc::clone(&state),
+        },
+        vec![],
+    )
+    .await;
+    for (channel, principal) in [
+        (1, Principal::Direct),
+        (
+            2,
+            Principal::Reserved {
+                module_id: "prefrontal".into(),
+            },
+        ),
+        (
+            3,
+            Principal::Reserved {
+                module_id: "callosum".into(),
+            },
+        ),
+    ] {
+        let is_callosum =
+            matches!(&principal, Principal::Reserved { module_id } if module_id == "callosum");
+        let route = module
+            .bind_route(
+                RouteBindRequest::new(
+                    RouteHandle::detached(channel, 1),
+                    RouteTarget::ManagementSurface {
+                        module_id: "callosum".into(),
+                    },
+                    BindIdentity::new("test", "phone-management-local-refusal"),
+                )
+                .with_principal(principal),
+            )
+            .await;
+        for operation in PHONE_ONLY {
+            let request = serde_json::json!({"method": operation, "params": {}});
+            let corr = module
+                .send_request(route, serde_json::to_vec(&request).unwrap())
+                .await;
+            let reply =
+                tokio::time::timeout(Duration::from_secs(30), module.read_reply(route, corr))
+                    .await
+                    .unwrap();
+            assert_eq!(reply.header.ty, FrameType::Error, "{operation}");
+            let reply: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(reply["code"], "fed_bad_request", "{operation}: {reply}");
+            assert_eq!(
+                reply["message"],
+                format!("unknown management method '{operation}'")
+            );
+        }
+        let question = fed_module::remote_pair_runtime::introduction_question::OPERATION;
+        let corr = module
+            .send_request(
+                route,
+                serde_json::to_vec(&serde_json::json!({"method": question, "params": {}})).unwrap(),
+            )
+            .await;
+        let reply = tokio::time::timeout(Duration::from_secs(30), module.read_reply(route, corr))
+            .await
+            .unwrap();
+        assert_eq!(reply.header.ty, FrameType::Error, "{question}");
+        let reply: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(
+            reply["code"],
+            if is_callosum {
+                "fed_bad_request"
+            } else {
+                "fed_not_authorized"
+            }
+        );
+    }
+    module.shutdown().await;
+    drop(module);
+    std::fs::remove_dir_all(root).ok();
+}
+
 #[tokio::test]
 async fn push_device_read_requires_prefrontal_before_worker_access() {
     let target = "ab".repeat(32);
@@ -100,6 +226,14 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
             "nonce-verified `fleet-guard/v1` module, reserved:cingulate or direct caller",
         ),
         ("callosum.fleet_computers_read", "direct caller"),
+        (
+            "callosum.permission_recovery_status",
+            "reserved:entorhinal or direct caller",
+        ),
+        ("callosum.permission_recovery_hold", "registered reserved:entorhinal"),
+        ("callosum.permission_recovery_start", "registered reserved:entorhinal"),
+        ("callosum.permission_recovery_preview", "direct caller"),
+        ("callosum.permission_recovery_override", "direct caller"),
         ("callosum.account_pin_read", "reserved:ckbus"),
         ("callosum.hub_read", "reserved:ckbus"),
         ("callosum.hub_watch", "reserved:ckbus"),
@@ -215,6 +349,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.remote_pairing_permission_set", "direct caller"),
         ("callosum.introduce", "direct caller"),
         ("callosum.introduce_ask", "reserved:callosum"),
+        ("callosum.introduce_confirm_local", "reserved:callosum"),
         ("callosum.vault_hold_clear", "direct caller"),
         ("callosum.shared_permissions_use", "direct caller"),
         ("callosum.push_device_read", "reserved:prefrontal"),
@@ -235,6 +370,11 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.remote_providers_watch", "reserved:prefrontal"),
     ];
     let source = include_str!("../main.rs");
+    for &operation in PHONE_ONLY {
+        // These are served only by the peer forwarder. The local handler
+        // doesn't declare them and its unknown-method arm refuses them.
+        assert!(!source.contains(operation), "{operation} is peer-only");
+    }
     let structure = super::super::source_scan::code(source);
     let visible = super::super::source_scan::without_comments(source);
     let marker = "match request.method.as_str()";
@@ -313,13 +453,14 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("remote_pair_runtime::handle_approval_key_confirm(")
                 // Admits only this module itself, before it reads the params.
                 || body.contains("introduce::handle_ask(")
+                || body.contains("introduction_question::handle(")
                 || body.contains("local_approval_key::handle(")
                 || body.contains("vault_approval_key::handle(")
                 || body.contains("tap_key::handle(")
                 || body.contains("computers_read::handle_value(")
                 || body.contains("account_devices_read::handle_value(")
                 || body.contains("device_names::handle_value(")
-                || body.contains("fleet_carrier::handle(")
+                || body.contains("fleet_carrier::handle_registered(")
                 || body.contains("fleet_carrier::handle_shared_permissions_use(")
                 || body.contains("push_targets::handle_value(")
                 || body.contains("push_submit::handle_value(")
@@ -361,6 +502,11 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "fleet_carrier::STATUS" => "callosum.fleet_record_status",
                 "fleet_carrier::STATUS_WATCH" => "callosum.fleet_record_status_watch",
                 "fleet_carrier::COMPUTERS_READ" => "callosum.fleet_computers_read",
+                "fleet_carrier::RECOVERY_STATUS" => "callosum.permission_recovery_status",
+                "fleet_carrier::RECOVERY_HOLD" => "callosum.permission_recovery_hold",
+                "fleet_carrier::RECOVERY_START" => "callosum.permission_recovery_start",
+                "fleet_carrier::RECOVERY_PREVIEW" => "callosum.permission_recovery_preview",
+                "fleet_carrier::RECOVERY_OVERRIDE" => "callosum.permission_recovery_override",
                 "ACCOUNT_READ_OPERATION" => "callosum.account_read",
                 "fed_module::ACCOUNT_DEVICES_READ_OPERATION" => "callosum.account_devices_read",
                 "ACCOUNT_PIN_READ_OPERATION" => "callosum.account_pin_read",
@@ -464,6 +610,9 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "fed_module::INTRODUCE_OPERATION" => "callosum.introduce",
                 "fed_module::remote_pair_runtime::introduce::ASK_OPERATION" => {
                     "callosum.introduce_ask"
+                }
+                "fed_module::remote_pair_runtime::introduction_question::OPERATION" => {
+                    "callosum.introduce_confirm_local"
                 }
                 "VAULT_HOLD_CLEAR_OPERATION" => "callosum.vault_hold_clear",
                 "SHARED_PERMISSIONS_USE_OPERATION" => "callosum.shared_permissions_use",

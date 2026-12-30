@@ -600,6 +600,7 @@ async fn failed_outbound_hello_backs_off_before_the_next_dial() {
     let noise = initiate(&mut stream, local_key, peer_public).await.unwrap();
     peer_task.await.unwrap();
     manager.start_preparation(RawConnection {
+        hub_attempt: TEST_HUB_ATTEMPT,
         stream: Box::new(stream),
         noise,
         local_attempt_id: None,
@@ -643,6 +644,7 @@ async fn hello_logging_raw_connection(
 ) -> (RawConnection, tokio::io::DuplexStream, NoiseSession) {
     let peer_public = remote_key.public();
     let pinned = [shared.keypair.public()];
+    let hub_attempt = shared.store.hub_hello_attempt(peer_public).unwrap();
     let (mut local, mut remote) = tokio::io::duplex(64 * 1024);
     let (local_noise, remote_noise) = timeout(Duration::from_secs(30), async {
         tokio::join!(
@@ -653,6 +655,7 @@ async fn hello_logging_raw_connection(
     .await
     .expect("Noise must finish before testing hello");
     let raw = RawConnection {
+        hub_attempt,
         stream: Box::new(local),
         noise: local_noise.unwrap(),
         local_attempt_id: None,
@@ -666,7 +669,8 @@ async fn hello_logging_raw_connection(
 #[tokio::test]
 async fn hello_announces_presence_features_for_phone_and_app() {
     use fed_core::session::{
-        FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_REVIEW_V1, FEATURE_PRESENCE_WORDS_V1,
+        FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_RESULT_V1, FEATURE_PRESENCE_REVIEW_V1,
+        FEATURE_PRESENCE_WORDS_V1,
     };
 
     let fixture = hello_logging_fixture("presence-review-hello");
@@ -700,6 +704,9 @@ async fn hello_announces_presence_features_for_phone_and_app() {
         .expect("the hello exchange must finish");
         assert!(prepared.is_some(), "ordinary session for {class:?}");
         let offered = hello.unwrap().peer_offered_features;
+        assert!(!offered
+            .iter()
+            .any(|feature| feature == "permission-recovery-v1"));
         for (wanted, enabled) in [
             (
                 FEATURE_PRESENCE_REVIEW_V1,
@@ -712,6 +719,10 @@ async fn hello_announces_presence_features_for_phone_and_app() {
             (
                 FEATURE_PRESENCE_WORDS_V1,
                 crate::presence::PRESENCE_WORDS_SERVED,
+            ),
+            (
+                FEATURE_PRESENCE_RESULT_V1,
+                crate::presence::PRESENCE_RESULTS_SERVED,
             ),
         ] {
             assert_eq!(

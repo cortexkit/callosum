@@ -2,6 +2,9 @@
 
 This document specifies two related surfaces. Sections 1 to 8 define the hosted push surface: the routes and the submit endpoint that the CortexKit rendezvous service uses to deliver sealed notifications to phones, beside the control plane in `rdv-wire.md`, whose identity material, authority model and refusal shapes it shares. The unnumbered sections after §8 define the local management operations that callosum (binary `ck-callosum`) serves through the subc daemon, including `callosum.push_submit`, the local path that hands a sealed notification to the hosted surface. Both surfaces are in use; changes arrive as new payload versions (§4.1, §6.2), new kinds, new operations and new versioned test-vector sets, and the revision history at the end records each one. The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119, and where the text names a set under `test-vectors/`, that set pins the exact bytes.
 
+The [computer page and its actions](#computer-page-and-actions-for-paired-phones)
+are served to paired production phones over federation, not to local callers.
+
 ---
 
 ## 1. What this surface is for
@@ -2457,9 +2460,10 @@ programs:
 | `thalamus-harness` | `harness.status` | query | lists the third-party harnesses that are installed |
 | `thalamus-harness` | `harness.install` | mutate | installs a version that CortexKit has tested and signed; the module asks for the person's confirmation |
 
-These operations are offered only to paired
-phones whose current session proved a release build, and only when the daemon
-has verified the spawn for that exact module and its catalog lists the operations
+Paired phones must prove a release build on the current session. A separately
+paired Alfonso Desktop app can only call `harness.status` from this list, not
+install or remove a program. For both, the daemon must have verified the spawn
+for that exact module and its catalog must list the operations
 with the expected kinds and delivery. Each has a per-device off switch and uses
 the daemon's declaration digest for the same dispatch checks as a module's own
 declarations.
@@ -3412,21 +3416,344 @@ draining and process shutdown end the watch with `StreamEnd`. Notice sequences
 are pinned in `test-vectors/local-management-watches-v3/`.
 
 `callosum.unpair` (mutate) takes `{"fingerprint": <32 lowercase hex>}` and
-replies `{}`. It removes that peer's entry from the live profile, written
-atomically through the CLI's profile writer so live reload drops it, and then
-retires its roster row with the same journal-first retirement as
-`ck callosum roster retire`, pinned to the row's current version. The profile
-edit comes first because retirement refuses a key the profile still names. A
-malformed fingerprint or extra params receive `fed_bad_request`. A well-formed
-fingerprint that names a peer in neither the profile nor the roster receives
-`fed_not_paired`, so a client can treat it as already unpaired. That code only
-ever reaches a local caller: `callosum.unpair` is never federated, so it never
-passes through the federation relay's reserved `fed_*` error handling. A
-storage failure receives
-`fed_target_unavailable`; its message says whether the profile entry was
-already removed, and calling unpair again finishes the retirement. What the
-account says about the device stays, so an unpaired computer that is still in the
-account is at once `available` in `pairing_candidates_read`.
+replies `{}`. It removes the peer's saved device configuration and retires its
+roster row in one transaction. There is no separate profile edit. Callosum
+refreshes its device list after commit. A malformed fingerprint or extra params
+receive `fed_bad_request`. If a well-formed fingerprint names a peer in neither
+the saved configuration nor the roster, the reply is `fed_not_paired`, so a
+client can treat it as already unpaired. That code only ever reaches a local
+caller: `callosum.unpair` is never federated. A storage failure receives
+`fed_target_unavailable`. What the account says about the device stays, so an
+unpaired computer still in the account is at once `available` in
+`pairing_candidates_read`.
+
+## Computer page and actions for paired phones
+
+These six operations are on module `callosum`. They are served only on an
+ordinary federation session authenticated as a current, paired production phone,
+with live release proof bound to its static key and its current local pairing.
+The computer derives the caller from the session, not from parameters. A device
+is **current** if it is effectively verified, neither suspended nor removed, and
+not under a restore hold. A vault hold does not affect this surface.
+
+The six operations appear in an admitted session's catalog with the kinds below;
+the watch appears only when the session negotiated subscriptions. They are
+absent from other catalogs. A computer, app, development or unproven phone,
+simulator, or share session receives `fed_not_exposed`. An explicit profile
+entry cannot grant access, and no profile entry or per-device switch is needed
+or can restrict access. Direct CLI and local module calls receive
+`fed_bad_request`, as for an unknown method. Fenced or replaced sessions retain
+the existing `fed_session_closed` or `fed_admission_fenced` refusals, which say
+nothing about another copy of the effect.
+
+| Operation | Kind | Params |
+| --- | --- | --- |
+| `callosum.computer_page_read` | query | `{}` |
+| `callosum.computer_page_watch` | watch | `{}` |
+| `callosum.phone_rename` | mutate | `{"name":"Studio"}` |
+| `callosum.phone_introduce` | mutate | `{"left":"<fingerprint>","right":"<fingerprint>"}` |
+| `callosum.phone_unpair` | mutate | `{"fingerprint":"<fingerprint>","pairing_id":"<id>"}` with optional `approval` |
+| `callosum.phone_leave` | mutate | `{"pairing_id":"<id>"}` |
+
+[`test-vectors/computer-page-v1/`](../test-vectors/computer-page-v1/) contains
+recorded requests and outcomes, including the first watch notice, approval
+bytes, and readback after a lost unpair reply.
+
+### Page snapshot and watch
+
+The read reply and every watch notice, including the first, use the same full
+snapshot. For example:
+
+```json
+{
+  "computer": {"fingerprint": "11111111111111111111111111111111", "name": "Studio"},
+  "phone": "22222222222222222222222222222222",
+  "main": null,
+  "served_at_ms": 1790000000000,
+  "can": {"rename": "yes", "leave": "yes"},
+  "devices": [
+    {"fingerprint": "22222222222222222222222222222222", "name": "Phone", "class": "phone", "pairing_id": "p1", "connected": true, "can": {"unpair": "self"}},
+    {"fingerprint": "33333333333333333333333333333333", "name": "Office", "class": "computer", "pairing_id": "p2", "connected": true, "last_seen_ms": 1789999999500, "can": {"unpair": "check"}},
+    {"fingerprint": "44444444444444444444444444444444", "class": "computer", "pairing_id": "p3", "connected": false, "can": {"unpair": "yes"}}
+  ],
+  "missing_links": [
+    {"left": "33333333333333333333333333333333", "right": "44444444444444444444444444444444", "state": "not_paired", "can": {"introduce": "yes"}}
+  ]
+}
+```
+
+- All fingerprints are 32 lowercase hex characters. Display names are resolved
+  by fingerprint and sanitized as in `callosum.device_names`; absent, blank and
+  fingerprint-equal names are omitted.
+- `computer` identifies the serving computer. `phone` is the caller's
+  fingerprint. `main` has the same shape as `computer` and is the usable main
+  computer (`hub` in `devices_read`), which can be this computer. It is `null`
+  if none is chosen, or the choice is unusable or no longer paired. The page
+  does not include `unpaired_hub` or another computer's conflicting choice.
+- `devices` lists only current devices, including the caller. `class` is
+  `computer`, `phone`, `app`, `sim` or `unknown`. A `pairing_id` is the opaque
+  generation of the named device's pairing, as in `paired_devices_read`; it is
+  not a session ID and is not unique across devices. `connected` is true only
+  for an established tunnel, and `last_seen_ms` is present only when known.
+  Both `last_seen_ms` and `served_at_ms` are Unix milliseconds.
+- Membership, pairing IDs, eligibility and permissions describe one consistent
+  snapshot. Connection and last-seen information is used only for the same
+  pairing; otherwise `connected` is false and `last_seen_ms` is omitted. A
+  read is refused if the caller is no longer current.
+- `missing_links` is always an array. Each row has the
+  [`devices_read`](#local-device-inventory-callosumdevices_read) link semantics:
+  `not_paired`, `waiting` (with optional `waiting_for` and `on`), or `refused`
+  (with optional `reason` and `on`). `left` and `right` identify two distinct
+  `computer` rows in `devices`; `on`, when present, identifies one of those
+  two. A computer's link report from an earlier pairing counts as no report,
+  both on the page and when checking an introduction.
+
+The page exposes only these fields, not the full local inventory: no addresses,
+credentials, configuration, grants, audit text, transport keys, endpoints,
+module lists or private errors.
+
+`can` describes what is known at snapshot time, not a grant. The page and the
+action use the same checks to decide eligibility. An unreadable or unknown fact
+yields `unavailable`; a read failure never means that no approval is needed.
+
+| Action | Value | When |
+| --- | --- | --- |
+| `rename` | `yes` | This computer is signed in. |
+| `rename` | `not_signed_in` | This computer has no account credential. |
+| `leave` | `yes` | Always for a current caller. |
+| `unpair` | `self` | This is the caller's own row; use `phone_leave`. |
+| `unpair` | `check` | The target can approve and the caller has a registered approval key for this pairing. |
+| `unpair` | `unavailable` | The target can approve but the caller has no registered approval key for this pairing. |
+| `unpair` | `yes` | Another device is confirmed not to be able to approve. |
+| `introduce` | `waiting` | An introduction of this pair is running. |
+| `introduce` | `yes` | The link is `not_paired` or `refused` and an introduction can be made now. |
+| `introduce` | `unavailable` | A pairing is too old to vouch for, or `access_changes_from` is `app_only`. |
+| Any action | `unavailable` | A fact needed to decide is unreadable or unknown. |
+
+A safety level known only to the confirmation service shows in the answer to
+`phone_introduce`, not in `can`.
+
+Subscribe to `computer_page_watch` rather than polling the network. It follows
+the bounded federation watch rules and ends on loss of authority. After the
+initial notice, changes to keys, pairings, restore holds, connections, account,
+names, main computer, introductions, rights, or `access_changes_from` are
+reflected within one local inventory re-read. The watch uses inventory change
+signals where available and otherwise re-reads locally once a second while open.
+Notices are at least one second apart; changes within that interval coalesce.
+Changes only to `served_at_ms` or `last_seen_ms` do not send a notice, but every
+notice carries fresh times where known. If a full snapshot exceeds the negotiated
+body limit, the read gets `fed_body_too_large` and the watch ends `lagged`, even
+at open (see [fed-wire §8.9](fed-wire.md#89-subscriptions)). Neither operation
+truncates a list to make it fit.
+
+### Mutation outcomes and effect IDs
+
+The four mutations use the ordinary federation effects ledger and accept only
+the parameters listed here. A reply of `{}` means the change completed, except
+for `phone_introduce`, where it means the introduction was accepted, not that
+the computers are paired. There is no offline scheduling. The computer audits
+the operation, authenticated caller and target, and the outcome, including
+refusals, without storing signatures, secrets or raw parameters in the audit.
+
+Exposure, session fences and the ledger's disposition of a known, fenced or
+expired effect ID take precedence over checking parameters. For a fresh,
+admitted change the first failing check in this order decides the reply:
+
+1. Parameter shape and values.
+2. The caller's pairing and authority at execution.
+3. The target or the introduced computers and their pairings, where applicable.
+4. The target's approval eligibility, then the caller's registered key, then
+   the approval proof, where applicable.
+
+The final action rechecks that the caller is still current, under the same
+pairing and still a production phone, including after any wait. Ending or
+replacing the session under that pairing does not cancel an already admitted
+mutation or require a new session proof. Re-pairing the phone does cancel the
+change; so does loss of the authority required at the final check, such as
+withdrawal of the proof on which the phone's production class depends.
+
+The four codes without a `fed_` prefix are returned as written, not wrapped in
+`executor_error`. Existing federation routing, authority, deadline and ledger
+errors keep their meanings.
+
+| Condition | Code | Changed? | What the phone does |
+| --- | --- | --- | --- |
+| The peer is not admitted to this surface. | `fed_not_exposed` | No | Nothing. |
+| Malformed or extra parameters, including an `approval` of the wrong JSON type or with a missing or extra member, a non-safe-integer `issued_at_ms`, an invalid name, or equal `left` and `right`. | `fed_bad_request` | No | Fix the request. |
+| The target can approve, the caller has a registered key, and no `approval` was sent. | `approval_required` | No | Sign and send as a new change. |
+| The caller has no registered key and either the target can approve or an `approval` was sent. | `approval_invalid` | No | Register its key and read the page again. |
+| A well-formed `approval` has bad base64url or DER, is expired or from the future, or is signed incorrectly. | `approval_invalid` | No | End the attempt and read the page again. |
+| The caller, target or an introduced computer has a different pairing, or the target or an introduced computer is no longer current. | `pairing_changed` | No | End the attempt and read the page again. |
+| Rename while signed out, unable to connect for that request, or refused by the account service with 400, 401 or 404; unpair of the caller itself; no such missing link; introduction already running; pairing too old; `access_changes_from` is `app_only`; the question is declined, times out, is busy, held back or impossible to ask; the caller no longer qualifies under the same pairing; store or key unreadable or module not ready before any change; a retirement that was taken back. | `not_available` | No | Show the safe explanation and read the page again. |
+| The same effect is still running or its outcome is unknown. | `fed_seq_fenced` | Maybe | Leave it to SDK recovery and read the page; do not resend. |
+| The change may have happened but its result is unknown, including a rename that may have been sent without an answer or that returned a status other than 200, 400, 401 or 404. | `fed_dispatch_ambiguous` | Maybe | Leave it to SDK recovery and read the page; do not resend. |
+| After retirement, a new pairing presents an effect ID at or below the old incarnation's retirement floor. | `fed_outcome_expired` | No new change; not an answer for the old effect | Do not resend or infer a result for the new pairing. |
+
+An identical request that arrives again on the wire keeps its effect ID. Under
+the same pairing, while the ledger retains a completed outcome, it replays the
+recorded reply and neither runs nor asks again. Reusing the ID of a refusal with
+different parameters does not authorize anything. `fed_seq_fenced` is not a
+result: the effect may already have run.
+
+An app may send the same change under a new effect ID only after a definite
+`approval_required`, and MUST sign the new request. Only the existing SDK
+recovery may reconcile an unsettled change: it asks the federation ledger for
+the original effect's outcome using `effect_status` (see
+[fed-wire §8.8](fed-wire.md#88-the-effect-ledger)). Apps MUST NOT resend an
+unsettled change or a fenced ID, or report that a change was not sent or did not
+happen when the outcome is uncertain.
+
+Retirement ends replay. For each client incarnation, it expires every sequence
+up to the highest one the computer had seen from that phone. Under a new
+pairing, those effect IDs get `fed_outcome_expired` without running, whether the
+old change ran, is still settling, or never arrived. An old `{}` is not a
+departure from the new pairing. Only an ID above the floor or from a new
+incarnation can reach the operation as a fresh change.
+
+The phone MUST discard every unsent change when its own pairing changes.
+`phone_leave` names the caller's pairing, and a signed `phone_unpair` binds both
+pairings. An unsigned unpair names only the target's pairing: the computer
+cannot tell that the caller re-paired after composing it and does not promise
+to refuse it under a fresh effect ID.
+
+A row missing from the page ends the attempt but is not proof of unpairing: a
+suspended device or one under a restore hold is also absent and can return with
+the same pairing ID. The phone MUST NOT report success from a missing row or
+automatically repeat the action against a pairing that appears later.
+
+### Rename this computer: `callosum.phone_rename`
+
+Send `{"name":"Studio"}`. This changes only the serving computer's
+push-rendezvous registry name, not its account service label. It uses the
+[`callosum.rename`](#rename-this-computer-callosumrename) name limits: 1 to 64
+UTF-8 bytes, with no control characters, surrogate code points or `|`. It does
+not prompt and is the only one of the four mutations that requires an account
+credential.
+
+HTTP 200 from the account service gives `{}`. Failure to connect for that HTTP
+attempt is `not_available`, as are 400, 401 and 404; the status of the standing
+service connection does not tell whether this attempt connected. A request
+that might have been sent without an answer, and any other HTTP status
+(including 429 and 5xx), give `fed_dispatch_ambiguous`.
+
+### Introduce two computers: `callosum.phone_introduce`
+
+Send `{"left":"<fingerprint>","right":"<fingerprint>"}` for two distinct
+current computers with a current missing link that is not already waiting. No
+account credential or extra pairing permission is required. The computer asks
+the same two-computer question as `callosum.introduce`, with confirmation kind
+`enrollment`. It goes to every eligible device, including the phone that
+asked. This is separate from the introduced computer's own `introduce_ask`
+question, which is unchanged. Only a person's yes counts; there is no shortcut,
+unsupported-platform fallback or typed confirmation token for the phone.
+
+If `access_changes_from` is `app_only`, the computer refuses without asking.
+It also checks the setting again after a yes, before storing the introduction;
+a yes from the Alfonso app does not override it. The confirmation service can
+itself refuse without asking when its safety level permits changes only in the
+app. The phone then gets `not_available` with a safe explanation, not a
+different `can` value.
+
+The computer checks that the link is still missing after the yes and that all
+three devices are still current under the pairings they had when the question
+was asked. It refuses if another introduction of the pair has started. `{}`
+means the yes was received and this introduction was stored. The phone then
+follows `missing_links` for progress.
+
+Clients MUST allow at least 300 seconds for this call. If its deadline expires
+before admission, nothing runs, so a timeout alone does not prove that a
+question is open. If the deadline expires after admission, a yes within the
+question's 300 seconds can still count. If the federation dispatch bound ends
+the mutation, the question is withdrawn, a later yes stores nothing and the
+outcome is unknown. Use the same [effect recovery rules](#mutation-outcomes-and-effect-ids)
+instead of resending the introduction. The phone sends `callosum.presence_answer`
+**as a query on the same session**; it must not wait for the pending mutation's
+reply before answering.
+
+### Unpair another device: `callosum.phone_unpair`
+
+Send the target's `fingerprint` and `pairing_id` from the same page row, with
+`approval` only when supplying a proof. The computer selects the exact
+fingerprint first, then checks the pairing ID. Another current device can be
+unpaired regardless of how it was trusted here. To unpair the calling phone
+itself, use `callosum.phone_leave`.
+
+A check is required for a current device eligible to answer a presence question,
+without requiring connectivity or opt-in, or for a computer authorized to
+approve adding phones, apps or computers. A sleeping approver still counts.
+A device confirmed unable to approve requires no signature, even if the caller
+has no registered key. If a proof is supplied, the computer validates it even
+for such a target. An unreadable key gives `not_available`, not a request to
+sign or register. The action rechecks eligibility: a target that could not
+approve when the page was read may require approval by the time of the request.
+
+When required, send `"approval":{"issued_at_ms":1790000000000,"signature_b64url":"<signature>"}`.
+Only the calling phone's strong consent key registered for its current pairing
+counts, not a tap or vault key. Sign the UTF-8 bytes of the following object in
+RFC 8785 canonical JSON, using ECDSA P-256 with SHA-256. Encode the DER signature
+as unpadded base64url in `signature_b64url`.
+
+```json
+{
+  "computer": "<serving computer fingerprint>",
+  "issued_at_ms": 1790000000000,
+  "phone": "<calling phone fingerprint>",
+  "phone_pairing_id": "<calling phone pairing ID>",
+  "target": "<target fingerprint>",
+  "target_pairing_id": "<target pairing ID>",
+  "v": "ck-phone-unpair/v1"
+}
+```
+
+Use the fingerprints and matching pairing IDs from the page. `issued_at_ms`
+is a Unix millisecond safe integer: take the page's `served_at_ms` plus the
+elapsed time since that clock sample. Only `issued_at_ms` and the signature go
+in `approval`; the computer reconstructs the statement from authenticated state
+and the matched target. At the authorization instant, the proof's age
+(`computer clock − issued_at_ms`) MUST be from 0 to 120000 ms, inclusive. This
+is one clock reading after the computer has acquired the locks for retirement,
+before the first write. A proof that expires while waiting is refused; one
+that expires after the check still counts for that retirement. No proof
+authorizes a later pairing.
+
+Unpair and leave check authority and retire the pairing as one guarded change.
+An authorization refusal leaves the pairing, roster and sessions unchanged.
+If a failed retirement is confirmed to have been taken back, the reply is
+`not_available`. If the result cannot be established, the reply is
+`fed_dispatch_ambiguous` and the phone cannot assume the pairing was kept or
+retired.
+
+### Leave this computer: `callosum.phone_leave`
+
+Send the caller's own `{"pairing_id":"<id>"}` from the page. No signature is
+required. Under a fresh effect ID after re-pairing, an old pairing ID gives
+`pairing_changed` and cannot retire the new pairing.
+
+The computer commits the retirement before reporting success. From commit on,
+no new call, watch or reconnect is admitted for that pairing, even while the
+reply drains. The final roster check in `callosum.push_targets_read` drops the
+phone if the check runs after commit, even if discovery began earlier. A target
+that passed the check earlier is not recalled; `push_device_read` and
+`push_submit` do not change.
+
+The retirement waits to close its own sessions until the outcome and audit are
+settled and the terminal reply is written on the departing session, if that
+call has not already received a terminal. Settlement failure gives
+`fed_dispatch_ambiguous`, not `{}`. The wait for settlement and the write
+together cannot keep the retired pairing's sessions open beyond one session
+goodbye window after commit. All those sessions close even if the reply could
+not be written. Settlement can finish later. The wait does not delay unrelated
+revocation, session replacement or shutdown.
+
+A deadline, cancellation or session end before durable admission retires
+nothing. After admission it does not stop the change, provided the final
+authority check still passes. No second terminal is sent if the call already
+had one, and no reply to it goes to a replacement session.
+
+A lost leave reply means the result is unknown. A phone that is afterwards
+refused as unpaired has left. A phone that can still connect under the same
+pairing reads the page and leaves the unsettled change to SDK recovery. It
+MUST NOT send the leave again.
 
 ## Whether this computer was replaced
 
@@ -3462,8 +3789,12 @@ or:
   changes at most once, from `replaced` to `kept`.
 - A reader may compare two `at_ms` with each other, but never with a time of
   its own clock.
-- A reader that was off can see `kept` first, without the `replaced` before it. The
-  other computer took over all the same: what was here before that belongs to it.
+- A reader that was off can see `kept` first, without the `replaced` before it.
+  Check `same_key` on either state, never infer it from a missing `by`. With
+  `same_key: true`, the original takes back the same computer identity. Keep its
+  membership and catch up with changes the copy made under that identity before
+  writing. With a different key the replacement is a different computer. In
+  neither case does `kept` alone prove that sign-in has finished.
 
 Row rules:
 
@@ -3517,8 +3848,8 @@ lowercase hex characters gets `fed_bad_request` with `detail.reason:
 
 Health: being replaced is not a fault. While the current row has `state:
 "replaced"` and nothing else is wrong, health is `ok` with the summary `This
-computer was replaced by another of your computers on 26 December. Its Fonsos work
-there now. To keep this one as a new computer, run ck callosum keep-as-new.` The
+computer was replaced by another of your computers on 26 December. Keep using
+the other computer. Keeping this one as new can delete Fonsos and chats here.` The
 date is the day and month of `at_ms` in UTC. The sentence doesn't name the other
 computer, because a person can copy it into a public report. Any fault has its own
 status and summary, as on every other computer. When the row is `kept`, the
@@ -4385,6 +4716,11 @@ it.
 | `callosum.fleet_record_status` | nonce-verified `fleet-guard/v1` module, reserved:cingulate or direct caller; a guard sees only records it issued | Never federated |
 | `callosum.fleet_record_status_watch` | nonce-verified `fleet-guard/v1` module, reserved:cingulate or direct caller; a guard sees only records it issued | Never federated |
 | `callosum.fleet_computers_read` | Direct caller (desktop app, `ck` terminal app) | Never federated |
+| `callosum.permission_recovery_status` | reserved:entorhinal or direct caller | Never federated |
+| `callosum.permission_recovery_hold` | registered reserved:entorhinal | Never federated |
+| `callosum.permission_recovery_start` | registered reserved:entorhinal | Never federated |
+| `callosum.permission_recovery_preview` | direct caller | Never federated |
+| `callosum.permission_recovery_override` | direct caller | Never federated |
 | `callosum.account_read` | Any local caller (including the local management client) | Never federated |
 | `callosum.account_pin_read` | `reserved:ckbus` only | Never federated |
 | `callosum.hub_read` | `reserved:ckbus` only | Never federated |
@@ -4457,6 +4793,7 @@ it.
 | `callosum.remote_pairing_permission_set` | Direct caller | Never federated |
 | `callosum.introduce` | Direct caller | Never federated |
 | `callosum.introduce_ask` | `reserved:callosum` | Never federated |
+| `callosum.introduce_confirm_local` | `reserved:callosum` | Never federated |
 | `callosum.approval_key_confirm` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.local_approval_key_register` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.vault_approval_key_register` | `reserved:claustrum` | Never federated |
@@ -5050,6 +5387,82 @@ shows `summary`. `presence-request-words/v1` is the local relay manifest
 capability that lets the service supply phrases; it is not a watch opt-in.
 See `test-vectors/presence-words-v1/` for production-path samples.
 
+#### Whether an answer counted
+
+An answer passes two checks. Connected Devices checks it and closes the request.
+The service then decides whether the answer counts. The reply `{}` and the
+ordinary `ended` notice say only that the first check passed. The settings cards
+of Approvals (`consent/v1`) use another protocol and never get the notice
+described here.
+
+When Connected Devices lists `presence-result-v1` in its authenticated fed-wire
+hello on the current ordinary session, a device can add `"results": true` to
+`callosum.presence_watch`, alone or together with any of `marks`, `words`,
+`any_device` and `reviews`. Like `marks`, `results` is never remembered and does
+not opt into more requests. If the hello omits the feature, leave `results` out:
+it is unknown and opens a plain watch, ignoring any other opt-ins in the request.
+Check each new session's hello.
+
+The pairing whose signed answer settled a request then gets one more notice
+once the service has decided, on each of its open watches with `results`:
+
+```json
+{"request_id":"<32 hex>","ended":"answered","result":{"counted":false,"answer_sha256":"<64 lowercase hex>","causes":[{"module":"subc","group":"permission","code":"approval_key_waits"}]}}
+```
+
+- `counted` is true if a yes counted or a no was taken. There are no `causes`
+  then.
+- `answer_sha256` is the SHA-256 over the exact UTF-8 bytes of the signed
+  `statement`, one zero byte, and the decoded bytes of the `signature`, in
+  this order.
+- `causes` says why the answer did not count, the most important first. Each
+  entry has exactly `module` (`subc`), `group` and `code`; free text and values
+  are never passed on. A group that Connected Devices doesn't know is sent as
+  `other`. The list is left out if none of the service's causes can be passed
+  on or if the notice would exceed 1024 bytes with it.
+
+It is sent for every kind of presence request, full reviews included, and always
+after the ordinary `ended` notice of the request. The reply to
+`callosum.presence_answer` can come before, between or after the two, or get
+lost. The notice never has `request_ref`. Other devices that were asked get only
+their ordinary `withdrawn`. An unsigned decline gets no such notice. A watch
+without `results` gets unchanged notice bytes, and its queue limits stay the
+same.
+
+The device stores the digest of its answer before it sends the answer. It matches
+a notice by computer, pairing, request ID and digest, and handles the member
+`result` before the ordinary closing, also after its sheet has closed. A notice
+with `result` that is malformed or doesn't match is ignored, and never handled as
+an ordinary `ended` notice. For a matching `counted: false`, the device shows a
+short explanation once, a general one if it doesn't know the cause. It stays
+silent on `counted: true`. After a lost reply, it may send the identical signed
+answer again until a matching notice arrives. It never signs anew because of
+one. The digest stays that of the answer that settled the request, even if the
+same decision is accepted again with another signature.
+
+The verdict is best effort. If none arrives, the device doesn't know whether its
+answer counted; it neither retries for that reason nor opens another question.
+Connected Devices keeps the latest 16 signed answers of each pairing in memory,
+with their digest but without statement, signature or key, and sends their
+verdicts again on a new watch with `results`, before the mark
+`{"replayed":true}` of a watch that also has `marks`. It passes on and repeats a
+verdict for less than 120 seconds after the answer was received, by its
+monotonic and its wall clock, and drops it if the wall clock is set back. It also
+drops it if the pairing ends, its approval key is removed or replaced, even if
+the same key returns, or the service has a new registration of Connected Devices.
+A result is never stored on disk. It doesn't change what the service decided,
+reopen a request or cause an alert.
+
+A watch with `results` can queue 16 more notices and 16,384 more bytes than the
+same watch without it. If it falls further behind, it ends `lagged` as before.
+
+`presence-result/v1` is the local manifest capability with which Connected
+Devices asks the service for the verdicts. They arrive as the channel-0 push
+`presence.result` on its own registration. Connected Devices accepts one only
+for a request that it holds a recent signed answer to, if `device` is the device
+that gave the answer, and only the first one. See
+`test-vectors/presence-result-v1/` for production-path samples.
+
 #### Full operator reviews
 
 When Connected Devices lists `presence-review-v1` in its authenticated fed-wire
@@ -5071,7 +5484,8 @@ review. A presence watch can queue up to 41 notices: 32 held, eight
 device-route, and the mark after the replay. A review watch can queue up to
 6,157,697 bytes to fit a full replay and its mark. Plain presence and other
 watches keep the 256 KiB relay queue byte limit. A watch that opts in to `words`
-reserves additional queue space for the optional phrase on each request notice.
+reserves additional queue space for the optional phrase on each request notice,
+and one that opts in to `results` for the replayed results.
 
 A review notice is a presence notice without `summary_sha256`, and with
 `review`, `review_digest`, `computer_name`, `opened_by`, `scope` and
@@ -5786,6 +6200,31 @@ tell whom it is for. Health says so with status `ok`. A record of any other unkn
 holds up nobody. A refused container counts here only if its form is the reason and there
 is no genuine record under the same key.
 
+#### Catching up after a permission recovery
+
+While a fleet is on hold, Connected Devices does not send `fleet.records_caught_up`.
+On release, ask a fresh, named `callosum.fleet_resync` without `hold` after receiving
+the authoritative key book without `hold`. A request sent during the hold or before
+that book was emitted does not qualify. An acknowledgment's request name is not a
+release question. Act only on a reply for your current fleet and current question, even
+if you return `{}` for a reply you ignore.
+
+Each released guard owes a fresh catch-up for that fleet. Connected Devices remembers
+the registration that was sent the release book, up to 64 earlier question names, and
+the newest qualifying question. It can resume that question after a restart on the same
+registration. For each qualifying question it reads a fresh hub snapshot after the question and
+successfully delivers the guard's records again to that registration. Neither an earlier
+delivery nor a delayed `fleet_report` stands in for a new delivery. In active mode the
+first successful reply for the current question settles the debt. In reader mode an
+open debt gets no `fleet.records_caught_up`, even with the hub online. If you go back
+to the reader with an open debt, shared permissions stay paused for that guard in
+that fleet until the newer version is installed again and the guard catches up.
+After the debt is settled, subsequent questions for that guard in that fleet still
+require their own online pass, including in reader mode.
+After recovery the guard needs the hub to catch up: the person's choice to use shared
+permissions [after returning to the account](#when-caught-up-comes-after-a-removal)
+does not lift this rule when the hub is unavailable.
+
 ### Records for other computers
 
 A record that names only other computers has no effect here, so your guard doesn't get
@@ -5864,12 +6303,29 @@ wrapper.
   removal it is `null` whatever the vault says, and also before the vault has answered.
   Otherwise the member is missing until the vault has answered for the first time since
   Connected Devices started, so a missing `fleet_id` says nothing: keep the shared permissions that you have. A
-  later answer that fails changes nothing. A missing `box_id` means "not known yet",
+  later answer that fails changes nothing. The member is also missing while Connected
+  Devices cannot read the durable permission recovery state. A missing `box_id` means "not known yet",
   too. The rows and both ids are of the same moment, and a change of the group
   arrives as one object.
   The local [membership value](#noticing-a-removal-while-you-were-stopped) is
   absent while this computer stands outside, but is present before the vault
-  has answered and when it answers "no group". It is never `null`.
+  has answered (once the durable state can be read) and when it answers "no group". It is never `null`.
+  An authoritative book for a fleet with unresolved permission recovery also has
+  `"hold": "<32 lowercase hex>"`. It is one opaque token for that fleet's active
+  incidents, not an incident ID. The token changes when the nonempty set changes.
+  The local `membership` is renewed on each active-set change in the current fleet,
+  including the first book without `hold` after final release. A book never names
+  another fleet's hold. Before the vault answers `fleet.list` after startup, its
+  book omits `hold`; the vault answers that separate call without waiting for an
+  authoritative book. While outside the account, `fleet_id` is `null` and neither
+  `membership` nor `hold` is present, once durable state can be read.
+  Every reader gets `hold`, including Approvals and Agents and Projects. A guard
+  that supports `record-hold/v1` pauses shared allows on observation; verification
+  keys remain available to check signed answers, and local permissions and denies
+  still count. Connected Devices sends no `fleet.records_caught_up` for a held fleet,
+  including to a guard that does not advertise `record-hold/v1`.
+  [Hold key-book samples](../crates/fed-module/tests/fixtures/permission-recovery-hold-book-v1/cases.json)
+  are generated from Connected Devices' handlers, not from a guard's implementation.
   The device rows are `{fingerprint, public_key_b64url, registered_at_ms, removed_after?}`;
   the computer rows are `{box_id, public_keys_b64url: [...], paired?}`. `paired: true`
   marks another computer that is paired here now, and that was neither removed
@@ -5953,7 +6409,7 @@ wrapper.
   guard keeps it. After any other refusal by the vault Connected Devices tries again,
   so the record stays queued. A vault that doesn't know denies yet, for example, signs
   them after its update.
-- `callosum.fleet_resync {request?}` replies `{}` and requests full redelivery, including
+- `callosum.fleet_resync {request?,hold?}` replies `{}`. Without `hold` it requests full redelivery, including
   grants already answered. Use it after a store restore or loss. Connected
   Devices accepts `seq` from the start again and takes a fresh snapshot of the
   record bucket for the `fleet.records_caught_up` checks above.
@@ -5968,6 +6424,143 @@ wrapper.
   Each call begins the delivery anew, also while one is under way. So if you ask again
   because no answer came, count the wait from the last delivery that you got and not
   from your question. Otherwise a long delivery never reaches its end.
+
+  A guard that provides `record-hold/v1` pauses shared allows when its key book
+  shows a hold, keeps enforcing removals and local permissions, and requests
+  `fleet_resync` with the exact `hold` (32 lowercase hex digits) and a fresh,
+  named `request`. The first vault book can omit `fleet_id` and `hold`: answer
+  `fleet.list` without waiting for a hold or its acknowledgment. A unary book
+  read or a request without `hold` does not count as an acknowledgment.
+
+  Callosum requests `caller-attestation/v1` from the daemon. Both the watch and
+  the acknowledgment must have a daemon-attested own caller matching the
+  guard's live module, incarnation and spawn. They can use separate routes.
+  A missing or mismatched attestation, a non-own caller, or a guard without the
+  capability gets `fed_not_authorized` when attempting to acknowledge.
+  An invalid `hold` or one sent without a valid `request` gets `fed_bad_request`.
+
+  Callosum counts only a book sent by its watch while the fleet, hold token and
+  `membership` are current, checked before and after the send. If the matching
+  send is under way, the acknowledgment can wait up to five seconds for it to
+  finish and be checked. If the book wasn't sent, was overtaken, the token is
+  stale, there is no authoritative hold, or the wait expires, the reply is
+  retryable `fed_not_ready` and the acknowledgment changes nothing.
+
+  Success is `{}` with no new echo. If there is an active fleet lease, a new
+  acknowledgment clears the guard's answers and starts a fresh delivery pass. Without
+  a lease it only records the acknowledgment. Reopen the watch and resend the
+  acknowledgment on every opening; the same token and registration count
+  once, with no second reset. After a carrier restart, a lost or replaced
+  guard registration, or a new hold token, acknowledge again. Ask a fresh
+  correlated question on each book change, including membership or fleet
+  changes; use a caught-up notice only if it answers the current question.
+
+  [Generated acknowledgment requests and replies](../crates/fed-module/tests/fixtures/permission-recovery-hold-ack-v1/)
+  are available for independent replay.
+
+### Permission recovery reader rollout
+
+Ship the reader first, across all participating modules. The Connected Devices reader
+does not advertise local `permission-recovery/v1` or peer `permission-recovery-v1`.
+It loads saved holds by fleet, sends them in the authoritative key book, accepts the
+matching guard acknowledgment, and serves local status, but it does not release a
+hold. It remembers skipped removals even without an incident. Changing or leaving a
+fleet does not discard its recovery state, retained removals or queued requests to
+publish a witness's signed completion notice.
+
+The hold schema migration is not harmless. Undo across it restores the pre-update
+store, which cannot preserve a hold. An older version cannot open the new store.
+The supported undo target for an activating version is the reader, or an activating
+version running in reader mode. The activating version adds no further migration of
+this kind.
+
+The store records the version that installed the hold schema and whether the store
+already existed. If an activating version installs that schema on an existing store,
+it stays in reader mode. A later update can activate because the prior version can
+already read the schema; undo to that prior version returns to reader mode. An
+activating version that creates a fresh store can participate at once. If Connected
+Devices cannot read the schema's origin, it stays in reader mode. A witness in
+reader mode cannot publish the signed receipt for its frozen permission inventory.
+While that witness is online, other computers cannot use the override just because
+its receipt is missing.
+
+Before public activation, confirm that every installation has a compatible undo
+target and can participate. Verify the configured guard set and installed versions
+in the fleet census, exercise rollback and old-guard behavior, and complete the
+joint trial with compatible guards, including deliveries of removals for other
+computers.
+
+#### Recovery requests in the reader
+
+| Local operation | Params |
+| --- | --- |
+| `callosum.permission_recovery_hold` | `incident_id`, `fleet_id`, `hub_id`, `origin` |
+| `callosum.permission_recovery_start` | the hold fields plus `recovery_id` and `witnesses` (sorted unique machine IDs) |
+| `callosum.permission_recovery_preview` | `incident_id` |
+| `callosum.permission_recovery_override` | `incident_id`, `preview_digest` |
+
+The incident, fleet and machine IDs (including `origin`) are 32 lowercase hex
+digits; hub and recovery IDs and the preview digest are 64. Hold and start require a
+daemon-attested local `reserved:entorhinal` caller; preview and override require a
+Direct caller. None is federated. The reader checks the caller first
+(`fed_not_authorized`), then the request shape (`fed_bad_request`). An authorized,
+well-formed request returns `recovery_not_ready` and changes nothing, even when it
+retries a hold that is already stored.
+[Generated reader requests and replies](../crates/fed-module/tests/fixtures/permission-recovery-reader-v1/)
+are available for independent replay; they are not evidence of interoperation.
+
+### Read a local permission recovery incident
+
+`callosum.permission_recovery_status {incident_id}` is a local query for a
+Direct caller or `reserved:entorhinal`. It is available in reader mode and
+never federated. It reads stored state and locally observed facts; it does
+not refresh membership, call a guard, or change any recovery state. An
+unknown incident returns `recovery_unknown`, a malformed request (including
+an ID other than 32 lowercase hex digits) returns `fed_bad_request`, and
+other callers get `fed_not_authorized`. Unavailable local state returns
+the retryable `fed_not_ready` rather than an empty answer.
+
+| Reply member | Meaning |
+| --- | --- |
+| `held` | The current guard check proves the hold was acknowledged. `false` can also mean the incident is terminal or out of scope. Merely saving a hold does not prove acknowledgment. |
+| `blocked_modules` | Sorted module IDs from the guard check: missing acknowledgment, incomplete inventory, unlisted record kind, or a guard with `to_sign` above zero but no known local record. No record ID is invented. |
+| `missing_witnesses` | Sorted witnesses without a counted receipt, when the current local check knows the status of every witness. A verified receipt alone does not count if its pages do not check out. |
+| `phase` | `holding` until the start is saved; otherwise `refilling`, `checking`, or `waiting`. `waiting` includes a missing connection to the bound hub or unresolved hub scope. Terminal phases are `complete` and `overridden`. |
+| `blockers`, `more_blockers` | The first 64 unique known blockers, sorted by reason then ASCII identifier tuple, with absent identifiers before present ones. `more_blockers` is true exactly when more known blockers were left out. An empty or truncated list is not proof of readiness. |
+| `done` | `none` before completion, after override or on a non-witness; `pending` for a stored done intent waiting for publication; `acknowledged` after publication is acknowledged. |
+
+`held`, `blocked_modules`, `missing_witnesses`, and `done` are omitted when
+the local state does not establish a value. In particular, after a restart
+the guard and witness checks must run again; an omitted member is not
+`false`, an empty list, or `done:"none"`. A hold still appears as `holding`
+when its start is missing, even if the hub is disconnected or has changed.
+
+Every blocker has `reason` and `incident_id`, plus the following members:
+
+| Reason | Additional members, in sort order |
+| --- | --- |
+| `recovery_capacity` | none |
+| `recovery_evidence_conflict` | `bucket_key` |
+| `recovery_evidence_missing` | `bucket_key` |
+| `recovery_hub_changed` | none |
+| `recovery_removal_unresolved` | `module_id`, `record_id` |
+| `recovery_signer_unknown` | `machine_id` for a computer, followed by `key_fingerprint` when known; only `key_fingerprint` for a device |
+| `recovery_start_missing` | `origin` |
+| `removed_without_receipt` | `machine_id` |
+
+Keys are validated permission slots (`grant.<id>`, `revoke.<id>`,
+`deny.<id>`, or `lift.<id>`), `recovery.page.<recovery_id>.<signer>.<index>`
+for the first missing page of a verified receipt, or, on a non-witness,
+`recovery.receipt.<recovery_id>.<signer>` for a witness known to be without
+a verified receipt. Unreadable or refused contents at a relevant key count
+as missing evidence. IDs of incidents, machines, and records are 32 lowercase
+hex digits; recovery IDs and key fingerprints are 64. No container or
+unverified key name appears in the reply. In `complete`, only a pending
+done blocked by capacity can contribute `recovery_capacity`. A pending
+done blocked by `vault_unavailable` contributes no blocker.
+
+[Generated requests and expected replies](../crates/fed-module/tests/fixtures/permission-recovery-status-v1/)
+are available for independent replay, not producer interoperability evidence.
 
 ### A computer that was removed from its account
 
@@ -6576,6 +7169,7 @@ the test-vector set that publishes them.
 | `device-approval-ops-v1.8` | One request that callosum can't read no longer makes the whole list fail. `callosum.device_approvals_read` and `callosum.device_approvals_watch` have the optional member `unreadable`, the number of such requests, and an answer to one is refused with the new `detail.reason` `unreadable`. Readers ignore members that they don't know, so they show the requests that can be read. |
 | `presence-marks-v1` | Added the optional member `marks` of `callosum.presence_watch`, announced by the hello feature `presence-marks-v1`: `{"replayed":true}` after the last replayed request, and `remaining_ms` in every request notice. A watch without the member keeps its bytes. |
 | `presence-words-v1` | Adds the optional member `words` of `callosum.presence_watch` for display phrases alongside `summary`. Announced from 0.1.8 on. |
+| `presence-result-v1` | Added the optional member `results` of `callosum.presence_watch`, announced by the hello feature `presence-result-v1`: one more notice that says whether the service counted the device's signed answer ([Whether an answer counted](#whether-an-answer-counted)). A watch without the member keeps its bytes. |
 | `hub-conflicts-vectors-v1.2` | Added the optional `account_joined_ms` to rows with `device_class: "computer"` and to `self` in `callosum.devices_read` and `callosum.devices_watch`: when that enrollment joined the account, from its enrollment ULID. Omitted when there is no id, the device is no longer in the account device list, or the id is not a canonical ULID. A computer removed and joined again gets its new, later time. |
 | Reviewed phone operations | Added `harness.status` and `harness.install` of `thalamus-harness` to the list built into Callosum. |
 | Proof of an account's key | `callosum.enroll` and `callosum.join_status` can be refused with `detail.reason` `account_key_unproven`: this computer couldn't check that the account's signing key comes from CortexKit. It needs a program that has CortexKit's root key; no release has it yet. |
@@ -6613,7 +7207,7 @@ the test-vector set that publishes them.
 | `returned-computer-card-v2` | The card of a returned computer has `words` beside its English texts if Approvals has `card-words/v1`, and a few of those are clearer. Everything else is as in `returned-computer-card-v1`. |
 | `returned-computer-card-v1` | A returned computer can [ask to use the permissions anyway](#use-the-permissions-without-waiting-for-the-others), or a direct caller can make the same checked decision with `callosum.shared_permissions_use`. After a yes the form of `fleet.records_caught_up` is unchanged; it can also be sent without a hub. |
 | Records for other computers | A guard with `fleet-guard-others/v1` in its manifest also gets the grants and revokes in its name that don't name this computer ([Records for other computers](#records-for-other-computers)). Every other guard gets the same calls as before. |
-| `fleet-record-shown-v1`, `fleet-guard-shown/v1` | Opt-in `fleet.record_shown` gives the guard display-only grants with an unknown signer and a checked result from a paired computer named by the grant ([contract](#records-that-this-computer-cant-check), [samples](../test-vectors/fleet-record-shown-v1-pretag/README.md)). Without the capability, calls are unchanged. |
+| `fleet-record-shown-v1`, `fleet-guard-shown/v1` | Opt-in `fleet.record_shown` gives the guard display-only grants with an unknown signer and a checked result from a paired computer named by the grant ([contract](#records-that-this-computer-cant-check), [samples](../test-vectors/fleet-record-shown-v1/README.md)). Without the capability, calls are unchanged. |
 | `fleet-computers-v1`, `fleet-computers-read/v1` | Added `callosum.fleet_computers_read` for apps on this computer: which forms of shared settings the CortexKit service of each computer in the account can read ([Which computers can read a list of settings](#which-computers-can-read-a-list-of-settings)). The bucket `fleet-record-results` has the new keys `reads.<box id>`, which readers of results pass over. No other operation or record changes. |
 | `paired-devices-v10` and `key-book-removed-v2` | The key book and the vault's paired-device read and watch carry `membership` (under `self` for the vault). It changes at removal and is absent while outside, so readers can distinguish a return to the same group even if they were stopped. The ck-bus reply is unchanged. |
 | `paired-devices-v11` | The vault's paired-device read and watch may carry `direct_pairing: true` for a phone's current direct QR/code pairing. The ck-bus reply and permissions are unchanged. |
@@ -6626,4 +7220,5 @@ the test-vector set that publishes them.
 | `account-devices/v1` | Added the local direct-only `callosum.account_devices_read` query ([The account's devices](#the-accounts-devices-callosumaccount_devices_read), [samples](../test-vectors/account-devices-v1/README.md)). |
 | `cortexkit.causes/v1` | Added optional [causes](#causes) to local error replies and pairing results without changing the existing codes, messages or states. |
 | `restore-status-v1` | Added [restore status and to-do tasks](#restore-status-and-to-do-tasks) for release-proven phones and paired Alfonso apps. The state and snapshots come from the CortexKit service. |
+| `computer-page-v1` | Added the [computer page and four actions for paired production phones](#computer-page-and-actions-for-paired-phones), with recorded outcomes in `test-vectors/computer-page-v1/`. Local `callosum.unpair` removes the saved device and retires its roster row in one transaction. |
 | `hub-move-v1`, `hub-move/v1` | Added `callosum.hub_move_read` and `callosum.hub_move` for direct callers: a change of the main computer that holds Fonso moves back until it is recorded ([contract](#changing-the-main-computer-while-no-fonso-moves-hub-movev1), [samples](../test-vectors/hub-move-v1/README.md)). `callosum.hub_set` is unchanged. |

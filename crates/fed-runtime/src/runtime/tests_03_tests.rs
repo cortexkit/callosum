@@ -115,6 +115,7 @@
         runtime.shared.register_active_peer(&runtime.peer);
         let manager = ConnectionManager::new(runtime);
         let active = Some(ActivePeerSession {
+            hub_pairing: None,
             candidate: SessionCandidate {
                 connection_attempt_id_hex: None,
                 initiator_pubkey,

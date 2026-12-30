@@ -94,6 +94,8 @@ impl Fixture {
             catalog_parse_permits: runtime::new_catalog_parse_permits(),
             startup_buffer_budget: runtime::new_startup_buffer_budget(),
             leaf_bridges: Default::default(),
+            local_pairing: Default::default(),
+            transient_tombstones: Arc::default(),
         })
     }
 

@@ -7,7 +7,7 @@
 
 use crate::{
     account_online::Report,
-    cli::unpair::{unpair, UnpairError},
+    cli::unpair::{unpair_in, UnpairError},
     cpair_runtime::{
         presence_unavailable_is_platform_absence, AnswerSlotError, CpairHub, CpairOpenError,
         OperatorAnswer, WatchState,
@@ -69,6 +69,35 @@ impl LocalPairing {
     /// unpair.
     pub fn profile_writes(&self) -> Arc<Mutex<()>> {
         Arc::clone(&self.profile_writes)
+    }
+
+    pub(crate) async fn run_profile_write<T, F>(
+        self: &Arc<Self>,
+        label: &'static str,
+        work: F,
+    ) -> Result<T, crate::blocking::BlockingTaskFailed>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Self) -> T + Send + 'static,
+    {
+        let pairing = Arc::clone(self);
+        let guard = self.profile_writes().lock_owned().await;
+        // The lock travels with the work, including any device-list refresh.
+        // Dropping the waiting request does not stop the blocking worker.
+        crate::blocking::run_blocking(label, move || {
+            let _guard = guard;
+            work(&pairing)
+        })
+        .await
+    }
+
+    pub(crate) fn refresh_after_unpair(&self) {
+        if let Some(store) = &self.managed_store {
+            if let Err(error) = store.refresh_unpaired_devices(fed_core::time::now_ms()) {
+                tracing::warn!(target: "callosum", %error, "could not refresh the unpaired device list; maintenance will retry");
+            }
+            store.management_signals.notify_device_configuration();
+        }
     }
 
     pub fn profile_path(&self) -> &std::path::Path {
@@ -235,24 +264,20 @@ async fn unpair_peer(pairing: Option<&Arc<LocalPairing>>, value: &Value) -> Hand
     let Some(pairing) = pairing.cloned() else {
         return error("fed_not_ready", "computer pairing is not ready yet");
     };
-    let guard = pairing.profile_writes.clone().lock_owned().await;
     let target = causes::target(&params.fingerprint, None);
-    // The blocking work keeps the profile lock until it really ends, even if
-    // this request is dropped while it runs.
-    let outcome = crate::blocking::run_blocking("computer unpair", move || {
-        let _guard = guard;
-        let result = unpair(&pairing.store, &params.fingerprint);
-        if result.is_ok() {
-            if let Some(store) = &pairing.managed_store {
-                if let Err(error) = store.refresh_unpaired_devices(fed_core::time::now_ms()) {
-                    tracing::warn!(target: "callosum", %error, "could not refresh the unpaired device list; maintenance will retry");
-                }
-                store.management_signals.notify_device_configuration();
+    let outcome = pairing
+        .run_profile_write("computer unpair", move |pairing| {
+            let result = unpair_in(
+                &pairing.store,
+                pairing.managed_store.as_deref(),
+                &params.fingerprint,
+            );
+            if result.is_ok() {
+                pairing.refresh_after_unpair();
             }
-        }
-        result
-    })
-    .await;
+            result
+        })
+        .await;
     match outcome {
         Ok(Ok(())) => response(json!({})),
         // A well-formed fingerprint that names nothing gets its own code, so

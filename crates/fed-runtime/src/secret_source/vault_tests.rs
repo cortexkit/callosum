@@ -847,24 +847,58 @@ fn vault_journals_and_push_keys_use_versioned_updates_and_deletes() {
 }
 #[test]
 fn vault_error_mapping_distinguishes_old_vault_from_absence() {
+    use crate::subc::vault_diagnostics::{VaultCallLog, VaultOperation};
     use cortexkit_claustrum_client::{
         decode_wire_error, CredentialErrorClass, CredentialResolverError, ModuleSecretError,
     };
+    use vault::live_vault_failure;
+    let log = fed_base::test_log::CapturedLog::up_to(tracing::Level::DEBUG);
+    let _capture = log.start();
     let old =
         decode_wire_error(br#"{"code":"unknown_method","message":"unknown module-secret method"}"#);
     assert_eq!(
-        VaultError::from(ModuleSecretError::Other(old)),
+        live_vault_failure(
+            &VaultCallLog::new(VaultOperation::ModuleSecretList),
+            ModuleSecretError::Other(old)
+        ),
         VaultError::TooOld
     );
     let absent = CredentialResolverError::new(CredentialErrorClass::CredentialAbsent, "not found");
     assert_eq!(
-        VaultError::from(ModuleSecretError::Other(absent)),
+        live_vault_failure(
+            &VaultCallLog::new(VaultOperation::ModuleSecretGet),
+            ModuleSecretError::Other(absent)
+        ),
         VaultError::Absent
     );
     assert_eq!(
-        VaultError::from(ModuleSecretError::VersionConflict),
+        live_vault_failure(
+            &VaultCallLog::new(VaultOperation::ModuleSecretPut),
+            ModuleSecretError::VersionConflict
+        ),
         VaultError::Conflict
     );
+    let unknown = decode_wire_error(br#"{"code":"synthetic_private_module_secret_code","message":"synthetic private module secret message"}"#);
+    for _ in 0..2 {
+        assert_eq!(
+            live_vault_failure(
+                &VaultCallLog::new(VaultOperation::ModuleSecretDelete),
+                ModuleSecretError::Other(unknown.clone())
+            ),
+            VaultError::Unavailable
+        );
+    }
+    let text = log.text();
+    for (operation, variant, code) in [
+        ("list", "other", "unknown_method"),
+        ("get", "other", "credential_absent"),
+        ("put", "version_conflict", "module_secret_version_conflict"),
+        ("delete", "other", "credential_unclassified"),
+    ] {
+        let fields = format!("module_code=claustrum operation_code=module_secret.{operation} error_variant_code={variant} code={code} elapsed_ms=");
+        assert_eq!(text.matches(&fields).count(), 1, "{text}");
+    }
+    assert!(!text.contains("synthetic"), "{text}");
 }
 #[test]
 fn vault_reader_cannot_refresh_away_a_journal_writer_version_conflict() {
@@ -1012,6 +1046,8 @@ fn vault_bound_bearer_is_rechecked_when_account_changes_while_live() {
 /// next start. A higher version is somebody else's write, and that one stays.
 #[test]
 fn a_vault_that_went_back_takes_the_newer_value() {
+    let log = fed_base::test_log::CapturedLog::up_to(tracing::Level::WARN);
+    let _capture = log.start();
     let conflict = Err(VaultError::Conflict.to_string());
     // The version in the vault when we write, after we saw version 5; whether somebody else
     // writes in between; and the version afterwards, if our value went in.
@@ -1070,6 +1106,9 @@ fn a_vault_that_went_back_takes_the_newer_value() {
         set(IDENTITY, there.filter(|version| *version != 5));
         assert_eq!(backend.write(IDENTITY, b"newer", true), conflict, "{case}");
     }
+    let text = log.text();
+    assert!(text.contains("the Credential Vault went back to an older state"));
+    assert!(!text.contains(DEVICE_TOKEN));
 }
 
 /// The same after a write whose answer got lost.

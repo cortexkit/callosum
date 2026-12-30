@@ -439,7 +439,7 @@ impl ChangeSignals {
         self
     }
 
-    fn mark_seen(&mut self) {
+    pub(crate) fn mark_seen(&mut self) {
         for signal in &mut self.0 {
             signal.mark_seen();
         }
@@ -450,6 +450,20 @@ impl ChangeSignals {
             return std::future::pending().await;
         }
         futures_util::future::select_all(self.0.iter_mut().map(|signal| signal.changed())).await;
+    }
+
+    pub(crate) async fn wait_to_refresh(
+        &mut self,
+        read_at: tokio::time::Instant,
+        interval: Duration,
+        backstop: Duration,
+    ) {
+        tokio::select! {
+            biased;
+            () = self.changed() => {}
+            () = tokio::time::sleep_until(read_at + backstop) => {}
+        }
+        tokio::time::sleep_until(read_at + interval).await;
     }
 }
 
@@ -485,13 +499,7 @@ where
             tokio::select! {
                 biased;
                 () = &mut ended => return HandlerOutcome::Streamed,
-                () = signals.changed() => {}
-                () = tokio::time::sleep_until(read_at + backstop) => {}
-            }
-            tokio::select! {
-                biased;
-                () = &mut ended => return HandlerOutcome::Streamed,
-                () = tokio::time::sleep_until(read_at + interval) => {}
+                () = signals.wait_to_refresh(read_at, interval, backstop) => {}
             }
         }
         // Seen before the read starts, so a change made during the read wakes

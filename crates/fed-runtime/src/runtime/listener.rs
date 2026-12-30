@@ -1,4 +1,11 @@
 use super::*;
+use crate::store::HubHelloAttempts;
+
+type ListenerSession<S> = (
+    PrefixedStream<S>,
+    crate::qr_pairing::Accepted,
+    Option<HubHelloAttempts>,
+);
 
 pub(super) struct ListenerHandoff {
     shutdown: CancellationToken,
@@ -39,7 +46,7 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
     probe_watch: &ProbeWatch,
     source_slot: &SourceSlot,
     pairing: Option<ListenerPairing<'_>>,
-) -> Result<Option<(PrefixedStream<S>, crate::qr_pairing::Accepted)>, ListenerHandshakeError> {
+) -> Result<Option<ListenerSession<S>>, ListenerHandshakeError> {
     // A connection that has not delivered its first record within
     // `LISTENER_PREFACE_TIMEOUT` is closed, releasing its half-open slots long
     // before the 10 s handshake timeout would.
@@ -61,6 +68,7 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
         return Err(ListenerHandshakeError::RateLimited);
     }
     let mut stream = PrefixedStream::new(preface, stream);
+    let mut hub_attempts = None;
     let session = if let Some(ListenerPairing {
         store,
         limits,
@@ -70,6 +78,17 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
         router,
     }) = pairing
     {
+        // The peer is still unknown. Sample the computer pairings only after
+        // the probe/rate checks, but before processing the first Noise record.
+        let snapshot_store = Arc::clone(&store);
+        hub_attempts = Some(
+            run_blocking("hub roles before accepted Noise", move || {
+                snapshot_store.hub_hello_attempts()
+            })
+            .await
+            .map_err(|error| ListenerHandshakeError::HubSnapshot(error.to_string()))?
+            .map_err(|error| ListenerHandshakeError::HubSnapshot(error.to_string()))?,
+        );
         let unpaired = router.inner.store.unpaired_device_candidates();
         match crate::qr_pairing::accept_direct(
             &mut stream,
@@ -135,7 +154,7 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
             remote_pairing: None,
         }
     };
-    Ok(Some((stream, session)))
+    Ok(Some((stream, session, hub_attempts)))
 }
 
 /// Tell a remembered device that its pairing ended. Gives the handshake back,
@@ -386,7 +405,7 @@ pub(super) async fn run_listener_with_pairing_limits(
             // response, but may still be logged locally. Recognized authorization
             // failures are conspicuous; malformed traffic remains debug-only.
             match result {
-                Ok(Ok(Some((stream, session)))) => {
+                Ok(Ok(Some((stream, session, hub_attempts)))) => {
                     // Held for as long as the connection, so the router's port
                     // mapping isn't replaced under a device that uses it.
                     let outside = probe_watch.outside_sessions().enter(addr);
@@ -421,8 +440,9 @@ pub(super) async fn run_listener_with_pairing_limits(
                             )
                             .await;
                         });
-                    } else {
-                        router.route_from_listener(stream.into_inner(), session.noise, outside, Arc::clone(&handoff));
+                    } else if let Some(hub_attempts) = hub_attempts {
+                        let attempt = hub_attempts.for_peer(session.noise.peer_static());
+                        router.route_from_listener(stream.into_inner(), session.noise, attempt, outside, Arc::clone(&handoff));
                     });
                 }
                 Ok(Ok(None)) => {
@@ -446,6 +466,10 @@ pub(super) async fn run_listener_with_pairing_limits(
                 Ok(Err(ListenerHandshakeError::Pairing(error))) => {
                     tracing::debug!(target: "runtime", address = %addr, %error,
                         "inbound handshake failed in the pairing listener");
+                }
+                Ok(Err(ListenerHandshakeError::HubSnapshot(error))) => {
+                    tracing::warn!(target: "runtime", address = %addr, %error,
+                        "could not capture the hub role before accepting a peer");
                 }
                 // Silent like the half-open caps: a line per refusal would let
                 // a flooding source write to the log at its own rate.

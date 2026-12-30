@@ -523,8 +523,8 @@ async fn fleet_carrier_queued_deny_survives_a_restart_before_and_after_it_reache
     }
 }
 
-#[test]
-fn fleet_carrier_repeated_deny_changes_nothing_and_its_id_stays_taken() {
+#[tokio::test]
+async fn fleet_carrier_repeated_deny_changes_nothing_and_its_id_stays_taken() {
     let fixture = Fixture::new();
     let carrier = &fixture.carrier;
     let store = &carrier.store;
@@ -537,8 +537,16 @@ fn fleet_carrier_repeated_deny_changes_nothing_and_its_id_stays_taken() {
     assert_eq!(queue(carrier, &first, true), QueuedDeny::Known);
     assert_eq!(queue(carrier, &other, false), QueuedDeny::IdTaken);
     let pending = store.fleet_publications(FLEET).unwrap().remove(0);
-    store
-        .fleet_record_published(FLEET, &pending, "deny.1", "hash")
+    let signer = MemorySigner(SigningKey::from_bytes(&[40; 32]));
+    install_self_key(carrier, &signer.0);
+    carrier
+        .publish_one(
+            &carrier.active().unwrap(),
+            fixture.bucket.as_ref(),
+            &signer,
+            &pending,
+        )
+        .await
         .unwrap();
     assert_eq!(queue(carrier, &first, false), QueuedDeny::Known);
     assert_eq!(queue(carrier, &other, false), QueuedDeny::IdTaken);
@@ -634,6 +642,7 @@ async fn fleet_carrier_deny_waits_for_a_vault_that_cannot_sign_it_yet() {
         let deny = deny(1, Computers::Fleet, ISSUER);
         let mut fixture = Fixture::new();
         let vault = ScriptedVault::new(Some(code));
+        install_self_key(&fixture.carrier, &vault.inner.0);
         Arc::get_mut(&mut fixture.carrier).unwrap().signer = Some(vault.clone());
         queue(&fixture.carrier, &deny, false);
         let stop = CancellationToken::new();

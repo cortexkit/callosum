@@ -210,6 +210,11 @@ mod logger_name_tests {
         ),
         ("ledger.rs", include_str!("ledger.rs"), "ledger"),
         (
+            "pair_join.rs",
+            include_str!("pair_join.rs"),
+            "secret-source",
+        ),
+        (
             "main.rs",
             include_str!("../../fed-module/src/main.rs"),
             "callosum",
@@ -291,6 +296,11 @@ mod logger_name_tests {
             "secret-source",
         ),
         (
+            "secret_source/vault.rs",
+            include_str!("secret_source/vault.rs"),
+            "secret-source",
+        ),
+        (
             "reachability.rs",
             include_str!("reachability.rs"),
             "reachability",
@@ -317,6 +327,11 @@ mod logger_name_tests {
             "store",
         ),
         ("subc.rs", include_str!("subc.rs"), "subc"),
+        (
+            "subc/vault_diagnostics.rs",
+            include_str!("subc/vault_diagnostics.rs"),
+            "subc",
+        ),
         (
             "subscription.rs",
             include_str!("subscription.rs"),

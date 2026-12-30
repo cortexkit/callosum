@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use super::{
-    inventory::judge_removal,
+    inventory::{judge_removal, named_computer, RemovalCheck},
     protocol::{decode_any, decode_held, held_by_guards, Meta, PERMISSIONS},
     status::verify_slot,
     Bucket, BucketWriteError, FleetBucket, FleetCarrier, FleetLease, FleetSignature, FleetSigner,
@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     blocking::run_blocking,
-    store::FleetPublication,
+    store::{FleetPublication, FleetRemoval},
     subc::{ConsumerDispatchShared, LocalManagementCall, VAULT_MODULE_ID},
 };
 
@@ -311,17 +311,23 @@ impl FleetCarrier {
         ended
     }
 
-    /// Whether this container on the hub is the pending record itself, with a valid
-    /// signature of this computer. Then an earlier try has published it, and only the
-    /// note of that got lost.
+    /// Whether the hub holds the pending record and payload signed by this computer.
     async fn is_published(
         self: &Arc<Self>,
         lease: &FleetLease,
         pending: &FleetPublication,
+        record: &Record,
         container: &[u8],
     ) -> Result<bool, PublishError> {
         let carrier = self.clone();
-        let (fleet, canonical) = (lease.id.clone(), pending.value.clone());
+        let Some(machine) = named_computer(&self.machine, record).map(str::to_owned) else {
+            return Ok(false);
+        };
+        let (fleet, canonical, payload) = (
+            lease.id.clone(),
+            pending.value.clone(),
+            pending.payload.clone(),
+        );
         let container = container.to_vec();
         run_blocking("check a published fleet record", move || {
             let book = carrier.book()?;
@@ -329,7 +335,8 @@ impl FleetCarrier {
             let context = Context {
                 expected_kinds: PERMISSIONS,
                 fleet_id: &fleet,
-                machine_id: &carrier.machine,
+                // Verification checks signatures from the perspective of a recipient.
+                machine_id: &machine,
                 now_ms: fed_core::time::now_ms(),
                 keys: &keys,
                 first_apply: false,
@@ -340,7 +347,9 @@ impl FleetCarrier {
             let is_ours = matches!(&verified.signer,
                 Signer::Computer { box_id } if *box_id == carrier.machine);
             let record = verified.record.canonical_bytes();
-            Ok(is_ours && record.is_ok_and(|record| record == canonical))
+            Ok(is_ours
+                && record.is_ok_and(|record| record == canonical)
+                && verified.payload == payload)
         })
         .await
         .map_err(|error| PublishError::Retry(error.to_string()))?
@@ -374,15 +383,23 @@ impl FleetCarrier {
                         .map_err(PublishError::Retry)?
                         .and_then(|entry| entry.bytes);
                     let is_published = match &slot {
-                        Some(bytes) => self.is_published(lease, pending, bytes).await?,
+                        Some(bytes) => self.is_published(lease, pending, &record, bytes).await?,
                         None => false,
                     };
                     let bytes = match slot {
                         Some(bytes) if is_published => bytes,
-                        slot => self
-                            .publish_removal(lease, bucket, signer, pending, &record, &key)
-                            .await
-                            .map_err(|error| never_signed(error, pending, slot.is_none()))?,
+                        slot => {
+                            let bytes = self
+                                .publish_removal(lease, bucket, signer, pending, &record, &key)
+                                .await
+                                .map_err(|error| never_signed(error, pending, slot.is_none()))?;
+                            if !self.is_published(lease, pending, &record, &bytes).await? {
+                                return Err(PublishError::Retry(
+                                    "could not verify the published fleet removal".into(),
+                                ));
+                            }
+                            bytes
+                        }
                     };
                     (None, bytes, key)
                 }
@@ -398,24 +415,31 @@ impl FleetCarrier {
             run_blocking("acknowledge fleet publication", move || {
                 let saved = carrier.while_current(&lease, || {
                     if lease.cancelled.is_cancelled() {
-                        return Ok(());
+                        return Ok(false);
                     }
                     if let Some(revision) = revision {
                         carrier
                             .store
                             .fleet_answer_published(&lease.id, &pending, revision, &bytes)
+                            .map(|()| true)
                     } else {
                         carrier.store.fleet_record_published(
                             &lease.id,
                             &pending,
                             &key,
                             &fingerprint(&bytes),
+                            &bytes,
                         )
                     }
                 });
                 if let Some(saved) = saved {
-                    saved.map_err(|error| PublishError::Retry(error.to_string()))?;
-                    carrier.signal();
+                    if saved.map_err(|error| PublishError::Retry(error.to_string()))? {
+                        carrier.signal();
+                        // A new watch snapshot or deletion can trigger a pass before the copy is saved.
+                        if revision.is_none() && carrier.hub_lacks(&key) == Some(true) {
+                            carrier.republish.notify_one();
+                        }
+                    }
                 }
                 Ok(())
             })
@@ -646,23 +670,66 @@ impl FleetCarrier {
                 None => return Ok(false),
             }
             let (carrier, lease_, key_) = (self.clone(), lease.clone(), key.clone());
-            let container = run_blocking("read a kept removal", move || {
-                let container = carrier
-                    .store
-                    .fleet_removal_container(&lease_.id, &key_, &hash)
-                    .map_err(|error| error.to_string())?;
-                // The signer's key can have come since, and show a forgery. Its
-                // key in the bucket belongs to the genuine record.
-                let now = fed_core::time::now_ms();
-                let refused = match &container {
-                    Some(bytes) if !verified => {
-                        judge_removal(&lease_, &carrier.book()?, now, &carrier.machine, bytes)
-                            .is_none()
+            let container = run_blocking(
+                "read a kept removal",
+                move || -> Result<Option<Vec<u8>>, String> {
+                    let container = carrier
+                        .store
+                        .fleet_removal_container(&lease_.id, &key_, &hash)
+                        .map_err(|error| error.to_string())?;
+                    let Some(bytes) = container else {
+                        return Ok(None);
+                    };
+                    if verified {
+                        return Ok(Some(bytes));
                     }
-                    _ => false,
-                };
-                Ok::<_, String>(container.filter(|_| !refused))
-            })
+                    // A new key can verify the removal or expose a forgery, even
+                    // if the hub lost the container before the key arrived.
+                    let Some((check, record)) = judge_removal(
+                        &lease_,
+                        &carrier.book()?,
+                        fed_core::time::now_ms(),
+                        &carrier.machine,
+                        &key_,
+                        &bytes,
+                    ) else {
+                        return Ok(None);
+                    };
+                    let keep = |rows, rejected| {
+                        carrier
+                            .while_current(&lease_, || {
+                                carrier
+                                    .store
+                                    .fleet_keep_removals(&lease_.id, rows, rejected)
+                            })
+                            .ok_or("fleet changed")?
+                            .map_err(|error| error.to_string())
+                    };
+                    match check {
+                        RemovalCheck::Held => Ok(Some(bytes)),
+                        RemovalCheck::Rejected => {
+                            keep(&[], &[(key_.as_str(), hash.as_str())])?;
+                            Ok(None)
+                        }
+                        RemovalCheck::Verified => {
+                            let canonical = record
+                                .canonical_bytes()
+                                .map_err(|error| error.to_string())?;
+                            keep(
+                                &[FleetRemoval {
+                                    key: &key_,
+                                    hash: &hash,
+                                    record_digest: Some(&fingerprint(&canonical)),
+                                    container: &bytes,
+                                    is_checked: true,
+                                }],
+                                &[],
+                            )?;
+                            Ok(Some(bytes))
+                        }
+                    }
+                },
+            )
             .await
             .map_err(|error| error.to_string())??;
             let Some(container) = container else { continue };

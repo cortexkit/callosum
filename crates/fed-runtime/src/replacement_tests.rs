@@ -296,7 +296,7 @@ fn question_and_health_summary_texts() {
         same_key: false,
     };
     let sentence = health_summary(&named).unwrap();
-    assert_eq!(sentence, "This computer was replaced by another of your computers on 26 December. Its Fonsos work there now. To keep this one as a new computer, run ck callosum keep-as-new.");
+    assert_eq!(sentence, "This computer was replaced by another of your computers on 26 December. Keep using the other computer. Keeping this one as new can delete Fonsos and chats here.");
     assert!(sentence.chars().count() <= 200);
     assert_eq!(
         health_summary(&Replacement {
@@ -706,7 +706,7 @@ async fn sign_out_writes_row_and_sign_out_together_and_kept_survives() {
     assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
     assert_eq!(
         summary.as_deref(),
-        Some("This computer was replaced by another of your computers on 26 December. Its Fonsos work there now. To keep this one as a new computer, run ck callosum keep-as-new.")
+        Some("This computer was replaced by another of your computers on 26 December. Keep using the other computer. Keeping this one as new can delete Fonsos and chats here.")
     );
     assert_eq!(metrics["account"], "device_removed");
     // A fault still shows on a replaced computer.

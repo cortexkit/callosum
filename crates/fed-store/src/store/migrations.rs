@@ -1,5 +1,25 @@
 use super::*;
 
+// Select the provenance before running any migration, but insert it in the
+// transaction that creates the recovery tables and records the schema version.
+macro_rules! permission_recovery_step {
+    ($existing_store:literal) => {
+        Migration {
+            version: PERMISSION_RECOVERY_SCHEMA,
+            statements: concat!(
+                include_str!("permission_recovery.sql"),
+                "INSERT INTO permission_recovery_schema VALUES (0, '",
+                env!("CARGO_PKG_VERSION"),
+                "', ",
+                $existing_store,
+                ");"
+            ),
+        }
+    };
+}
+
+pub(super) const PERMISSION_RECOVERY_EXISTING_STEP: Migration = permission_recovery_step!(1);
+
 pub(super) const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -2698,6 +2718,8 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             END;
         ",
     },
+    // An older binary cannot serve while ignoring a permission hold.
+    permission_recovery_step!(0),
     Migration {
         version: REMOVAL_OTHER_SCHEMA,
         statements: "
@@ -2751,6 +2773,19 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
         version: HUB_MOVE_PENDING_SCHEMA,
         because: "Older programs ignore the table, and the hold that its key names expires by itself. A key that is still there when a newer program runs again can only cancel that same hold, never a later one. The table changes no choice and grants no trust.",
     },
+    HarmlessStep {
+        version: REMOVAL_OTHER_SCHEMA,
+        because: "Older programs ignore the table and neither start nor finish a removal. The account service decides one that was already sent, and its device list tells every version. A newer program picks an unfinished row up again and asks for the outcome. The table grants no trust.",
+    },
 ];
 
 pub(super) const CHAIN: MarkedChain<'static> = MarkedChain::new(MIGRATIONS, HARMLESS);
+
+/// The chain of a program from before the given step.
+#[cfg(test)]
+pub(super) fn chain_before(version: u32) -> MarkedChain<'static> {
+    MarkedChain::new(
+        &MIGRATIONS[..MIGRATIONS.partition_point(|step| step.version < version)],
+        &HARMLESS[..HARMLESS.partition_point(|step| step.version < version)],
+    )
+}

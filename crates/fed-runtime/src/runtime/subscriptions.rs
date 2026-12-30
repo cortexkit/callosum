@@ -42,7 +42,9 @@ impl crate::subscription::SubscriptionAuthority for SessionSubscriptionAuthority
     }
 
     fn serving_gate_open(&self) -> bool {
-        !self.admission.membership_refused() && !self.admission.is_rotating()
+        !self.admission.membership_refused()
+            && !self.admission.is_rotating()
+            && !self.admission.phone_leave_fenced()
     }
 
     fn still_exposed(
@@ -57,6 +59,11 @@ impl crate::subscription::SubscriptionAuthority for SessionSubscriptionAuthority
             .map_err(|code| {
                 if code == crate::forwarder::FED_NOT_READY {
                     crate::subscription::FED_TARGET_UNAVAILABLE
+                } else if module == crate::consent_key::MODULE
+                    && op == phone_management::WATCH
+                    && matches!(code, "fed_session_closed" | "fed_admission_fenced")
+                {
+                    code
                 } else {
                     crate::subscription::FED_NOT_EXPOSED
                 }
@@ -141,6 +148,11 @@ pub(super) fn session_subscription_relay(
             offered_features
                 .iter()
                 .any(|feature| feature == fed_core::session::FEATURE_PRESENCE_WORDS_V1),
+        )
+        .with_presence_results(
+            offered_features
+                .iter()
+                .any(|feature| feature == fed_core::session::FEATURE_PRESENCE_RESULT_V1),
         )
         .with_shared_memo(shared.health.serving_subscriptions()),
     );

@@ -126,7 +126,10 @@ impl PeerAdmission {
         facts: &ShareFacts,
         expected: Option<&ShareAuthority>,
     ) -> Result<ShareAuthority, &'static str> {
-        if crate::restore_status::is_operation(module, method) {
+        if crate::restore_status::is_operation(module, method)
+            || super::phone_management::operation(module, CallSurfaceKind::Management, method)
+                .is_some()
+        {
             return Err("fed_not_exposed");
         }
         let _barrier = self.local_membership.admission_barrier();
@@ -700,7 +703,9 @@ async fn call(
     let canonical = match if framed {
         crate::forwarder::canonicalize_framed_management_body(&body)
     } else {
-        crate::forwarder::ManagementSurface.canonicalize(&body)
+        crate::forwarder::ManagementSurface
+            .canonicalize(&body)
+            .or_else(|error| super::phone_management::malformed_call(&module, &body).ok_or(error))
     } {
         Ok(canonical) => canonical,
         Err(_) => {

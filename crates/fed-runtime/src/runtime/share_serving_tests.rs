@@ -150,6 +150,11 @@ impl Phone {
     ) -> Self {
         let (mut stream, mut server) = tokio::io::duplex(1 << 20);
         let pinned = [phone.public()];
+        let hub_attempt = context
+            .shared
+            .store
+            .hub_hello_attempt(phone.public())
+            .unwrap();
         let (noise, server_noise) = tokio::join!(
             initiate(
                 &mut stream,
@@ -168,6 +173,7 @@ impl Phone {
         }
         hello["max_in_flight"] = serde_json::json!(1);
         let raw = RawConnection {
+            hub_attempt,
             stream: server,
             noise: server_noise.unwrap(),
             local_attempt_id: None,
@@ -208,6 +214,11 @@ impl Phone {
     async fn open_with_library(context: &SessionPreparation, phone: &DeviceKeypair) -> Self {
         let (mut stream, mut server) = tokio::io::duplex(1 << 20);
         let pinned = [phone.public()];
+        let hub_attempt = context
+            .shared
+            .store
+            .hub_hello_attempt(phone.public())
+            .unwrap();
         let (noise, server_noise) = tokio::join!(
             initiate(
                 &mut stream,
@@ -218,6 +229,7 @@ impl Phone {
         );
         let mut noise = noise.unwrap();
         let raw = RawConnection {
+            hub_attempt,
             stream: Box::new(server),
             noise: server_noise.unwrap(),
             local_attempt_id: None,
@@ -818,17 +830,31 @@ async fn share_exposure_checks_body_method_and_share_profile_then_fences_again()
     {
         use crate::restore_status::{READ, TODO_SET, WATCH};
         let control = "callosum.share_probe";
-        let entries: Arc<[ExposeEntry]> = [control, READ, WATCH, TODO_SET]
+        let blocked = [
+            READ,
+            WATCH,
+            TODO_SET,
+            "callosum.computer_page_read",
+            "callosum.computer_page_watch",
+            "callosum.phone_rename",
+            "callosum.phone_introduce",
+            "callosum.phone_unpair",
+            "callosum.phone_leave",
+        ];
+        let entries: Arc<[ExposeEntry]> = [control]
+            .into_iter()
+            .chain(blocked)
             .map(|name| ExposeEntry::Operation {
                 module: "callosum".into(),
                 operation: name.into(),
             })
-            .to_vec()
+            .collect::<Vec<_>>()
             .into();
-        let mut state = h.admission.lock_state();
-        state.static_expose = entries.clone();
-        state.share_operations = entries;
-        drop(state);
+        {
+            let mut state = h.admission.lock_state();
+            state.static_expose = entries.clone();
+            state.share_operations = entries;
+        }
         let check = |method| {
             h.admission.share_authorize(
                 &session.peer,
@@ -842,11 +868,29 @@ async fn share_exposure_checks_body_method_and_share_profile_then_fences_again()
             check(control).is_ok(),
             "the configured share list otherwise grants the call"
         );
-        for method in [READ, WATCH, TODO_SET] {
+        for method in blocked {
             assert!(
                 matches!(check(method), Err("fed_not_exposed")),
-                "restore operation {method} must not go through a share connection"
+                "{method} must not go through a share connection"
             );
+        }
+        for (seq, body) in [
+            (
+                33,
+                &br#"{"method":"callosum.phone_rename","params":{"name":"Lab"}}"#[..],
+            ),
+            (
+                34,
+                &br#"{"method":"callosum.phone_rename","params":[]}"#[..],
+            ),
+        ] {
+            phone
+                .send(
+                    &share_call_header(&share_id(seq), "callosum").unwrap(),
+                    body,
+                )
+                .await;
+            error(&phone.next().await, "fed_not_exposed", true);
         }
     }
     h.admission.lock_state().static_expose = vec![operation("messages.send")].into();
@@ -869,6 +913,94 @@ async fn share_exposure_checks_body_method_and_share_profile_then_fences_again()
         0,
         "final dispatch fence must reject captured authority"
     );
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test]
+async fn share_serving_cannot_use_the_phone_management_catalog_calls_or_subscriptions() {
+    let operations = [
+        "callosum.computer_page_read",
+        "callosum.computer_page_watch",
+        "callosum.phone_rename",
+        "callosum.phone_introduce",
+        "callosum.phone_unpair",
+        "callosum.phone_leave",
+    ];
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    let expose: Arc<[_]> = operations
+        .map(|name| ExposeEntry::Operation {
+            module: "callosum".into(),
+            operation: name.into(),
+        })
+        .into();
+    {
+        let mut state = h.admission.lock_state();
+        state.static_expose = expose.clone();
+        state.share_operations = expose;
+    }
+    let catalog = sender_local_catalog(
+        2,
+        vec![sender_local_module(
+            "callosum".into(),
+            Vec::new(),
+            operations.map(str::to_owned).to_vec(),
+        )],
+    );
+    context
+        .shared
+        .catalog_tx
+        .send_replace(Some(Ok(Arc::new(catalog))));
+
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    // The local catalog names all six methods, but share readiness and the
+    // results below must arrive with no catalog frames of their own.
+    for (i, method) in operations.into_iter().enumerate() {
+        let params = if i % 2 == 0 {
+            serde_json::json!([])
+        } else {
+            serde_json::json!({})
+        };
+        let body = serde_json::json!({"method": method, "params": params});
+        phone
+            .send(
+                &share_call_header(&share_id(i as u64 + 1), "callosum").unwrap(),
+                body.to_string().as_bytes(),
+            )
+            .await;
+        error(&phone.next().await, "fed_not_exposed", true);
+    }
+    drop(phone);
+
+    for op in operations {
+        let mut phone = Phone::open_with_features(
+            &context,
+            &h.phone_keypair,
+            false,
+            Some("share"),
+            &HelloAnnouncement::default(),
+            &[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1],
+        )
+        .await;
+        phone.ready().await;
+        let header = fed_core::frame::subscription_header(&FedHeader::Subscribe {
+            id: 1,
+            module: "callosum".into(),
+            op: op.into(),
+        })
+        .unwrap();
+        // Share has no subscription protocol, even if the client announces
+        // support. An ordinary subscription frame closes the connection.
+        phone.send(&header, b"{}").await;
+        let closed = phone.next().await;
+        assert!(
+            matches!(&closed.header, FedHeader::Bye { code, .. } if code == "fed_protocol_violation"),
+            "{op}: {closed:?}"
+        );
+    }
+    assert_eq!(dispatch.dispatched_calls(), 0);
     drop(session);
     h.cleanup();
 }

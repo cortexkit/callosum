@@ -6,6 +6,9 @@ use crate::presence::{self, PresenceRegistry};
 use subc_protocol::approver::{ApproverAlg, ApproverKey, ApproverKind};
 use subc_protocol::session::{PresenceOutcome, PresenceRequest};
 
+#[path = "phone_management_tests.rs"]
+mod phone_management_tests;
+
 /// A peer session's serving side for the phone consent-key operations: the
 /// production `PeerDispatch` over a disconnected consumer (so anything
 /// forwarded to the daemon is counted), with the in-process service
@@ -14,7 +17,7 @@ struct ConsentPeer {
     harness: Harness,
     session: PeerSession,
     dispatch: Arc<ConsumerDispatchShared>,
-    forwarder: Forwarder<PeerDispatch>,
+    forwarder: Arc<Forwarder<PeerDispatch>>,
     output: mpsc::Receiver<OutboundCallFrame>,
     events: mpsc::Receiver<SessionEvent>,
     offers: Arc<RecordingOffers>,
@@ -38,14 +41,30 @@ impl ConsentPeer {
     }
 
     fn with_exposure(
-        mut harness: Harness,
+        harness: Harness,
         class: Option<DeviceClass>,
         release_build: bool,
         exposure: &[ExposeEntry],
     ) -> Self {
+        Self::with_exposure_and_dispatch(
+            harness,
+            class,
+            release_build,
+            exposure,
+            ConsumerDispatchShared::disconnected(),
+        )
+    }
+
+    fn with_exposure_and_dispatch(
+        mut harness: Harness,
+        class: Option<DeviceClass>,
+        release_build: bool,
+        exposure: &[ExposeEntry],
+        dispatch: Arc<ConsumerDispatchShared>,
+    ) -> Self {
         let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
         let (mut session, events, dispatch, _link) =
-            harness.peer_session_with_catalog_and_exposure(None, None, exposure, catalog);
+            harness.peer_session_with_dispatch(None, None, exposure, catalog, dispatch);
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = class;
         harness.admission.lock_state().roster_entry = Some(entry.clone());
@@ -150,7 +169,7 @@ impl ConsentPeer {
             harness,
             session,
             dispatch,
-            forwarder,
+            forwarder: Arc::new(forwarder),
             output,
             events,
             offers,
@@ -1736,8 +1755,10 @@ async fn presence_any_watch_tolerates_non_opt_in_params_and_keeps_caller_admissi
 }
 
 #[tokio::test]
-async fn presence_watch_marks_and_words_depend_on_this_sessions_hello() {
-    use fed_core::session::{FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_WORDS_V1};
+async fn presence_watch_members_depend_on_this_sessions_hello() {
+    use fed_core::session::{
+        FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_RESULT_V1, FEATURE_PRESENCE_WORDS_V1,
+    };
 
     for (features, params, marks) in [
         (&[][..], br#"{"marks":true}"#.as_slice(), false),
@@ -1754,6 +1775,16 @@ async fn presence_watch_marks_and_words_depend_on_this_sessions_hello() {
         (
             &[FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_WORDS_V1][..],
             br#"{"marks":true,"words":true}"#.as_slice(),
+            true,
+        ),
+        (
+            &[FEATURE_PRESENCE_MARKS_V1][..],
+            br#"{"marks":true,"results":true}"#.as_slice(),
+            false,
+        ),
+        (
+            &[FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_RESULT_V1][..],
+            br#"{"marks":true,"results":true}"#.as_slice(),
             true,
         ),
         (

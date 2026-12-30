@@ -57,7 +57,7 @@ async fn desktop_approval_local_key_requires_the_stamp_and_a_real_operator_answe
         &device,
         peer,
         None,
-        "approve\napprove\ndecline\n",
+        "approve-interactively\napprove-interactively\ndecline\n",
         |_| {},
     )
     .await;

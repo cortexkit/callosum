@@ -784,7 +784,7 @@ pub(crate) fn device_class_identity(
 
 /// The deduplication key of the last catalog snapshot a session sent; see
 /// `PeerSession::sent_catalog_key`.
-pub(super) type SentCatalogKey = ((u64, u64, u64), bool, bool, bool, bool);
+pub(super) type SentCatalogKey = ((u64, u64, u64), bool, bool, bool, bool, bool);
 
 pub(super) struct SentCatalog {
     key: SentCatalogKey,
@@ -982,6 +982,12 @@ impl PeerSession {
         if let Some(offers) = batch_offers() {
             self.subscriptions.set_batch_offers(offers);
         }
+        let phone_management = phone_management::PhoneManagement::for_session(&self);
+        if self.negotiated.peer_supports_subscriptions() {
+            if let Some(service) = phone_management.clone() {
+                self.subscriptions.set_phone_management(service);
+            }
+        }
         let mut close_reason: CloseReason;
 
         // Serving side: the forwarder for this peer's inbound calls.
@@ -1000,6 +1006,7 @@ impl PeerSession {
             .with_federated_peer(peer.public_key)
             .with_release_proof(&self.release_build)
             .with_pairing_counter(self.pairing_counter)
+            .with_phone_management(phone_management)
             .with_approver_offer_session(approver_offer_session.clone())
             .with_batch_offers(batch_offers())
             .with_own_declared_operations(declared_operations::OwnDeclaredOperations::new(
@@ -1447,15 +1454,28 @@ impl PeerSession {
             true,
             body_omitted,
         );
-        let _ = self
-            .handle
-            .send(OutboundFrame {
-                header_json: header,
-                body,
-            })
-            .await;
-        // Releasing this guard is the membership drain's wire-handoff signal.
-        drop(wire_handoff);
+        let frame = OutboundFrame {
+            header_json: header,
+            body,
+        };
+        if wire_handoff
+            .as_ref()
+            .is_some_and(|guard| guard.waits_for_write())
+        {
+            let handle = self.handle.clone();
+            tokio::spawn(async move {
+                // A stuck writer must not delay teardown for independent causes.
+                // This handle is tied to the departing transport, not its replacement.
+                if let Ok(written) = handle.send_tracked(frame).await {
+                    let _ = written.await;
+                }
+                drop(wire_handoff);
+            });
+        } else {
+            let _ = self.handle.send(frame).await;
+            // Releasing this guard is the membership drain's wire-handoff signal.
+            drop(wire_handoff);
+        }
     }
 
     pub(super) async fn drain_forwarder_outputs_until(
@@ -2015,7 +2035,8 @@ impl PeerSession {
         }
         #[cfg(test)]
         self.snapshot_build_attempts.fetch_add(1, Ordering::Relaxed);
-        let (_, offer_consent_key, hold_vault, _, offer_own_declared) = catalog_key;
+        let (_, offer_consent_key, hold_vault, _, offer_own_declared, offer_phone_management) =
+            catalog_key;
         let class = authority.device_class;
         let mut static_expose: Vec<_> = authority
             .static_expose
@@ -2106,7 +2127,7 @@ impl PeerSession {
                 });
             crate::consent_key::add_management_operations(&mut body_value, version, rows);
         }
-        if offer_consent_key || offer_own_declared {
+        {
             let version = local
                 .modules
                 .iter()
@@ -2136,6 +2157,12 @@ impl PeerSession {
                     self.negotiated.peer_supports_subscriptions(),
                 );
             }
+            phone_management::project_catalog(
+                &mut body_value,
+                version,
+                offer_phone_management,
+                self.negotiated.peer_supports_subscriptions(),
+            );
         }
         let full_body =
             serde_json::to_vec(&body_value).expect("snapshot serialization cannot fail");
@@ -2310,6 +2337,18 @@ impl PeerSession {
         };
         let verified_management =
             authority.effective_verified && self.negotiated.peer_supports_mgmt();
+        let offer_phone_management = if verified_management
+            && !authority.exposure_indeterminate
+            && authority.device_class == Some(DeviceClass::Phone)
+            && self.release_build.level().carries_mark()
+        {
+            match phone_management::PhoneManagement::for_session(self) {
+                Some(service) => service.admitted().await,
+                None => false,
+            }
+        } else {
+            false
+        };
         (
             authority.catalog_key(local_generation),
             verified_management
@@ -2323,6 +2362,7 @@ impl PeerSession {
                     authority.device_class,
                     declared_operations::OWN_READ,
                 ),
+            offer_phone_management,
         )
     }
 
@@ -2610,6 +2650,15 @@ impl PeerSession {
                     }
                     return PeerSessionState::Active;
                 };
+                if self.link.admission.phone_leave_fenced() {
+                    self.refuse_inbound_call(
+                        &call,
+                        "fed_admission_fenced",
+                        "serving session no longer admits calls",
+                    )
+                    .await;
+                    return PeerSessionState::Active;
+                }
                 #[cfg(test)]
                 self.shared
                     .store

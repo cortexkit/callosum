@@ -8,6 +8,24 @@ pub(in crate::store) fn undo_paired_device_schema_fixture(
     // migration log. Undo the schema changes their replay will reapply.
     conn.execute_batch(
         "DROP TABLE device_removal_other_operations;
+         DROP TABLE permission_recovery_questions;
+         DROP TABLE permission_recovery_debts;
+         DROP TABLE permission_recovery_conflict_overflow;
+         DROP TABLE permission_recovery_conflicts;
+         DROP TABLE permission_recovery_skip_overflow;
+         DROP TABLE permission_recovery_skips;
+         DROP TABLE permission_recovery_intents;
+         DROP TABLE permission_recovery_acks;
+         DROP TABLE permission_recovery_guards;
+         DROP TABLE permission_recovery_holds;
+         DROP TABLE permission_recovery_overrides;
+         DROP TABLE permission_recovery_done;
+         DROP TABLE permission_recovery_containers;
+         DROP TABLE permission_recovery_receipts;
+         DROP TABLE permission_recovery_pages;
+         DROP TABLE permission_recovery_starts;
+         DROP TABLE permission_recovery_incidents;
+         DROP TABLE permission_recovery_schema;
          ALTER TABLE rdv_tombstones DROP COLUMN removal_self;
          ALTER TABLE rdv_tombstones DROP COLUMN removal_binding;
          DROP TRIGGER direct_phone_pairing_roster_delete;

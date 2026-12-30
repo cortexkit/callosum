@@ -88,7 +88,7 @@ use tokio_util::sync::CancellationToken;
 use crate::blocking::run_blocking;
 use crate::listener_rate::{admit_inbound, SourceLimits, SourceSlot};
 pub(crate) use crate::store::ExposureProvenance;
-use crate::store::{RosterCasCommit, RosterRetryCommit};
+use crate::store::{HubHelloAttempt, RosterCasCommit, RosterRetryCommit};
 
 #[cfg(test)]
 use crate::{
@@ -146,7 +146,7 @@ enum RemoteEndpoint {
 trait SessionStream: AsyncRead + AsyncWrite + Unpin + Send {}
 
 type BoxedSessionStream = Box<dyn SessionStream>;
-type AcceptedConnection = (BoxedSessionStream, NoiseSession, RemoteEndpoint);
+type AcceptedConnection = RawConnection;
 
 #[cfg(any(test, feature = "fault-hooks"))]
 use crate::store::FaultPoint;
@@ -302,10 +302,13 @@ pub struct Shared {
     pub keypair: Arc<DeviceKeypair>,
     pub remote_pairing: std::sync::OnceLock<Arc<crate::remote_pair_runtime::RemotePairHub>>,
     pub secrets: std::sync::OnceLock<Arc<crate::secret_source::SecretSource>>,
+    pub local_pairing: std::sync::OnceLock<Arc<crate::computer_pairing::LocalPairing>>,
     pub profile: Profile,
     pub store: Arc<FedStore>,
     /// Live roster projection shared by every peer runtime and control path.
     pub roster: Arc<RosterAuthority>,
+    /// Account removals enforced by the router before the store records them.
+    pub transient_tombstones: Arc<TransientTombstones>,
     /// Shared local account/org membership authority consumed by every peer.
     pub local_membership: Arc<LocalMembershipAuthority>,
     /// Durable org-domain authority. Its admission gate stays closed while
@@ -487,6 +490,8 @@ pub struct HealthState {
     /// The sessions to rotate when this machine's own key record changes.
     /// It lives here for the same reason as `own_key_record`.
     own_record_sessions: Arc<OwnRecordSessions>,
+    hub_sessions: hub_sessions::HubSessions,
+    hub_move_notification_failures: StdMutex<hub_move::NotificationFailures>,
     /// Bumped whenever a paired computer's re-exported providers or its away
     /// state change, which wakes `callosum.remote_providers_watch`. It lives
     /// here because every peer's admission already holds this value.
@@ -597,7 +602,7 @@ struct OwnRecordSession {
 }
 
 struct OwnKeyWatchFallback {
-    reason: String,
+    category: &'static str,
     retry_after: Duration,
 }
 
@@ -766,6 +771,8 @@ pub struct PeerHealthEntry {
     /// taking the health snapshot's peer-map lock. Zero serializes as null.
     #[serde(serialize_with = "serialize_last_seen")]
     last_seen_unix_ms: Arc<AtomicU64>,
+    #[serde(skip)]
+    pairing_counter: Option<u64>,
     /// Unix ms of the dormant reconnect deadline, present only while dormant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deadline_unix_ms: Option<u64>,
@@ -986,6 +993,8 @@ enum PeerOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PeerMembershipStatus {
     Allowed,
+    /// The leave retirement removed the row, but its terminal can still drain.
+    Leaving,
     Unpaired,
     /// The account doesn't list the device any more.
     Removed,
@@ -1031,10 +1040,49 @@ pub struct AcceptRouter {
     inner: Arc<AcceptRouterInner>,
 }
 
+#[derive(Default)]
+pub struct TransientTombstones(StdMutex<HashMap<PublicKey, TransientTombstoneState>>);
+
+impl TransientTombstones {
+    fn allows(&self, key: PublicKey) -> bool {
+        crate::lock_poison::lock_or_refuse(&self.0).is_ok_and(|tombstones| {
+            !tombstones
+                .get(&key)
+                .is_some_and(TransientTombstoneState::is_active)
+        })
+    }
+
+    fn allows_without_waiting(&self, key: PublicKey) -> bool {
+        // Retirement already holds the journal and store transaction. Refuse
+        // on contention or poison instead of waiting for a removal publisher.
+        self.0.try_lock().is_ok_and(|tombstones| {
+            !tombstones
+                .get(&key)
+                .is_some_and(TransientTombstoneState::is_active)
+        })
+    }
+
+    fn active_keys(&self) -> Option<HashSet<PublicKey>> {
+        let tombstones = crate::lock_poison::lock_or_refuse(&self.0).ok()?;
+        Some(
+            tombstones
+                .iter()
+                .filter_map(|(key, state)| state.is_active().then_some(*key))
+                .collect(),
+        )
+    }
+}
+
 #[derive(Debug, Default)]
 struct TransientTombstoneState {
     legacy: bool,
     generations: BTreeMap<u64, BTreeSet<String>>,
+}
+
+impl TransientTombstoneState {
+    fn is_active(&self) -> bool {
+        self.legacy || !self.generations.is_empty()
+    }
 }
 
 #[derive(Clone)]
@@ -1092,7 +1140,7 @@ struct AcceptRouterInner {
     senders: StdMutex<HashMap<PublicKey, mpsc::Sender<AcceptedConnection>>>,
     inbound_accept_drop_logs: StdMutex<InboundAcceptDropLogs>,
     unpaired_goodbye_logs: StdMutex<HashMap<PublicKey, tokio::time::Instant>>,
-    transient_tombstones: StdMutex<HashMap<PublicKey, TransientTombstoneState>>,
+    transient_tombstones: Arc<TransientTombstones>,
     tombstone_gates: StdMutex<HashMap<PublicKey, Arc<StdMutex<()>>>>,
     transient_roster_refusals: StdMutex<HashSet<PublicKey>>,
     /// Each removal with the binding of the account it was verified for.
@@ -1126,6 +1174,7 @@ pub(crate) enum ListenerHandshakeError {
     Unpaired,
     Transport(fed_core::transport::TransportError),
     Pairing(String),
+    HubSnapshot(String),
 }
 
 /// Process-wide cap on inbound connections in their preface/handshake phase.
@@ -1212,7 +1261,14 @@ struct RawConnection {
     source: CandidateSource,
     carrier: CarrierKind,
     remote_endpoint: RemoteEndpoint,
+    hub_attempt: HubHelloAttempt,
 }
+
+#[cfg(test)]
+const TEST_HUB_ATTEMPT: HubHelloAttempt = HubHelloAttempt {
+    role_revision: 0,
+    pairing: None,
+};
 
 enum DialAttempt {
     Prepared(Box<PreparedSession>),
@@ -1274,6 +1330,7 @@ struct PreparedSession {
     /// The own-record stamp sampled before building the hello, and its key maps.
     own_record_hello: OwnRecordHello,
     remote_pairing_generation: Option<u64>,
+    hub_pairing: Option<i64>,
     /// Keeps this hello counted until its driver is bound or the attempt is
     /// dropped. Used only to classify hello failure logs.
     settled_hello_log: Option<session_preparation::SettledHelloLog>,
@@ -1292,6 +1349,7 @@ struct ActivePeerSession {
     notices: mpsc::Receiver<SessionNotice>,
     carrier: CarrierKind,
     negotiated: NegotiatedSession,
+    hub_pairing: Option<i64>,
 }
 
 struct DormantPeerState {
@@ -2868,7 +2926,9 @@ mod hub;
 pub mod hub_move;
 mod hub_notice;
 pub(crate) mod hub_provider;
+mod hub_sessions;
 pub use hub::spawn_hub_pin_refresh;
+pub use hub_sessions::{HubSessionGuard, HubSessions, PeerHubAnnouncement};
 mod leaf_bridge;
 #[cfg(test)]
 pub(crate) use hub::{read_hub_identity, refresh_hub_identity, run_hub_pin_refresh_with_idle};
@@ -2880,9 +2940,11 @@ pub(crate) use listener::inspect_listener_stream;
 use listener::*;
 pub use listener::{run_listener, run_managed_listener};
 
+pub(crate) mod leave_teardown;
 mod own_computer;
 mod own_key;
 pub(crate) mod own_proof;
+pub(crate) mod phone_management;
 pub use own_key::spawn_own_key_record_refresh;
 #[cfg(test)]
 use own_key::*;

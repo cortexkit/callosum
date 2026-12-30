@@ -1,0 +1,277 @@
+{
+  "cases": [
+    {
+      "caller": "reserved:test-guard",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "the caller is not authorized for this fleet operation"
+      },
+      "name": "guard_refused",
+      "request": {
+        "method": "callosum.permission_recovery_status",
+        "params": {
+          "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "error": {
+        "code": "recovery_unknown",
+        "message": "the recovery incident is not known here"
+      },
+      "name": "unknown_incident",
+      "request": {
+        "method": "callosum.permission_recovery_status",
+        "params": {
+          "incident_id": "0000000000000000000000000000000c"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "incident_id must be 32 lowercase hex digits"
+      },
+      "name": "malformed_incident",
+      "request": {
+        "method": "callosum.permission_recovery_status",
+        "params": {
+          "incident_id": "ABC"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "hold_without_start_offline",
+      "reply": {
+        "blockers": [
+          {
+            "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "origin": "0000000000000000000000000000000b",
+            "reason": "recovery_start_missing"
+          }
+        ],
+        "done": "none",
+        "more_blockers": false,
+        "phase": "holding"
+      },
+      "request": {
+        "method": "callosum.permission_recovery_status",
+        "params": {
+          "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "caller": "reserved:entorhinal",
+      "name": "hold_without_start_changed_hub_after_restart",
+      "reply": {
+        "blockers": [
+          {
+            "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "reason": "recovery_hub_changed"
+          },
+          {
+            "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "origin": "0000000000000000000000000000000b",
+            "reason": "recovery_start_missing"
+          }
+        ],
+        "done": "none",
+        "more_blockers": false,
+        "phase": "holding"
+      },
+      "request": {
+        "method": "callosum.permission_recovery_status",
+        "params": {
+          "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "started_unresolved_hub",
+      "reply": {
+        "blockers": [],
+        "done": "none",
+        "more_blockers": false,
+        "phase": "waiting"
+      },
+      "request": {
+        "method": "callosum.permission_recovery_status",
+        "params": {
+          "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "non_witness_with_blockers",
+      "reply": {
+        "blocked_modules": [
+          "test-guard"
+        ],
+        "blockers": [
+          {
+            "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "reason": "recovery_capacity"
+          },
+          {
+            "bucket_key": "revoke.0000000000000000000000000000000c",
+            "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "reason": "recovery_evidence_conflict"
+          },
+          {
+            "bucket_key": "deny.0000000000000000000000000000000b",
+            "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "reason": "recovery_evidence_missing"
+          },
+          {
+            "bucket_key": "recovery.page.1111111111111111111111111111111111111111111111111111111111111111.0000000000000000000000000000000c.12",
+            "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "reason": "recovery_evidence_missing"
+          },
+          {
+            "bucket_key": "recovery.receipt.1111111111111111111111111111111111111111111111111111111111111111.0000000000000000000000000000000b",
+            "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "reason": "recovery_evidence_missing"
+          },
+          {
+            "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "module_id": "another-guard",
+            "reason": "recovery_removal_unresolved",
+            "record_id": "0000000000000000000000000000000b"
+          },
+          {
+            "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "key_fingerprint": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "reason": "recovery_signer_unknown"
+          },
+          {
+            "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "machine_id": "0000000000000000000000000000000b",
+            "reason": "recovery_signer_unknown"
+          },
+          {
+            "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "key_fingerprint": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "machine_id": "0000000000000000000000000000000b",
+            "reason": "recovery_signer_unknown"
+          },
+          {
+            "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "machine_id": "0000000000000000000000000000000b",
+            "reason": "removed_without_receipt"
+          }
+        ],
+        "done": "none",
+        "held": true,
+        "missing_witnesses": [
+          "0000000000000000000000000000000b",
+          "0000000000000000000000000000000c"
+        ],
+        "more_blockers": false,
+        "phase": "refilling"
+      },
+      "request": {
+        "method": "callosum.permission_recovery_status",
+        "params": {
+          "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "completed_non_witness",
+      "reply": {
+        "blockers": [],
+        "done": "none",
+        "held": false,
+        "more_blockers": false,
+        "phase": "complete"
+      },
+      "request": {
+        "method": "callosum.permission_recovery_status",
+        "params": {
+          "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "done_pending_after_restart",
+      "reply": {
+        "blockers": [],
+        "done": "pending",
+        "held": false,
+        "more_blockers": false,
+        "phase": "complete"
+      },
+      "request": {
+        "method": "callosum.permission_recovery_status",
+        "params": {
+          "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "done_pending_capacity",
+      "reply": {
+        "blockers": [
+          {
+            "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "reason": "recovery_capacity"
+          }
+        ],
+        "done": "pending",
+        "held": false,
+        "more_blockers": false,
+        "phase": "complete"
+      },
+      "request": {
+        "method": "callosum.permission_recovery_status",
+        "params": {
+          "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "done_acknowledged",
+      "reply": {
+        "blockers": [],
+        "done": "acknowledged",
+        "held": false,
+        "more_blockers": false,
+        "phase": "complete"
+      },
+      "request": {
+        "method": "callosum.permission_recovery_status",
+        "params": {
+          "incident_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "overridden",
+      "reply": {
+        "blockers": [],
+        "done": "none",
+        "held": false,
+        "more_blockers": false,
+        "phase": "overridden"
+      },
+      "request": {
+        "method": "callosum.permission_recovery_status",
+        "params": {
+          "incident_id": "0000000000000000000000000000000c"
+        }
+      }
+    }
+  ],
+  "version": "permission-recovery-status-v1"
+}

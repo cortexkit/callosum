@@ -52,6 +52,9 @@ BIN
     esac ;;
   rustc) [ "$1" = --print ] && echo '/mock-sysroot' ;;
   nm) : ;;
+  otool)
+    [ "$1" = -L ] && [ -x "$2" ] || exit 1
+    printf '%s:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\n' "$2" ;;
   lldb) exit 1 ;;
   codesign)
     echo "$*" >>"$CK_TEST_DIR/codesign-log"
@@ -99,7 +102,7 @@ PY
         if [ "$CK_TEST_CASE" = flaky_reads ] && [ ! -e "$CK_TEST_DIR/status-failed-once" ]; then
           touch "$CK_TEST_DIR/status-failed-once"; exit 1
         fi
-        if [[ "$CK_TEST_CASE" = temp || "$CK_TEST_CASE" = master || "$CK_TEST_CASE" = ahead || "$CK_TEST_CASE" = flaky_reads || "$CK_TEST_CASE" = package || "$CK_TEST_CASE" = package_app ]]; then
+        if [[ "$CK_TEST_CASE" = temp || "$CK_TEST_CASE" = master || "$CK_TEST_CASE" = ahead || "$CK_TEST_CASE" = flaky_reads || "$CK_TEST_CASE" = package || "$CK_TEST_CASE" = package_app || "$CK_TEST_CASE" = package_app_x64 ]]; then
           printf 'callosum — running, healthy\n  pid 123 · started\n'
         else printf 'callosum — running, degraded\n  pid 123 · started\n'; fi ;;
     esac ;;
@@ -108,7 +111,7 @@ PY
 esac
 MOCK
 chmod +x "$scratch/bin/mock"
-for name in uname git cargo rustc nm lldb codesign sleep ck sqlite3; do
+for name in uname git cargo rustc nm otool lldb codesign sleep ck sqlite3; do
   ln -s mock "$scratch/bin/$name"
 done
 failed=0
@@ -158,7 +161,9 @@ ENV
   local status=0 arguments=()
   case "$1" in package*)
     # The checkout itself is unfit for a build: a package must not care.
-    local package="$CK_TEST_DIR/packages/ck-callosum-darwin-arm64.zip"
+    local arch=arm64
+    case "$1" in package_app_x64*) arch=x64 ;; esac
+    local package="$CK_TEST_DIR/packages/ck-callosum-darwin-$arch.zip"
     mkdir -p "$CK_TEST_DIR/packages/content"
     cat >"$CK_TEST_DIR/packages/content/ck-callosum" <<'BIN'
 #!/bin/sh
@@ -224,7 +229,7 @@ with zipfile.ZipFile(sys.argv[1], "w") as package:
         || ! grep -q 'on no origin branch' "$CK_TEST_DIR/output"; then
         echo "FAIL $test_name: an unpublished commit kept or wrote a development placement record"; failed=1; return
       fi ;;
-    package|package_app)
+    package|package_app|package_app_x64)
       test_name="deploy_local_places_a_$1_without_building"
       if [ "$status" != 0 ] || [ -e "$repo/target" ] \
         || ! grep -q 'packaged binary' "$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum" \
@@ -236,6 +241,9 @@ with zipfile.ZipFile(sys.argv[1], "w") as package:
       if [ "$status" = 0 ] || [ -e "$CK_TEST_DIR/lifecycle" ] \
         || [ "$(<"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum")" != 'old binary' ]; then
         echo "FAIL $test_name: an unfit package was placed"; failed=1; return
+      fi
+      if [ "$1" = package_app_x64_unsigned ] && ! grep -Fq "the packaged app's signature isn't valid" "$CK_TEST_DIR/output"; then
+        echo "FAIL $test_name: expected the invalid signature error"; failed=1; return
       fi ;;
     flaky_reads)
       test_name=deploy_local_tolerates_failed_informational_reads
@@ -304,9 +312,11 @@ run_case detached 7
 run_case missing_origin 7
 run_case package 7
 run_case package_app 7
+run_case package_app_x64 7
 run_case package_changed 7
 run_case package_unsigned 7
 run_case package_app_unsigned 7
+run_case package_app_x64_unsigned 7
 run_case package_unpublished 7
 [ "$failed" = 0 ]
 echo 'deploy-local: 23 mocked tests passed'

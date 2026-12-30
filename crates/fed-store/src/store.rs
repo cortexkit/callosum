@@ -77,11 +77,24 @@ pub use remote_pair::{
 mod introduce;
 pub use introduce::{
     IntroducedBy, IntroducedMachine, IntroductionQuestion, Made, MadeEnd, MadeSide, MakeRefusal,
-    QuestionAnswer, ReceivedId,
+    PhoneIntroductionError, QuestionAnswer, ReceivedId,
 };
 
 #[cfg(any(test, feature = "fault-hooks"))]
 pub use introduce::fixture as introduce_test_support;
+
+#[path = "store/phone_management.rs"]
+mod phone_management;
+pub use phone_management::{
+    ApprovalCapability, CurrentDevicePairing, CurrentPhoneStatus, PhoneApprovalKeyStatus,
+    PhoneManagementDevice, PhoneManagementSnapshot, PhonePageSnapshot,
+};
+
+#[path = "store/phone_retirement.rs"]
+mod phone_retirement;
+pub use phone_retirement::{
+    phone_unpair_approval_statement, PhoneRetirementError, PhoneUnpairApproval,
+};
 
 #[path = "store/sharing.rs"]
 mod sharing;
@@ -93,15 +106,21 @@ pub use device_access::{DeviceAccessChoices, DeviceAccessEdit, DeviceAccessWrite
 
 #[path = "store/hub.rs"]
 mod hub;
-pub use hub::hub_cli_chosen_fingerprint;
+pub use hub::{hub_cli_chosen_fingerprint, hub_cli_has_paired_computer};
 
 #[path = "store/hub_local.rs"]
 mod hub_local;
-pub use hub_local::{DetachedHubRole, EffectiveHubChoice, EffectiveHubRole, PendingHubLeave};
+pub use hub_local::{
+    DetachedHubRole, EffectiveHubChoice, EffectiveHubRole, HubHelloAttempt, HubHelloAttempts,
+    HubHelloSnapshot, PendingHubLeave,
+};
 
 #[path = "store/hub_move.rs"]
 mod hub_move;
-pub use hub_move::{HubMovePlan, HubMoveWrite};
+pub use hub_move::{
+    HubMoveHold, HubMoveNotification, HubMovePlan, HubMoveRecovery, HubMoveRefinement,
+    HubMoveTarget, HubMoveWrite, PendingHubMove,
+};
 
 #[path = "store/consent_key.rs"]
 mod consent_key;
@@ -214,7 +233,8 @@ const DIRECT_PHONE_PAIRINGS_SCHEMA: u32 = 121;
 const HUB_MOVE_PENDING_SCHEMA: u32 = 122;
 const HUB_LOCAL_STATE_SCHEMA: u32 = 123;
 const TOMBSTONE_SELF_SCHEMA: u32 = 124;
-const REMOVAL_OTHER_SCHEMA: u32 = 125;
+const PERMISSION_RECOVERY_SCHEMA: u32 = 125;
+const REMOVAL_OTHER_SCHEMA: u32 = 126;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -613,6 +633,25 @@ const DERIVED_TABLES: &[&str] = &[
     "hub_local_pin",
     "hub_move_pending",
     "hub_move_binding",
+    // Recovery obligations and evidence belong to this installation, not its pairings.
+    "permission_recovery_schema",
+    "permission_recovery_incidents",
+    "permission_recovery_starts",
+    "permission_recovery_pages",
+    "permission_recovery_receipts",
+    "permission_recovery_containers",
+    "permission_recovery_done",
+    "permission_recovery_overrides",
+    "permission_recovery_holds",
+    "permission_recovery_guards",
+    "permission_recovery_acks",
+    "permission_recovery_intents",
+    "permission_recovery_skips",
+    "permission_recovery_skip_overflow",
+    "permission_recovery_conflicts",
+    "permission_recovery_conflict_overflow",
+    "permission_recovery_debts",
+    "permission_recovery_questions",
     // Removal decisions belong to this computer's account and vault, not its imported trust.
     "device_removal_other_operations",
 ];
@@ -1840,6 +1879,9 @@ pub struct FedStore {
     /// Held by whoever uses the one pending key in `hub_move_pending`, from before the
     /// key is saved until it is gone or given up, so nobody cancels a running move.
     pub hub_move_turn: tokio::sync::Mutex<()>,
+    /// Wakes move recovery after a choice or an unfinished key is saved.
+    pub hub_move_wake: tokio::sync::Notify,
+    hub_hello_revision: std::sync::Mutex<u64>,
     #[cfg(any(test, feature = "fault-hooks"))]
     pub remote_pair_grant_busy: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     store: SqliteStore,
@@ -2566,13 +2608,13 @@ pub use pairing_cli::rdv_cli_confirm_pairing_ceremony_for_machine;
 #[cfg(test)]
 pub use pairing_cli::rdv_cli_pairing_ceremony;
 pub use pairing_cli::rdv_cli_retire_roster_entry;
-pub use pairing_cli::rdv_cli_unpair_device;
 #[cfg(any(test, feature = "fault-hooks"))]
 pub use pairing_cli::roster_cli_compare_and_grant;
 pub use pairing_cli::roster_cli_reenrolled_pending;
 #[cfg(any(test, feature = "fault-hooks"))]
 pub use pairing_cli::roster_cli_set_class;
 use pairing_cli::*;
+pub use pairing_cli::{rdv_cli_unpair_device, unpair_device};
 
 #[cfg(test)]
 mod n1_ceremony_binding_tests;
@@ -2654,9 +2696,15 @@ mod send_log;
 use send_log::*;
 
 mod fleet_carrier;
+mod permission_recovery;
 pub use fleet_carrier::{
     FleetDenyWrite, FleetPublication, FleetRecordKeys, FleetRemoval, FleetReportWrite, QueuedDeny,
     SeenFleetContainer,
+};
+pub use permission_recovery::{
+    DebtGuard, DebtQuestion, DebtQuestions, DebtResync, FleetBookPermissions, RecoveryGuardAck,
+    RecoveryGuardAckWrite, RecoveryHoldWrite, RecoveryIncidentScope, RecoverySkippedRemovals,
+    RecoveryStoredDone, RecoveryStoredPhase, RecoveryStoredStart, RecoveryStoredStatus,
 };
 mod trust;
 #[cfg(test)]

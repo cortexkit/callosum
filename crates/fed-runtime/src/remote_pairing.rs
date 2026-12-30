@@ -59,6 +59,11 @@ pub const OPERATIONS: &[(&str, &str, bool)] = &[
         true,
     ),
     (
+        crate::remote_pair_runtime::introduction_question::OPERATION,
+        "Asks whether to introduce two paired computers; Connected Devices only.",
+        true,
+    ),
+    (
         VAULT_HOLD_CLEAR_OPERATION,
         "Confirms enabling vault actions for a remotely paired phone or app here.",
         true,

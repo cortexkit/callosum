@@ -199,6 +199,7 @@ fn queue_revoke(fixture: &Fixture, record: &Record) -> FleetPublication {
 async fn fleet_carrier_revoke_creates_accepts_identical_bytes_and_never_replaces_a_conflict() {
     let fixture = Fixture::new();
     let signer = MemorySigner(SigningKey::from_bytes(&[40; 32]));
+    install_self_key(&fixture.carrier, &signer.0);
     let (_, record, _) = record_vector("revoke_ed25519");
     let key = records::bucket_key(&record).unwrap();
     let pending = queue_revoke(&fixture, &record);
@@ -239,10 +240,14 @@ async fn fleet_carrier_revoke_creates_accepts_identical_bytes_and_never_replaces
         .unwrap()
         .is_empty());
 
-    let pending = queue_revoke(&fixture, &record);
-    let other = MemorySigner(SigningKey::from_bytes(&[77; 32]));
+    let mut conflicting = record.clone();
+    let Record::Revoke(revoke) = &mut conflicting else {
+        panic!("expected a revoke");
+    };
+    revoke.issued_at_ms += 1;
+    let pending = queue_revoke(&fixture, &conflicting);
     assert!(matches!(
-        publish(&fixture, &pending, &other).await,
+        publish(&fixture, &pending, &signer).await,
         Err(publish::PublishError::DifferentBytes)
     ));
     assert_eq!(
@@ -269,6 +274,195 @@ async fn fleet_carrier_revoke_creates_accepts_identical_bytes_and_never_replaces
 fn hub_slot(record: &Record) -> (String, Bucket, String) {
     let key = records::bucket_key(record).unwrap();
     (FLEET.to_owned(), Bucket::Records, key)
+}
+
+#[tokio::test(start_paused = true)]
+async fn fleet_carrier_restores_acknowledged_removals_no_watch_saw() {
+    use super::{
+        deny_tests::{deny, queue, restarted},
+        lanes_tests::until,
+        status_vectors_tests::{pair_computer, revoke, PAIRED_PEER},
+    };
+
+    let fixture = Fixture::new();
+    let signer = MemorySigner(SigningKey::from_bytes(&[40; 32]));
+    install_self_key(&fixture.carrier, &signer.0);
+    let revoke = revoke(1, Computers::Listed(vec![OTHER.into()]), &"9".repeat(32));
+    let deny = deny(2, Computers::Listed(vec![OTHER.into()]), ISSUER);
+    let revoke_pending = queue_revoke(&fixture, &revoke);
+    queue(&fixture.carrier, &deny, false);
+    let deny_pending = publication(&fixture, &lanes_tests::id(&deny), "deny");
+    let mut acknowledged = Vec::new();
+    // Nothing is watching the hub while it acknowledges the writes and loses them.
+    for (record, pending) in [(&revoke, revoke_pending), (&deny, deny_pending)] {
+        publish(&fixture, &pending, &signer).await.unwrap();
+        let slot = hub_slot(record);
+        let bytes = fixture
+            .bucket
+            .entries
+            .lock()
+            .unwrap()
+            .remove(&slot)
+            .unwrap()
+            .bytes
+            .unwrap();
+        acknowledged.push((slot, bytes));
+    }
+    assert!(fixture
+        .carrier
+        .store
+        .fleet_publications(FLEET)
+        .unwrap()
+        .is_empty());
+
+    let mut fixture = restarted(fixture);
+    let public = signer.0.verifying_key().to_bytes();
+    Arc::get_mut(&mut fixture.carrier).unwrap().signer = Some(Arc::new(MustNotSign));
+    // No guard is available to supply the bytes on the publishing computer.
+    fixture.guards.send_modify(|guards| guards.clear());
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(fixture.carrier.clone().run(stop.clone()));
+    until(
+        "the restarted publisher restores the exact signed removals",
+        || {
+            let entries = fixture.bucket.entries.lock().unwrap();
+            acknowledged.iter().all(|(slot, bytes)| {
+                entries.get(slot).and_then(|entry| entry.bytes.as_ref()) == Some(bytes)
+            })
+        },
+    )
+    .await;
+
+    let mut recipient = Fixture::with_ids(FLEET, OTHER, ISSUER);
+    pair_computer(
+        &recipient.carrier.store,
+        &recipient._dir.join("store.db"),
+        SELF,
+        PAIRED_PEER,
+        Some(public),
+    );
+    recipient.bucket = fixture.bucket.clone();
+    Arc::get_mut(&mut recipient.carrier).unwrap().bucket = Some(recipient.bucket.clone());
+    let receive = tokio::spawn(recipient.carrier.clone().run(stop.clone()));
+    for (_, bytes) in acknowledged {
+        assert_eq!(
+            recipient.next_call("fleet.record_deliver").await["container_b64url"],
+            URL_SAFE_NO_PAD.encode(bytes)
+        );
+    }
+    stop.cancel();
+    run.await.unwrap();
+    receive.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn fleet_carrier_acknowledgement_wakes_a_cut_that_already_missed_the_removal() {
+    use super::{lanes_tests::until, status_vectors_tests::revoke};
+
+    let mut fixture = Fixture::new();
+    let signer = MemorySigner(SigningKey::from_bytes(&[40; 32]));
+    install_self_key(&fixture.carrier, &signer.0);
+    Arc::get_mut(&mut fixture.carrier).unwrap().signer = Some(Arc::new(MustNotSign));
+    let record = revoke(1, Computers::Fleet, &"9".repeat(32));
+    let slot = hub_slot(&record);
+    let pending = queue_revoke(&fixture, &record);
+    let signed = signer.sign(&pending.value).await.unwrap();
+    let bytes =
+        records::encode_container(&record, &signed.signer, &signed.signature, None).unwrap();
+    fixture
+        .bucket
+        .create_or_same(FLEET, Bucket::Records, &slot.2, bytes.clone())
+        .await
+        .unwrap();
+
+    // Delay the slot read's reply until the watch takes an empty snapshot and
+    // the republisher sees that there's nothing saved yet.
+    let (release_read, paused_read) = tokio::sync::oneshot::channel();
+    *fixture.bucket.pause_next_get.lock().unwrap() = Some(paused_read);
+    let carrier = fixture.carrier.clone();
+    let ack = tokio::spawn(async move {
+        carrier
+            .publish_one(
+                &carrier.active().unwrap(),
+                carrier.bucket.as_deref().unwrap(),
+                &MustNotSign,
+                &pending,
+            )
+            .await
+            .unwrap();
+    });
+    until("the publisher reads the existing slot", || {
+        fixture.bucket.gets.lock().unwrap().contains(&slot.2)
+    })
+    .await;
+    fixture
+        .bucket
+        .entries
+        .lock()
+        .unwrap()
+        .remove(&slot)
+        .unwrap();
+    let carrier = fixture.carrier.clone();
+    let watch = tokio::spawn(async move { carrier.drive_records().await });
+    // The first pass below serves the notification from the watch's initial snapshot.
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        fixture.carrier.republish.notified(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.carrier.hub_lacks(&slot.2), Some(true));
+    let carrier = fixture.carrier.clone();
+    let records = tokio::spawn(async move { carrier.drive_republish().await });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while fixture.calls.recv().await.unwrap().0 != "fleet.records_held" {}
+    })
+    .await
+    .unwrap();
+    release_read.send(()).unwrap();
+    ack.await.unwrap();
+    until(
+        "the republisher restores the removal without waiting an hour",
+        || {
+            fixture
+                .bucket
+                .entries
+                .lock()
+                .unwrap()
+                .get(&slot)
+                .and_then(|entry| entry.bytes.as_ref())
+                == Some(&bytes)
+        },
+    )
+    .await;
+    records.abort();
+    watch.abort();
+    assert!(records.await.unwrap_err().is_cancelled());
+    assert!(watch.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn fleet_carrier_fresh_removal_needs_a_verified_signature_to_be_acknowledged() {
+    let fixture = Fixture::new();
+    let (_, record, _) = record_vector("revoke_ed25519");
+    let pending = queue_revoke(&fixture, &record);
+    let signer = MemorySigner(SigningKey::from_bytes(&[40; 32]));
+    install_self_key(&fixture.carrier, &SigningKey::from_bytes(&[77; 32]));
+    assert!(matches!(
+        publish(&fixture, &pending, &signer).await,
+        Err(publish::PublishError::Retry(message)) if message == "could not verify the published fleet removal"
+    ));
+    let store = &fixture.carrier.store;
+    assert_eq!(store.fleet_publications(FLEET).unwrap().len(), 1);
+    assert!(store.fleet_removals(FLEET).unwrap().is_empty());
+
+    install_self_key(&fixture.carrier, &signer.0);
+    publish(&fixture, &pending, &MustNotSign).await.unwrap();
+    assert!(store.fleet_publications(FLEET).unwrap().is_empty());
+    assert!(matches!(
+        store.fleet_removals(FLEET).unwrap().as_slice(),
+        [(_, _, true)]
+    ));
 }
 
 fn refusal_of(fixture: &Fixture, record: &Record) -> Option<String> {
@@ -326,6 +520,21 @@ async fn a_revoke_that_is_on_the_hub_already_is_done_without_a_new_signature() {
         if is_done {
             published.expect(what);
             assert!(waits.is_empty(), "{what}");
+            let hash = fingerprint(&container);
+            assert_eq!(
+                fixture.carrier.store.fleet_removals(FLEET).unwrap(),
+                [(slot.2.clone(), hash.clone(), true)],
+                "{what}"
+            );
+            assert_eq!(
+                fixture
+                    .carrier
+                    .store
+                    .fleet_removal_container(FLEET, &slot.2, &hash)
+                    .unwrap(),
+                Some(container.clone()),
+                "{what}"
+            );
         } else {
             let error = published.expect_err(what);
             assert!(
@@ -336,6 +545,15 @@ async fn a_revoke_that_is_on_the_hub_already_is_done_without_a_new_signature() {
             let ended = fixture.carrier.end_never_signed(&lease, &pending, &error);
             assert!(!ended.await, "{what}");
             assert_eq!(waits.len(), 1, "{what}");
+            assert!(
+                fixture
+                    .carrier
+                    .store
+                    .fleet_removals(FLEET)
+                    .unwrap()
+                    .is_empty(),
+                "{what}"
+            );
         }
         let entries = fixture.bucket.entries.lock().unwrap();
         assert_eq!(entries[&slot].bytes.as_ref(), Some(&container), "{what}");
@@ -386,6 +604,7 @@ async fn a_revoke_that_the_vault_never_signs_says_so_until_it_is_asked_for_again
     let fixture = restarted(fixture);
     let pending = queue_revoke(&fixture, &record);
     let signer = MemorySigner(SigningKey::from_bytes(&[40; 32]));
+    install_self_key(&fixture.carrier, &signer.0);
     publish(&fixture, &pending, &signer).await.unwrap();
     assert!(fixture
         .bucket

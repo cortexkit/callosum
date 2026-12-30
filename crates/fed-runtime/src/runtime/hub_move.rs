@@ -3,20 +3,28 @@
 //!
 //! The order is what makes it safe. The person is asked first, so a question that stays
 //! open holds nothing up. Then a random request key is saved, the hold is requested
-//! under it, and one transaction writes the choice and deletes the key. A key that is
-//! still saved therefore proves that its choice was never written, and only then may
-//! the hold be cancelled. A cancellation names its key, so it can't end a hold that
-//! something else asked for.
+//! under it, and one transaction writes the choice and consumes the pending key.
+//! Only a still-pending key may be cancelled. A persistent commit replaces it
+//! with a notification that recovery sends with the saved value.
 //!
 //! [`change`] is the whole flow. Its caller has checked who asks, and says whether the
 //! person has to be asked.
 
 use super::hub::{pairing_changed, Committed, HubTarget};
+use super::hub_provider::{
+    AdmissionHold, HubProvider, HubReply, HubRequest, ProviderError, ProviderRequirement,
+};
 use super::*;
 use crate::{
     cause_reply::refused,
     fleet_carrier::ENTORHINAL_MODULE,
-    store::{EffectiveHubChoice, EffectiveHubRole, HubMovePlan, HubMoveWrite},
+    hub::{
+        AfterPairingChoice, HubConfirmation, HubLeaveActivation, HubQuestion, HUB_LEAVE_ACTIVATION,
+    },
+    store::{
+        EffectiveHubChoice, EffectiveHubRole, HubMoveHold, HubMoveNotification, HubMovePlan,
+        HubMoveRefinement, HubMoveTarget, HubMoveWrite, PendingHubMove,
+    },
     subc::LocalManagementCallError,
     trust_confirmation::Question,
 };
@@ -47,6 +55,15 @@ pub(crate) trait MoveHolds: Send + Sync {
     /// Whether the running Agents and Projects takes requests from this module.
     async fn usable(&self) -> bool;
     async fn call(&self, body: Vec<u8>) -> Result<Vec<u8>, LocalManagementCallError>;
+    async fn connect(
+        self: Arc<Self>,
+        requirement: ProviderRequirement,
+    ) -> Result<Box<dyn PinnedHolds>, ProviderError>;
+}
+
+#[async_trait::async_trait]
+pub(crate) trait PinnedHolds: Send + Sync {
+    async fn call(&self, request: HubRequest<'_>) -> Result<HubReply, ProviderError>;
 }
 
 struct LocalHolds(Arc<Shared>);
@@ -67,6 +84,28 @@ impl MoveHolds for LocalHolds {
             .dispatch
             .call_management_with_error(ENTORHINAL_MODULE, body, HOLD_CALL_TIMEOUT)
             .await
+    }
+
+    async fn connect(
+        self: Arc<Self>,
+        requirement: ProviderRequirement,
+    ) -> Result<Box<dyn PinnedHolds>, ProviderError> {
+        Ok(Box::new(LocalPinnedHolds {
+            provider: HubProvider::connect(&self.0.catalog, requirement).await?,
+            shared: Arc::clone(&self.0),
+        }))
+    }
+}
+
+struct LocalPinnedHolds {
+    provider: HubProvider,
+    shared: Arc<Shared>,
+}
+
+#[async_trait::async_trait]
+impl PinnedHolds for LocalPinnedHolds {
+    async fn call(&self, request: HubRequest<'_>) -> Result<HubReply, ProviderError> {
+        self.provider.call(&self.shared.dispatch, request).await
     }
 }
 
@@ -124,6 +163,20 @@ fn rejoin_unavailable() -> HandlerOutcome {
     )
 }
 
+pub(super) fn not_covered() -> HandlerOutcome {
+    plain(
+        "fed_hub_confirmation_required",
+        "the pairing doesn't cover this hub choice; confirm it",
+    )
+}
+
+fn clear_held() -> HandlerOutcome {
+    plain(
+        "hub_move_held",
+        "Another change of the main computer isn't finished yet. Try again later.",
+    )
+}
+
 /// A failure in this module that certainly left the choice of the main computer unchanged.
 fn failed(message: &str) -> HandlerOutcome {
     refused(
@@ -162,14 +215,21 @@ fn overtaken(write: HubMoveWrite, target: Option<fed_core::causes::Value>) -> Ha
             "fed_target_unavailable",
             "The computer has another name now. The main computer is unchanged. Check the name, then try again.",
         ),
+        HubMoveWrite::MachineChanged => plain(
+            "fed_target_unavailable",
+            "The computer's identity has changed. The main computer is unchanged. Check it, then try again.",
+        ),
+        HubMoveWrite::ConfirmationRequired => not_covered(),
+        HubMoveWrite::LeaveAborting => plain("hub_leave_aborting", "The previous cancellation is still being ended. Try again later."),
+        HubMoveWrite::LeavePending => plain("hub_leave_pending", "The previous cancellation is still being finished. Try again later."),
         HubMoveWrite::HoldEnded => {
             failed("The change took too long. The main computer is unchanged. Try again.")
         }
-        HubMoveWrite::NotPending | HubMoveWrite::Done => unsaved(),
+        HubMoveWrite::NotPending | HubMoveWrite::Done | HubMoveWrite::HoldOutstanding | HubMoveWrite::PersistentRequired => unsaved(),
     }
 }
 
-fn outside_account() -> HandlerOutcome {
+pub(super) fn outside_account() -> HandlerOutcome {
     refused(
         "fed_not_ready",
         "this computer was removed from its account",
@@ -216,27 +276,36 @@ pub async fn handle(
     handle: Option<&ModuleHandle>,
     ctx: &RequestCtx,
 ) -> HandlerOutcome {
-    let holds = runtime
-        .as_ref()
-        .map(|runtime| Arc::new(LocalHolds(Arc::clone(&runtime.shared))) as Arc<dyn MoveHolds>);
+    let holds = runtime.as_ref().map(|runtime| local_holds(runtime));
     let route = ctx.route_handle();
-    direct(runtime.zip(holds), caller, value, |question| async move {
-        let Some(handle) = handle else {
-            return Err(OperatorConfirmError::ConnectionLost);
-        };
-        tokio::select! {
-            biased;
-            _ = ctx.cancelled() => Err(OperatorConfirmError::OperationInvalid),
-            answer = handle.ask_operator(question.enrollment(), &route) => answer.map(drop),
-        }
-    })
+    direct(
+        runtime.zip(holds),
+        caller,
+        value,
+        HUB_LEAVE_ACTIVATION,
+        |question| async move {
+            let Some(handle) = handle else {
+                return Err(OperatorConfirmError::ConnectionLost);
+            };
+            tokio::select! {
+                biased;
+                _ = ctx.cancelled() => Err(OperatorConfirmError::OperationInvalid),
+                answer = handle.ask_operator(question.enrollment(), &route) => answer.map(drop),
+            }
+        },
+    )
     .await
+}
+
+pub(crate) fn local_holds(runtime: &RendezvousRuntime) -> Arc<dyn MoveHolds> {
+    Arc::new(LocalHolds(Arc::clone(&runtime.shared)))
 }
 
 pub(crate) async fn direct<F, Fut>(
     ready: Option<(Arc<RendezvousRuntime>, Arc<dyn MoveHolds>)>,
     caller: Option<&Principal>,
     value: &Value,
+    activation: HubLeaveActivation,
     confirm: F,
 ) -> HandlerOutcome
 where
@@ -258,7 +327,7 @@ where
     // The same setting as for `callosum.hub_set`. Its other ways around the question
     // are for setup and for a pairing just made, and don't apply here.
     let ask = runtime.access_settings().confirm_hub_change;
-    change(runtime, request, holds, ask, confirm).await
+    change(runtime, request, holds, ask, activation, confirm).await
 }
 
 pub(crate) struct Request {
@@ -297,28 +366,62 @@ struct Wanted {
     name: String,
 }
 
+struct RequestedComputer {
+    role: EffectiveHubRole,
+    fingerprint: String,
+    selection: Selection,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Move,
+    SetSelf,
+    SetFingerprint,
+    AfterPairing,
+}
+
+impl Selection {
+    fn unchanged(self) -> &'static str {
+        match self {
+            Self::Move => "The main computer is unchanged.",
+            _ => "The hub is unchanged.",
+        }
+    }
+}
+
 impl RendezvousRuntime {
     /// `None` if the wanted computer is the main one already.
-    fn hub_move_lookup(&self, request: Request) -> Result<Option<Wanted>, HandlerOutcome> {
+    fn hub_selection_lookup(
+        &self,
+        request: RequestedComputer,
+        targeted: bool,
+    ) -> Result<Option<Wanted>, HandlerOutcome> {
+        let RequestedComputer {
+            role,
+            fingerprint,
+            selection,
+        } = request;
         let own = self.shared.keypair.public();
         let store = &self.shared.store;
-        let role = self.hub_role().map_err(|_| unreadable())?;
-        // Before the target, because whoever saw another choice has to look again anyway.
-        if shown_main(&own.fingerprint(), &role) != request.shown_main {
-            return Err(choice_changed(role.fingerprint().map(str::to_owned)));
+        let target = match self.hub_target(Some(fingerprint.clone())) {
+            Ok(target) => target,
+            Err(refusal) => {
+                let current = self.hub_role().map_err(|_| unreadable())?;
+                if !current.same_choice(&role) {
+                    return Err(choice_changed(current.fingerprint().map(str::to_owned)));
+                }
+                return Err(refusal);
+            }
+        };
+        let wanted = target
+            .peer_key()
+            .map_or(HubMoveTarget::Own, HubMoveTarget::Peer);
+        let plan = match (targeted, selection) {
+            (true, Selection::AfterPairing) => store.hub_after_pairing_move_plan(own, wanted),
+            (true, _) => store.hub_targeted_move_plan(own, wanted),
+            (false, _) => store.hub_move_plan(own, target.peer_key()),
         }
-        let wanted = request.fingerprint.unwrap_or_else(|| own.fingerprint());
-        if matches!(role.choice, EffectiveHubChoice::Detached(_)) {
-            return if role.fingerprint() == Some(&wanted) {
-                Ok(None)
-            } else {
-                Err(rejoin_unavailable())
-            };
-        }
-        let target = self.hub_target(Some(wanted.clone()))?;
-        let plan = store
-            .hub_move_plan(own, target.peer_key())
-            .map_err(|_| unreadable())?;
+        .map_err(|_| unreadable())?;
         if !plan.role().same_choice(&role) {
             return Err(choice_changed(plan.role().fingerprint().map(str::to_owned)));
         }
@@ -332,12 +435,137 @@ impl RendezvousRuntime {
                 None => outside_account(),
             });
         }
-        if role.fingerprint() == Some(&wanted) {
+        if selection != Selection::SetFingerprint && role.fingerprint() == Some(&fingerprint) {
             return Ok(None);
+        }
+        if plan.after_pairing_choice() == Some(AfterPairingChoice::ConfirmationRequired) {
+            return Err(not_covered());
         }
         let name = plan.target_name().unwrap_or(&target.name).to_owned();
         Ok(Some(Wanted { target, plan, name }))
     }
+}
+
+async fn selection_role(runtime: &RendezvousRuntime) -> Result<EffectiveHubRole, HandlerOutcome> {
+    match selection_snapshot(runtime).await {
+        Some(Ok(role)) => Ok(role),
+        Some(Err(_)) => {
+            // A running leave owns the turn until it has resolved its local write.
+            let _turn = runtime.shared.store.hub_move_turn.lock().await;
+            role_under_turn(runtime).await
+        }
+        None => Err(unreadable()),
+    }
+}
+
+async fn selection_snapshot(
+    runtime: &RendezvousRuntime,
+) -> Option<Result<EffectiveHubRole, HubMoveWrite>> {
+    let own = runtime.shared.keypair.public();
+    on_store(&runtime.shared.store, move |store| {
+        store.hub_selection_role(own)
+    })
+    .await
+}
+
+async fn role_under_turn(runtime: &RendezvousRuntime) -> Result<EffectiveHubRole, HandlerOutcome> {
+    selection_snapshot(runtime)
+        .await
+        .ok_or_else(unreadable)?
+        .map_err(|write| overtaken(write, None))
+}
+
+fn reader_binding(clear: bool) -> HandlerOutcome {
+    if clear {
+        clear_held()
+    } else {
+        plain(
+            UNAVAILABLE,
+            "Update Connected Devices before changing the main computer.",
+        )
+    }
+}
+
+async fn reader_preflight(
+    runtime: &RendezvousRuntime,
+    holds: &Arc<dyn MoveHolds>,
+    clear: bool,
+) -> Result<(), HandlerOutcome> {
+    let saved = on_store(&runtime.shared.store, FedStore::hub_move_recovery)
+        .await
+        .ok_or_else(unreadable)?;
+    if saved.null_binding
+        || saved.notification.is_some()
+        || saved.pending.is_some_and(|key| key.targeted)
+    {
+        // A reader must resolve new durable state before it can take the old path.
+        let _turn = reader_turn(runtime, holds, clear, None).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn reader_turn<'a>(
+    runtime: &'a RendezvousRuntime,
+    holds: &Arc<dyn MoveHolds>,
+    clear: bool,
+    after_pairing: Option<&str>,
+) -> Result<tokio::sync::MutexGuard<'a, ()>, HandlerOutcome> {
+    let store = &runtime.shared.store;
+    let turn = store.hub_move_turn.lock().await;
+    let role = role_under_turn(runtime).await?;
+    if let Some(fingerprint) = after_pairing {
+        if let Some(answer) = detached_selection(&role, Some(fingerprint), true) {
+            return Err(answer);
+        }
+        if role.fingerprint() == Some(fingerprint) {
+            return Err(ok());
+        }
+    }
+    if matches!(role.choice, EffectiveHubChoice::Detached(_)) {
+        return Err(choice_changed(role.fingerprint().map(str::to_owned)));
+    }
+    let blocked = || {
+        if clear {
+            clear_held()
+        } else {
+            not_holding(&runtime.own_fingerprint())
+        }
+    };
+    let saved = on_store(store, FedStore::hub_move_recovery)
+        .await
+        .ok_or_else(blocked)?;
+    let null_binding =
+        if saved.pending.is_some_and(|key| key.targeted) || saved.notification.is_some() {
+            if !settle_previous(store, holds, &runtime.shared.health).await {
+                return Err(blocked());
+            }
+            on_store(store, FedStore::hub_move_recovery)
+                .await
+                .ok_or_else(blocked)?
+                .null_binding
+        } else {
+            saved.null_binding
+        };
+    if null_binding {
+        return Err(reader_binding(clear));
+    }
+    Ok(turn)
+}
+
+fn detached_selection(
+    role: &EffectiveHubRole,
+    wanted: Option<&str>,
+    after_pairing: bool,
+) -> Option<HandlerOutcome> {
+    if !matches!(role.choice, EffectiveHubChoice::Detached(_)) {
+        return None;
+    }
+    Some(match wanted {
+        Some(wanted) if role.fingerprint() == Some(wanted) => ok(),
+        None => plain("hub_detached", "This computer uses its own hub alone."),
+        Some(_) if after_pairing => not_covered(),
+        Some(_) => rejoin_unavailable(),
+    })
 }
 
 /// Make the wanted computer the main one. Nothing has started, and nobody was asked, if
@@ -347,15 +575,202 @@ pub(crate) async fn change<F, Fut>(
     request: Request,
     holds: Arc<dyn MoveHolds>,
     ask: bool,
+    activation: HubLeaveActivation,
     confirm: F,
 ) -> HandlerOutcome
 where
     F: FnOnce(Question) -> Fut,
     Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
 {
+    let role = match selection_role(&runtime).await {
+        Ok(role) => role,
+        Err(refusal) => return refusal,
+    };
+    let own = runtime.own_fingerprint();
+    if shown_main(&own, &role) != request.shown_main {
+        return choice_changed(role.fingerprint().map(str::to_owned));
+    }
+    let fingerprint = request.fingerprint.unwrap_or(own);
+    if let Some(answer) = detached_selection(&role, Some(&fingerprint), false) {
+        return answer;
+    }
+    select(
+        runtime,
+        RequestedComputer {
+            role,
+            fingerprint,
+            selection: Selection::Move,
+        },
+        holds,
+        ask,
+        activation,
+        confirm,
+    )
+    .await
+}
+
+pub(crate) enum SetSelector {
+    ThisComputer { only_if_lone: bool },
+    Fingerprint(String),
+    AfterPairing(String),
+    Clear,
+}
+
+pub(crate) async fn select_set<F, Fut>(
+    runtime: Arc<RendezvousRuntime>,
+    selector: SetSelector,
+    holds: Arc<dyn MoveHolds>,
+    activation: HubLeaveActivation,
+    confirm: F,
+) -> HandlerOutcome
+where
+    F: FnOnce(Question) -> Fut,
+    Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
+{
+    let role = match selection_role(&runtime).await {
+        Ok(role) => role,
+        Err(refusal) => return refusal,
+    };
+    let own = runtime.own_fingerprint();
+    let fingerprint = match &selector {
+        SetSelector::ThisComputer { .. } => Some(own),
+        SetSelector::Fingerprint(fingerprint) | SetSelector::AfterPairing(fingerprint) => {
+            Some(fingerprint.clone())
+        }
+        SetSelector::Clear => None,
+    };
+    if let Some(answer) = detached_selection(
+        &role,
+        fingerprint.as_deref(),
+        matches!(selector, SetSelector::AfterPairing(_)),
+    ) {
+        return answer;
+    }
+    if let SetSelector::ThisComputer { only_if_lone } = selector {
+        if only_if_lone
+            || !activation.enabled()
+            || matches!(role.choice, EffectiveHubChoice::Shared(None))
+        {
+            let _turn = runtime.shared.store.hub_move_turn.lock().await;
+            match role_under_turn(&runtime).await {
+                Ok(role) => {
+                    if let Some(answer) = detached_selection(&role, fingerprint.as_deref(), false) {
+                        return answer;
+                    }
+                }
+                Err(refusal) => return refusal,
+            }
+            if only_if_lone {
+                return runtime.hub_set_self_unconfirmed(activation.enabled()).await;
+            }
+            let lookup = Arc::clone(&runtime);
+            match crate::blocking::run_blocking("self hub choice lookup", move || {
+                lookup.hub_can_set_self_unconfirmed()
+            })
+            .await
+            {
+                Ok(Ok(true)) => {
+                    return runtime.hub_set_self_unconfirmed(activation.enabled()).await
+                }
+                Ok(Ok(false)) => {}
+                _ => {
+                    return plain(
+                        "fed_target_unavailable",
+                        "could not read hub choice or paired computers",
+                    )
+                }
+            }
+        }
+    }
+    // The legacy withdrawal writes no admission key. Detached withdrawal was refused above.
+    if !activation.enabled() || matches!(selector, SetSelector::Clear) {
+        return legacy_set(runtime, selector, fingerprint, holds, confirm).await;
+    }
+    let selection = match selector {
+        SetSelector::ThisComputer { .. } => Selection::SetSelf,
+        SetSelector::Fingerprint(_) => Selection::SetFingerprint,
+        SetSelector::AfterPairing(_) => Selection::AfterPairing,
+        SetSelector::Clear => unreachable!("withdrawal uses the legacy writer"),
+    };
+    if selection == Selection::AfterPairing && runtime.shared.store.kept_yeses.locked().await {
+        return not_covered();
+    }
+    let ask = selection != Selection::AfterPairing && runtime.access_settings().confirm_hub_change;
+    select(
+        runtime,
+        RequestedComputer {
+            role,
+            fingerprint: fingerprint.expect("computer selector"),
+            selection,
+        },
+        holds,
+        ask,
+        activation,
+        confirm,
+    )
+    .await
+}
+
+async fn legacy_set<F, Fut>(
+    runtime: Arc<RendezvousRuntime>,
+    selector: SetSelector,
+    fingerprint: Option<String>,
+    holds: Arc<dyn MoveHolds>,
+    confirm: F,
+) -> HandlerOutcome
+where
+    F: FnOnce(Question) -> Fut,
+    Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
+{
+    if let SetSelector::AfterPairing(fingerprint) = selector {
+        return runtime.hub_set_after_pairing(fingerprint, &holds).await;
+    }
+    let lookup = Arc::clone(&runtime);
+    let target = match crate::blocking::run_blocking("hub target lookup", move || {
+        lookup.hub_target(fingerprint)
+    })
+    .await
+    {
+        Ok(Ok(target)) => target,
+        Ok(Err(refusal)) => return refusal,
+        Err(_) => return plain("fed_target_unavailable", "could not read hub target"),
+    };
+    let clear = matches!(selector, SetSelector::Clear);
+    if let Err(refusal) = reader_preflight(&runtime, &holds, clear).await {
+        return refusal;
+    }
+    let question = HubQuestion::Ordinary {
+        ask: runtime.access_settings().confirm_hub_change,
+        name: target.fingerprint.as_ref().map(|_| target.name.as_str()),
+    };
+    let confirmed = match question.confirm(confirm, "The hub is unchanged.").await {
+        Ok(confirmation) => confirmation == HubConfirmation::AnsweredYes,
+        Err(refusal) => return refusal,
+    };
+    let _turn = match reader_turn(&runtime, &holds, clear, None).await {
+        Ok(turn) => turn,
+        Err(refusal) => return refusal,
+    };
+    runtime.hub_commit(target, confirmed).await
+}
+
+async fn select<F, Fut>(
+    runtime: Arc<RendezvousRuntime>,
+    request: RequestedComputer,
+    holds: Arc<dyn MoveHolds>,
+    ask: bool,
+    activation: HubLeaveActivation,
+    confirm: F,
+) -> HandlerOutcome
+where
+    F: FnOnce(Question) -> Fut,
+    Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
+{
+    let targeted = activation.enabled();
+    let selection = request.selection;
     let lookup = Arc::clone(&runtime);
     let wanted = match crate::blocking::run_blocking("main computer lookup", move || {
-        lookup.hub_move_lookup(request)
+        lookup.hub_selection_lookup(request, targeted)
     })
     .await
     {
@@ -364,27 +779,48 @@ where
         Ok(Err(refusal)) => return refusal,
         Err(_) => return unreadable(),
     };
-    if !holds.usable().await {
-        return plain(
-            UNAVAILABLE,
+    if !targeted {
+        if let Err(refusal) = reader_preflight(&runtime, &holds, false).await {
+            return refusal;
+        }
+    }
+    let unavailable = |message| plain(UNAVAILABLE, message);
+    // Keep the provider from the capability check through the question.
+    let pinned = if targeted {
+        match Arc::clone(&holds)
+            .connect(ProviderRequirement::TargetAdmission)
+            .await
+        {
+            Ok(pinned) => Some(pinned),
+            Err(_) => {
+                return unavailable("Update Agents and Projects before changing the main computer.")
+            }
+        }
+    } else if holds.usable().await {
+        None
+    } else {
+        return unavailable(
             "Agents and Projects on this computer can't take part in this change now.",
         );
-    }
-    let question = crate::hub::HubQuestion::Ordinary {
+    };
+    let question = HubQuestion::Ordinary {
         ask,
         name: Some(&wanted.name),
     };
-    if let Err(refusal) = question
-        .confirm(confirm, "The main computer is unchanged.")
-        .await
-    {
-        return refusal;
-    }
-    // Its own task, because a caller that goes away must not leave a hold behind or
-    // stop between the hold and the choice.
-    tokio::spawn(carry_out(runtime, wanted, holds))
-        .await
-        .unwrap_or_else(|_| unknown())
+    let confirmed = match question.confirm(confirm, selection.unchanged()).await {
+        Ok(confirmation) => confirmation == HubConfirmation::AnsweredYes,
+        Err(refusal) => return refusal,
+    };
+    let wanted = Wanted {
+        plan: wanted.plan.with_confirmation(confirmed),
+        ..wanted
+    };
+    // A caller that goes away after the question must not stop the write or its abort.
+    tokio::spawn(
+        async move { carry_out(runtime, wanted, selection, &holds, pinned.as_deref()).await },
+    )
+    .await
+    .unwrap_or_else(|_| unknown())
 }
 
 /// Hold Fonso moves back, write the choice, and end the hold only if the choice was
@@ -392,23 +828,25 @@ where
 async fn carry_out(
     runtime: Arc<RendezvousRuntime>,
     wanted: Wanted,
-    holds: Arc<dyn MoveHolds>,
+    selection: Selection,
+    holds: &Arc<dyn MoveHolds>,
+    pinned: Option<&dyn PinnedHolds>,
 ) -> HandlerOutcome {
     let store = Arc::clone(&runtime.shared.store);
     let _turn = store.hub_move_turn.lock().await;
-    let not_holding = || {
-        refused(
-            "fed_target_unavailable",
-            "Agents and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again.",
-            part_not_answering(
-                fed_core::causes::target(&runtime.own_fingerprint(), None),
-                fed_core::causes::Value::thing(ENTORHINAL_MODULE),
-            )
-            .with_started(Started::NO),
-        )
-    };
-    if !cancel_pending(&store, holds.as_ref()).await {
-        return not_holding();
+    if let Err(refusal) = role_under_turn(&runtime).await {
+        return refusal;
+    }
+    let no_hold = || not_holding(&runtime.own_fingerprint());
+    if !settle_previous(&store, holds, &runtime.shared.health).await {
+        return no_hold();
+    }
+    if pinned.is_none() {
+        match on_store(&store, FedStore::hub_move_recovery).await {
+            Some(saved) if saved.null_binding => return reader_binding(false),
+            Some(_) => {}
+            None => return no_hold(),
+        }
     }
     let Wanted { target, plan, name } = wanted;
     let cause_target = target.cause_target();
@@ -420,12 +858,27 @@ async fn carry_out(
     .await
     {
         Some(HubMoveWrite::Done) => {}
+        Some(HubMoveWrite::HoldOutstanding) => return no_hold(),
         Some(write) => return overtaken(write, cause_target),
-        None => return unsaved(),
+        None => {
+            store.hub_move_wake.notify_one();
+            return unsaved();
+        }
     }
-    let answer = holds.call(hold_call("hub.admit_move", &key)).await;
-    let now = i64::try_from(fed_core::time::now_ms()).unwrap_or(i64::MAX);
-    let outcome = match read_admission(answer, now) {
+    let admission = if let Some(pinned) = pinned {
+        let answer = pinned
+            .call(HubRequest::AdmitMove {
+                request_key: &key,
+                target_machine_id: plan.target_machine_id(),
+            })
+            .await;
+        read_targeted_admission(answer, now_ms())
+    } else {
+        let answer = holds.call(hold_call("hub.admit_move", &key)).await;
+        read_admission(answer, now_ms())
+    };
+    let persistent = matches!(admission, Admission::Held(HubMoveHold::Persistent));
+    let outcome = match admission {
         Admission::Refused(refusal) => {
             // No hold exists under this key, so there is nothing to cancel.
             let key = key.clone();
@@ -433,18 +886,20 @@ async fn carry_out(
                 .await
                 .is_none()
             {
-                spawn_recovery(Arc::clone(&runtime.shared), holds);
+                store.hub_move_wake.notify_one();
             }
-            return refusal.unwrap_or_else(not_holding);
+            return refusal.unwrap_or_else(no_hold);
         }
-        Admission::Unclear => not_holding(),
-        Admission::Held { until_ms } => {
+        Admission::Unclear => no_hold(),
+        Admission::Held(hold) => {
             let current = Arc::clone(&runtime);
             let key = key.clone();
+            let targeted = pinned.is_some();
+            let executor = tokio::runtime::Handle::current();
             runtime
-                .commit_target(target, move |store, own, peer| {
+                .commit_target(target, !targeted, move |store, own, peer| {
                     // A name that isn't saved can't be checked in the transaction.
-                    if plan.target_name().is_none() {
+                    if !targeted && plan.target_name().is_none() {
                         let wanted = peer.map_or_else(|| own.to_owned(), |peer| peer.fingerprint());
                         if !current
                             .hub_target(Some(wanted))
@@ -456,36 +911,88 @@ async fn carry_out(
                             )));
                         }
                     }
-                    Ok(match store.hub_move_commit(&plan, &key, until_ms) {
-                        Ok(HubMoveWrite::Done) => Committed::Changed,
-                        Ok(write) => Committed::Refused(overtaken(write, cause_target)),
-                        // The key says below whether it was written after all.
-                        Err(_) => Committed::Refused(unsaved()),
-                    })
+                    // This read is asynchronous, so do it on the blocking worker before
+                    // entering the write transaction rather than while holding SQLite.
+                    if selection == Selection::AfterPairing
+                        && executor.block_on(store.kept_yeses.locked())
+                    {
+                        return Ok(Committed::Refused(not_covered()));
+                    }
+                    Ok(
+                        match store.hub_move_commit_hold(&plan, &key, hold, |peer, pairing| {
+                            let sessions = current.shared.health.hub_sessions();
+                            let announced = sessions.read(peer, pairing)?;
+                            let pin = announced.own_pin(peer)?.to_owned();
+                            Some((sessions.lock_current(peer, pairing, &announced)?, pin))
+                        }) {
+                            Ok(HubMoveWrite::Done) => Committed::Changed,
+                            Ok(
+                                HubMoveWrite::PersistentRequired | HubMoveWrite::HoldOutstanding,
+                            ) => Committed::Refused(not_holding(own)),
+                            Ok(write) => Committed::Refused(overtaken(write, cause_target)),
+                            // The key says below whether it was written after all.
+                            Err(_) => Committed::Refused(unsaved()),
+                        },
+                    )
                 })
                 .await
         }
     };
     if matches!(outcome, HandlerOutcome::Response(_)) {
+        if persistent {
+            store.hub_move_wake.notify_one();
+        }
         return outcome;
     }
     // An error alone doesn't tell whether the transaction went through. The key does.
-    match on_store(&store, |store| store.hub_move_pending()).await {
-        Some(None) => {
+    match on_store(&store, FedStore::hub_move_recovery).await {
+        Some(saved)
+            if saved.pending.is_none()
+                && (!persistent
+                    || saved
+                        .notification
+                        .as_ref()
+                        .is_some_and(|sent| sent.request_key == key)) =>
+        {
+            if persistent {
+                store.hub_move_wake.notify_one();
+            }
             runtime.shared.health.own_record_sessions().record_changed();
             ok()
         }
-        Some(Some(_)) => {
-            if !cancel_pending(&store, holds.as_ref()).await {
-                spawn_recovery(Arc::clone(&runtime.shared), holds);
+        Some(saved)
+            if saved
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.request_key == key) =>
+        {
+            let pending = saved.pending.expect("the matching key was just checked");
+            if !cancel_key(&store, holds, pending).await {
+                store.hub_move_wake.notify_one();
             }
             outcome
         }
-        None => {
-            spawn_recovery(Arc::clone(&runtime.shared), holds);
+        _ => {
+            store.hub_move_wake.notify_one();
             unknown()
         }
     }
+}
+
+fn not_holding(own: &str) -> HandlerOutcome {
+    refused(
+        "fed_target_unavailable",
+        "Agents and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again.",
+        part_not_answering(
+            fed_core::causes::target(own, None),
+            fed_core::causes::Value::thing(ENTORHINAL_MODULE),
+        )
+        .with_started(Started::NO),
+    )
+}
+
+fn now_ms() -> i64 {
+    i64::try_from(fed_core::time::now_ms()).unwrap_or(i64::MAX)
 }
 
 async fn on_store<T: Send + 'static>(
@@ -504,9 +1011,7 @@ async fn on_store<T: Send + 'static>(
 }
 
 enum Admission {
-    Held {
-        until_ms: i64,
-    },
+    Held(HubMoveHold),
     /// Agents and Projects said that it doesn't hold anything under this key. Holds the
     /// answer for the caller, if this refusal has one of its own.
     Refused(Option<HandlerOutcome>),
@@ -527,7 +1032,7 @@ fn read_admission(answer: Result<Vec<u8>, LocalManagementCallError>, now_ms: i64
             let result = &reply["result"];
             return match result["hold_until_ms"].as_i64() {
                 Some(until_ms) if result["admitted"] == true && until_ms > now_ms => {
-                    Admission::Held { until_ms }
+                    Admission::Held(HubMoveHold::Timed(until_ms))
                 }
                 _ => Admission::Unclear,
             };
@@ -537,6 +1042,38 @@ fn read_admission(answer: Result<Vec<u8>, LocalManagementCallError>, now_ms: i64
     // Only what this module publishes goes on to the caller, never the text or an
     // unknown member that Agents and Projects sent.
     let code = error.code.as_deref().unwrap_or_default();
+    let until = error
+        .detail
+        .as_ref()
+        .and_then(|detail| detail["hold_until_ms"].as_i64());
+    admission_refusal(code, until)
+}
+
+fn read_targeted_admission(answer: Result<HubReply, ProviderError>, now_ms: i64) -> Admission {
+    match answer {
+        Ok(HubReply::Admission(AdmissionHold::Persistent)) => {
+            Admission::Held(HubMoveHold::Persistent)
+        }
+        Ok(HubReply::Admission(AdmissionHold::Timed(until))) if until > now_ms => {
+            Admission::Held(HubMoveHold::Timed(until))
+        }
+        Err(ProviderError::NotSent(_)) => Admission::Refused(None),
+        Err(ProviderError::Refused { code, .. }) if code == "join_archived_agents_present" => {
+            Admission::Refused(Some(plain(
+                &code,
+                "Restore the archived Fonsos on this computer before joining another group.",
+            )))
+        }
+        Err(ProviderError::Refused {
+            code,
+            hold_until_ms,
+            ..
+        }) => admission_refusal(&code, hold_until_ms),
+        _ => Admission::Unclear,
+    }
+}
+
+fn admission_refusal(code: &str, until: Option<i64>) -> Admission {
     let message = match code {
         "agent_move_open" => {
             "A Fonso is moving to another computer. Wait until it has arrived, then try again."
@@ -562,11 +1099,7 @@ fn read_admission(answer: Result<Vec<u8>, LocalManagementCallError>, now_ms: i64
             };
         }
     };
-    let until = error
-        .detail
-        .as_ref()
-        .and_then(|detail| detail["hold_until_ms"].as_i64())
-        .filter(|_| code == "hub_move_held");
+    let until = until.filter(|_| code == "hub_move_held");
     Admission::Refused(Some(match until {
         Some(until) => HandlerOutcome::ErrorWithDetail {
             code: code.into(),
@@ -577,67 +1110,242 @@ fn read_admission(answer: Result<Vec<u8>, LocalManagementCallError>, now_ms: i64
     }))
 }
 
-/// Whether the answer to `hub.cancel_move` settles the key. It does even if nothing was
-/// cleared: a hold that isn't there has nothing left to end.
-fn settles(answer: &Result<Vec<u8>, LocalManagementCallError>) -> bool {
-    answer.as_ref().is_ok_and(|reply| {
-        serde_json::from_slice::<Value>(reply)
-            .is_ok_and(|reply| reply["result"]["cleared"].is_boolean())
-    })
-}
-
-/// End the hold of the pending key, if one is saved, and forget the key. The caller has
-/// `hub_move_turn`, so no running change can still use the key. False means that the
-/// key stays saved for another try.
-async fn cancel_pending(store: &Arc<FedStore>, holds: &dyn MoveHolds) -> bool {
-    let key = match on_store(store, |store| store.hub_move_pending()).await {
-        Some(Some(key)) => key,
-        Some(None) => return true,
-        None => return false,
+async fn cancel_key(
+    store: &Arc<FedStore>,
+    holds: &Arc<dyn MoveHolds>,
+    pending: PendingHubMove,
+) -> bool {
+    let requirement = if pending.targeted {
+        ProviderRequirement::TargetAdmission
+    } else {
+        ProviderRequirement::LegacyCancellation
     };
-    if !holds.usable().await {
+    let Ok(pinned) = Arc::clone(holds).connect(requirement).await else {
         return false;
-    }
-    let answer = holds.call(hold_call("hub.cancel_move", &key)).await;
-    if !settles(&answer) {
-        let code = answer.err().and_then(|error| error.code);
-        tracing::warn!(target: "runtime", error = %code.as_deref().unwrap_or("no usable answer"),
+    };
+    let answer = pinned
+        .call(HubRequest::CancelMove {
+            request_key: &pending.request_key,
+            targeted: pending.targeted,
+        })
+        .await;
+    // Both boolean answers settle it: an ended or unknown key has no hold left.
+    if !matches!(answer, Ok(HubReply::Cleared(_))) {
+        tracing::warn!(target: "runtime", error = %notification_failure(answer.err()),
             "could not end the hold of an unfinished main computer change; trying again later");
         return false;
     }
-    on_store(store, move |store| store.hub_move_forget(&key))
+    on_store(store, move |store| {
+        store.hub_move_forget(&pending.request_key)
+    })
+    .await
+    .is_some()
+}
+
+#[derive(Default)]
+pub(super) struct NotificationFailures {
+    key: String,
+    reasons: HashSet<String>,
+}
+
+impl NotificationFailures {
+    fn log(&mut self, key: &str, reason: String) {
+        if self.key != key {
+            self.key = key.to_owned();
+            self.reasons.clear();
+        }
+        if self.reasons.insert(reason.clone()) {
+            tracing::warn!(target: "runtime", error = %reason,
+                "could not deliver the saved notification of a main computer change; trying again later");
+        }
+    }
+}
+
+fn notification_failure(error: Option<ProviderError>) -> String {
+    match error {
+        Some(ProviderError::Unavailable) => "registration unavailable".into(),
+        Some(ProviderError::Unsupported) => "registration unsupported".into(),
+        Some(ProviderError::InvalidRequest) => "invalid saved request".into(),
+        Some(ProviderError::NotSent(code)) => {
+            format!("not sent: {}", code.as_deref().unwrap_or("no code"))
+        }
+        Some(ProviderError::Unclear(code)) => {
+            format!("outcome unknown: {}", code.as_deref().unwrap_or("no code"))
+        }
+        Some(ProviderError::Refused { code, .. }) => format!("refused: {code}"),
+        Some(ProviderError::MalformedReply) | None => "no usable reply".into(),
+    }
+}
+
+/// With `hub_move_turn` held, settle the abandoned key or deliver the saved
+/// notification. An acknowledged null binding does not block a new move.
+pub(super) async fn settle_previous(
+    store: &Arc<FedStore>,
+    holds: &Arc<dyn MoveHolds>,
+    health: &HealthState,
+) -> bool {
+    let Some(saved) = on_store(store, FedStore::hub_move_recovery).await else {
+        return false;
+    };
+    if let Some(pending) = saved.pending {
+        if !cancel_key(store, holds, pending).await {
+            return false;
+        }
+    }
+    let Some(sent) = saved.notification else {
+        return true;
+    };
+    deliver(store, holds, health, sent, false).await
+}
+
+async fn deliver(
+    store: &Arc<FedStore>,
+    holds: &Arc<dyn MoveHolds>,
+    health: &HealthState,
+    sent: HubMoveNotification,
+    refining: bool,
+) -> bool {
+    let answer = match Arc::clone(holds)
+        .connect(ProviderRequirement::TargetAdmission)
         .await
-        .is_some()
+    {
+        Ok(pinned) => {
+            if refining {
+                // Connecting can wait for the local daemon. Recheck after it
+                // in case a leave, merge or superseding move committed meanwhile.
+                let expected = HubMoveRefinement::Saved(sent.clone());
+                match on_store(store, FedStore::hub_move_refinement).await {
+                    Some(current) if current.as_ref() == Some(&expected) => {}
+                    Some(_) => return true,
+                    None => return false,
+                }
+            }
+            pinned
+                .call(HubRequest::MoveCommitted {
+                    request_key: &sent.request_key,
+                    target_hub_id: sent.target_hub_id.as_deref(),
+                })
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    if !matches!(answer, Ok(HubReply::Acknowledged)) {
+        if let Ok(mut failures) = health.hub_move_notification_failures.lock() {
+            failures.log(&sent.request_key, notification_failure(answer.err()));
+        }
+        return false;
+    }
+    on_store(store, move |store| {
+        if refining {
+            store.hub_move_acknowledge_refinement(&sent)
+        } else {
+            store.hub_move_acknowledge(&sent)
+        }
+    })
+    .await
+    .is_some()
 }
 
-/// After a start, end the hold of a change that was cut off before its choice was saved.
+/// Send refinements without the lock that serializes moves and leaves. A
+/// superseding move or leave can commit before the reply, and the acknowledgment
+/// must then do nothing.
+async fn refine(shared: &Shared, holds: &Arc<dyn MoveHolds>) -> bool {
+    let store = &shared.store;
+    let Some(state) = on_store(store, FedStore::hub_move_refinement).await else {
+        return false;
+    };
+    let sent = match state {
+        None => return true,
+        Some(HubMoveRefinement::Saved(sent)) => sent,
+        Some(HubMoveRefinement::WaitingForPin {
+            request_key,
+            target_fingerprint,
+        }) => {
+            if target_fingerprint == shared.keypair.public().fingerprint() {
+                let read = async {
+                    let request = super::hub::HubPinRead::capture(shared).await?;
+                    let pin = request.read(shared, None).await?;
+                    request.publish(shared, pin).await
+                };
+                if read.await.is_err() {
+                    return false;
+                }
+            } else {
+                let sessions = shared.health.hub_sessions();
+                let Some((peer, announced)) = sessions.refinement_candidate(&target_fingerprint)
+                else {
+                    return true;
+                };
+                let Some(pin) = announced.own_pin(peer).map(str::to_owned) else {
+                    return true;
+                };
+                let health = Arc::clone(&shared.health);
+                if on_store(store, move |store| {
+                    store.hub_move_refine_peer(&request_key, peer, |pairing| {
+                        Some((
+                            health
+                                .hub_sessions()
+                                .lock_current(peer, pairing, &announced)?,
+                            pin,
+                        ))
+                    })
+                })
+                .await
+                .is_none()
+                {
+                    return false;
+                }
+            }
+            match on_store(store, FedStore::hub_move_refinement).await {
+                Some(Some(HubMoveRefinement::Saved(sent))) => sent,
+                Some(_) => return true,
+                None => return false,
+            }
+        }
+    };
+    deliver(store, holds, &shared.health, sent, true).await
+}
+
+/// Recover unfinished moves at startup and after a save, regardless of activation.
 pub fn spawn_hub_move_recovery(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
-    let holds = Arc::new(LocalHolds(Arc::clone(&shared)));
-    spawn_recovery(shared, holds)
-}
-
-fn spawn_recovery(shared: Arc<Shared>, holds: Arc<dyn MoveHolds>) -> tokio::task::JoinHandle<()> {
+    let holds: Arc<dyn MoveHolds> = Arc::new(LocalHolds(Arc::clone(&shared)));
     tokio::spawn(async move {
         tokio::select! {
             () = shared.shutdown.cancelled() => {}
-            () = recover(&shared, holds.as_ref()) => {}
+            () = recover(&shared, &holds, false) => {}
         }
     })
 }
 
-async fn recover(shared: &Shared, holds: &dyn MoveHolds) {
+async fn recover(shared: &Shared, holds: &Arc<dyn MoveHolds>, stop_when_settled: bool) {
     let mut registration = shared.catalog.entorhinal_registration();
+    let mut hub_updates = shared.store.management_signals.subscribe_hub();
+    let sessions = shared.health.hub_sessions();
     loop {
         // Mark it seen first, so a restart during the attempt causes another one.
         registration.borrow_and_update();
-        {
+        hub_updates.borrow_and_update();
+        let settled = {
             let _turn = shared.store.hub_move_turn.lock().await;
-            if cancel_pending(&shared.store, holds).await {
+            settle_previous(&shared.store, holds, &shared.health).await
+        };
+        if settled && refine(shared, holds).await {
+            if stop_when_settled {
                 return;
             }
+            tokio::select! {
+                () = shared.store.hub_move_wake.notified() => {}
+                () = sessions.installed_pin.notified() => {}
+                _ = hub_updates.changed() => {}
+            }
+        } else {
+            // A new registration may have the required capability again.
+            tokio::select! {
+                _ = registration.changed() => {}
+                () = tokio::time::sleep(RECOVERY_INTERVAL) => {}
+                () = shared.store.hub_move_wake.notified() => {}
+            }
         }
-        // The sender lives as long as `shared`. Without a change, try again anyway.
-        let _ = tokio::time::timeout(RECOVERY_INTERVAL, registration.changed()).await;
     }
 }
 

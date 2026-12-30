@@ -5,18 +5,13 @@ use crate::common::{
     conformance::serving::{close_session, hello_params, next_snapshot, terminal},
     conformance_peer::ConformancePeer,
     forwarded_provider::{wait_pinned, Driver, ProviderLink, ROUTE_RECORDER},
+    release_phone::{prove_release_build, seed_phone_key},
     serving_peer::{start_rig, RigExtensions, ServingPeerRig},
     TempDir,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use fed_core::{
-    app_attest::session_client_data_hash,
-    frame::CallFrameKind,
-    identity::{DeviceKeypair, PublicKey},
-};
-use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+use fed_core::{frame::CallFrameKind, identity::DeviceKeypair};
+use p256::ecdsa::SigningKey;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{fmt::Write as _, path::Path, time::Duration};
 use subc_client_rs::{BindDecision, HandlerOutcome, ModuleHandler, RequestCtx, RouteBindRequest};
 use subc_protocol::{
@@ -28,41 +23,7 @@ use subc_transport::{connection_file as file, read_frame, write_frame};
 use tokio::{net::TcpListener, sync::mpsc, time::timeout};
 
 const WAIT: Duration = Duration::from_secs(30);
-const APP_ID: &[u8] = b"5R5846NBPW.io.cortexkit.alfonso";
 const UPDATE: &str = "UPDATE_PROVIDER_ROUTE_BIND_VECTORS";
-
-fn seed_phone_key(store: &Path, peer: PublicKey) -> SigningKey {
-    let key = SigningKey::from_slice(&[42; 32]).unwrap();
-    let conn = rusqlite::Connection::open(store).unwrap();
-    assert_eq!(conn.execute(
-        "UPDATE roster SET attest_public_key = ?1, attest_counter = 0, build_class = 'production' WHERE peer_pubkey_hex = ?2",
-        rusqlite::params![key.verifying_key().to_encoded_point(false).as_bytes(), peer.to_hex()],
-    ).unwrap(), 1);
-    key
-}
-
-async fn prove_release_build(peer: &mut ConformancePeer, key: &SigningKey) {
-    let mut auth = Sha256::digest(APP_ID).to_vec();
-    auth.push(0);
-    auth.extend_from_slice(&1u32.to_be_bytes());
-    let nonce = Sha256::new()
-        .chain_update(&auth)
-        .chain_update(session_client_data_hash(&peer.handshake_hash()))
-        .finalize();
-    let signature: Signature = key.sign(&nonce);
-    let der = signature.to_der();
-    // App Attest takes a CBOR map with two byte-string values. The test only
-    // needs these definite-length strings, both shorter than 256 bytes.
-    let mut assertion = b"\xa2\x69signature\x58".to_vec();
-    assertion.push(der.as_bytes().len().try_into().unwrap());
-    assertion.extend_from_slice(der.as_bytes());
-    assertion.extend_from_slice(b"\x71authenticatorData\x58");
-    assertion.push(auth.len().try_into().unwrap());
-    assertion.extend(auth);
-    let header = json!({"type":"session_assertion", "assertion":URL_SAFE_NO_PAD.encode(assertion)});
-    peer.send_frame(&serde_json::to_vec(&header).unwrap(), &[])
-        .await;
-}
 
 struct Capture {
     binds: Vec<Frame>,

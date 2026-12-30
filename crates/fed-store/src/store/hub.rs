@@ -60,6 +60,17 @@ pub fn hub_cli_chosen_fingerprint(path: &Path) -> Result<Option<String>, StoreEr
     .map_err(hub_cli_read_error)
 }
 
+/// Whether removing this computer leaves another one that used its hub.
+pub fn hub_cli_has_paired_computer(path: &Path) -> Result<bool, StoreError> {
+    pairing_cli::open_daemon_migrated_store_read_only(path)?
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM roster WHERE device_class = 'computer')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(hub_cli_read_error)
+}
+
 fn hub_cli_read_error(error: rusqlite::Error) -> StoreError {
     StoreError::Backend(format!("read chosen hub: {error}"))
 }
@@ -127,6 +138,18 @@ pub(super) fn choose(
     fingerprint: Option<&str>,
     set_by: &str,
 ) -> rusqlite::Result<()> {
+    choose_if(conn, old, fingerprint, set_by, || Ok(true)).map(drop)
+}
+
+/// Allow a timed hold to be checked after the choice's last read, without any
+/// intervening SQL before the first write.
+pub(super) fn choose_if(
+    conn: &rusqlite::Connection,
+    old: Option<HubAnnouncement>,
+    fingerprint: Option<&str>,
+    set_by: &str,
+    can_write: impl FnOnce() -> rusqlite::Result<bool>,
+) -> rusqlite::Result<bool> {
     let stored_generation = old.as_ref().map_or(0, |hub| hub.choice.generation);
     let (floor, suppressed): (Option<u64>, bool) = conn.query_row(
         "SELECT generation_floor, outbound_suppressed FROM hub_local_state WHERE singleton = 1",
@@ -134,18 +157,17 @@ pub(super) fn choose(
         |row| Ok((sql_optional_unsigned(row, 0)?, row.get(1)?)),
     )?;
     let next = stored_generation.max(floor.unwrap_or(0)).checked_add(1);
-    let generation = match next.filter(|v| i64::try_from(*v).is_ok()) {
-        Some(generation) => generation,
-        None => {
-            if floor.is_some() {
-                conn.execute(
-                    "UPDATE hub_local_state SET generation_floor = ?1 WHERE singleton = 1",
-                    [sql_integer(RESTARTED_GENERATION)?],
-                )?;
-            }
-            RESTARTED_GENERATION
-        }
-    };
+    let next = next.filter(|v| i64::try_from(*v).is_ok());
+    let generation = next.unwrap_or(RESTARTED_GENERATION);
+    if !can_write()? {
+        return Ok(false);
+    }
+    if next.is_none() && floor.is_some() {
+        conn.execute(
+            "UPDATE hub_local_state SET generation_floor = ?1 WHERE singleton = 1",
+            [sql_integer(RESTARTED_GENERATION)?],
+        )?;
+    }
     if suppressed
         && (fingerprint.is_none()
             || old
@@ -174,7 +196,17 @@ pub(super) fn choose(
             },
             pin,
         },
-    )
+    )?;
+    Ok(true)
+}
+
+pub(super) fn end_outbound_suppression(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE hub_local_state SET outbound_suppressed = 0
+         WHERE singleton = 1 AND outbound_suppressed = 1",
+        [],
+    )?;
+    Ok(())
 }
 
 /// Whether a person on this computer confirmed the pairing with `peer_key` by
@@ -210,6 +242,71 @@ fn just_paired_by_person(
         ],
         |row| row.get(0),
     )
+}
+
+/// A pairing can authorize only a first join or a step back from a simultaneous join.
+pub(super) fn after_pairing_choice(
+    conn: &rusqlite::Connection,
+    old: Option<&HubAnnouncement>,
+    own: &str,
+    peer: Option<PublicKey>,
+    now: u64,
+) -> rusqlite::Result<AfterPairingChoice> {
+    let target = peer.map_or_else(|| own.to_owned(), |peer| peer.fingerprint());
+    let Some(choice) = old.map(|hub| &hub.choice) else {
+        return Ok(AfterPairingChoice::ConfirmationRequired);
+    };
+    if choice.fingerprint.as_ref() == Some(&target) {
+        return Ok(AfterPairingChoice::AlreadySelected);
+    }
+    let covered = match peer {
+        Some(peer) => {
+            let (nobody_joined, names_itself): (bool, bool) = conn.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM hub_joined),
+                        EXISTS(SELECT 1 FROM hub_peer_choices
+                            WHERE peer_key_hex = ?1 AND fingerprint = ?2)",
+                [&peer.to_hex(), &target],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            choice.fingerprint.as_deref() == Some(own)
+                && (choice.generation, choice.set_by.as_str()) == (1, own)
+                && nobody_joined
+                && names_itself
+                && may_be_hub(conn, peer)?
+                && just_paired_by_person(conn, &peer.to_hex(), now)?
+        }
+        None => {
+            let names_us: Vec<String> = conn
+                .prepare_cached("SELECT peer_key_hex FROM hub_peer_choices WHERE fingerprint = ?1")?
+                .query_map([own], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let chosen = names_us.into_iter().find(|key| {
+                PublicKey::from_hex(key)
+                    .is_ok_and(|key| choice.fingerprint == Some(key.fingerprint()))
+            });
+            let joined_this_way: bool = conn.query_row(
+                "SELECT after_pairing FROM hub WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            joined_this_way
+                && (choice.generation, choice.set_by.as_str()) == (2, own)
+                && match chosen {
+                    Some(key) => just_paired_by_person(conn, &key, now)?,
+                    None => false,
+                }
+        }
+    };
+    Ok(if covered {
+        AfterPairingChoice::Chosen
+    } else {
+        AfterPairingChoice::ConfirmationRequired
+    })
+}
+
+pub(super) fn mark_after_pairing(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute("UPDATE hub SET after_pairing = 1 WHERE singleton = 1", [])?;
+    Ok(())
 }
 
 /// Where the count of the choices goes on once it's used up. The highest number wins,
@@ -387,6 +484,9 @@ fn merge(
     let changed = old.as_ref() != Some(&next);
     if changed {
         write(conn, &next)?;
+        if old.as_ref().map(|hub| &hub.choice.fingerprint) != Some(&next.choice.fingerprint) {
+            hub_move::end_refinement_for_merge(conn, next.choice.fingerprint.as_deref())?;
+        }
     }
     // This computer announces the stored choice, plus the pin only when it is
     // the hub itself (`local_announcement`). A pin learned here always
@@ -499,17 +599,38 @@ impl FedStore {
     }
 
     pub fn hub_set_self_unconfirmed(&self, own: &str) -> Result<UnconfirmedSelfChoice, StoreError> {
+        self.bootstrap_self(own, None)
+            .map(|result| result.expect("legacy setup does not check the account"))
+    }
+
+    pub fn hub_set_self_unconfirmed_in_account(
+        &self,
+        own: PublicKey,
+    ) -> Result<Option<UnconfirmedSelfChoice>, StoreError> {
+        self.bootstrap_self(&own.fingerprint(), Some(own))
+    }
+
+    fn bootstrap_self(
+        &self,
+        own: &str,
+        check_account: Option<PublicKey>,
+    ) -> Result<Option<UnconfirmedSelfChoice>, StoreError> {
         let outcome = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            if let Some(key) = check_account {
+                if rendezvous::rdv_is_tombstoned_conn(&tx, &key.to_hex())? {
+                    return Ok(None);
+                }
+            }
             let outcome = unconfirmed_self_choice(&tx, own)?;
             if outcome != UnconfirmedSelfChoice::FirstChoice {
-                return Ok(outcome);
+                return Ok(Some(outcome));
             }
             choose(&tx, None, Some(own), own)?;
-            tx.commit()?;
-            Ok(outcome)
+            self.commit_hub_hello(tx)?;
+            Ok(Some(outcome))
         })?;
-        if outcome == UnconfirmedSelfChoice::FirstChoice {
+        if outcome == Some(UnconfirmedSelfChoice::FirstChoice) {
             self.management_signals.hub_changed();
         }
         Ok(outcome)
@@ -521,6 +642,16 @@ impl FedStore {
         set_by: &str,
         peer: Option<PublicKey>,
     ) -> Result<bool, StoreError> {
+        self.write_hub_set(fingerprint, set_by, peer, false)
+    }
+
+    pub fn write_hub_set(
+        &self,
+        fingerprint: Option<&str>,
+        set_by: &str,
+        peer: Option<PublicKey>,
+        confirmed: bool,
+    ) -> Result<bool, StoreError> {
         let changed = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             if let Some(peer) = peer {
@@ -530,7 +661,10 @@ impl FedStore {
             }
             let old = read(&tx)?;
             choose(&tx, old, fingerprint, set_by)?;
-            tx.commit()?;
+            if confirmed {
+                end_outbound_suppression(&tx)?;
+            }
+            self.commit_hub_hello(tx)?;
             Ok(true)
         })?;
         if changed {
@@ -557,62 +691,17 @@ impl FedStore {
         peer: Option<PublicKey>,
         now: u64,
     ) -> Result<AfterPairingChoice, StoreError> {
-        let target = peer.map_or_else(|| own.to_owned(), |peer| peer.fingerprint());
         let outcome = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let old = read(&tx)?;
-            let Some(choice) = old.as_ref().map(|hub| &hub.choice) else {
-                return Ok(AfterPairingChoice::ConfirmationRequired);
-            };
-            if choice.fingerprint.as_ref() == Some(&target) {
-                return Ok(AfterPairingChoice::AlreadySelected);
+            let check = after_pairing_choice(&tx, old.as_ref(), own, peer, now)?;
+            if check != AfterPairingChoice::Chosen {
+                return Ok(check);
             }
-            let covered = match peer {
-                Some(peer) => {
-                    let (nobody_joined, names_itself): (bool, bool) = tx.query_row(
-                        "SELECT NOT EXISTS(SELECT 1 FROM hub_joined),
-                                EXISTS(SELECT 1 FROM hub_peer_choices
-                                    WHERE peer_key_hex = ?1 AND fingerprint = ?2)",
-                        [&peer.to_hex(), &target],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )?;
-                    choice.fingerprint.as_deref() == Some(own)
-                        && (choice.generation, choice.set_by.as_str()) == (1, own)
-                        && nobody_joined
-                        && names_itself
-                        && may_be_hub(&tx, peer)?
-                        && just_paired_by_person(&tx, &peer.to_hex(), now)?
-                }
-                None => {
-                    let names_us: Vec<String> = tx
-                        .prepare_cached(
-                            "SELECT peer_key_hex FROM hub_peer_choices WHERE fingerprint = ?1",
-                        )?
-                        .query_map([own], |row| row.get(0))?
-                        .collect::<rusqlite::Result<_>>()?;
-                    let chosen = names_us.into_iter().find(|key| {
-                        PublicKey::from_hex(key)
-                            .is_ok_and(|key| choice.fingerprint == Some(key.fingerprint()))
-                    });
-                    let joined_this_way: bool = tx.query_row(
-                        "SELECT after_pairing FROM hub WHERE singleton = 1",
-                        [],
-                        |row| row.get(0),
-                    )?;
-                    joined_this_way
-                        && (choice.generation, choice.set_by.as_str()) == (2, own)
-                        && match chosen {
-                            Some(key) => just_paired_by_person(&tx, &key, now)?,
-                            None => false,
-                        }
-                }
-            };
-            if !covered {
-                return Ok(AfterPairingChoice::ConfirmationRequired);
-            }
+            let target = peer.map_or_else(|| own.to_owned(), |peer| peer.fingerprint());
             choose(&tx, old, Some(&target), own)?;
-            tx.execute("UPDATE hub SET after_pairing = 1 WHERE singleton = 1", [])?;
-            tx.commit()?;
+            mark_after_pairing(&tx)?;
+            self.commit_hub_hello(tx)?;
             Ok(AfterPairingChoice::Chosen)
         })?;
         if outcome == AfterPairingChoice::Chosen {
@@ -636,18 +725,27 @@ impl FedStore {
         pin: Option<HubPin>,
         guard_registration: impl FnOnce() -> Option<G>,
     ) -> Result<bool, StoreError> {
-        let changed = self.store.with_conn(|conn| {
+        let (changed, refined) = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let role = hub_local::read_effective(&tx, || Ok(own.to_owned()))?;
-            if !role.same_choice(expected)
-                || role.fingerprint() != Some(own)
-                || role.pin() == pin.as_ref()
-            {
-                return Ok(false);
+            if !role.same_choice(expected) || role.fingerprint() != Some(own) {
+                return Ok((false, false));
             }
             let Some(_registration) = guard_registration() else {
-                return Ok(false);
+                return Ok((false, false));
             };
+            let refined = match (&role.choice, &pin) {
+                (EffectiveHubChoice::Shared(_), Some(pin)) => {
+                    hub_move::refine_local_pin(&tx, own, &pin.spki_sha256)?
+                }
+                _ => false,
+            };
+            if role.pin() == pin.as_ref() {
+                if refined {
+                    tx.commit()?;
+                }
+                return Ok((false, refined));
+            }
             match role.choice {
                 EffectiveHubChoice::Detached(_) => {
                     if let Some(pin) = pin {
@@ -660,17 +758,19 @@ impl FedStore {
                     } else {
                         tx.execute("DELETE FROM hub_local_pin", [])?;
                     }
+                    // This pin is projected only to the local bus, never in hello.
+                    tx.commit()?;
                 }
                 EffectiveHubChoice::Shared(Some(mut hub)) => {
                     hub.pin = pin;
                     write(&tx, &hub)?;
+                    self.commit_hub_hello(tx)?;
                 }
-                EffectiveHubChoice::Shared(None) => return Ok(false),
+                EffectiveHubChoice::Shared(None) => return Ok((false, false)),
             }
-            tx.commit()?;
-            Ok(true)
+            Ok((true, refined))
         })?;
-        if changed {
+        if changed || refined {
             self.management_signals.hub_changed();
         }
         Ok(changed)
