@@ -416,9 +416,16 @@ impl Finalize {
             Some(_) => return Err(Failure::missing_own(Reason::OwnHubChanged)),
             None => return Err(Failure::missing_own(Reason::OwnHubMissing)),
         }
-        match bus.call(HubRequest::HubStatus).await.map_err(bus_failure)? {
-            HubReply::HubStatus(status) => Ok(status),
-            _ => Err(bus_failure(ProviderError::MalformedReply)),
+        let HubReply::HubStatus(status) =
+            bus.call(HubRequest::HubStatus).await.map_err(bus_failure)?
+        else {
+            return Err(bus_failure(ProviderError::MalformedReply));
+        };
+        // A reply already in flight can outlast the bus that proved the link.
+        // A replacement must prove its own link before we notify Agents and Projects.
+        if ckbus_target_pin(&shared.catalog_tx.borrow()).as_ref() != bus.pin() {
+            return Err(bus_failure(ProviderError::Unavailable));
         }
+        Ok(status)
     }
 }
