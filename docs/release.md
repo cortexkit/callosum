@@ -16,6 +16,15 @@
    the same commit. Its suite
    `update_from_public` signs a computer in and pairs a phone with the last public
    version, and then starts this version over the same store and settings.
+
+   - [ ] Before building a public package for the reader-only release, confirm
+     that new hub cancellations and target-aware admission are disabled in code.
+     Keep recovery and the `hub-leave/v1` capability available. Activation must
+     wait until the release lead has verified the upgrade and undo gate with
+     Subconscious (SUBC, the CortexKit core daemon), including both undo and
+     restart on copies. A schema version can stop an old daemon from opening a
+     migrated store; it cannot protect state written after upgrade if
+     `ck upgrade --undo` restores the earlier copy.
 4. Start the Release workflow by hand on `master` (a `workflow_dispatch` run). It
    requires the commit to be on `origin/master` with these test results, builds and
    signs the packages, and keeps them as the run's artifact `release-assets`. It

@@ -407,7 +407,7 @@ Two roles take part, and they are separate from the Noise roles. The **bridging 
 An older bridging computer can accept a matching bridge hello on either carrier, and an older hub still opens a relay on request when it can or refuses normally so the bridging computer can try its own relay if permitted.
 
 **The bridge hello.**
-- The dialer (always the Noise initiator) sends an ordinary §6 hello with `session_kind: "leaf_bridge"`, and MUST NOT include `connection_attempt_id`. The Noise responder sends its ordinary hello first, without waiting for the kind or the bridge id (§6). Neither side reads or stores the identity fields of a bridge hello (`machine_id`, `key_record`, `key_record_seen`, `hub`), and its limits and features negotiate nothing beyond the bridge.
+- The dialer (always the Noise initiator) sends an ordinary §6 hello with `session_kind: "leaf_bridge"`, and MUST NOT include `connection_attempt_id`. The Noise responder sends its ordinary hello first, without waiting for the kind or the bridge id (§6). Neither side reads or stores the identity fields of a bridge hello (`machine_id`, `key_record`, `key_record_seen`, `hub`, `hub_detached`), and its limits and features negotiate nothing beyond the bridge.
 - A bridge hello from the Noise responder is a protocol violation (§12). A bridge hello with `connection_attempt_id`, a `bridge_id` on a hello that is not a bridge hello, or a `bridge_id` that is not 32 lowercase hex characters gets `bye {code:"fed_limits_unsupported"}` (§6).
 
 **Admission.**
@@ -1407,10 +1407,11 @@ The responder reads it, logs the reason and closes. If the initiator doesn't lik
   That holds however far ahead the generation is, and also for a receiver
   without a choice.
 
-  A person's choice raises the generation by one. If the stored one is the
-  largest that the wire allows, the new choice gets the generation
+  A choice originated here raises the generation by one above the stored choice
+  or, if higher, the private floor kept after leaving a hub. If that number would
+  exceed the wire limit, the new choice gets the generation
   1,000,000,000 instead. Only a choice made on the computer itself may lower
-  its generation, and only in this case. A receiver whose stored generation is
+  the generation by this rule. A receiver whose stored generation is
   1,000,000,000 or higher ignores one that is more than 1,000,000 above it: it
   keeps its choice, takes no pin, passes nothing on, doesn't count the pair as
   agreed, and logs a warning. The session goes on. So a computer that chose
@@ -1437,6 +1438,27 @@ The responder reads it, logs the reason and closes. If the initiator doesn't lik
   making the choice locally do not post this notice. The notice identifies the
   authenticated sender, which may have forwarded the choice. `set_by` alone
   does not authenticate the computer that made it.
+- **`hub_detached`:** optional top-level field in an ordinary session's hello,
+  never a member of `hub`. A detached computer sends `"hub_detached":true` and
+  omits `hub` to paired computers. Other senders omit the marker; receivers treat
+  every value except JSON `true` as absent. It is not a feature bit and does not
+  take effect on share or leaf-bridge sessions. A receiver applies it only to an
+  authenticated, currently paired computer. It drops the sender's joined status
+  and any stored conflicting choice, and disregards `hub` in the same hello
+  without validating its members. A released receiver without the marker rule
+  ignores the top-level field and sees no choice in a detached sender's hello:
+  it does not change its choice but may keep stale membership.
+
+  A detached receiver does not adopt hub choices or count peers as joined. It
+  keeps only per-peer choice evidence and the highest valid generation for its
+  private floor. A confirmed rejoin adopts the named computer's own current
+  announcement, even if its generation is no higher than the retained choice.
+  After rejoining, the computer omits `hub` to everyone except the named hub and
+  aligned peers until a later confirmed selection commits here. A peer aligns
+  by announcing the same hub in a session started after the rejoin, under its
+  current pairing. A conflicting choice from an unaligned peer is kept as
+  evidence, not adopted. Omission is not a clear, including for receivers that
+  don't know about detachment. See [local hub discovery and choice](push-wire.md#local-hub-discovery-and-choice).
 - A receiver accepts only the `key_record` and `key_record_seen` shapes defined above.
 - The device class is set by pairing and read from the live roster, never from `hello`. An `app` is a calling-only peer. It does not receive or announce `hub`, `key_record` or `key_record_seen`, and cannot use the phone-only session assertion (§3.6.1) to mark its routes as a production build.
 - Until both hellos are processed, only `hello` may be sent, or the initiator's `bye` in its place. Calls/catalog before negotiation completes are a protocol violation.
@@ -3068,6 +3090,7 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | r6.17 | Required a fresh effect incarnation and ledger epoch each time a store starts serving (§8.8). No change to wire messages or pairing identity. |
 | r6.18 | Let the serving side hold an effect status answer for up to 3 seconds while the asked change is still running (§8.8), so an origin must wait clearly longer than that for an answer. No new wire vocabulary. |
 | r6.19 | Let either key order use a direct dial from the hub on `bridge_request` (§3.9). After a failed direct dial, the ordinary session's carrier orders the reverse request and any relay the bridging computer may open. No new wire vocabulary. |
+| r6.20 | Added the optional top-level `hub_detached` marker for ordinary computer hellos (§6). A detached computer omits `hub`, so a receiver without the marker rule sees no choice to adopt. |
 | `effects-v2` | Added list status queries and confirmed ranges to the effect ledger (§5.1, §8.8). |
 | `share-v2` | Added share framing and the v2 share-session budgets (§3.7, §8.10, §10, §14e), leaving the share-v1 wire and vectors unchanged. |
 | `on-behalf-v1` | Added agent claims on calls (§8.11). |
