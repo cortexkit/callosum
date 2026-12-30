@@ -473,6 +473,9 @@ async fn clock_bounds_waits_and_resumes_daily_or_after_approval() {
         (Outcome::AlreadyLinked, DAY + spread()),
         (Outcome::Linked, DAY + spread()),
         (Outcome::FormerHalfInUse, DAY + spread()),
+        (Outcome::VaultNotFound, DAY + spread()),
+        (Outcome::Terminal, DAY + spread()),
+        (Outcome::Mismatch, DAY + spread()),
         (Outcome::RemovalPending, HOUR),
         (Outcome::DevicePending, HOUR),
         (Outcome::Unavailable(MIN_RETRY), MIN_RETRY),
@@ -501,12 +504,6 @@ async fn clock_bounds_waits_and_resumes_daily_or_after_approval() {
             "backoff step {step}"
         );
     }
-    for outcome in [Outcome::Terminal, Outcome::VaultNotFound, Outcome::Mismatch] {
-        assert_eq!(retry.schedule(outcome, spread), Schedule::Park);
-        assert!(timeout(2 * DAY, wait(Schedule::Park, &mut watch))
-            .await
-            .is_err());
-    }
 
     approval.send_replace(Some(false));
     watch.borrow_and_update();
@@ -523,11 +520,11 @@ async fn clock_bounds_waits_and_resumes_daily_or_after_approval() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn session_rechecks_next_day_from_the_challenge_again() {
+async fn session_asks_again_the_next_day_and_after_the_vault_was_updated() {
     let (_approval, mut watcher) = watch::channel(Some(true));
     let now = Instant::now();
     let calls = Cell::new(0);
-    let end = run_session(
+    run_session(
         || {
             let call = calls.get();
             calls.set(call + 1);
@@ -548,13 +545,16 @@ async fn session_rechecks_next_day_from_the_challenge_again() {
                     assert_eq!(now.elapsed(), DAY + HOUR + MIN_RETRY);
                     Err(Outcome::VaultNotFound)
                 }
-                _ => panic!("retried without a supported vault"),
+                4 => {
+                    assert_eq!(now.elapsed(), 2 * (DAY + HOUR) + MIN_RETRY);
+                    Err(Outcome::Fenced)
+                }
+                _ => panic!("asked for an account that has changed"),
             })
         },
         || HOUR,
         &mut watcher,
     )
     .await;
-    assert!(end == SessionEnd::VaultUnsupported);
-    assert_eq!(calls.get(), 4);
+    assert_eq!(calls.get(), 5);
 }

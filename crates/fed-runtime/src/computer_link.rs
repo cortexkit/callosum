@@ -102,12 +102,11 @@ async fn run(
             biased;
             () = shutdown.cancelled() => return,
             () = lifetime.cancelled() => {},
-            end = run_session(
+            () = run_session(
                 || pass.attempt(&*shared.dispatch, &client),
                 || Duration::from_secs(rand::random_range(0..=HOUR.as_secs())),
                 &mut control,
             ) => {
-                if end == SessionEnd::VaultUnsupported { return; }
                 // A concurrent credential write can make the account check fail
                 // without publishing an enrollment change.
                 tokio::select! {
@@ -287,7 +286,6 @@ fn service_refusal(failure: Failure) -> Outcome {
 enum Schedule {
     After(Duration),
     Approval,
-    Park,
     End,
 }
 
@@ -299,7 +297,7 @@ struct Retry {
 
 impl Retry {
     fn schedule(&mut self, outcome: Outcome, spread: impl FnOnce() -> Duration) -> Schedule {
-        use Schedule::{After, Approval, End, Park};
+        use Schedule::{After, Approval, End};
         if outcome == Outcome::ChallengeExpired && !self.retried_challenge {
             self.retried_challenge = true;
             return After(Duration::ZERO);
@@ -315,30 +313,29 @@ impl Retry {
         }
         self.offline = 0;
         match outcome {
-            Outcome::AlreadyLinked | Outcome::Linked | Outcome::FormerHalfInUse => {
-                After(DAY + spread())
-            }
+            // An updated vault or a new account key doesn't restart this task,
+            // so a refusal is asked about again the next day, too.
+            Outcome::AlreadyLinked
+            | Outcome::Linked
+            | Outcome::FormerHalfInUse
+            | Outcome::VaultNotFound
+            | Outcome::Terminal
+            | Outcome::Mismatch => After(DAY + spread()),
             Outcome::RemovalPending => After(HOUR),
             Outcome::DevicePending => Approval,
             Outcome::Unavailable(delay) => After(delay),
-            Outcome::VaultNotFound | Outcome::Terminal | Outcome::Mismatch => Park,
             Outcome::Fenced => End,
             Outcome::Offline | Outcome::ChallengeExpired | Outcome::InvalidReply => unreachable!(),
         }
     }
 }
 
-#[derive(PartialEq, Eq)]
-enum SessionEnd {
-    Fenced,
-    VaultUnsupported,
-}
-
+/// Returns when the account or this computer's part in it has changed.
 async fn run_session<F: Future<Output = Result<Outcome, Outcome>>>(
     attempt: impl Fn() -> F,
     spread: impl Fn() -> Duration,
     control: &mut watch::Receiver<Option<bool>>,
-) -> SessionEnd {
+) {
     let mut retry = Retry::default();
     loop {
         // An approval delivered during the request also counts, but a snapshot
@@ -355,8 +352,7 @@ async fn run_session<F: Future<Output = Result<Outcome, Outcome>>>(
                 tracing::warn!(target: "computer-link", "computer link reply named a different account or device")
             }
             Outcome::VaultNotFound => {
-                tracing::debug!(target: "computer-link", "the vault does not offer computer link tokens");
-                return SessionEnd::VaultUnsupported;
+                tracing::debug!(target: "computer-link", "the vault does not offer computer link tokens")
             }
             Outcome::Fenced => {}
             _ => {
@@ -365,7 +361,7 @@ async fn run_session<F: Future<Output = Result<Outcome, Outcome>>>(
         }
         let schedule = retry.schedule(outcome, &spread);
         if schedule == Schedule::End {
-            return SessionEnd::Fenced;
+            return;
         }
         wait(schedule, control).await;
     }
@@ -389,7 +385,6 @@ async fn wait(schedule: Schedule, control: &mut watch::Receiver<Option<bool>>) {
                 } => {},
             }
         }
-        Schedule::Park => std::future::pending::<()>().await,
         Schedule::End | Schedule::After(_) => {}
     }
 }
