@@ -320,6 +320,7 @@ fn hub_hello_capture_applies_only_current_hub_facts() {
         SessionFactsOutcome::Applied {
             hub_changed: false,
             hub_announcement_changed: false,
+            hub_peer_aligned: false,
             ..
         }
     ));
@@ -335,12 +336,78 @@ fn hub_hello_capture_applies_only_current_hub_facts() {
         SessionFactsOutcome::Applied {
             hub_changed: true,
             hub_announcement_changed: true,
+            hub_peer_aligned: true,
             ..
         }
     ));
     let aligned = store.hub_hello_snapshot(&own, peer).unwrap();
     assert!(aligned.aligned);
     assert_eq!(aligned.role.choice, EffectiveHubChoice::Shared(Some(next)));
+
+    assert!(matches!(
+        record(store.hub_hello_attempt(peer).unwrap()),
+        SessionFactsOutcome::Applied {
+            hub_changed: false,
+            hub_peer_aligned: false,
+            ..
+        }
+    ));
+
+    let another = PublicKey::from_hex(&"66".repeat(32)).unwrap();
+    let pair = |peer, id: Option<&subc_protocol::MachineId>| {
+        rdv_cli_begin_pairing_ceremony_for_machine(&path, peer, now_unix_ms() + 600_000, id)
+            .unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, id, "computer").unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+        store.hub_hello_attempt(peer).unwrap()
+    };
+    let another_attempt = pair(another, None);
+    let record_under = |peer, attempt: HubHelloAttempt, fingerprint: Option<String>, generation| {
+        store
+            .record_session_facts(
+                peer,
+                attempt.pairing.unwrap(),
+                attempt,
+                &HelloAnnouncement {
+                    hub: Some(HubAnnouncement {
+                        choice: HubChoice {
+                            kind: if fingerprint.is_some() {
+                                "computer"
+                            } else {
+                                "none"
+                            }
+                            .into(),
+                            fingerprint,
+                            generation,
+                            set_by: own.clone(),
+                        },
+                        pin: None,
+                    }),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap()
+    };
+    record_under(another, another_attempt, Some(own.clone()), 1);
+    assert_eq!(store.hub_joined().unwrap().len(), 2);
+    record_under(another, another_attempt, Some(another.fingerprint()), 10);
+    assert_eq!(store.hub_joined().unwrap(), vec![another]);
+    record_under(another, another_attempt, None, 11);
+    assert!(store.hub_joined().unwrap().is_empty());
+
+    store.hub_set(Some(&own), &own, None).unwrap();
+    assert!(store.hub_joined().unwrap().is_empty());
+    let before_repair = store.hub_hello_attempt(peer).unwrap();
+    record_under(peer, before_repair, Some(own.clone()), 1);
+    assert_eq!(store.hub_joined().unwrap(), vec![peer]);
+    let repaired = pair(peer, Some(&machine_id));
+    assert_ne!(before_repair.pairing, repaired.pairing);
+    assert!(store.hub_joined().unwrap().is_empty());
+    record_under(peer, repaired, Some(own.clone()), 1);
+    assert_eq!(store.hub_joined().unwrap(), vec![peer]);
 }
 
 #[test]
@@ -674,6 +741,50 @@ fn hub_local_trust_import_keeps_local_state_and_restores_only_ordinary_membershi
             },
             "membership: {state}"
         );
+        if state == "suppressed" {
+            let attempt = target.hub_hello_attempt(peer).unwrap();
+            let other = peer.fingerprint();
+            assert!(matches!(
+                target
+                    .record_session_facts(
+                        peer,
+                        attempt.pairing.unwrap(),
+                        attempt,
+                        &HelloAnnouncement {
+                            hub: Some(HubAnnouncement {
+                                choice: HubChoice {
+                                    kind: "computer".into(),
+                                    fingerprint: Some(other.clone()),
+                                    generation: 99,
+                                    set_by: other.clone(),
+                                },
+                                pin: None,
+                            }),
+                            ..Default::default()
+                        },
+                        1,
+                    )
+                    .unwrap(),
+                SessionFactsOutcome::Applied {
+                    hub_changed: false,
+                    hub_peer_aligned: false,
+                    ..
+                }
+            ));
+            assert!(target.hub_read().unwrap().is_none());
+            assert!(target.hub_joined().unwrap().is_empty());
+            let conflict = target
+                .store
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT fingerprint FROM hub_peer_choices WHERE peer_key_hex = ?1",
+                        [peer.to_hex()],
+                        |row| row.get::<_, String>(0),
+                    )
+                })
+                .unwrap();
+            assert_eq!(conflict, other);
+        }
         let move_state = target.hub_move_recovery().unwrap();
         match state {
             "key" => {

@@ -177,6 +177,7 @@ mod tests {
             name_conflict: None,
             hub_changed: false,
             hub_announcement_changed: false,
+            hub_peer_aligned: false,
             remote_hub_change: None,
             keys: outcomes
                 .iter()
@@ -471,6 +472,7 @@ mod tests {
                 }),
                 hub_changed: false,
                 hub_announcement_changed: false,
+                hub_peer_aligned: false,
                 remote_hub_change: None,
                 keys: [(SEAL.to_string(), KeyOutcome::Stored)]
                     .into_iter()

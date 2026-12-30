@@ -593,6 +593,7 @@ struct OwnRecordHello {
     recovery_generation: u64,
     announced: Option<KeyRecord>,
     seen: Option<KeyRecordSeen>,
+    omitted_hub: Option<HubHelloAttempt>,
 }
 
 struct OwnRecordSession {

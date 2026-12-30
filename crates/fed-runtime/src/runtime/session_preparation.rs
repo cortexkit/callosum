@@ -9,6 +9,7 @@ use fed_core::{
 pub(super) struct PreparedLocalHello {
     pub(super) announcement: HelloAnnouncement,
     hub_attempt: Option<HubHelloAttempt>,
+    omitted_hub: Option<HubHelloAttempt>,
 }
 
 fn projected_hub(
@@ -41,6 +42,29 @@ fn hello_attempt(snapshot: &HubHelloSnapshot) -> HubHelloAttempt {
     HubHelloAttempt {
         role_revision: snapshot.role.role_revision,
         pairing: snapshot.pairing,
+    }
+}
+
+pub(super) fn check_tracked_hub_alignment(
+    shared: &Shared,
+    peer: PublicKey,
+    attempt: HubHelloAttempt,
+) {
+    let own = shared.keypair.public().fingerprint();
+    if shared
+        .store
+        .hub_hello_snapshot(&own, peer)
+        .is_ok_and(|snapshot| {
+            snapshot.outbound_suppressed
+                && snapshot.aligned
+                && hello_attempt(&snapshot) == attempt
+                && snapshot.role.fingerprint().is_some()
+        })
+    {
+        shared
+            .health
+            .own_record_sessions()
+            .hub_peer_aligned(peer, attempt);
     }
 }
 
@@ -126,6 +150,7 @@ impl SessionPreparation {
                     ..HelloAnnouncement::default()
                 },
                 hub_attempt: None,
+                omitted_hub: None,
             });
         }
         // The stored record is bounded exactly as a hello's is, so its kinds
@@ -152,7 +177,13 @@ impl SessionPreparation {
         let own = shared.keypair.public().fingerprint();
         let snapshot = shared.store.hub_hello_snapshot(&own, peer.public_key)?;
         let hub_attempt = Some(hello_attempt(&snapshot));
+        let suppressed = snapshot.outbound_suppressed;
         let (hub, hub_detached) = projected_hub(snapshot, &own, &fingerprint);
+        let omitted_hub = if suppressed && hub.is_none() && !hub_detached {
+            hub_attempt
+        } else {
+            None
+        };
         Ok(PreparedLocalHello {
             announcement: HelloAnnouncement {
                 machine_id,
@@ -162,6 +193,7 @@ impl SessionPreparation {
                 hub_detached,
             },
             hub_attempt,
+            omitted_hub,
         })
     }
 
@@ -351,11 +383,17 @@ impl SessionPreparation {
                 name_conflict,
                 keys,
                 hub_announcement_changed,
+                hub_peer_aligned,
                 remote_hub_change,
                 ..
             }) => {
                 if hub_announcement_changed {
                     shared.health.own_record_sessions().record_changed();
+                } else if hub_peer_aligned {
+                    shared
+                        .health
+                        .own_record_sessions()
+                        .hub_peer_aligned(peer.public_key, hub_attempt);
                 }
                 if let Some(choice) = remote_hub_change {
                     super::hub_notice::spawn(shared, peer, choice);
@@ -796,6 +834,7 @@ impl SessionPreparation {
 
         own_record_hello.announced = announce.announcement.key_record;
         own_record_hello.seen = negotiated.peer_announcement.key_record_seen.clone();
+        own_record_hello.omitted_hub = announce.omitted_hub;
         Some(PreparedSession {
             limits,
             stream: raw.stream,

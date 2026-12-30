@@ -2164,6 +2164,8 @@ pub enum SessionFactsOutcome {
         /// rotates its computer sessions. A pin change on a computer that is
         /// not the hub changes the stored row but not the announcement.
         hub_announcement_changed: bool,
+        /// The peer named our current hub and can now receive the choice we were withholding.
+        hub_peer_aligned: bool,
         /// The choice a peer moved this computer to, including a choice of
         /// no hub. Learning the first choice does not count as a move.
         remote_hub_change: Option<HubChoice>,
