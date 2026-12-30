@@ -36,7 +36,7 @@ pub(crate) struct PairedShare {
     pub(crate) enabled: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub(crate) struct PairedDevices {
     devices: Vec<PairedDevice>,
     tombstones: Vec<PairedTombstone>,
@@ -52,6 +52,8 @@ pub(crate) struct PairedDevices {
     removed_from_account: bool,
     #[serde(skip)]
     membership: Option<String>,
+    #[serde(skip)]
+    confirmed_account_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -208,6 +210,11 @@ async fn read_reply(
     if let Some(membership) = snapshot.membership {
         reply["self"]["membership"] = membership.into();
     }
+    if module_id == "claustrum" {
+        if let Some(account) = snapshot.confirmed_account_id {
+            reply["self"]["confirmed_account_id"] = account.into();
+        }
+    }
     if let Err(reason) = validate_reply(&reply, module_id) {
         tracing::warn!(target: "callosum", reason, "paired device snapshot violates reply contract");
         return Err(HandlerOutcome::Error {
@@ -236,6 +243,14 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
         None => {}
         Some(Value::Bool(true)) if module_id != "ckbus" => {}
         Some(_) => return Err("self_removed_from_account"),
+    }
+    if let Some(account) = reply["self"].get("confirmed_account_id") {
+        if module_id != "claustrum"
+            || removed.is_some()
+            || !account.as_str().is_some_and(|id| !id.is_empty())
+        {
+            return Err("self_confirmed_account_id");
+        }
     }
     if let Some(membership) = reply["self"].get("membership") {
         if module_id == "ckbus"
@@ -533,6 +548,9 @@ pub(crate) fn read_devices(
         // Only the vault decides by it, so ck-bus doesn't get it.
         removed_from_account: include_sharing && snapshot.outside_shared_permissions,
         membership: snapshot.membership,
+        confirmed_account_id: (module_id == "claustrum")
+            .then_some(snapshot.confirmed_account_id)
+            .flatten(),
     }))
 }
 

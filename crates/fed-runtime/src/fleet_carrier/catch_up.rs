@@ -572,6 +572,31 @@ impl FleetCarrier {
         .map_err(|error| error.to_string())?
     }
 
+    async fn work_not_confirmed(&self) -> bool {
+        let store = self.store.clone();
+        matches!(
+            run_blocking("read shared permissions confirmation", move || store
+                .work_not_confirmed())
+            .await,
+            Ok(Ok(true))
+        )
+    }
+
+    pub async fn shared_permissions_health(
+        self: &Arc<Self>,
+    ) -> Option<(String, fed_core::causes::Cause)> {
+        use fed_core::causes::{self, WORK_NOT_CONFIRMED_COMMAND, WORK_NOT_CONFIRMED_TEXT};
+        if self.work_not_confirmed().await {
+            return Some((
+                format!("{WORK_NOT_CONFIRMED_TEXT} Run {WORK_NOT_CONFIRMED_COMMAND}."),
+                causes::work_not_confirmed(),
+            ));
+        }
+        self.waits_for_other_computers()
+            .await
+            .map(|waiting| (waiting.into(), causes::permissions_paused()))
+    }
+
     /// One line for people if this computer has waited for its other computers for a while. That
     /// isn't a fault: the person took it out of the account and brought it back.
     pub async fn waits_for_other_computers(self: &Arc<Self>) -> Option<&'static str> {

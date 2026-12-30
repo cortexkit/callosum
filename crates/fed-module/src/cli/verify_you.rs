@@ -49,7 +49,8 @@ const ASKING: &[&str] = &[
 fn may_ask(args: &[OsString]) -> bool {
     let word = |i: usize| args.get(i).and_then(|arg| arg.to_str()).unwrap_or("");
     match (word(0), word(1)) {
-        ("pair" | "introduce" | "use-shared-permissions" | "keep-as-new" | "start-anew", _)
+        ("use-shared-permissions", _) => shared_permissions_account(&args[1..]).is_ok(),
+        ("pair" | "introduce" | "keep-as-new" | "start-anew", _)
         | ("remote-pair", "add" | "add-all")
         | ("vault-hold", "clear")
         | ("hub", "set" | "clear")

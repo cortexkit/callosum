@@ -1,10 +1,12 @@
 //! Public enrollment state, kept separately from the daemon's bearer token.
+use super::shared_permissions::{FormerDevices, SignInChange};
 use super::*;
 
 /// Kept in the enrollment state table: why this computer is signed out, until
 /// its next sign-in. At most one of these exists at a time.
 pub const DELETED_ACCOUNT: &str = "deleted_account";
 pub const REMOVED_FROM_ACCOUNT: &str = "removed_from_account";
+pub(super) const SIGN_IN_STAMP: &str = "sign_in_stamp";
 
 /// Kept in the enrollment state table: the devices that were paired here when
 /// this computer joined an account again after a removal, each with the id of
@@ -167,6 +169,9 @@ impl FedStore {
         &self,
         fields: &[(&str, serde_json::Value)],
     ) -> Result<(), StoreError> {
+        if fields.iter().any(|(name, _)| *name == "account_id") {
+            return self.set_sign_in_fields(fields);
+        }
         with_write_transaction(self, |tx| write_fields(tx, fields))
     }
 
@@ -175,6 +180,7 @@ impl FedStore {
         fields: &[(&str, serde_json::Value)],
     ) -> Result<(), StoreError> {
         self.set_sign_in_fields_with_removal_identity(fields, None)
+            .map(drop)
     }
 
     /// Publish the account, token id and token version with the enrollment
@@ -185,39 +191,62 @@ impl FedStore {
         &self,
         fields: &[(&str, serde_json::Value)],
         identity: Option<&super::removal_other::RemovalOtherSignIn>,
-    ) -> Result<(), StoreError> {
-        let ended = with_write_transaction(self, |tx| {
-            let join = crate::pair_join::RESULT_FIELD;
-            // Only a new sign-in (enroll or login) comes through this writer, so an
-            // active join result here names an enrollment it replaces. Device-token
-            // renewal keeps the same enrollment and never calls this writer, so the
-            // result survives it.
-            if read_field(tx, join)?.is_some_and(|result| result["state"] == "active") {
-                tx.execute("DELETE FROM fed_enrollment_state WHERE name = ?1", [join])?;
-            }
-            if read_field(tx, REMOVED_FROM_ACCOUNT)?.is_some() {
-                let pairings = super::cpair::current_pairings(tx)?;
-                write_fields(tx, &[(PAIRINGS_BEFORE_REJOIN, pairings)])?;
-            }
-            clear_sign_out_records(tx)?;
-            let account = fields.iter().find(|(name, _)| *name == "account_id");
-            let ended =
-                super::shared_permissions::end_by_sign_in(tx, account.map(|(_, value)| value))?;
-            super::removal_other::note_sign_in(
-                tx,
-                account
-                    .and_then(|(_, value)| value.as_str())
-                    .filter(|id| !id.is_empty()),
-                identity,
-                now_unix_ms(),
-            )?;
-            write_fields(tx, fields)?;
-            Ok(ended)
+    ) -> Result<Option<FormerDevices>, StoreError> {
+        let changed = with_write_transaction(self, |tx| {
+            self.write_sign_in_fields_tx(tx, fields, identity)
         })?;
-        if ended {
+        Ok(self.publish_sign_in_change(changed))
+    }
+
+    fn publish_sign_in_change(&self, changed: SignInChange) -> Option<FormerDevices> {
+        if changed.standing {
             self.management_signals.shared_permissions_changed();
         }
-        Ok(())
+        if changed.notice {
+            self.management_signals.notice_waits();
+        }
+        changed.former
+    }
+
+    fn write_sign_in_fields_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        fields: &[(&str, serde_json::Value)],
+        identity: Option<&super::removal_other::RemovalOtherSignIn>,
+    ) -> rusqlite::Result<SignInChange> {
+        let join = crate::pair_join::RESULT_FIELD;
+        // Only a new sign-in (enroll or login) comes through this writer, so an
+        // active join result here names an enrollment it replaces. Device-token
+        // renewal keeps the same enrollment and never calls this writer, so the
+        // result survives it.
+        if read_field(tx, join)?.is_some_and(|result| result["state"] == "active") {
+            tx.execute("DELETE FROM fed_enrollment_state WHERE name = ?1", [join])?;
+        }
+        if read_field(tx, REMOVED_FROM_ACCOUNT)?.is_some() {
+            let pairings = super::cpair::current_pairings(tx)?;
+            write_fields(tx, &[(PAIRINGS_BEFORE_REJOIN, pairings)])?;
+        }
+        clear_sign_out_records(tx)?;
+        let account = fields.iter().find(|(name, _)| *name == "account_id");
+        let now = now_unix_ms();
+        super::removal_other::note_sign_in(
+            tx,
+            account
+                .and_then(|(_, value)| value.as_str())
+                .filter(|id| !id.is_empty()),
+            identity,
+            now,
+        )?;
+        write_fields(tx, fields)?;
+        if account.is_some() {
+            stamp_sign_in(tx)?;
+        }
+        super::shared_permissions::end_by_sign_in(
+            tx,
+            account.map(|(_, value)| value),
+            &self.vault_group,
+            now,
+        )
     }
 
     #[cfg(any(test, feature = "fault-hooks"))]
@@ -383,9 +412,9 @@ impl FedStore {
         &self,
         fields: &[(String, serde_json::Value)],
         tombstones: &[LocalTombstoneRecord],
-    ) -> Result<Vec<String>, StoreError> {
+    ) -> Result<(Vec<String>, Option<FormerDevices>), StoreError> {
         if fields.is_empty() && tombstones.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let mut prepared: Vec<(&LocalTombstoneRecord, String, Option<u64>)> = Vec::new();
         let mut seen: BTreeMap<_, usize> = BTreeMap::new();
@@ -412,21 +441,23 @@ impl FedStore {
         }
 
         let created_ms = now_unix_ms();
-        let (conflicts, refusals, outbox, appended, renamed) =
+        let (conflicts, refusals, outbox, appended, renamed, changed) =
             with_write_transaction(self, |tx| {
                 let mut conflicts = Vec::new();
+                let mut missing = Vec::new();
                 for (name, value) in fields {
                     match read_field(tx, name)? {
                         Some(existing) if existing != *value => conflicts.push(name.clone()),
                         Some(_) => {}
-                        None => {
-                            tx.execute(
-                            "INSERT INTO fed_enrollment_state (name, value_json) VALUES (?1, ?2)",
-                            rusqlite::params![name, value.to_string()],
-                        )?;
-                        }
+                        None => missing.push((name.as_str(), value.clone())),
                     }
                 }
+                let changed = if missing.iter().any(|(name, _)| *name == "account_id") {
+                    self.write_sign_in_fields_tx(tx, &missing, None)?
+                } else {
+                    write_fields(tx, &missing)?;
+                    SignInChange::default()
+                };
                 let mut outbox = false;
                 let mut appended = false;
                 let mut refusals = Vec::new();
@@ -454,7 +485,7 @@ impl FedStore {
                 }
                 let renamed = appended
                     && self.renew_instance_tx(tx, super::instance::Renewal::RemovedByAccount)?;
-                Ok((conflicts, refusals, outbox, appended, renamed))
+                Ok((conflicts, refusals, outbox, appended, renamed, changed))
             })?;
         if renamed {
             self.name_only_this_instance();
@@ -468,7 +499,7 @@ impl FedStore {
         if appended {
             self.management_signals.pairing_changed();
         }
-        Ok(conflicts)
+        Ok((conflicts, self.publish_sign_in_change(changed)))
     }
 }
 
@@ -478,6 +509,15 @@ fn clear_sign_out_records(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
         [DELETED_ACCOUNT, REMOVED_FROM_ACCOUNT],
     )?;
     Ok(())
+}
+
+/// A pending operator answer must not cross a sign-out and sign-in, even if the account at
+/// both ends is the same. Renewal does not change this stamp.
+fn stamp_sign_in(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    write_fields(
+        conn,
+        &[(SIGN_IN_STAMP, uuid::Uuid::new_v4().to_string().into())],
+    )
 }
 
 /// Replace the public account state with the record of why it ended.
@@ -498,6 +538,7 @@ fn record_sign_out(
         conn.execute("DELETE FROM fed_enrollment_state WHERE name = ?1", [join])?;
     }
     clear_sign_out_records(conn)?;
+    stamp_sign_in(conn)?;
     write_fields(conn, &[(name, record)])
 }
 

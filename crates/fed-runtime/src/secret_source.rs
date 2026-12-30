@@ -168,6 +168,7 @@ pub struct SecretSource {
     boot_recovered_key_id: Mutex<Option<String>>,
     device_copy: std::sync::OnceLock<crate::replacement::DeviceCopyFacts>,
     removal_other_roster: std::sync::OnceLock<Arc<crate::roster::RosterAuthority>>,
+    account_move_runtime: std::sync::OnceLock<std::sync::Weak<crate::runtime::RendezvousRuntime>>,
     account_told: watch::Sender<bool>,
 }
 
@@ -222,6 +223,7 @@ impl SecretSource {
             boot_recovered_key_id: Mutex::default(),
             device_copy: Default::default(),
             removal_other_roster: Default::default(),
+            account_move_runtime: Default::default(),
             account_told: watch::Sender::new(false),
         }
     }
@@ -410,11 +412,12 @@ impl SecretSource {
         fields: &[(String, Value)],
         tombstones: &[fed_core::rdv::LocalTombstoneRecord],
     ) -> Result<(), String> {
-        for name in self
+        let (conflicts, former) = self
             .store
             .import_legacy_credential(fields, tombstones)
-            .map_err(|error| error.to_string())?
-        {
+            .map_err(|error| error.to_string())?;
+        self.publish_account_move(former);
+        for name in conflicts {
             tracing::warn!(target: "secret-source", field = name, "credential file differs from public store state; keeping the store value");
         }
         Ok(())
@@ -701,12 +704,15 @@ impl SecretSource {
         state.pin_digest = Some(digest);
         // After a failure nobody knows which of the two writes took place.
         state.refused_account = None;
-        if let Err(error) = written {
-            state.token = Err(CREDENTIAL_BINDING_ERROR.into());
-            self.set_approval_account(None);
-            self.enrollment_changes.send_replace(());
-            return Err(error);
-        }
+        let former = match written {
+            Ok(former) => former,
+            Err(error) => {
+                state.token = Err(CREDENTIAL_BINDING_ERROR.into());
+                self.set_approval_account(None);
+                self.enrollment_changes.send_replace(());
+                return Err(error);
+            }
+        };
         let previous = state
             .token
             .as_ref()
@@ -727,12 +733,16 @@ impl SecretSource {
         let has_account = account.is_some();
         self.set_approval_account(account);
         self.enrollment_changes.send_replace(());
-        if state.backend.is_some() {
+        let selected = if state.backend.is_some() {
             self.store
                 .qr_select_vault_credential(has_account, crate::qr_pairing::now_ms())
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(())
+                .map_err(|error| error.to_string())
+        } else {
+            Ok(())
+        };
+        drop(state);
+        self.publish_account_move(former);
+        selected
     }
 
     fn write_token_record(
@@ -978,12 +988,15 @@ impl SecretSource {
         });
         tracing::warn!(target: "secret-source", key_known = fields.is_some(),
             "the store says that an earlier sign-in ended, probably because an older copy of it was put back; keeping the newer sign-in");
-        self.store
+        let former = self
+            .store
             .set_sign_in_fields_with_removal_identity(
                 &fields.unwrap_or_default(),
                 removal_other::sign_in(&stored.device_token).as_ref(),
             )
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.publish_account_move(former);
+        Ok(())
     }
 
     fn sign_out_record(&self, name: &str) -> Result<Option<Value>, String> {
@@ -1045,6 +1058,23 @@ impl SecretSource {
         roster: &Arc<crate::roster::RosterAuthority>,
     ) {
         self.removal_other_roster.get_or_init(|| Arc::clone(roster));
+    }
+
+    pub(crate) fn track_account_moves(&self, runtime: &Arc<crate::runtime::RendezvousRuntime>) {
+        self.account_move_runtime
+            .get_or_init(|| Arc::downgrade(runtime));
+    }
+
+    fn publish_account_move(&self, former: Option<fed_store::store::FormerDevices>) {
+        if let Some(former) = former {
+            if let Some(runtime) = self
+                .account_move_runtime
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+            {
+                runtime.publish_standing(&former.standing);
+            }
+        }
     }
 
     fn invalidate_removal_other_snapshots(&self) {

@@ -101,7 +101,12 @@ fn help_at_every_command_level_without_a_store() {
         ("audit acknowledge-break", &["evidence"]),
         (
             "use-shared-permissions",
-            &["without waiting", "What you took away", "verify it's you"],
+            &[
+                "--account <id>",
+                "without waiting",
+                "What you took away",
+                "verify it's you",
+            ],
         ),
         (
             "keep-as-new",
@@ -936,6 +941,20 @@ fn stdout_non_pipe_errors_still_fail_a_report() {
 /// child never reads the real `~/.local/share` (where the daemon's machine-id
 /// file lives on a developer machine). Tests that need a machine id override
 /// `XDG_DATA_HOME` with a temp directory holding one.
+#[test]
+fn use_shared_permissions_requires_an_account_id_after_the_flag() {
+    let output = cli_command()
+        .args(["use-shared-permissions", "--account"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).lines().next(),
+        Some("ck-callosum: --account needs an account id")
+    );
+}
+
 fn cli_command() -> Command {
     let mut command = Command::new(fed_cli());
     command.env(

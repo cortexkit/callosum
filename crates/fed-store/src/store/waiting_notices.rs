@@ -31,19 +31,21 @@ fn write(conn: &rusqlite::Connection, notices: Vec<Value>) -> rusqlite::Result<(
     write_fields(conn, &[(WAITING_NOTICES, notices.into())])
 }
 
+pub(super) fn keep_notice_tx(tx: &rusqlite::Connection, notice: &Value) -> rusqlite::Result<usize> {
+    let mut notices = read(tx)?;
+    notices.retain(|kept| kept["key"] != notice["key"]);
+    notices.push(notice.clone());
+    let dropped = notices.len().saturating_sub(MAX_WAITING);
+    notices.drain(..dropped);
+    write(tx, notices)?;
+    Ok(dropped)
+}
+
 impl FedStore {
     /// Keep a notice until it was taken. One with the same `key` is replaced, as Agent
     /// Coordination replaces it, too.
     pub fn keep_notice(&self, notice: &Value) -> Result<(), StoreError> {
-        let dropped = with_write_transaction(self, |tx| {
-            let mut notices = read(tx)?;
-            notices.retain(|kept| kept["key"] != notice["key"]);
-            notices.push(notice.clone());
-            let dropped = notices.len().saturating_sub(MAX_WAITING);
-            notices.drain(..dropped);
-            write(tx, notices)?;
-            Ok(dropped)
-        })?;
+        let dropped = with_write_transaction(self, |tx| keep_notice_tx(tx, notice))?;
         if dropped != 0 {
             tracing::warn!(target: "store", dropped,
                 "too many notices to the person wait for Agent Coordination; the oldest was dropped");

@@ -118,6 +118,7 @@ fn question_samples(name: &str) -> Vec<Question> {
     let mut cases = vec![
         crate::pair_join::accept_new_key_question(),
         crate::fleet_carrier::command_question(),
+        crate::fleet_carrier::account_move_question(),
         crate::local_approval_key::approval_key_question(false),
         crate::local_approval_key::approval_key_question(true),
         crate::hub::hub_question(None),

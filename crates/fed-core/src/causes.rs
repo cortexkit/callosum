@@ -5,7 +5,7 @@ pub use cortexkit_causes::{Cause, Causes, Started, Value, MAX_CAUSES};
 use cortexkit_causes::{Group, StaticCauseDefinition, StaticCauseList, StaticValueSpec, ValueType};
 
 macro_rules! define_causes {
-    ($( $code:ident($($arg:ident: $ty:ty),*) => $group:ident, $about:literal
+    ($( $code:ident($($arg:ident: $ty:ty),*) => $group:ident, $about:expr
         $(, [$($spec:expr),* $(,)?], |$entry:ident| $values:expr)?; )*) => {
         pub static CAUSES: StaticCauseList = StaticCauseList::new("callosum", &[
             $(StaticCauseDefinition::new(stringify!($code), Group::$group, $about)
@@ -20,6 +20,9 @@ macro_rules! define_causes {
         })*
     };
 }
+
+pub const WORK_NOT_CONFIRMED_TEXT: &str = "This computer is in another account than before. Its Fonsos can't use saved keys and permissions until you allow it.";
+pub const WORK_NOT_CONFIRMED_COMMAND: &str = "ck callosum use-shared-permissions";
 
 fn with_optional(cause: Cause, key: &str, value: Option<Value>) -> Cause {
     match value {
@@ -413,6 +416,7 @@ define_causes! {
         "The vault is too old for this version of Connected Devices, so no device can connect. Update the vault.";
     words_wrong() => INPUT,
         "The four words that were typed don't match the ones on the phone. Nothing was paired.";
+    work_not_confirmed() => PERMISSION, WORK_NOT_CONFIRMED_TEXT;
     wrong_kind_of_device() => INPUT,
         "The device isn't of the kind that was chosen, for example a computer and not a phone.";
 }

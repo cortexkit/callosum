@@ -1,0 +1,62 @@
+{
+  "caller": "direct",
+  "cases": [
+    {
+      "name": "yes_before_join",
+      "reply": {
+        "changed": true,
+        "pair_again": []
+      },
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "account": "01ARZ3NDEKTSV4RRFFQ69G5FB1",
+          "use": true
+        }
+      }
+    },
+    {
+      "error": {
+        "code": "fed_operator_confirmation_refused",
+        "detail": {
+          "reason": "unavailable"
+        },
+        "message": "This computer couldn't ask whether it's you. No change was made."
+      },
+      "name": "no_answer",
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "use": true
+        }
+      }
+    },
+    {
+      "name": "yes_after_join",
+      "reply": {
+        "changed": true,
+        "pair_again": []
+      },
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "use": true
+        }
+      }
+    },
+    {
+      "name": "nothing_to_confirm",
+      "reply": {
+        "changed": false
+      },
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+          "use": true
+        }
+      }
+    }
+  ],
+  "version": 1
+}

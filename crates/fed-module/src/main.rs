@@ -461,6 +461,7 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
     if removal_enabled {
         provided_capabilities.push(removal_other_surface::CAPABILITY.into());
     }
+    provided_capabilities.push("account-move-asked/v1".into());
     let mut manifest = ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
         .ready(false)
         .display_name(Some("Connected Devices".to_owned()))
@@ -2340,12 +2341,9 @@ impl FedModuleHandler {
             // the status stays as it is, and a fault keeps the summary. Any other note, such as a
             // moved port, gives way to this one; the causes still name both.
             if summary.is_none() || status == subc_protocol::session::HealthStatus::Ok {
-                if let Some(waiting) = carrier.waits_for_other_computers().await {
-                    summary = Some(waiting.into());
-                    causes = settings_health::prepend(
-                        Some(fed_core::causes::permissions_paused()),
-                        causes,
-                    );
+                if let Some((note, cause)) = carrier.shared_permissions_health().await {
+                    summary = Some(note);
+                    causes = settings_health::prepend(Some(cause), causes);
                 }
             }
         }
@@ -4786,6 +4784,7 @@ mod tests {
         }
         expected.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY);
         expected.push(removal_other_surface::CAPABILITY);
+        expected.push("account-move-asked/v1");
         let provides = &wire["capabilities"]["provides"];
         assert_eq!(provides, &json!(expected));
         assert!(!provides

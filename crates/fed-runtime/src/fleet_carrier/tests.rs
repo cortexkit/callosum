@@ -654,10 +654,43 @@ impl GuardCaller for FakeGuard {
 }
 
 struct FakeIdentity(String);
+
+#[test]
+fn fleet_list_takes_the_confirmation_only_from_the_current_group() {
+    let response = |current, account| {
+        json!({"result":{"current":current,"fleets":[
+            {"fleet":"held","confirmed_account_id":"not-current"},
+            {"fleet":"current","confirmed_account_id":account},
+        ]}})
+        .to_string()
+    };
+    let current =
+        parse_current_fleet(response(json!("current"), json!("confirmed")).as_bytes()).unwrap();
+    assert_eq!(current.id.as_deref(), Some("current"));
+    assert_eq!(current.confirmed_account_id.as_deref(), Some("confirmed"));
+    for (selected, account) in [
+        (Value::Null, json!("confirmed")),
+        (json!("current"), Value::Null),
+    ] {
+        assert!(parse_current_fleet(response(selected, account).as_bytes())
+            .unwrap()
+            .confirmed_account_id
+            .is_none());
+    }
+    let bad =
+        parse_current_fleet(response(json!("current"), json!({"account":"private"})).as_bytes());
+    assert!(
+        matches!(bad, Err(error) if error == "fleet.list returned an invalid account confirmation")
+    );
+}
+
 #[async_trait::async_trait]
 impl FleetIdentity for FakeIdentity {
-    async fn current(&self) -> Result<Option<String>, String> {
-        Ok(Some(self.0.clone()))
+    async fn current(&self) -> Result<CurrentFleet, String> {
+        Ok(CurrentFleet {
+            id: Some(self.0.clone()),
+            confirmed_account_id: None,
+        })
     }
 }
 
@@ -1269,13 +1302,16 @@ struct FlakyIdentity {
 
 #[async_trait::async_trait]
 impl FleetIdentity for FlakyIdentity {
-    async fn current(&self) -> Result<Option<String>, String> {
+    async fn current(&self) -> Result<CurrentFleet, String> {
         use std::sync::atomic::Ordering::SeqCst;
         self.reads.fetch_add(1, SeqCst);
         if self.down.load(SeqCst) {
             return Err("the vault is restarting".into());
         }
-        Ok(Some(FLEET.into()))
+        Ok(CurrentFleet {
+            id: Some(FLEET.into()),
+            confirmed_account_id: None,
+        })
     }
 }
 
@@ -1355,9 +1391,12 @@ async fn fleet_carrier_hears_soon_that_this_computer_left_its_fleet_and_rests_ot
     }
     #[async_trait::async_trait]
     impl FleetIdentity for Leaving {
-        async fn current(&self) -> Result<Option<String>, String> {
+        async fn current(&self) -> Result<CurrentFleet, String> {
             self.reads.fetch_add(1, SeqCst);
-            Ok(self.fleet.lock().unwrap().clone())
+            Ok(CurrentFleet {
+                id: self.fleet.lock().unwrap().clone(),
+                confirmed_account_id: None,
+            })
         }
     }
     let mut fixture = Fixture::new();

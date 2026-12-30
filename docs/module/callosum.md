@@ -1215,6 +1215,12 @@ them only if there is no other reason. The sentences are:
   state (`ok`). Local pairings, access lists and other local data stay. To add the
   computer again, run `ck account login --pair`. Then pair it again with one of your
   other computers (see "Pair two computers").
+- **This computer is in another account than before.** Use
+  `ck callosum use-shared-permissions` to keep its chats, projects, saved keys and
+  permissions in the new account. The CortexKit service asks you to verify it's you.
+  Nothing is deleted if you don't agree, but Fonsos can't use saved keys and
+  permissions until you allow it. After you agree, pair the devices from the former
+  account again if you want to use them here.
 - **This computer was replaced by another of your computers.** You brought its data
   back onto another computer, and its Fonsos work there now. This isn't an error
   (`ok`). See "You find an old computer that was replaced".

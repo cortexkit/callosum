@@ -2775,7 +2775,8 @@ async fn vectors_match_production() {
         return;
     }
 
-    cases.extend(removed_from_account_cases().await);
+    let (removed_cases, account_cases) = removed_from_account_cases().await;
+    cases.extend(removed_cases);
     if check_approval_key_vectors(&cases, 8) {
         return;
     }
@@ -2784,7 +2785,10 @@ async fn vectors_match_production() {
     if check_approval_key_vectors(&cases, 9) {
         return;
     }
-    check_approval_key_vectors(&cases, 10);
+    if check_approval_key_vectors(&cases, 10) {
+        return;
+    }
+    check_approval_key_vectors(&account_cases, 12);
 }
 
 #[tokio::test]
@@ -2994,8 +2998,9 @@ fn a_removal_is_over_only_for_a_paired_device_and_only_for_the_vault() {
     }
 }
 
-async fn removed_from_account_cases() -> [Value; 3] {
+async fn removed_from_account_cases() -> ([Value; 3], [Value; 3]) {
     const HOME: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const OTHER: &str = "01ARZ3NDEKTSV4RRFFQ69G5FB1";
     let sign_in = |fixture: &Fixture, account: &str| {
         fixture
             .store
@@ -3033,7 +3038,7 @@ async fn removed_from_account_cases() -> [Value; 3] {
     assert_eq!(ckbus_read, ckbus_before, "it's for the vault only");
 
     // Neither changes anything, so the next notice is that of the way back.
-    sign_in(&fixture, "01ARZ3NDEKTSV4RRFFQ69G5FB1");
+    sign_in(&fixture, OTHER);
     fixture.store.management_signals.pairing_changed();
     assert_eq!(fixture.read().await, outside);
     fixture.set_membership(RETURNED_MEMBERSHIP);
@@ -3041,26 +3046,56 @@ async fn removed_from_account_cases() -> [Value; 3] {
     let back = key_notice(&mut received, "the same account's sign-in").await;
     let mut expected = before.clone();
     expected["self"]["membership"] = json!(RETURNED_MEMBERSHIP);
+    expected["self"]["confirmed_account_id"] = json!(HOME);
     assert_eq!(back, expected);
     assert_eq!(back, fixture.read().await);
     assert_eq!(ckbus_view().await, ckbus_before);
 
-    fixture.store.vault_answered_group(Some("group-1")).unwrap();
-    fixture.store.record_removed_computer(HOME, 2).unwrap();
-    assert_eq!(key_notice(&mut received, "the next removal").await, outside);
-    fixture.store.vault_answered_group(Some("group-2")).unwrap();
-    let other_group = key_notice(&mut received, "another group").await;
-    let membership = other_group["self"]["membership"].as_str().unwrap();
-    assert_ne!(membership, RETURNED_MEMBERSHIP);
-    expected["self"]["membership"] = json!(membership);
-    assert_eq!(other_group, expected);
+    fixture.store.record_deleted_account(HOME, 2).unwrap();
+    let signed_out = fixture.read().await;
+    assert_eq!(
+        signed_out, back,
+        "the confirmed account is still known while signed out"
+    );
+    sign_in(&fixture, OTHER);
+    let moved_outside = key_notice(&mut received, "the other account's sign-in").await;
+    assert_eq!(moved_outside, outside);
+    fixture
+        .store
+        .vault_answered_group(Some("group-2"), Some(OTHER))
+        .unwrap();
+    assert_eq!(fixture.read().await, outside);
+    let asked = fixture.store.account_move(None).unwrap().unwrap();
+    assert!(matches!(
+        fixture.store.accept_account_move(&asked).unwrap(),
+        fed_store::store::AccountMoveResult::Moved(_)
+    ));
+    let moved = key_notice(&mut received, "the account move was confirmed").await;
+    assert_eq!(moved["self"]["confirmed_account_id"], OTHER);
+    assert_ne!(moved["self"]["membership"], RETURNED_MEMBERSHIP);
+    let mut sample_moved = moved.clone();
+    sample_moved["self"]["membership"] = json!("33333333333333333333333333333333");
+    let mut legacy_back = back.clone();
+    legacy_back["self"]
+        .as_object_mut()
+        .unwrap()
+        .remove("confirmed_account_id");
+    let ckbus_after = ckbus_view().await;
+    assert_eq!(ckbus_after, ckbus_before);
     ended.cancel();
     assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
-    [
-        json!({"name":"removed_from_account_read", "request":request(), "reply":removed}),
-        json!({"name":"removed_from_account_ckbus_read", "caller":"reserved:ckbus", "request":request(), "reply":ckbus_read}),
-        json!({"name":"removed_from_account_watch", "request":watch_request(), "notices":[before, removed, back]}),
-    ]
+    (
+        [
+            json!({"name":"removed_from_account_read", "request":request(), "reply":removed}),
+            json!({"name":"removed_from_account_ckbus_read", "caller":"reserved:ckbus", "request":request(), "reply":ckbus_read}),
+            json!({"name":"removed_from_account_watch", "request":watch_request(), "notices":[before, removed, legacy_back]}),
+        ],
+        [
+            json!({"name":"confirmed_account_signed_out", "request":request(), "reply":signed_out}),
+            json!({"name":"confirmed_account_move_watch", "request":watch_request(), "notices":[back, moved_outside, sample_moved]}),
+            json!({"name":"account_move_ckbus_read", "caller":"reserved:ckbus", "request":request(), "reply":ckbus_after}),
+        ],
+    )
 }
 
 #[test]

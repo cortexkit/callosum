@@ -53,6 +53,8 @@ pub use recovery_status::{
     RecoveryActivity, RecoveryReceiptStatus, RecoveryStatusCut, RecoveryStatusFacts,
     RecoveryWitnessStatus,
 };
+#[cfg(test)]
+pub(crate) use returned_card::account_move_question;
 pub use returned_card::{
     handle_shared_permissions_use, COMMAND_WARNING as SHARED_PERMISSIONS_USE_WARNING,
 };
@@ -353,12 +355,17 @@ impl Connections for RendezvousRuntime {
 
 #[async_trait::async_trait]
 pub trait FleetIdentity: Send + Sync {
-    async fn current(&self) -> Result<Option<String>, String>;
+    async fn current(&self) -> Result<CurrentFleet, String>;
+}
+
+pub struct CurrentFleet {
+    pub id: Option<String>,
+    pub confirmed_account_id: Option<String>,
 }
 
 #[async_trait::async_trait]
 impl FleetIdentity for ConsumerDispatchShared {
-    async fn current(&self) -> Result<Option<String>, String> {
+    async fn current(&self) -> Result<CurrentFleet, String> {
         let bytes = self
             .call_management(
                 crate::subc::VAULT_MODULE_ID,
@@ -367,22 +374,40 @@ impl FleetIdentity for ConsumerDispatchShared {
                     .into_bytes(),
                 CALL_TIMEOUT,
             )
-            .await?;
-        let reply: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-        let result = &reply["result"];
-        if !result["fleets"].is_array()
-            || !result.as_object().is_some_and(|fields| {
-                fields.contains_key("current") && !fields.contains_key("error")
-            })
-        {
-            return Err("fleet.list did not return a fleet snapshot".into());
-        }
-        match &result["current"] {
-            Value::Null => Ok(None),
-            Value::String(id) if !id.is_empty() => Ok(Some(id.clone())),
-            _ => Err("fleet.list returned an invalid current fleet".into()),
-        }
+            .await
+            .map_err(|_| "could not reach the vault to read the current fleet")?;
+        parse_current_fleet(&bytes)
     }
+}
+
+fn parse_current_fleet(bytes: &[u8]) -> Result<CurrentFleet, String> {
+    let reply: Value =
+        serde_json::from_slice(bytes).map_err(|_| "fleet.list did not return valid JSON")?;
+    let result = &reply["result"];
+    let Some(fleets) = result["fleets"].as_array().filter(|_| {
+        result
+            .as_object()
+            .is_some_and(|fields| fields.contains_key("current") && !fields.contains_key("error"))
+    }) else {
+        return Err("fleet.list did not return a fleet snapshot".into());
+    };
+    let id = match &result["current"] {
+        Value::Null => None,
+        Value::String(id) if !id.is_empty() => Some(id.clone()),
+        _ => return Err("fleet.list returned an invalid current fleet".into()),
+    };
+    let row = id
+        .as_deref()
+        .and_then(|id| fleets.iter().find(|row| row["fleet"].as_str() == Some(id)));
+    let confirmed_account_id = match row.and_then(|row| row.get("confirmed_account_id")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(account)) if !account.trim().is_empty() => Some(account.clone()),
+        Some(_) => return Err("fleet.list returned an invalid account confirmation".into()),
+    };
+    Ok(CurrentFleet {
+        id,
+        confirmed_account_id,
+    })
 }
 
 #[async_trait::async_trait]

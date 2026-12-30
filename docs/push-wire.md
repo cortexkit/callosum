@@ -4847,7 +4847,7 @@ it.
 | `callosum.local_approval_key_standing` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.local_approval_key_remove` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.vault_hold_clear` | Direct caller | Never federated |
-| `callosum.shared_permissions_use` | Direct caller, with the CortexKit service's confirmation | Never federated |
+| `callosum.shared_permissions_use` | Direct caller. If there is something to confirm, always uses the CortexKit service's "Verify it's you" check. | Never federated |
 | `callosum.replacement_read` | Any local caller | Never federated |
 | `callosum.replacement_watch` | Any local caller | Never federated |
 | `callosum.replacement_keep` | Direct caller, with the CortexKit service's confirmation | Never federated |
@@ -5932,11 +5932,17 @@ returns `fed_not_ready` instead of sending it.
 
 For the vault, `self` has `"removed_from_account": true` while this computer
 [stands outside the shared permissions](#a-computer-that-was-removed-from-its-account)
-because it was removed from its account. The member is `true` or absent, never
+because it was removed or its work is not confirmed for the current account. The member is `true` or absent, never
 `false`. While it is there, the vault signs no fleet records as this computer and
 answers `computer_removed`. Otherwise `self.membership` gives the local
 [membership value](#noticing-a-removal-while-you-were-stopped). It is never `null`,
 never beside `removed_from_account`, and never sent to ck-bus.
+
+Only `reserved:claustrum` also gets `self.confirmed_account_id`, when the account is
+known and `removed_from_account` is absent. A sign-out alone doesn't take it away.
+The vault keeps this id with the current group, and may give it back as
+`confirmed_account_id` on that group in `fleet.list`. It is not diagnostic data:
+don't include it in logs, errors, health or problem reports.
 
 For the vault, the reply also has
 `"returned":[{"fingerprint":"<32 lowercase hex>","removal_id":"<string>"},...]`,
@@ -6609,35 +6615,29 @@ are available for independent replay, not producer interoperability evidence.
 
 ### A computer that was removed from its account
 
-Permissions that count on all of a person's computers don't count on a computer that
-was removed from the account, whoever removed it. They count again when it is back in
-the same account. Until then the computer stands outside the shared permissions.
+Permissions that count on all of a person's computers don't count here after the
+account service says this computer was removed, or after it signs in to an account
+other than the one for which its work was confirmed. This computer then stands outside
+the shared permissions. A refused token, no answer, a sign-out, or an unpairing alone
+doesn't start this state.
 
-This begins when the account service says that the computer was removed: another device
-removed it, or the person removed it here. A refused token, no answer, no network, a
-deleted account and an unpairing don't begin it. It ends in two ways only:
+Signing in to the account whose work was already confirmed ends this state without a
+question. To use its work in another account, the person must instead confirm the move
+with `callosum.shared_permissions_use`. A later removal or a different group named by
+the vault cannot end this state. It survives a restart and isn't part of a trust backup.
 
-1. The computer is signed in again to the account that it was removed from.
-2. The vault names another group in `current` than the one that the computer was in at
-   the removal. If the vault hadn't answered yet in that run of Connected Devices, the
-   first group that it names afterwards is taken for that one. "In no group" isn't
-   another group.
-
-A sign-in to a different account doesn't end it. Somebody else may have taken over the
-computer, and the permissions of its former owner must not count for them. A removal
-from that other account changes nothing either: the computer still has to go back to
-the first one.
-
-It survives a restart, and it holds before the vault has answered. A trust backup
-doesn't carry it, as it doesn't carry the removal itself. A computer that was signed
-out by a removal before this version is outside, too.
+If the store hasn't recorded a confirmed account, it checks the vault's next
+`fleet.list` answer together with the sign-in, in either order. The current group's
+`confirmed_account_id` names the previous account. If it differs from the sign-in,
+the computer stands outside. If it matches or is absent, the sign-in confirms the
+account without asking. A stored outside row already names the previous account.
 
 While the computer stands outside:
 
 - `fleet_id` in the key book is `null` and `membership` is absent. Everything
   else in the book stays as it is.
 - `self` in the vault's `callosum.paired_devices_read` has
-  `"removed_from_account": true` and no `membership`.
+  `"removed_from_account": true` and neither `membership` nor `confirmed_account_id`.
 - `callosum.fleet_revoke_sign` and `callosum.fleet_deny_sign` answer as before. The
   vault refuses to sign with
   `{"code": "computer_removed", "class": "permanent"}`. The record stays queued, and
@@ -6647,12 +6647,13 @@ While the computer stands outside:
   `fleet.records_caught_up`.
 
 Both watches send the change when it begins and when it ends. Samples of the key book
-are in [`key-book-removed-v2`](../test-vectors/key-book-removed-v2/README.md).
+are in [`key-book-removed-v3`](../test-vectors/key-book-removed-v3/README.md).
 
 #### Noticing a removal while you were stopped
 
 `membership` is a random local value of 32 lowercase hex characters. It changes
-when this computer begins to stand outside, and is sent again only when it is back.
+when this computer begins to stand outside or confirms a move to another account, and
+is sent again only when this computer is no longer outside.
 It doesn't change on a restart, a token renewal, a hub change, a sign-in, the end
 of catching up or a new answer from the vault. If no value was saved, the first
 read that needs one creates it. A trust backup doesn't carry it.
@@ -6739,12 +6740,32 @@ to a reading of the hub and does not end the return row. It ends after the next 
 the hub and the guards' answers. The computer keeps asking the others and takes in their
 removals as before; a new removal ends the yes, too.
 
-`callosum.shared_permissions_use {"use": true}` makes the same local decision immediately,
-including after a decline. It requires a direct caller and a passing "Verify it's you" check
-from the CortexKit service, and is never federated. It replies `{"changed": true}` when it
-writes a yes for the current return, otherwise `{"changed": false}` if nothing is waiting.
-The command is `ck callosum use-shared-permissions`. While a card is open, the status line
-points to the question in Alfonso and to this command. After a yes the line goes away.
+`callosum.shared_permissions_use {"use":true}` makes the same local decision for a
+returned computer, including after a decline. It replies `{"changed":true}` for a
+yes to using the permissions without waiting for the others.
+
+If this computer is signed in to a different account than the one for which its work
+was confirmed, the same operation instead asks whether to keep its work in the new
+account. While signed out, pass `{"use":true,"account":"<id>"}` to ask before joining
+that account. The yes before a join applies once, to that account only, and expires
+after 24 hours by this computer's clock. An older version refuses the `account` member.
+
+The yes takes effect in one transaction. If the sign-in changed while the question
+was open, the operation refuses with `fed_operator_confirmation_stale` and asks the caller to try
+again. The yes confirms the new account, ends the outside state, and starts catching
+up with no computers carried over from the previous account. A device last named
+by another account loses its access as if it were missing from its account's device
+list; a device that no account named keeps its access.
+
+The account answer is `{"changed":true,"pair_again":["<name>",…]}`. Names are sorted;
+an unnamed device is `Unnamed device`. `pair_again` is `[]` if no device needs to be
+paired again or the yes was given before joining. In the latter case the notice after
+sign-in tells the person which devices to pair again. With nothing to confirm the
+reply is `{"changed":false}`, without a question. A refusal or no answer changes nothing.
+
+The operation requires a direct caller and a passing "Verify it's you" check from the
+CortexKit service whenever it asks a question. It is never federated. The command
+is `ck callosum use-shared-permissions [--account <id>]`.
 
 #### How a returned computer asks the others
 
@@ -7257,6 +7278,9 @@ the test-vector set that publishes them.
 | `fleet-computers-v1`, `fleet-computers-read/v1` | Added `callosum.fleet_computers_read` for apps on this computer: which forms of shared settings the CortexKit service of each computer in the account can read ([Which computers can read a list of settings](#which-computers-can-read-a-list-of-settings)). The bucket `fleet-record-results` has the new keys `reads.<box id>`, which readers of results pass over. No other operation or record changes. |
 | `paired-devices-v10` and `key-book-removed-v2` | The key book and the vault's paired-device read and watch carry `membership` (under `self` for the vault). It changes at removal and is absent while outside, so readers can distinguish a return to the same group even if they were stopped. The ck-bus reply is unchanged. |
 | `paired-devices-v11` | The vault's paired-device read and watch may carry `direct_pairing: true` for a phone's current direct QR/code pairing. The ck-bus reply and permissions are unchanged. |
+| `paired-devices-v12` | Only the vault gets `self.confirmed_account_id`, including while signed out if the computer isn't outside. |
+| `key-book-removed-v3` | A sign-in to a different account hides the group and `membership` until the person confirms the move. |
+| `shared-permissions-use-v1` | Requests and replies for confirming a move before or after joining, including a refusal and a reply with nothing to confirm. |
 | `paired-devices-v9` | Added the optional member `returned` to the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch`: the removals that are over, because the device joined the account again and was paired again. Without such a device every reply keeps its bytes, and ck-bus's never has the member. |
 | `paired-devices-v8` and `key-book-removed-v1` | A computer that was removed from its account stands outside the permissions that count on all of a person's computers until it is back in the same account. `fleet_id` in the key book is `null` meanwhile, also before the vault has answered, and `self` in the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch` has the optional member `removed_from_account`. All other replies keep their bytes. |
 | `device-approval-ops-v1.7` | `callosum.device_approval_answer`, `callosum.device_remove` and `callosum.device_removal_cancel` have `detail.reason` `unconfirmed` if the signed decision went out and the service didn't confirm it: it may have counted. The codes are the ones that these operations had for it before. |

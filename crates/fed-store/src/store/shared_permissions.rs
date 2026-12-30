@@ -1,12 +1,8 @@
 //! Whether this computer stands outside the permissions that count on all of a person's
 //! computers.
 //!
-//! It does from the moment its account's service says that it was removed. The record of that
-//! removal ends with any sign-in, because it says why the computer is signed out. This one is a
-//! record of its own, because a sign-in to a different account must not bring the permissions
-//! back: somebody else may have taken over the computer, and they belong to its former owner. So
-//! it ends in two ways only: with a sign-in to the account that removed the computer, or when the
-//! vault names another group than the one that the computer was in at the removal.
+//! It does after a removal or a sign-in to an account for which this computer's work has not
+//! been confirmed. Only signing back in to the confirmed account or confirming a move ends it.
 //!
 //! A computer that signs in again still has the records from before its removal, and the person
 //! may have taken permissions away on another computer since. So a second record,
@@ -16,6 +12,10 @@ use super::*;
 
 /// Kept in the enrollment state table while this computer stands outside.
 pub(crate) const OUTSIDE_SHARED_PERMISSIONS: &str = "outside_shared_permissions";
+const CONFIRMED_ACCOUNT: &str = "confirmed_account";
+const ALLOWED_ACCOUNT: &str = "allowed_account";
+const NOTIFIED_ACCOUNTS: &str = "work_not_confirmed_notices";
+const ALLOW_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub(super) const SHARED_MEMBERSHIP: &str = "shared_membership";
 
@@ -31,7 +31,7 @@ pub(super) const RETURNED_COMPUTER_CARDS: &str = "returned_computer_cards";
 pub(crate) const DEVICE_LIST_IS_WHOLE: &str = "device_list_is_whole";
 
 /// The group that this computer was in when it was removed.
-#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(PartialEq, Eq, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum GroupAtRemoval {
     /// The vault hadn't answered yet. The next group that it names is taken for this one.
@@ -40,7 +40,7 @@ enum GroupAtRemoval {
     Named(String),
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Outside {
     account_id: String,
     group: GroupAtRemoval,
@@ -50,6 +50,41 @@ struct Outside {
     still_behind: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     known_computers: KnownComputers,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AllowedAccount {
+    account: String,
+    until_ms: u64,
+}
+
+/// A question may wait for a person. None of its inputs can be taken from before that wait.
+#[derive(PartialEq, Eq)]
+pub struct AccountMove {
+    target: String,
+    signed_in: bool,
+    confirmed: String,
+    outside: Option<Outside>,
+    sign_in_stamp: Option<serde_json::Value>,
+}
+
+#[derive(Default)]
+pub struct FormerDevices {
+    pub standing: Vec<(PublicKey, RosterEntry)>,
+    pub names: Vec<String>,
+}
+
+pub enum AccountMoveResult {
+    Stale,
+    AllowedBeforeJoin,
+    Moved(FormerDevices),
+}
+
+#[derive(Default)]
+pub(super) struct SignInChange {
+    pub standing: bool,
+    pub notice: bool,
+    pub former: Option<FormerDevices>,
 }
 
 /// The computers that were in the account together with this one, by their public key in hex,
@@ -146,15 +181,28 @@ pub struct AccountComputers {
 /// The vault's last answer about the group in this run: `Some(None)` for "in no group", and
 /// `None` until it has answered.
 #[derive(Default)]
-pub(super) struct VaultGroup(Mutex<Option<Option<String>>>);
+pub(super) struct VaultGroup(Mutex<Option<VaultAnswer>>);
+
+struct VaultAnswer {
+    group: Option<String>,
+    confirmed_account: Option<String>,
+}
 
 impl VaultGroup {
     fn at_removal(&self) -> GroupAtRemoval {
-        match crate::lock_poison::lock(&self.0).clone() {
+        match crate::lock_poison::lock(&self.0).as_ref() {
             None => GroupAtRemoval::Unknown,
-            Some(None) => GroupAtRemoval::None,
-            Some(Some(group)) => GroupAtRemoval::Named(group),
+            Some(answer) => match &answer.group {
+                None => GroupAtRemoval::None,
+                Some(group) => GroupAtRemoval::Named(group.clone()),
+            },
         }
+    }
+
+    fn account(&self) -> Option<Option<String>> {
+        crate::lock_poison::lock(&self.0)
+            .as_ref()
+            .map(|answer| answer.confirmed_account.clone())
     }
 }
 
@@ -174,6 +222,52 @@ fn delete(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<()> {
 
 pub(super) fn is_outside(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
     Ok(read_field(conn, OUTSIDE_SHARED_PERMISSIONS)?.is_some())
+}
+
+fn outside(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Outside>> {
+    read_field(conn, OUTSIDE_SHARED_PERMISSIONS)?
+        .map(|value| serde_json::from_value(value).map_err(|_| invalid_account_state()))
+        .transpose()
+}
+
+fn invalid_account_state() -> rusqlite::Error {
+    conversion_error(serde::de::Error::custom(
+        "invalid shared permissions account state",
+    ))
+}
+
+fn account_id(value: &serde_json::Value) -> Option<&str> {
+    value.as_str().filter(|id| !id.is_empty())
+}
+
+fn current_account(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
+    Ok(read_field(conn, "account_id")?
+        .as_ref()
+        .and_then(account_id)
+        .map(str::to_owned))
+}
+
+pub(super) fn confirmed_account(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
+    read_field(conn, CONFIRMED_ACCOUNT)?
+        .map(|value| {
+            account_id(&value["account"])
+                .map(str::to_owned)
+                .ok_or_else(invalid_account_state)
+        })
+        .transpose()
+}
+
+fn confirm_account(conn: &rusqlite::Connection, account: &str) -> rusqlite::Result<()> {
+    write_fields(
+        conn,
+        &[(CONFIRMED_ACCOUNT, serde_json::json!({"account": account}))],
+    )
+}
+
+fn allowed_account(conn: &rusqlite::Connection) -> rusqlite::Result<Option<AllowedAccount>> {
+    read_field(conn, ALLOWED_ACCOUNT)?
+        .map(|value| serde_json::from_value(value).map_err(|_| invalid_account_state()))
+        .transpose()
 }
 
 pub(super) fn new_membership() -> String {
@@ -444,16 +538,21 @@ pub(super) fn begin(
     account_id: &str,
     vault_group: &VaultGroup,
 ) -> rusqlite::Result<bool> {
-    if is_outside(tx)? {
+    if let Some(outside) = outside(tx)? {
+        if confirmed_account(tx)?.is_none() {
+            confirm_account(tx, &outside.account_id)?;
+        }
         return Ok(false);
     }
+    let confirmed = confirmed_account(tx)?.unwrap_or_else(|| account_id.to_owned());
+    confirm_account(tx, &confirmed)?;
     // A computer that hadn't caught up yet still needs a witness from before its first removal.
     let (still_behind, known_computers) = match catching_up(tx)? {
         Some(state) => (Some(state.account_id), state.known_computers),
         None => (None, known_computers(tx)?),
     };
     let outside = Outside {
-        account_id: account_id.to_owned(),
+        account_id: confirmed,
         group: vault_group.at_removal(),
         still_behind,
         known_computers,
@@ -464,41 +563,170 @@ pub(super) fn begin(
     Ok(true)
 }
 
-/// Returns whether the sign-in to `account_id` ended it. If so, this computer catches up with the
-/// others from now on.
+/// Apply the sign-in to the shared permissions in the same commit as the account fields.
 pub(super) fn end_by_sign_in(
-    tx: &rusqlite::Connection,
-    account_id: Option<&serde_json::Value>,
-) -> rusqlite::Result<bool> {
+    tx: &rusqlite::Transaction<'_>,
+    account: Option<&serde_json::Value>,
+    vault_group: &VaultGroup,
+    now: u64,
+) -> rusqlite::Result<SignInChange> {
     // The device list that is stored now came before this sign-in.
     delete(tx, DEVICE_LIST_IS_WHOLE)?;
-    let Some(outside) = read_field(tx, OUTSIDE_SHARED_PERMISSIONS)? else {
-        if let Some(mut state) =
-            catching_up(tx)?.filter(|state| state.list_is_known || state.list_came)
-        {
-            state.list_is_known = false;
-            state.list_came = false;
-            write_catching_up(tx, &state)?;
-        }
-        return Ok(false);
-    };
-    let outside: Outside = serde_json::from_value(outside).map_err(conversion_error)?;
-    let same_account = account_id.is_some_and(|id| *id == outside.account_id.as_str());
-    if same_account {
-        delete(tx, OUTSIDE_SHARED_PERMISSIONS)?;
-        let state = CatchingUp {
-            account_id: outside.still_behind.unwrap_or(outside.account_id),
-            nonce: hex::encode(rand::random::<[u8; 16]>()),
-            since_ms: now_unix_ms(),
-            use_anyway: false,
-            asked: None,
-            list_is_known: false,
-            list_came: false,
-            known_computers: outside.known_computers,
-        };
+    if let Some(mut state) = catching_up(tx)?.filter(|state| state.list_is_known || state.list_came)
+    {
+        state.list_is_known = false;
+        state.list_came = false;
         write_catching_up(tx, &state)?;
     }
-    Ok(same_account)
+    let Some(account) = account.and_then(account_id) else {
+        return Ok(SignInChange::default());
+    };
+    let outside = outside(tx)?;
+    if let Some(row) = &outside {
+        if row.account_id == account {
+            confirm_account(tx, account)?;
+            delete(tx, OUTSIDE_SHARED_PERMISSIONS)?;
+            start_catching_up(
+                tx,
+                row.still_behind.as_deref().unwrap_or(account),
+                row.known_computers.clone(),
+                now,
+            )?;
+            return Ok(SignInChange {
+                standing: true,
+                ..SignInChange::default()
+            });
+        }
+    }
+    let confirmed = confirmed_account(tx)?.or_else(|| outside.map(|row| row.account_id));
+    let (confirmed, learned) = match confirmed {
+        Some(confirmed) => (confirmed, false),
+        None => match vault_group.account() {
+            Some(hint) => {
+                let confirmed = hint.unwrap_or_else(|| account.to_owned());
+                confirm_account(tx, &confirmed)?;
+                (confirmed, true)
+            }
+            // Until the vault answers, even a new sign-in cannot establish which account's
+            // work is on a computer whose enrollment database was lost.
+            None => return Ok(SignInChange::default()),
+        },
+    };
+    if confirmed == account {
+        return Ok(SignInChange {
+            standing: learned,
+            ..SignInChange::default()
+        });
+    }
+    if allowed_account(tx)?.is_some_and(|yes| yes.account == account && now < yes.until_ms) {
+        let former = complete_move(tx, account, now)?;
+        let title = "Everything on this computer goes on in the new account.";
+        let mut notice = move_notice(title);
+        if !former.names.is_empty() {
+            let body = format!("Pair these devices again: {}.", former.names.join(", "));
+            notice["body"] = body.chars().take(2000).collect::<String>().into();
+        }
+        super::waiting_notices::keep_notice_tx(tx, &notice)?;
+        return Ok(SignInChange {
+            standing: true,
+            notice: true,
+            former: Some(former),
+        });
+    }
+    let began = begin(tx, &confirmed, vault_group)?;
+    let noticed = queue_unconfirmed_notice(tx, account)?;
+    Ok(SignInChange {
+        standing: began,
+        notice: noticed,
+        former: None,
+    })
+}
+
+fn move_notice(title: &str) -> serde_json::Value {
+    let id = uuid::Uuid::new_v4().to_string();
+    serde_json::json!({"title":title,"severity":"attention","key":id,"client_id":id})
+}
+
+fn queue_unconfirmed_notice(tx: &rusqlite::Connection, account: &str) -> rusqlite::Result<bool> {
+    let mut notified: BTreeSet<String> = read_field(tx, NOTIFIED_ACCOUNTS)?
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| invalid_account_state())?
+        .unwrap_or_default();
+    if !notified.insert(account.to_owned()) {
+        return Ok(false);
+    }
+    let mut notice = move_notice(fed_core::causes::WORK_NOT_CONFIRMED_TEXT);
+    notice["body"] = fed_core::causes::WORK_NOT_CONFIRMED_COMMAND.into();
+    super::waiting_notices::keep_notice_tx(tx, &notice)?;
+    write_fields(tx, &[(NOTIFIED_ACCOUNTS, serde_json::json!(notified))])?;
+    Ok(true)
+}
+
+fn start_catching_up(
+    tx: &rusqlite::Connection,
+    account: &str,
+    known_computers: KnownComputers,
+    now: u64,
+) -> rusqlite::Result<()> {
+    let list_is_known =
+        read_field(tx, DEVICE_LIST_IS_WHOLE)?.is_some() && super::pairing::bound(tx)?;
+    write_catching_up(
+        tx,
+        &CatchingUp {
+            account_id: account.to_owned(),
+            nonce: hex::encode(rand::random::<[u8; 16]>()),
+            since_ms: now,
+            use_anyway: false,
+            asked: None,
+            list_is_known,
+            list_came: list_is_known,
+            known_computers,
+        },
+    )
+}
+
+fn complete_move(
+    tx: &rusqlite::Transaction<'_>,
+    account: &str,
+    now: u64,
+) -> rusqlite::Result<FormerDevices> {
+    let binding = super::enrollment::account_binding(tx)?;
+    let former = super::gone_device::remove_former_devices_tx(tx, binding.as_deref())?;
+    confirm_account(tx, account)?;
+    delete(tx, OUTSIDE_SHARED_PERMISSIONS)?;
+    delete(tx, ALLOWED_ACCOUNT)?;
+    write_membership(tx, &new_membership())?;
+    start_catching_up(tx, account, KnownComputers::new(), now)?;
+    Ok(former)
+}
+
+fn account_move(
+    conn: &rusqlite::Connection,
+    requested: Option<&str>,
+    vault_group: &VaultGroup,
+) -> rusqlite::Result<Option<AccountMove>> {
+    let current = current_account(conn)?;
+    let outside = outside(conn)?;
+    let signed_in = current.is_some();
+    let target = match (current, requested) {
+        (Some(current), None) if outside.is_some() => current,
+        (None, Some(requested)) => requested.to_owned(),
+        _ => return Ok(None),
+    };
+    let confirmed = confirmed_account(conn)?
+        .or_else(|| outside.as_ref().map(|row| row.account_id.clone()))
+        .or_else(|| vault_group.account().flatten());
+    let sign_in_stamp = read_field(conn, super::enrollment::SIGN_IN_STAMP)?;
+    Ok(confirmed
+        .filter(|confirmed| *confirmed != target)
+        .map(|confirmed| AccountMove {
+            target,
+            signed_in,
+            confirmed,
+            outside,
+            sign_in_stamp,
+        }))
 }
 
 impl FedStore {
@@ -729,37 +957,83 @@ impl FedStore {
         })
     }
 
-    /// Take in the vault's answer about the group that this computer is in. "In no group" names
-    /// none, so it neither ends the state nor settles an unknown group.
-    pub fn vault_answered_group(&self, group: Option<&str>) -> Result<(), StoreError> {
-        // A removal that commits after this line stores this answer itself.
-        *crate::lock_poison::lock(&self.vault_group.0) = Some(group.map(str::to_owned));
-        let Some(group) = group else { return Ok(()) };
-        if !self.outside_shared_permissions()? {
-            return Ok(());
-        }
-        let ended = with_write_transaction(self, |tx| {
-            let Some(outside) = read_field(tx, OUTSIDE_SHARED_PERMISSIONS)? else {
-                return Ok(false);
-            };
-            let mut outside: Outside = serde_json::from_value(outside).map_err(conversion_error)?;
-            match &outside.group {
-                GroupAtRemoval::Named(then) if then == group => Ok(false),
-                GroupAtRemoval::Unknown => {
-                    outside.group = GroupAtRemoval::Named(group.to_owned());
-                    write(tx, &outside)?;
-                    Ok(false)
-                }
-                GroupAtRemoval::None | GroupAtRemoval::Named(_) => {
-                    delete(tx, OUTSIDE_SHARED_PERMISSIONS)?;
-                    Ok(true)
-                }
+    /// Keep the vault's answer for sign-in if that has not happened yet. A different group
+    /// cannot authorize work in another account; only a person can do that.
+    pub fn vault_answered_group(
+        &self,
+        group: Option<&str>,
+        account: Option<&str>,
+    ) -> Result<(), StoreError> {
+        *crate::lock_poison::lock(&self.vault_group.0) = Some(VaultAnswer {
+            group: group.map(str::to_owned),
+            confirmed_account: group.and(account).map(str::to_owned),
+        });
+        let changed = with_maybe_write_transaction(self, |tx| {
+            if confirmed_account(tx)?.is_some() {
+                return Ok((false, false));
             }
+            if let Some(row) = outside(tx)? {
+                confirm_account(tx, &row.account_id)?;
+                return Ok((false, true));
+            }
+            let Some(current) = current_account(tx)? else {
+                return Ok((false, false));
+            };
+            let confirmed = group.and(account).unwrap_or(&current);
+            confirm_account(tx, confirmed)?;
+            if confirmed != current {
+                begin(tx, confirmed, &self.vault_group)?;
+                queue_unconfirmed_notice(tx, &current)?;
+            }
+            Ok((true, true))
         })?;
-        if ended {
+        if changed {
             self.management_signals.shared_permissions_changed();
+            self.management_signals.notice_waits();
         }
         Ok(())
+    }
+
+    pub fn account_move(&self, requested: Option<&str>) -> Result<Option<AccountMove>, StoreError> {
+        self.store
+            .with_read(|conn| account_move(conn, requested, &self.vault_group))
+    }
+
+    pub fn work_not_confirmed(&self) -> Result<bool, StoreError> {
+        self.account_move(None).map(|asked| asked.is_some())
+    }
+
+    pub fn accept_account_move(
+        &self,
+        asked: &AccountMove,
+    ) -> Result<AccountMoveResult, StoreError> {
+        let (result, changed) = with_maybe_write_transaction(self, |tx| {
+            let requested = (!asked.signed_in).then_some(asked.target.as_str());
+            if account_move(tx, requested, &self.vault_group)?.as_ref() != Some(asked) {
+                return Ok(((AccountMoveResult::Stale, false), false));
+            }
+            let now = now_unix_ms();
+            if asked.signed_in {
+                let former = complete_move(tx, &asked.target, now)?;
+                return Ok(((AccountMoveResult::Moved(former), true), true));
+            }
+            // If only the vault knows the former account, keep that fact with the yes so that
+            // sign-in can use it even if this computer restarts before it joins.
+            let learned = confirmed_account(tx)?.is_none();
+            if learned {
+                confirm_account(tx, &asked.confirmed)?;
+            }
+            let yes = AllowedAccount {
+                account: asked.target.clone(),
+                until_ms: now.saturating_add(ALLOW_MS),
+            };
+            write_fields(tx, &[(ALLOWED_ACCOUNT, serde_json::json!(yes))])?;
+            Ok(((AccountMoveResult::AllowedBeforeJoin, learned), true))
+        })?;
+        if changed {
+            self.management_signals.shared_permissions_changed();
+        }
+        Ok(result)
     }
 }
 

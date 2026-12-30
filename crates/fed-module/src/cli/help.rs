@@ -318,9 +318,10 @@ Use the device's name or full fingerprint."),
         ("vault-hold", _) => ("vault-hold", " <command>
 
    clear   Confirm vault access for a remotely paired phone or desktop app."),
-        ("use-shared-permissions", _) => ("use-shared-permissions", "
+        ("use-shared-permissions", _) => ("use-shared-permissions", " [--account <id>]
 
-Use the permissions for all your computers on this computer without waiting for the others.
+Keep the work on this computer when it moves to another account. Use --account before it joins.
+After returning to your account, use the permissions for all your computers without waiting for the others.
 What you took away on another computer meanwhile is allowed on this computer again until that computer is on.
 The CortexKit service asks you to verify it's you."),
         ("start-anew", _) => ("start-anew", "

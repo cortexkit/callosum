@@ -33,8 +33,8 @@ impl RendezvousRuntime {
     }
 
     /// Publish the trust of paired devices that the account stopped listing or lists again
-    /// (`store::gone_device`). The transaction that stored the list has committed it.
-    pub(super) fn publish_standing(&self, changed: &[(PublicKey, RosterEntry)]) {
+    /// (`store::gone_device`). The transaction that set the new standing has committed it.
+    pub(crate) fn publish_standing(&self, changed: &[(PublicKey, RosterEntry)]) {
         if !changed.is_empty() {
             if let Err(error) = self.shared.store.refresh_unpaired_devices(unix_now_ms()) {
                 tracing::warn!(target: "runtime", %error, "could not refresh the account removal list; maintenance will retry");

@@ -7,9 +7,11 @@ use super::{
     tap_devices_tests::{forget_the_vaults_answer, set_fleet, with_second_keys},
     *,
 };
+use crate::store::AccountMoveResult;
 use crate::subc::LocalManagementCall;
 use cortexkit_fleet_records::Computers;
 use subc_protocol::FrameType;
+use subc_protocol::Principal;
 use tokio::time::Instant;
 
 const HOME: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -76,9 +78,31 @@ async fn key_book_removed_vectors_match_production() {
             "key-book-removed-v2",
             "WRITE_KEY_BOOK_REMOVED_V2_VECTORS",
         ),
+        (
+            3,
+            "key-book-removed-v3",
+            "WRITE_KEY_BOOK_REMOVED_V3_VECTORS",
+        ),
     ] {
         let mut cases = cases.clone();
-        if version == 1 {
+        if version == 3 {
+            let other = "01ARZ3NDEKTSV4RRFFQ69G5FB1";
+            sign_in(&fixture, other);
+            let reply = guard.reply(&read(), FrameType::Response).await;
+            assert_eq!(reply, outside);
+            cases.push(json!({"name":"account_move_before_yes","request":read(),"reply":reply}));
+            let asked = store.account_move(None).unwrap().unwrap();
+            assert!(matches!(
+                store.accept_account_move(&asked).unwrap(),
+                AccountMoveResult::Moved(_)
+            ));
+            let moved = "33333333333333333333333333333333";
+            let mut reply = guard.reply(&read(), FrameType::Response).await;
+            assert_ne!(reply["membership"], BACK);
+            assert_eq!(reply["fleet_id"], FLEET);
+            reply["membership"] = json!(moved);
+            cases.push(json!({"name":"account_move_after_yes","request":read(),"reply":reply}));
+        } else if version == 1 {
             for case in &mut cases {
                 case["reply"].as_object_mut().unwrap().remove("membership");
             }
@@ -97,6 +121,102 @@ async fn key_book_removed_vectors_match_production() {
             "{folder}"
         );
     }
+}
+
+#[tokio::test]
+async fn shared_permissions_use_account_move_vectors_match_production() {
+    use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
+
+    let fixture = Fixture::new();
+    let store = &fixture.carrier.store;
+    let body = |params| json!({"method":crate::SHARED_PERMISSIONS_USE_OPERATION,"params":params});
+    let run = |body, answer| {
+        let carrier = &fixture.carrier;
+        async move {
+            returned_card::serve_use(
+                Some(carrier),
+                Some(&Principal::Direct),
+                &body,
+                true,
+                move |question| async move {
+                    assert_eq!(
+                        question.english(),
+                        returned_card::account_move_question().english()
+                    );
+                    answer
+                },
+                std::future::pending(),
+            )
+            .await
+        }
+    };
+    let plain = body(json!({"use":true}));
+    let advance = body(json!({"use":true,"account":OTHER_ACCOUNT}));
+    let mut cases = Vec::new();
+    let reply = |outcome| match outcome {
+        HandlerOutcome::Response(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap(),
+        _ => panic!("expected a reply"),
+    };
+    remove(&fixture);
+    let before_join = reply(run(advance.clone(), Ok(())).await);
+    assert_eq!(before_join, json!({"changed":true,"pair_again":[]}));
+    cases.push(json!({"name":"yes_before_join","request":advance,"reply":before_join}));
+    sign_in(&fixture, OTHER_ACCOUNT);
+    assert!(!store.work_not_confirmed().unwrap());
+    remove_from(&fixture, OTHER_ACCOUNT);
+    sign_in(&fixture, HOME);
+    let refusal = run(plain.clone(), Err(OperatorConfirmError::OperationInvalid)).await;
+    let HandlerOutcome::ErrorWithDetail {
+        code,
+        detail,
+        message,
+    } = refusal
+    else {
+        panic!("expected a refusal")
+    };
+    assert_eq!(code, crate::trust_confirmation::REFUSED);
+    assert!(store.work_not_confirmed().unwrap());
+    cases.push(json!({"name":"no_answer","request":plain,"error":{"code":code,"detail":detail,"message":message}}));
+    let changed = reply(run(plain.clone(), Ok(())).await);
+    assert_eq!(changed, json!({"changed":true,"pair_again":[]}));
+    cases.push(json!({"name":"yes_after_join","request":plain,"reply":changed}));
+    // An explicit account id before a first sign-in needs no question.
+    let fresh = Fixture::new();
+    let request = body(json!({"use":true,"account":HOME}));
+    let no_change = reply(
+        returned_card::serve_use(
+            Some(&fresh.carrier),
+            Some(&Principal::Direct),
+            &request,
+            true,
+            |_| async { panic!("there is nothing to confirm") },
+            std::future::pending(),
+        )
+        .await,
+    );
+    assert_eq!(no_change, json!({"changed":false}));
+    cases.push(json!({"name":"nothing_to_confirm","request":request,"reply":no_change}));
+
+    let generated = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({"version":1,"caller":"direct","cases":cases}))
+            .unwrap()
+    );
+    if let Some(output) = std::env::var_os("WRITE_SHARED_PERMISSIONS_USE_VECTORS") {
+        std::fs::write(output, generated).unwrap();
+    } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/shared-permissions-use-v1/cases.json");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
+    }
+}
+
+fn remove_from(fixture: &Fixture, account: &str) {
+    fixture
+        .carrier
+        .store
+        .record_removed_computer(account, 1)
+        .unwrap();
 }
 
 #[tokio::test]
@@ -139,6 +259,13 @@ async fn a_key_book_watch_tells_a_removal_and_its_end_once_each() {
     // Time for the watch to repeat the unchanged book, which it must not.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     set_fleet(&fixture, Ok(Some("another-fleet".into()))).await;
+    assert_eq!(client.reply(&read(), FrameType::Response).await, outside);
+    sign_in(&fixture, OTHER_ACCOUNT);
+    let asked = fixture.carrier.store.account_move(None).unwrap().unwrap();
+    assert!(matches!(
+        fixture.carrier.store.accept_account_move(&asked).unwrap(),
+        AccountMoveResult::Moved(_)
+    ));
     assert_eq!(client.notice(corr).await["fleet_id"], "another-fleet");
 }
 
