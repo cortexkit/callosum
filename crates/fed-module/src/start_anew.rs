@@ -566,15 +566,21 @@ impl Gate {
                     Err(_) => return Failure::Save.outcome(),
                 }
             };
-            let mut reply = serde_json::json!({"state":"starting_anew", "kept_in": kept});
-            if !matches!(request_restart(handle.as_ref()).await, Some(true)) {
-                reply["restart_needed"] = true.into();
-            }
+            let restarts = matches!(request_restart(handle.as_ref()).await, Some(true));
+            let reply = reply(&kept, restarts);
             HandlerOutcome::Response(serde_json::to_vec(&reply).expect("encode start-anew reply"))
         })
         .await
         .unwrap_or_else(|_| Failure::Save.outcome())
     }
+}
+
+fn reply(kept_in: &Path, restarts: bool) -> serde_json::Value {
+    let mut reply = serde_json::json!({"state":"starting_anew", "kept_in": kept_in});
+    if !restarts {
+        reply["restart_needed"] = true.into();
+    }
+    reply
 }
 
 async fn request_restart(handle: Option<&ModuleHandle>) -> Option<bool> {
