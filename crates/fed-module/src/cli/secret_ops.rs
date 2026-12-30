@@ -462,6 +462,9 @@ async fn removal(
                 .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?
                 .as_deref()
                 == Some(device.as_str())
+            && (!is_self
+                || crate::store::hub_cli_has_paired_computer(&store)
+                    .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?)
         {
             let safe_name = fed_core::pairing::display_safe(&name);
             let shown = if safe_name.is_empty() {
@@ -838,27 +841,48 @@ mod tests {
             }
         }
 
-        let refused = Ops::new(vec![preview(true)]);
-        let mut notices = Vec::new();
-        let error = super::execute(
-            &refused,
-            "remove",
-            &args,
-            &b"wrong\n"[..],
-            Vec::new(),
-            &mut notices,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.exit_code, EXIT_UNVERIFIED);
-        assert_eq!(String::from_utf8(notices).unwrap(), "This computer is your main computer. Without it your computers share no rooms, Fonso moves or memories. Run `ck hub move <a computer that stays>` first.\n");
-        assert_eq!(
-            *refused.calls.lock().unwrap(),
-            vec![(
-                crate::secret_ops::SELF_REMOVAL_PREVIEW.into(),
-                target.clone()
-            )]
-        );
+        // Only a computer that stays can become the main computer.
+        for (pairs_one, expected) in [
+            (false, ""),
+            (true, "This computer is your main computer. Without it your computers share no rooms, Fonso moves or memories. Run `ck hub move <a computer that stays>` first.\n"),
+        ] {
+            if pairs_one {
+                let laptop = DeviceKeypair::generate().unwrap().public();
+                fixture
+                    .store
+                    .roster_upsert(laptop, crate::roster::RosterEntry::local(crate::roster::LocalTrust::Verified, 1))
+                    .unwrap();
+                let changed = rusqlite::Connection::open(&fixture.path)
+                    .unwrap()
+                    .execute(
+                        "UPDATE roster SET device_class = 'computer' WHERE peer_pubkey_hex = ?1",
+                        [laptop.to_hex()],
+                    )
+                    .unwrap();
+                assert_eq!(changed, 1);
+            }
+            let refused = Ops::new(vec![preview(true)]);
+            let mut notices = Vec::new();
+            let error = super::execute(
+                &refused,
+                "remove",
+                &args,
+                &b"wrong\n"[..],
+                Vec::new(),
+                &mut notices,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.exit_code, EXIT_UNVERIFIED);
+            assert_eq!(String::from_utf8(notices).unwrap(), expected);
+            assert_eq!(
+                *refused.calls.lock().unwrap(),
+                vec![(
+                    crate::secret_ops::SELF_REMOVAL_PREVIEW.into(),
+                    target.clone()
+                )]
+            );
+        }
 
         let mut wrong_target = preview(true);
         wrong_target["target"]["id"] = json!("different computer");

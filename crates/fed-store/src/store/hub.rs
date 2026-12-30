@@ -60,6 +60,17 @@ pub fn hub_cli_chosen_fingerprint(path: &Path) -> Result<Option<String>, StoreEr
     .map_err(hub_cli_read_error)
 }
 
+/// Whether removing this computer leaves another one that used its hub.
+pub fn hub_cli_has_paired_computer(path: &Path) -> Result<bool, StoreError> {
+    pairing_cli::open_daemon_migrated_store_read_only(path)?
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM roster WHERE device_class = 'computer')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(hub_cli_read_error)
+}
+
 fn hub_cli_read_error(error: rusqlite::Error) -> StoreError {
     StoreError::Backend(format!("read chosen hub: {error}"))
 }
