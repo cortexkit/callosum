@@ -86,7 +86,9 @@ async fn run_command(
     }
     print("Sign in with ck account login --pair.")?;
     print("Pair your devices again with ck callosum pair --computer <name> or ck callosum pair --qr --class phone.")?;
-    print("On another computer, find this computer's old entry with ck account devices list and remove it with ck account devices remove <key ID>.")
+    // The account links the old entry with the account key, which this computer keeps
+    // using. Removing the entry takes the key along, so nobody may be sent there.
+    print("Your account still lists this computer's old entry. Leave it there: removing it can sign this computer out of your account.")
 }
 
 #[cfg(test)]
