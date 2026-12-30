@@ -665,10 +665,10 @@ async fn enrollment_cases() -> Vec<Value> {
             json!({"name":name,"caller":"reserved:engram","request":value,"reply":reply})
         }
     };
-    let list = |rows: &[crate::store::RdvAuthoritativeRegistryRow<'_>], seq| {
+    let list = |rows: &[crate::store::RdvAuthoritativeRegistryRow<'_>], seq, own_enrollment_id| {
         fixture
             .store
-            .rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
+            .rdv_apply_authoritative_registry_snapshot_retaining(
                 rows,
                 seq,
                 &[],
@@ -676,7 +676,9 @@ async fn enrollment_cases() -> Vec<Value> {
                 Some(&binding),
                 &[],
                 Some(own),
+                own_enrollment_id,
                 None,
+                &Default::default(),
             )
             .unwrap();
     };
@@ -684,7 +686,7 @@ async fn enrollment_cases() -> Vec<Value> {
 
     const FIRST: &str = "01KPN6DWE00000000000000001";
     const NEXT: &str = "01KPN6DWE00000000000000002";
-    list(&[(own, &[], Some(1), Some(FIRST), false)], 2);
+    list(&[(own, &[], Some(1), Some(FIRST), false)], 2, Some(FIRST));
     cases.push(read("engram_own_enrollment", Some(FIRST)).await);
     let direct = handle_value(
         Arc::clone(&fixture.store),
@@ -715,6 +717,25 @@ async fn enrollment_cases() -> Vec<Value> {
     cases.push(read("engram_own_list_from_other_account", None).await);
     conn.execute("UPDATE qr_account_snapshot SET binding = ?1", [&binding])
         .unwrap();
+    let saved = fixture
+        .store
+        .enrollment_field("own_listed_enrollment")
+        .unwrap()
+        .unwrap();
+    fixture
+        .store
+        .set_enrollment_field(
+            "own_listed_enrollment",
+            &json!({
+                "binding": "other-account", "own_pubkey_hex": own.to_hex(), "enrollment_id": FIRST,
+            }),
+        )
+        .unwrap();
+    read("saved enrollment from a different list binding", None).await;
+    fixture
+        .store
+        .set_enrollment_field("own_listed_enrollment", &saved)
+        .unwrap();
     // Keep the selected credential and its signed list while testing the outside-account case.
     fixture
         .store
@@ -729,13 +750,25 @@ async fn enrollment_cases() -> Vec<Value> {
 
     let mut pairing = fixture.store.management_signals.subscribe_pairing();
     pairing.borrow_and_update();
-    list(&[(own, &[], None, Some(""), false)], 3);
+    list(&[(own, &[], None, None, false)], 3, Some(""));
     assert!(
         !pairing.has_changed().unwrap(),
         "a change to the own enrollment id alone does not affect pairings"
     );
     cases.push(read("engram_own_id_missing_from_list_row", None).await);
-    list(&[(own, &[], Some(1), Some(FIRST), false)], 4);
+    assert!(fixture
+        .store
+        .enrollment_field("own_listed_enrollment")
+        .unwrap()
+        .is_none());
+    list(&[(own, &[], Some(1), Some(FIRST), false)], 4, Some(FIRST));
+    list(&[], 5, None);
+    assert!(fixture
+        .store
+        .enrollment_field("own_listed_enrollment")
+        .unwrap()
+        .is_none());
+    list(&[(own, &[], Some(1), Some(FIRST), false)], 6, Some(FIRST));
 
     let observer = Fixture::new();
     let local =
@@ -815,6 +848,17 @@ async fn enrollment_cases() -> Vec<Value> {
         outside["known_computers"].get(own.to_hex()).is_none(),
         "this computer's own registration cannot be a witness for its return"
     );
+    let has_own_platform_row: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM rdv_registry_platform WHERE peer_pubkey_hex = ?1)",
+            [own.to_hex()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        !has_own_platform_row,
+        "the peer registry must not contain this computer after removal"
+    );
     fixture.store.qr_select_credential(None, 0).unwrap();
     cases.push(read("engram_own_signed_out", None).await);
     fixture.change_account("account-a", "11");
@@ -823,7 +867,7 @@ async fn enrollment_cases() -> Vec<Value> {
         .qr_select_credential(Some(&fixture.credential), 0)
         .unwrap();
     cases.push(read("engram_own_signed_in_before_list_refresh", None).await);
-    list(&[(own, &[], Some(3), Some(NEXT), false)], 5);
+    list(&[(own, &[], Some(3), Some(NEXT), false)], 7, Some(NEXT));
     let returned = read("engram_own_rejoined_same_key", Some(NEXT)).await;
     assert_eq!(
         returned["reply"]["self"]["fingerprint"],

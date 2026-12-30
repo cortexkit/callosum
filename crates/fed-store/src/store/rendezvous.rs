@@ -366,14 +366,12 @@ impl FedStore {
             > = std::collections::HashMap::new();
             if pairing::bound(&snapshot)? {
                 let mut statement = snapshot.prepare(
-                    "SELECT d.peer_pubkey_hex,
-                            CASE WHEN d.peer_pubkey_hex <> ?1 THEN p.enrollment_id END,
-                            s.reenrollment_enrollment_id
+                    "SELECT d.peer_pubkey_hex, p.enrollment_id, s.reenrollment_enrollment_id
                      FROM qr_account_devices d
                      LEFT JOIN rdv_registry_platform p USING (peer_pubkey_hex)
                      LEFT JOIN rdv_supersession s USING (peer_pubkey_hex)",
                 )?;
-                let rows = statement.query_map([own.to_hex()], |row| {
+                let rows = statement.query_map([], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, Option<String>>(1)?,
@@ -387,10 +385,15 @@ impl FedStore {
             }
             let own_hex = own.to_hex();
             let own_account_joined_ms = match listed.get(&own_hex) {
-                // Keep the join time based on the saved enrollment history.
-                // The exact id in the signed list can differ from that history.
-                Some((_, supersession_enrollment)) =>
-                    supersession_enrollment.as_deref().and_then(fed_core::time::ulid_time_ms),
+                // Peers carry their list `enrollment_id` in `rdv_registry_platform`.
+                // Snapshot sync does not write own's enrollment id to that
+                // table, so own's list `enrollment_id` comes from its
+                // supersession lineage row.
+                Some((platform_enrollment, supersession_enrollment)) => platform_enrollment
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .or(supersession_enrollment.as_deref())
+                    .and_then(fed_core::time::ulid_time_ms),
                 None => own_credential_joined_ms(&snapshot)?,
             };
             let ended_by_return = super::cpair::computers_ended_by_own_rejoin(&snapshot)?;
@@ -673,6 +676,7 @@ impl FedStore {
             ed25519_keys,
             None,
             None,
+            None,
             &Default::default(),
         )
         .map(|applied| applied.reconciliations)
@@ -701,13 +705,14 @@ impl FedStore {
             binding,
             ed25519_keys,
             own,
+            None,
             verified_rows,
             &Default::default(),
         )
     }
 
-    /// Commit the local label with the signed snapshot, without adding a
-    /// local platform hint to the peer pairing picker. `retained` names the
+    /// Commit the local label and exact enrollment id with the signed snapshot
+    /// without adding this computer to the peer metadata. `retained` names the
     /// devices that the list has, but whose rows couldn't be read.
     #[allow(clippy::too_many_arguments)]
     pub fn rdv_apply_authoritative_registry_snapshot_retaining(
@@ -719,6 +724,7 @@ impl FedStore {
         binding: Option<&str>,
         ed25519_keys: &[(PublicKey, &str)],
         own: Option<PublicKey>,
+        own_enrollment_id: Option<&str>,
         verified_rows: Option<&std::collections::HashMap<PublicKey, fed_core::rdv::RegistryRow>>,
         retained: &std::collections::HashSet<PublicKey>,
     ) -> Result<RegistrySnapshotApplied, StoreError> {
@@ -775,9 +781,8 @@ impl FedStore {
                     reset.push((*pubkey, entry));
                 }
             }
-            pairing::snapshot(tx, rows, names, binding)?;
-            let bound = pairing::binding_matches(tx, binding)?;
-            if bound {
+            pairing::snapshot(tx, rows, names, binding, own.zip(own_enrollment_id))?;
+            if pairing::binding_matches(tx, binding)? {
                 shared_permissions::note_device_list(tx, retained.is_empty())?;
             }
             let own_name = own
@@ -803,21 +808,6 @@ impl FedStore {
                 for (peer, row) in verified_rows {
                     write_remote_pair_coordinates(tx, *peer, row)?;
                 }
-            }
-            let own_row = own
-                .filter(|_| bound)
-                .and_then(|own| prepared.iter().rfind(|(key, ..)| *key == own));
-            if let Some((own, _, _, Some(enrollment), _)) =
-                own_row.filter(|(_, _, _, id, _)| id.is_some_and(|id| !id.is_empty()))
-            {
-                // Store the exact id from the signed list, not the id from the
-                // saved enrollment history. The local key has no peer coordinates.
-                tx.execute(
-                    "INSERT INTO rdv_registry_platform (peer_pubkey_hex, platform, updated_ms, enrollment_id)
-                     VALUES (?1, '', ?2, ?3)
-                     ON CONFLICT(peer_pubkey_hex) DO UPDATE SET enrollment_id = excluded.enrollment_id",
-                    rusqlite::params![own.to_hex(), sql_seq(now_unix_ms(), "now_unix_ms")?, enrollment],
-                )?;
             }
             let mut reconciliations = Vec::new();
             let mut renamed = Vec::new();

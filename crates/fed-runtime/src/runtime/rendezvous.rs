@@ -2717,9 +2717,7 @@ impl RendezvousRuntime {
                                     *pubkey,
                                     candidates.to_vec(),
                                     *generation,
-                                    (generation.is_some()
-                                        || *pubkey == self.shared.keypair.public())
-                                    .then(|| row.enrollment_id.clone()),
+                                    generation.map(|_| row.enrollment_id.clone()),
                                     row.reenrolled_after_tombstone
                                         && *pubkey != self.shared.keypair.public(),
                                 )
@@ -2747,6 +2745,10 @@ impl RendezvousRuntime {
             .iter()
             .map(|(pubkey, row)| (*pubkey, row.ed25519_pubkey_hex.clone()))
             .collect::<Vec<_>>();
+        let own_enrollment_id = parsed
+            .iter()
+            .rfind(|(key, _)| *key == self.shared.keypair.public())
+            .map(|(_, row)| row.enrollment_id.clone());
         let mut registry_rows = parsed
             .iter()
             .filter(|(key, _)| *key != self.shared.keypair.public())
@@ -2797,6 +2799,7 @@ impl RendezvousRuntime {
                             binding.as_deref(),
                             &ed25519_keys,
                             Some(runtime.shared.keypair.public()),
+                            own_enrollment_id.as_deref(),
                             Some(&registry_rows),
                             &retained,
                         ) {

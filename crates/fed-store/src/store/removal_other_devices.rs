@@ -106,7 +106,6 @@ pub(super) fn read(conn: &rusqlite::Connection) -> rusqlite::Result<RemovalOther
          LEFT JOIN rdv_registry_approval_keys k ON k.peer_pubkey_hex = d.peer_pubkey_hex
              AND k.binding = ?1
          LEFT JOIN rdv_registry_platform p ON p.peer_pubkey_hex = d.peer_pubkey_hex
-              AND p.peer_pubkey_hex IS NOT (SELECT public_key_hex FROM fed_identity WHERE id = 0)
          LEFT JOIN rdv_supersession s ON s.peer_pubkey_hex = d.peer_pubkey_hex
          ORDER BY d.peer_pubkey_hex",
     )?;

@@ -40,6 +40,7 @@ fn list_devices(
             &[],
             None,
             None,
+            None,
             &unreadable.iter().copied().collect(),
         )
         .unwrap()

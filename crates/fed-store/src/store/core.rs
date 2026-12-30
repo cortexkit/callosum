@@ -659,18 +659,6 @@ pub(super) fn with_registry_write_transaction<T>(
 
 type RegistryCardFacts = Vec<Vec<Vec<rusqlite::types::Value>>>;
 
-// The local enrollment id is not peer metadata and cannot change a pairing
-// or an approval card.
-fn registry_peer_platform_filter(peer: Option<&str>) -> &'static str {
-    if peer.is_some() {
-        "WHERE peer_pubkey_hex IS NOT (SELECT public_key_hex FROM fed_identity WHERE id = 0)
-           AND peer_pubkey_hex = ?1"
-    } else {
-        "WHERE peer_pubkey_hex IS NOT (SELECT public_key_hex FROM fed_identity WHERE id = 0)
-         ORDER BY peer_pubkey_hex"
-    }
-}
-
 /// What the pairing watches (pairing candidates, peer keys, device access)
 /// read from the tables a registry write can touch, beyond the card facts:
 /// everything except timestamps and addresses, so presence traffic that only
@@ -685,11 +673,13 @@ fn registry_pairing_facts(
         "SELECT id, path, vault FROM qr_credential_selector ORDER BY id",
         None,
     )?];
-    let platform = registry_peer_platform_filter(peer);
-    let tombstones = if peer.is_some() {
-        "WHERE x25519_pubkey_hex = ?1 ORDER BY row_id"
+    let (platform, tombstones) = if peer.is_some() {
+        (
+            "WHERE peer_pubkey_hex = ?1",
+            "WHERE x25519_pubkey_hex = ?1 ORDER BY row_id",
+        )
     } else {
-        "ORDER BY row_id"
+        ("ORDER BY peer_pubkey_hex", "ORDER BY row_id")
     };
     facts.push(registry_rows(
         conn,
@@ -764,11 +754,6 @@ fn registry_card_facts(
             "rdv_supersession",
         ),
     ] {
-        let restriction = if table == "rdv_registry_platform" {
-            registry_peer_platform_filter(peer)
-        } else {
-            restriction
-        };
         facts.push(registry_rows(
             conn,
             &format!("SELECT {columns} FROM {table} {restriction}"),

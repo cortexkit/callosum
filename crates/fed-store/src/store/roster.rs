@@ -564,9 +564,11 @@ impl FedStore {
                     includes(&computer.machine_id) && !paired_ids.contains(&computer.machine_id)
                 });
             }
-            let own_enrollment_id = account_for
-                .filter(|_| bound)
-                .and_then(|own| own_enrollment_on_bound_list(&tx, own).ok().flatten());
+            let own_enrollment_id = account_for.filter(|_| bound).and_then(|own| {
+                pairing::own_enrollment_on_bound_list(&tx, own)
+                    .ok()
+                    .flatten()
+            });
             // Read the name here too, so it describes the same account as the id.
             let own_account_name = account_for
                 .and_then(|own| match rendezvous::own_registry_name_conn(&tx, own) {
@@ -1918,24 +1920,6 @@ fn removed_computers_conn(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<R
         }
     }
     Ok(removed)
-}
-
-fn own_enrollment_on_bound_list(
-    conn: &rusqlite::Connection,
-    own: PublicKey,
-) -> rusqlite::Result<Option<String>> {
-    if shared_permissions::is_outside(conn)?
-        || pairing::live_device_on_bound_list(conn, own)?.is_none()
-    {
-        return Ok(None);
-    }
-    conn.query_row(
-        "SELECT enrollment_id FROM rdv_registry_platform
-         WHERE peer_pubkey_hex = ?1 AND enrollment_id <> ''",
-        [own.to_hex()],
-        |row| row.get(0),
-    )
-    .optional()
 }
 
 /// Whether the account's signed device list, as saved here, has the device.
