@@ -2,6 +2,9 @@ use super::*;
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
+#[path = "confirm_tests.rs"]
+mod confirm_tests;
+
 const COMPLETE_CHALLENGE: &str = "/v1/machine/complete/challenge";
 const COMPLETE: &str = "/v1/machine/complete";
 const REMOVAL_CHALLENGE: &str = "/v1/device/removals/other/challenge";
@@ -614,6 +617,10 @@ async fn removal_other_sweep_retries_failed_listing_without_touching_a_live_clai
 }
 
 fn removal_challenge(actor: &str, id: &str, expires: u64) -> String {
+    removal_challenge_generation(actor, id, expires, "7")
+}
+
+fn removal_challenge_generation(actor: &str, id: &str, expires: u64, generation: &str) -> String {
     use fed_core::rdv::{approval_wire::fingerprint_code, device_approval as wire};
     let nonce = URL_SAFE_NO_PAD.encode([13; 32]);
     let ed = "22".repeat(32);
@@ -625,7 +632,7 @@ fn removal_challenge(actor: &str, id: &str, expires: u64) -> String {
         removal_version: "1".parse().unwrap(),
         kind: wire::RemovalKind::Revoke,
         target: wire::DeviceId::parse(wire::Roster::Rendezvous, TARGET).unwrap(),
-        target_approval_generation: "7".parse().unwrap(),
+        target_approval_generation: generation.parse().unwrap(),
         target_approval_fingerprint: fingerprint.parse().unwrap(),
         actor: actor.parse().unwrap(),
         actor_approval_generation: "1".parse().unwrap(),
@@ -641,37 +648,66 @@ fn removal_challenge(actor: &str, id: &str, expires: u64) -> String {
     json!({
         "challenge_id": id, "nonce": nonce, "expires_at_ms": expires.to_string(), "account": ACCOUNT,
         "lifecycle_generation": "1", "removal_id": ACCOUNT, "removal_version": "1", "action": "authorize", "kind": "revoke",
-        "target_roster": "rendezvous", "target_device_id": TARGET, "target_approval_generation": "7", "target_approval_fingerprint": fingerprint,
+        "target_roster": "rendezvous", "target_device_id": TARGET, "target_approval_generation": generation, "target_approval_fingerprint": fingerprint,
         "ed25519_pubkey_hex": ed, "x25519_pubkey_hex": TARGET, "actor_roster": "rendezvous", "actor_device_id": actor,
         "actor_approval_generation": "1", "actor_key_id": "-", "transcript": transcript.as_str(),
     }).to_string()
 }
 
+impl Fixture {
+    async fn reach_challenge(
+        &self,
+        id: u128,
+    ) -> (StartInput, tokio::task::JoinHandle<()>, TcpStream, u64) {
+        let (input, port, params) = self.start_browser(id).await;
+        let task = self.maintain();
+        let code = URL_SAFE_NO_PAD.encode([3; 32]);
+        callback_accepted(port, &code_query(&params, &code)).await;
+        let (challenge, _) = self.request(COMPLETE_CHALLENGE).await;
+        let (_, _, body) = completion_challenge(&params, &code, now_ms() + 20_000);
+        respond(challenge, "200 OK", "", &body).await;
+        let (complete, _) = self.request(COMPLETE).await;
+        let (attestation, proof_expiry) = proof(TARGET);
+        respond(
+            complete,
+            "200 OK",
+            "",
+            &json!({"attestation":attestation}).to_string(),
+        )
+        .await;
+        let (challenge, _) = self.request(REMOVAL_CHALLENGE).await;
+        (input, task, challenge, proof_expiry)
+    }
+}
+
 #[tokio::test]
 async fn removal_other_challenge_with_no_live_list_keeps_only_generation_and_warning() {
     let f = Fixture::with_origin(true, true).await;
-    let (input, port, params) = f.start_browser(380).await;
-    let task = f.maintain();
-    let code = URL_SAFE_NO_PAD.encode([3; 32]);
-    callback_accepted(port, &code_query(&params, &code)).await;
-    let (challenge, _) = f.request(COMPLETE_CHALLENGE).await;
-    let (_, _, body) = completion_challenge(&params, &code, now_ms() + 20_000);
-    respond(challenge, "200 OK", "", &body).await;
-    let (complete, _) = f.request(COMPLETE).await;
-    let (attestation, proof_expiry) = proof(TARGET);
-    respond(
-        complete,
-        "200 OK",
-        "",
-        &json!({"attestation":attestation}).to_string(),
-    )
-    .await;
-    let (challenge, _) = f.request(REMOVAL_CHALLENGE).await;
+    let (input, task, challenge, proof_expiry) = f.reach_challenge(380).await;
     let roster = &f.removal.shared.roster;
     roster.removal_other_connection_status(false);
     let actor = f.removal.secrets.removal_other_actor().unwrap();
-    let linked = "90".repeat(32);
-    let headers = format!("CK-Removal-Scope: entry\r\nCK-Removal-Entries: rendezvous:{TARGET}, rendezvous:{linked}\r\n");
+    let [phone, unlabelled, unknown, superseded] =
+        ["61", "62", "63", "64"].map(|key| key.repeat(32));
+    let sql = rusqlite::Connection::open(f.root.join("store.db")).unwrap();
+    for (key, name) in [
+        (&phone, "Pocket"),
+        (&unlabelled, "Desk link"),
+        (&superseded, "Old name"),
+    ] {
+        sql.execute(
+            "INSERT INTO qr_account_devices VALUES (?1, ?2)",
+            [key.as_str(), name],
+        )
+        .unwrap();
+    }
+    sql.execute("INSERT INTO rdv_registry_platform (peer_pubkey_hex, platform, updated_ms) VALUES (?1, 'ios', 0)", [&phone]).unwrap();
+    sql.execute(
+        "INSERT INTO rdv_supersession VALUES (?1, '10', 'enrollment', '1')",
+        [&superseded],
+    )
+    .unwrap();
+    let headers = format!("CK-Removal-Scope: account\r\nCK-Removal-Entries: rendezvous:{TARGET}, machine:{ACCOUNT}, rendezvous:{phone}, rendezvous:{unlabelled}, rendezvous:{unknown}, rendezvous:{superseded}\r\n");
     let first = removal_challenge(&actor.x25519_pubkey_hex, ACCOUNT, now_ms() + 30_000);
     respond(
         challenge,
@@ -717,12 +753,24 @@ async fn removal_other_challenge_with_no_live_list_keeps_only_generation_and_war
     let expected = json!({
         "operation_id": input.id, "account": ACCOUNT, "challenge_id": replace_id, "actor": actor,
         "target": {"x25519_pubkey_hex":TARGET,"ed25519_pubkey_hex":"22".repeat(32),"enrollment_id":ACCOUNT,"kind":"computer"},
-        "expires_at_ms": deadline, "scope":"entry", "last_approver_warning":true,
-        "entries":[{"roster":"rendezvous","device_id":TARGET,"kind":"computer","name":"Target"},{"roster":"rendezvous","device_id":linked,"kind":"connection"}],
+        "expires_at_ms": deadline, "scope":"account", "last_approver_warning":true,
+        "entries":[
+            {"roster":"rendezvous","device_id":TARGET,"kind":"computer","name":"Target"},
+            {"roster":"machine","device_id":ACCOUNT,"kind":"computer"},
+            {"roster":"rendezvous","device_id":phone,"kind":"phone","name":"Pocket"},
+            {"roster":"rendezvous","device_id":unlabelled,"kind":"connection","name":"Desk link"},
+            {"roster":"rendezvous","device_id":unknown,"kind":"connection"},
+            {"roster":"rendezvous","device_id":superseded,"kind":"connection"},
+        ],
     });
+    let actual = serde_json::to_value(&review).unwrap();
+    assert_eq!(actual["entries"], expected["entries"]);
+    assert_eq!(actual["scope"], expected["scope"]);
     let digest = hex::encode(Sha256::digest(serde_jcs::to_vec(&expected).unwrap()));
     assert_eq!(review.review.as_deref(), Some(digest.as_str()));
     abort(task).await;
+    sql.execute("UPDATE qr_account_devices SET name = 'Renamed'", [])
+        .unwrap();
 
     // Recover the durable review and check the proof once, not on each deadline check.
     until(|| !f.removal.run().unwrap().accepted[&input.id].running).await;
@@ -733,6 +781,7 @@ async fn removal_other_challenge_with_no_live_list_keeps_only_generation_and_war
     sleep(Duration::from_millis(2_400)).await;
     let recovered = f.expect_state(&input, State::Review).await;
     assert_eq!(recovered.review, review.review);
+    assert_eq!(recovered.entries, review.entries);
     assert_eq!(f.vault.reads_of(".proof") - before, 1);
     assert_eq!(
         f.removal

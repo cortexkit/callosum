@@ -41,6 +41,7 @@ mod start;
 mod time;
 mod vault;
 
+pub use browser::ConfirmationStop;
 pub use reply::{StartError, StartReason, State, StateError, StateReply};
 use time::ServiceTime;
 
@@ -179,6 +180,8 @@ pub struct RemovalOther {
     startup_reconciled: AtomicBool,
     #[cfg(test)]
     maintenance_counts: browser::MaintenanceCounts,
+    #[cfg(test)]
+    confirm_signer: std::sync::OnceLock<Arc<dyn fed_core::identity::CloudSigner>>,
     maintenance_errors: AtomicU8,
     maintenance_wake: Notify,
     sweep_wake: Notify,
@@ -209,6 +212,8 @@ impl RemovalOther {
             startup_reconciled: AtomicBool::new(false),
             #[cfg(test)]
             maintenance_counts: browser::MaintenanceCounts::default(),
+            #[cfg(test)]
+            confirm_signer: Default::default(),
             maintenance_errors: AtomicU8::new(0),
             maintenance_wake: Notify::new(),
             sweep_wake: Notify::new(),

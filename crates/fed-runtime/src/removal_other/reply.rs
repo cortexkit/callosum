@@ -232,4 +232,5 @@ impl StartError {
 pub enum StateError {
     Unavailable,
     NotFound,
+    ReviewChanged,
 }

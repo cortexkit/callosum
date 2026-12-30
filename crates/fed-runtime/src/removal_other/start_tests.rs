@@ -51,6 +51,7 @@ struct TestVault {
     sequence: AtomicU64,
     unavailable_for_delete: AtomicBool,
     unavailable_for_list: AtomicBool,
+    unavailable_for_get: AtomicBool,
     failed_listings: AtomicU64,
     list_calls: AtomicU64,
     get_calls: Mutex<HashMap<String, u64>>,
@@ -113,6 +114,9 @@ impl Vault for TestVault {
             .entry(name.to_owned())
             .or_default() += 1;
         wait_on_vault(name, &self.held_read);
+        if self.unavailable_for_get.load(Ordering::Relaxed) {
+            return Err(VaultError::Unavailable);
+        }
         let items = self.items.lock().unwrap();
         let item = items.get(name).ok_or(VaultError::Absent)?;
         Ok(Item {

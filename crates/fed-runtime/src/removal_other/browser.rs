@@ -15,7 +15,10 @@ use crate::store::removal_other::{
 };
 
 mod completion;
+mod confirm;
 mod review;
+
+pub use confirm::ConfirmationStop;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const INITIAL_WAIT: Duration = Duration::from_secs(5);

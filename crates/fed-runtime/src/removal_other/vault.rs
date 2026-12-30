@@ -56,27 +56,7 @@ impl RemovalOther {
         }
         let name = item_name(&operation.claim.id, &operation.claim.attempt_id, kind);
         let bytes = Secret::new(serde_json::to_vec(value).map_err(|_| BrowserError::Vault)?);
-        let current = match self.vault.get(&name) {
-            Ok(item) => Some((item.version, Secret::new(item.bytes))),
-            Err(VaultError::Absent) => None,
-            Err(_) => return Err(BrowserError::Vault),
-        };
-        let version = match current {
-            Some((version, current)) if current.expose() == bytes.expose() => version,
-            current => self
-                .vault
-                .put(
-                    &name,
-                    bytes.expose(),
-                    current.map(|(version, _)| version),
-                    false,
-                )
-                .map_err(|_| {
-                    // A timed-out vault call may have written the item anyway.
-                    self.sweep_wake.notify_one();
-                    BrowserError::Vault
-                })?,
-        };
+        let version = self.put_identical_item(&name, bytes.expose())?;
         let result = self.browser_commit(operation, change, None);
         if matches!(result, Ok(None)) || (result.is_err() && kind == ItemKind::Code) {
             // The callback was not committed, or the operation stopped needing the proof.
@@ -85,6 +65,25 @@ impl RemovalOther {
             self.sweep_wake.notify_one();
         }
         result.map(|operation| operation.is_some())
+    }
+
+    /// Read first because a failed write may have saved the same bytes already.
+    pub(super) fn put_identical_item(&self, name: &str, bytes: &[u8]) -> Result<u64, BrowserError> {
+        let current = match self.vault.get(name) {
+            Ok(item) => Some((item.version, Secret::new(item.bytes))),
+            Err(VaultError::Absent) => None,
+            Err(_) => return Err(BrowserError::Vault),
+        };
+        match current {
+            Some((version, current)) if current.expose() == bytes => Ok(version),
+            current => self
+                .vault
+                .put(name, bytes, current.map(|(version, _)| version), false)
+                .map_err(|_| {
+                    self.sweep_wake.notify_one();
+                    BrowserError::Vault
+                }),
+        }
     }
 
     pub(super) fn sweep_browser_vault(&self) -> Result<(), BrowserError> {
@@ -204,6 +203,8 @@ impl RemovalOther {
             operation.step,
             RemovalOtherStep::Review { current: None, .. }
         ) && self.route_closed(RemovalRoute::RemovalChallenge)
+            || matches!(operation.step, RemovalOtherStep::Confirming { .. })
+                && self.route_closed(RemovalRoute::FinalPost)
         {
             reply.update_required = Some(true);
         }

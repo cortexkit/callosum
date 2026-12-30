@@ -9,6 +9,10 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::store::removal_other::RemovalOtherReview;
 
+#[cfg(test)]
+#[path = "review_tests.rs"]
+mod tests;
+
 impl RemovalOther {
     pub(super) async fn request_review(
         self: &Arc<Self>,
@@ -172,6 +176,11 @@ impl RemovalOther {
         if !self.browser_recovered(op)? {
             let _ = self.usable_proof(op).await?;
         }
+        let (this, observed) = (Arc::clone(self), op.clone());
+        blocking("device removal reviewed target", move || {
+            this.challenge_target(&observed)
+        })
+        .await?;
         self.browser_pause(op).await;
         Ok(())
     }
@@ -199,7 +208,7 @@ impl RemovalOther {
         Ok(None)
     }
 
-    fn challenge_target(&self, op: &RemovalOtherOperation) -> BrowserResult<bool> {
+    pub(super) fn challenge_target(&self, op: &RemovalOtherOperation) -> BrowserResult<bool> {
         let roster = &self.shared.roster;
         let Ok(Some((snapshot, list))) = self
             .shared
@@ -266,7 +275,12 @@ impl RemovalOther {
         let time = self.browser_time(op);
         let roster = &self.shared.roster;
         let Some(snapshot) = roster.removal_other_snapshot() else {
-            self.browser_commit(op, remember(), None)?;
+            let change = if self.browser_expired(op) {
+                RemovalOtherChange::Expire
+            } else {
+                remember()
+            };
+            self.browser_commit(op, change, None)?;
             return Ok(());
         };
         let result = self
@@ -336,6 +350,22 @@ fn review_value(
     set: &crate::store::removal_other::RemovalOtherSet,
     warning: bool,
 ) -> String {
+    hex::encode(Sha256::digest(review_bytes(
+        op,
+        challenge_id,
+        expires_at_ms,
+        set,
+        warning,
+    )))
+}
+
+fn review_bytes(
+    op: &RemovalOtherOperation,
+    challenge_id: &str,
+    expires_at_ms: u64,
+    set: &crate::store::removal_other::RemovalOtherSet,
+    warning: bool,
+) -> Vec<u8> {
     let target = &op.claim.target;
     let mut value = json!({
         "operation_id": op.claim.id, "account": op.sign_in.account_id, "challenge_id": challenge_id,
@@ -346,7 +376,5 @@ fn review_value(
     if warning {
         value["last_approver_warning"] = json!(true);
     }
-    hex::encode(Sha256::digest(
-        serde_jcs::to_vec(&value).expect("review contains only JSON values"),
-    ))
+    serde_jcs::to_vec(&value).expect("review contains only JSON values")
 }
