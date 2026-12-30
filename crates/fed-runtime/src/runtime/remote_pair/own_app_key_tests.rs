@@ -8,6 +8,16 @@ use serde_json::{json, Value};
 
 const BOX: &str = "11223344556677889900112233445566";
 
+/// The computer that adds apps has said its machine id.
+fn name_computer(rig: &Rig) {
+    rig.db()
+        .execute(
+            "UPDATE roster SET peer_machine_id = ?1 WHERE peer_pubkey_hex = ?2",
+            rusqlite::params![BOX, rig.confirmer.public().to_hex()],
+        )
+        .unwrap();
+}
+
 async fn frame(link: &mut Link) -> OwnAppFrame {
     match link.next().await {
         FedHeader::OwnAppKey(frame) => frame,
@@ -18,13 +28,7 @@ async fn frame(link: &mut Link) -> OwnAppFrame {
 #[tokio::test]
 async fn own_app_key_frames_match_production() {
     let rig = sample_rig();
-    let computer = rig.confirmer.public();
-    rig.db()
-        .execute(
-            "UPDATE roster SET peer_machine_id = ?1 WHERE peer_pubkey_hex = ?2",
-            rusqlite::params![BOX, computer.to_hex()],
-        )
-        .unwrap();
+    name_computer(&rig);
     let key = approval_key(5);
     let offers = Arc::new(crate::consent_key::tests::RecordingOffers::default());
     rig.hub.install_approvers(offers.clone());
@@ -144,11 +148,7 @@ async fn own_app_key_checks_app_permission_after_the_frame_is_under_way() {
     let rig = sample_rig();
     let peer = rig.confirmer.public();
     let mut db = rig.db();
-    db.execute(
-        "UPDATE roster SET peer_machine_id = ?1 WHERE peer_pubkey_hex = ?2",
-        rusqlite::params![BOX, peer.to_hex()],
-    )
-    .unwrap();
+    name_computer(&rig);
     allow_app(&rig);
     let mut link = rig
         .control_with_approval_key(
@@ -196,12 +196,7 @@ async fn own_app_key_checks_app_permission_after_the_frame_is_under_way() {
 async fn own_app_key_counts_as_soon_as_the_person_allows_apps() {
     let rig = sample_rig();
     let peer = rig.confirmer.public();
-    rig.db()
-        .execute(
-            "UPDATE roster SET peer_machine_id = ?1 WHERE peer_pubkey_hex = ?2",
-            rusqlite::params![BOX, peer.to_hex()],
-        )
-        .unwrap();
+    name_computer(&rig);
     let mut link = rig
         .control_with_approval_key(
             &rig.confirmer,

@@ -139,14 +139,7 @@ const ALLOWED: &[(&str, &str)] = &[
         "presence_tests.rs",
         "own_app_key_cannot_answer_verify_its_you_or_reviews",
     ),
-    (
-        "own_app_key_tests.rs",
-        "own_app_key_frames_match_production",
-    ),
-    (
-        "own_app_key_tests.rs",
-        "own_app_key_checks_app_permission_after_the_frame_is_under_way",
-    ),
+    ("own_app_key_tests.rs", "name_computer"),
     ("store_consent_key_tests.rs", "own_app_key_computer"),
     (
         "remote_providers_tests.rs",
