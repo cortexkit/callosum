@@ -1,0 +1,660 @@
+{
+  "cases": {
+    "admission_provably_not_sent": {
+      "agents_and_projects": [
+        {
+          "method": "hub.admit_move",
+          "no_answer": true,
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_machine_id": null
+          }
+        }
+      ],
+      "error": {
+        "code": "fed_target_unavailable",
+        "detail": {
+          "causes": [
+            {
+              "code": "part_not_answering",
+              "group": "connection",
+              "started": "no",
+              "values": {
+                "part": {
+                  "id": "entorhinal"
+                },
+                "target": {
+                  "id": "a0289810032eb417274eebc4a38e6899"
+                }
+              }
+            }
+          ]
+        },
+        "message": "Agents and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "shown_main": "9fa80fd12e947c9537767c80aff11c2408fe81b686cad1165261c9b1c7dbcdd8"
+      },
+      "prompt": "Make \"Studio\" the hub for all your computers?"
+    },
+    "admitted_persistent_selection": {
+      "agents_and_projects": [
+        {
+          "method": "hub.admit_move",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_machine_id": null
+          },
+          "reply": {
+            "result": {
+              "admitted": true,
+              "persistent": true
+            }
+          }
+        }
+      ],
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "shown_main": "9fa80fd12e947c9537767c80aff11c2408fe81b686cad1165261c9b1c7dbcdd8"
+      },
+      "prompt": "Make \"Studio\" the hub for all your computers?",
+      "reply": {}
+    },
+    "agents_and_projects_not_running": {
+      "error": {
+        "code": "hub_move_unavailable",
+        "message": "Update Agents and Projects before changing the main computer."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "shown_main": "9fa80fd12e947c9537767c80aff11c2408fe81b686cad1165261c9b1c7dbcdd8"
+      }
+    },
+    "agents_and_projects_without_admission_capability": {
+      "error": {
+        "code": "hub_move_unavailable",
+        "message": "Update Agents and Projects before changing the main computer."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "shown_main": "9fa80fd12e947c9537767c80aff11c2408fe81b686cad1165261c9b1c7dbcdd8"
+      }
+    },
+    "agents_and_projects_without_pin": {
+      "error": {
+        "code": "hub_move_unavailable",
+        "message": "Update Agents and Projects before changing the main computer."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "shown_main": "9fa80fd12e947c9537767c80aff11c2408fe81b686cad1165261c9b1c7dbcdd8"
+      }
+    },
+    "archived_fonsos": {
+      "agents_and_projects": [
+        {
+          "error": {
+            "code": "join_archived_agents_present",
+            "message": "(any text)"
+          },
+          "method": "hub.admit_move",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_machine_id": null
+          }
+        }
+      ],
+      "error": {
+        "code": "join_archived_agents_present",
+        "message": "Restore the archived Fonsos on this computer before joining another group."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "shown_main": "9fa80fd12e947c9537767c80aff11c2408fe81b686cad1165261c9b1c7dbcdd8"
+      },
+      "prompt": "Make \"Studio\" the hub for all your computers?"
+    },
+    "choice_changed_while_asking": {
+      "error": {
+        "code": "hub_choice_changed",
+        "detail": {
+          "fingerprint": "11111111111111111111111111111111"
+        },
+        "message": "The main computer was changed meanwhile. Check it, then try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "shown_main": "9fa80fd12e947c9537767c80aff11c2408fe81b686cad1165261c9b1c7dbcdd8"
+      },
+      "prompt": "Make \"Studio\" the hub for all your computers?"
+    },
+    "confirmed_rejoin": {
+      "agents_and_projects": [
+        {
+          "method": "hub.admit_move",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_machine_id": null
+          },
+          "reply": {
+            "result": {
+              "admitted": true,
+              "persistent": true
+            }
+          }
+        }
+      ],
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "88e3faa4e02974b5b9e149053898396d",
+        "shown_main": "3274c92cf2e781a99c33e389fedba96e592193ae61d24c6994606f01d409d6f3"
+      },
+      "prompt": "Make this computer use the other computer as its hub? Your other computers don't change.",
+      "reply": {}
+    },
+    "leave_abort_outstanding": {
+      "error": {
+        "code": "hub_leave_aborting",
+        "message": "The previous cancellation is still being ended. Try again later."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "88e3faa4e02974b5b9e149053898396d",
+        "shown_main": "7a6b8f4c09edfeb398ff08e3fb2f5a749ad122f49d303fdf0efaa255d8252c71"
+      }
+    },
+    "leave_commit_unknown": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The previous cancellation is still being finished. Try again later."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "88e3faa4e02974b5b9e149053898396d",
+        "shown_main": "7a6b8f4c09edfeb398ff08e3fb2f5a749ad122f49d303fdf0efaa255d8252c71"
+      }
+    },
+    "leave_finalize_outstanding": {
+      "error": {
+        "code": "hub_leave_pending",
+        "message": "The previous cancellation is still being finished. Try again later."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "88e3faa4e02974b5b9e149053898396d",
+        "shown_main": "3274c92cf2e781a99c33e389fedba96e592193ae61d24c6994606f01d409d6f3"
+      }
+    },
+    "machine_became_known_while_asking": {
+      "error": {
+        "code": "fed_target_unavailable",
+        "message": "The computer's identity has changed. The main computer is unchanged. Check it, then try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "shown_main": "5c2cff1c2e2654355a2c3f16b2e378b36c50cfbafcade94cf4c7efc354ccb379"
+      },
+      "prompt": "Make \"Attic\" the hub for all your computers?"
+    },
+    "machine_became_withheld_while_asking": {
+      "error": {
+        "code": "fed_target_unavailable",
+        "message": "The computer's identity has changed. The main computer is unchanged. Check it, then try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "shown_main": "5c2cff1c2e2654355a2c3f16b2e378b36c50cfbafcade94cf4c7efc354ccb379"
+      },
+      "prompt": "Make \"Attic\" the hub for all your computers?"
+    },
+    "machine_changed_while_asking": {
+      "error": {
+        "code": "fed_target_unavailable",
+        "message": "The computer's identity has changed. The main computer is unchanged. Check it, then try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "shown_main": "5c2cff1c2e2654355a2c3f16b2e378b36c50cfbafcade94cf4c7efc354ccb379"
+      },
+      "prompt": "Make \"Attic\" the hub for all your computers?"
+    },
+    "name_changed_while_asking": {
+      "error": {
+        "code": "fed_target_unavailable",
+        "message": "The computer has another name now. The main computer is unchanged. Check the name, then try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "shown_main": "5c2cff1c2e2654355a2c3f16b2e378b36c50cfbafcade94cf4c7efc354ccb379"
+      },
+      "prompt": "Make \"Studio\" the hub for all your computers?"
+    },
+    "pairing_changed_while_asking": {
+      "error": {
+        "code": "fed_not_paired",
+        "detail": {
+          "causes": [
+            {
+              "code": "pairing_changed_meanwhile",
+              "group": "other",
+              "values": {
+                "target": {
+                  "id": "425ed4e4a36b30ea21b90e21c712c649",
+                  "name": "Studio"
+                }
+              }
+            }
+          ]
+        },
+        "message": "pairing changed during confirmation"
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "shown_main": "5c2cff1c2e2654355a2c3f16b2e378b36c50cfbafcade94cf4c7efc354ccb379"
+      },
+      "prompt": "Make \"Studio\" the hub for all your computers?"
+    },
+    "peer_removed_while_asking": {
+      "error": {
+        "code": "fed_not_paired",
+        "detail": {
+          "causes": [
+            {
+              "code": "pairing_changed_meanwhile",
+              "group": "other",
+              "values": {
+                "target": {
+                  "id": "cccccccccccccccccccccccccccccccc",
+                  "name": "Studio"
+                }
+              }
+            }
+          ]
+        },
+        "message": "pairing changed during confirmation"
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "shown_main": "5c2cff1c2e2654355a2c3f16b2e378b36c50cfbafcade94cf4c7efc354ccb379"
+      },
+      "prompt": "Make \"Attic\" the hub for all your computers?"
+    },
+    "previous_key_cancellation_unconfirmed": {
+      "agents_and_projects": [
+        {
+          "method": "hub.cancel_move",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          },
+          "reply": {
+            "cleared": true
+          }
+        }
+      ],
+      "error": {
+        "code": "fed_target_unavailable",
+        "detail": {
+          "causes": [
+            {
+              "code": "part_not_answering",
+              "group": "connection",
+              "started": "no",
+              "values": {
+                "part": {
+                  "id": "entorhinal"
+                },
+                "target": {
+                  "id": "a0289810032eb417274eebc4a38e6899"
+                }
+              }
+            }
+          ]
+        },
+        "message": "Agents and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "shown_main": "9fa80fd12e947c9537767c80aff11c2408fe81b686cad1165261c9b1c7dbcdd8"
+      },
+      "prompt": "Make \"Studio\" the hub for all your computers?"
+    },
+    "previous_notification_unacknowledged": {
+      "agents_and_projects": [
+        {
+          "method": "hub.move_committed",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_hub_id": null
+          },
+          "reply": {
+            "result": null
+          }
+        }
+      ],
+      "error": {
+        "code": "fed_target_unavailable",
+        "detail": {
+          "causes": [
+            {
+              "code": "part_not_answering",
+              "group": "connection",
+              "started": "no",
+              "values": {
+                "part": {
+                  "id": "entorhinal"
+                },
+                "target": {
+                  "id": "a0289810032eb417274eebc4a38e6899"
+                }
+              }
+            }
+          ]
+        },
+        "message": "Agents and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "self": true,
+        "shown_main": "e5d2976a4d253a29a32ee718fcbed6fe1a0d191c860f8cf4e0c45ebadf84ba02"
+      },
+      "prompt": "Make \"Workshop\" the hub for all your computers?"
+    },
+    "rejoin_announcement_changed": {
+      "error": {
+        "code": "hub_choice_changed",
+        "detail": {
+          "fingerprint": "a0289810032eb417274eebc4a38e6899"
+        },
+        "message": "The main computer was changed meanwhile. Check it, then try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "88e3faa4e02974b5b9e149053898396d",
+        "shown_main": "3274c92cf2e781a99c33e389fedba96e592193ae61d24c6994606f01d409d6f3"
+      },
+      "prompt": "Make this computer use the other computer as its hub? Your other computers don't change."
+    },
+    "rejoin_announcement_disappeared": {
+      "error": {
+        "code": "hub_choice_changed",
+        "detail": {
+          "fingerprint": "a0289810032eb417274eebc4a38e6899"
+        },
+        "message": "The main computer was changed meanwhile. Check it, then try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "88e3faa4e02974b5b9e149053898396d",
+        "shown_main": "3274c92cf2e781a99c33e389fedba96e592193ae61d24c6994606f01d409d6f3"
+      },
+      "prompt": "Make this computer use the other computer as its hub? Your other computers don't change."
+    },
+    "rejoin_in_reader_mode": {
+      "activation": false,
+      "error": {
+        "code": "hub_leave_unavailable",
+        "message": "Update Connected Devices before using another computer's hub."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "88e3faa4e02974b5b9e149053898396d",
+        "shown_main": "3274c92cf2e781a99c33e389fedba96e592193ae61d24c6994606f01d409d6f3"
+      }
+    },
+    "rejoin_target_detached": {
+      "error": {
+        "code": "hub_choice_changed",
+        "detail": {
+          "fingerprint": "a0289810032eb417274eebc4a38e6899"
+        },
+        "message": "The other computer uses its own hub alone, so others can't join it. Choose another computer."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "88e3faa4e02974b5b9e149053898396d",
+        "shown_main": "3274c92cf2e781a99c33e389fedba96e592193ae61d24c6994606f01d409d6f3"
+      }
+    },
+    "rejoin_target_names_another_computer": {
+      "error": {
+        "code": "hub_choice_changed",
+        "detail": {
+          "fingerprint": "a0289810032eb417274eebc4a38e6899"
+        },
+        "message": "The main computer was changed meanwhile. Check it, then try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "88e3faa4e02974b5b9e149053898396d",
+        "shown_main": "3274c92cf2e781a99c33e389fedba96e592193ae61d24c6994606f01d409d6f3"
+      }
+    },
+    "rejoin_target_without_choice": {
+      "error": {
+        "code": "hub_choice_changed",
+        "detail": {
+          "fingerprint": "a0289810032eb417274eebc4a38e6899"
+        },
+        "message": "The other computer doesn't say which hub it uses. On that computer, set the hub again by its fingerprint and confirm it, then try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "88e3faa4e02974b5b9e149053898396d",
+        "shown_main": "3274c92cf2e781a99c33e389fedba96e592193ae61d24c6994606f01d409d6f3"
+      }
+    },
+    "rejoin_without_session": {
+      "error": {
+        "code": "hub_choice_changed",
+        "detail": {
+          "fingerprint": "a0289810032eb417274eebc4a38e6899"
+        },
+        "message": "The main computer was changed meanwhile. Check it, then try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "88e3faa4e02974b5b9e149053898396d",
+        "shown_main": "3274c92cf2e781a99c33e389fedba96e592193ae61d24c6994606f01d409d6f3"
+      }
+    },
+    "role_revision_changed_while_asking": {
+      "error": {
+        "code": "hub_choice_changed",
+        "detail": {
+          "fingerprint": "11111111111111111111111111111111"
+        },
+        "message": "The main computer was changed meanwhile. Check it, then try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "shown_main": "444d6ed13188dc8922010e348626b6b7023b8e510047c0caccd7d50eed499c10"
+      },
+      "prompt": "Make \"Studio\" the hub for all your computers?"
+    },
+    "shown_main_stale_after_leave": {
+      "error": {
+        "code": "hub_choice_changed",
+        "detail": {
+          "fingerprint": "a0289810032eb417274eebc4a38e6899"
+        },
+        "message": "The main computer was changed meanwhile. Check it, then try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "88e3faa4e02974b5b9e149053898396d",
+        "shown_main": "7a6b8f4c09edfeb398ff08e3fb2f5a749ad122f49d303fdf0efaa255d8252c71"
+      }
+    },
+    "target_ineligible_at_lookup": {
+      "error": {
+        "code": "fed_not_paired",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_paired",
+              "group": "not_found",
+              "values": {
+                "target": {
+                  "id": "425ed4e4a36b30ea21b90e21c712c649"
+                }
+              }
+            }
+          ]
+        },
+        "message": "hub must be a paired computer"
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "shown_main": "5c2cff1c2e2654355a2c3f16b2e378b36c50cfbafcade94cf4c7efc354ccb379"
+      }
+    },
+    "this_computer_removed_while_asking": {
+      "error": {
+        "code": "fed_not_ready",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_in_account",
+              "group": "sign_in"
+            }
+          ]
+        },
+        "message": "this computer was removed from its account"
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "self": true,
+        "shown_main": "5c2cff1c2e2654355a2c3f16b2e378b36c50cfbafcade94cf4c7efc354ccb379"
+      },
+      "prompt": "Make \"Workshop\" the hub for all your computers?"
+    },
+    "timed_hold_cannot_supersede_null_binding": {
+      "agents_and_projects": [
+        {
+          "method": "hub.admit_move",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_machine_id": null
+          },
+          "reply": {
+            "result": {
+              "admitted": true,
+              "hold_until_ms": 4102444800000
+            }
+          }
+        },
+        {
+          "method": "hub.cancel_move",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          },
+          "reply": {
+            "result": {
+              "cleared": true
+            }
+          }
+        }
+      ],
+      "error": {
+        "code": "fed_target_unavailable",
+        "detail": {
+          "causes": [
+            {
+              "code": "part_not_answering",
+              "group": "connection",
+              "started": "no",
+              "values": {
+                "part": {
+                  "id": "entorhinal"
+                },
+                "target": {
+                  "id": "a0289810032eb417274eebc4a38e6899"
+                }
+              }
+            }
+          ]
+        },
+        "message": "Agents and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "self": true,
+        "shown_main": "e5d2976a4d253a29a32ee718fcbed6fe1a0d191c860f8cf4e0c45ebadf84ba02"
+      },
+      "prompt": "Make \"Workshop\" the hub for all your computers?"
+    },
+    "timed_hold_for_unbound_target": {
+      "agents_and_projects": [
+        {
+          "method": "hub.admit_move",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_machine_id": null
+          },
+          "reply": {
+            "result": {
+              "admitted": true,
+              "hold_until_ms": 4102444800000
+            }
+          }
+        },
+        {
+          "method": "hub.cancel_move",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          },
+          "reply": {
+            "result": {
+              "cleared": true
+            }
+          }
+        }
+      ],
+      "error": {
+        "code": "fed_target_unavailable",
+        "detail": {
+          "causes": [
+            {
+              "code": "part_not_answering",
+              "group": "connection",
+              "started": "no",
+              "values": {
+                "part": {
+                  "id": "entorhinal"
+                },
+                "target": {
+                  "id": "a0289810032eb417274eebc4a38e6899"
+                }
+              }
+            }
+          ]
+        },
+        "message": "Agents and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "shown_main": "9fa80fd12e947c9537767c80aff11c2408fe81b686cad1165261c9b1c7dbcdd8"
+      },
+      "prompt": "Make \"Studio\" the hub for all your computers?"
+    }
+  },
+  "version": "hub-move-v2"
+}

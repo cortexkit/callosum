@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "hub_leave_vectors_tests.rs"]
+mod vectors;
 use crate::runtime::hub_leave::{self as leave, CommitLeave, LeaveCommit, PreparedLeave};
 use crate::store::HubLeaveStatus;
 use cortexkit_store::StoreError;
