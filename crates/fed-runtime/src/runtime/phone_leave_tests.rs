@@ -512,12 +512,21 @@ async fn phone_management_leave_cannot_retire_before_promotion() {
         });
     assert_eq!(submit_leave(&mut f, &request, 30_000).await, fsynced);
     assert_eq!(body(&terminal(&mut f).await)["code"], "fed_cancelled");
-    assert_eq!(
-        store
-            .ledger_lookup(&f.peer.harness.peer_fp, &fsynced)
-            .unwrap(),
-        LedgerAnswer::NotDispatched
-    );
+    // The answer to the cancellation goes out before the ledger records that nothing ran.
+    let recorded = timeout(WAIT, async {
+        loop {
+            let answer = store
+                .ledger_lookup(&f.peer.harness.peer_fp, &fsynced)
+                .unwrap();
+            if !matches!(answer, LedgerAnswer::NotFound { .. }) {
+                return answer;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(recorded, LedgerAnswer::NotDispatched);
     assert!(store.roster_entry(key).unwrap().is_some());
     f.peer.cleanup();
 }
