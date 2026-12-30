@@ -58,7 +58,8 @@ struct AllowedAccount {
     until_ms: u64,
 }
 
-/// A question may wait for a person. None of its inputs can be taken from before that wait.
+/// What a person is asked after a move to another account, as it was when the question was put.
+/// The answer can take minutes, so a yes counts only if all of this is still the same then.
 #[derive(PartialEq, Eq)]
 pub struct AccountMove {
     target: String,
