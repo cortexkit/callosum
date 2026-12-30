@@ -2072,6 +2072,52 @@ async fn mismatching_codes_grant_nothing_on_either_side() {
     assert!(b.paired_devices().is_empty());
 }
 
+/// The peer's own answer can be on its way when this side says no. Closing at once
+/// would reset the connection, and the peer would only see that it was lost.
+#[tokio::test]
+async fn the_connection_stays_until_the_peer_has_read_a_no() {
+    let (a, b) = pair().await;
+    let window = b.open(a.key());
+    let mut dialer = ScriptedDialer::connect(&a.keypair, b.addr, b.key())
+        .await
+        .unwrap();
+    let h = dialer.noise.handshake_hash();
+    let (n_i, mid_a) = ([0x05; 32], [0xaa; 16]);
+    dialer
+        .send(CpairFrame::Commit {
+            commit: commitment(&h, &n_i, &mid_a),
+        })
+        .await;
+    assert!(matches!(
+        dialer.recv().await,
+        Some(CpairFrame::Nonce { .. })
+    ));
+    dialer
+        .send(CpairFrame::Reveal {
+            nonce: n_i,
+            machine_id: mid_a,
+        })
+        .await;
+    b.wait_status(window.id, |state| matches!(state, WatchState::Code { .. }))
+        .await;
+    confirm(&b, window.id, false).await;
+    assert_eq!(
+        b.wait_status(window.id, WatchState::is_terminal).await,
+        WatchState::Declined { by: "here".into() }
+    );
+    dialer.send(CpairFrame::Confirm { matched: true }).await;
+    assert!(matches!(
+        dialer.recv().await,
+        Some(CpairFrame::Confirm { matched: false })
+    ));
+    assert!(matches!(
+        dialer.recv().await,
+        Some(CpairFrame::Bye(ByeCode::Declined))
+    ));
+    let closed = tokio::time::timeout(Duration::from_millis(200), dialer.recv()).await;
+    assert!(closed.is_err(), "the peer closes first");
+}
+
 /// The grant compares the coordinates pinned at opening: a roster change
 /// for the target after message 2 refuses B's grant however both operators
 /// answered, and B ends `failed {device_changed}` with nothing granted.
