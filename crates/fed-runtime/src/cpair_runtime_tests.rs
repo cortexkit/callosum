@@ -310,10 +310,11 @@ async fn try_accept<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn send_record(stream: &mut TcpStream, bytes: &[u8]) {
+async fn send_record(stream: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) {
     let mut framed = (bytes.len() as u32).to_le_bytes().to_vec();
     framed.extend_from_slice(bytes);
     stream.write_all(&framed).await.unwrap();
+    stream.flush().await.unwrap();
 }
 
 /// Every byte the far side sends until it closes, or `None` if it keeps
@@ -330,14 +331,22 @@ async fn read_to_close(stream: &mut TcpStream, wait: Duration) -> Option<Vec<u8>
 /// someone on the network would have recorded it. Its ephemeral private key
 /// is gone with the handshake state.
 async fn recorded_message_1(from: &DeviceKeypair, to: PublicKey) -> [u8; MESSAGE_1_LEN] {
+    recorded_ik_message_1(from, to, false).await
+}
+
+async fn recorded_ik_message_1(
+    from: &DeviceKeypair,
+    to: PublicKey,
+    ordinary: bool,
+) -> [u8; MESSAGE_1_LEN] {
     let (mut ours, mut theirs) = tokio::io::duplex(4096);
     let dial = async {
-        let _ = fed_core::transport::initiate_computer_pairing(
-            &mut ours,
-            std::sync::Arc::new(from.clone()),
-            to,
-        )
-        .await;
+        let from = Arc::new(from.clone());
+        if ordinary {
+            let _ = fed_core::transport::initiate(&mut ours, from, to).await;
+        } else {
+            let _ = fed_core::transport::initiate_computer_pairing(&mut ours, from, to).await;
+        }
     };
     let read = async {
         let message = fed_core::transport::read_handshake_record::<MESSAGE_1_LEN>(&mut theirs)
@@ -1257,11 +1266,34 @@ async fn two_computers_pair_end_to_end_over_loopback() {
         b.key(),
     );
     let id_b = open_via_op(&pairing_b, &b.hub, a.key()).await;
+    let stranger = DeviceKeypair::generate().unwrap();
+    for (from, expected) in [(&stranger, false), (&*a.keypair, true)] {
+        let mut stream = TcpStream::connect(b.addr).await.unwrap();
+        send_record(
+            &mut stream,
+            &recorded_ik_message_1(from, b.key(), true).await,
+        )
+        .await;
+        assert_eq!(
+            read_to_close(&mut stream, Duration::from_secs(30)).await,
+            Some(vec![])
+        );
+        assert_eq!(
+            b.status(id_b),
+            WatchState::WaitingForDevice {
+                peer_still_paired: expected
+            }
+        );
+    }
     let id_a = open_via_op(&pairing_a, &a.hub, b.key()).await;
 
     let is_code = |state: &WatchState| matches!(state, WatchState::Code { .. });
     let code_a = a.wait_status(id_a, is_code).await;
     let code_b = b.wait_status(id_b, is_code).await;
+    assert!(serde_json::to_value(&code_b)
+        .unwrap()
+        .get("peer_still_paired")
+        .is_none());
     let (
         WatchState::Code {
             code: ca,
@@ -2759,7 +2791,7 @@ async fn a_hold_release_waits_again_while_another_handshake_holds_the_window() {
     assert_eq!(held.map(|row| row.state), Some(CpairState::Held));
     continue_cleanup.send(()).unwrap();
     hold_lapses_settled(&b, 1).await;
-    assert_eq!(b.status(id), WatchState::WaitingForDevice);
+    assert_eq!(b.status(id), WatchState::WAITING);
 }
 
 /// The person at the other computer starts later. The pipe that waits for it is

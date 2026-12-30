@@ -532,7 +532,7 @@ where
     };
     let mut last: Option<WatchState> = None;
     loop {
-        let state = receiver.borrow_and_update().clone();
+        let state = receiver.borrow_and_update().for_watch();
         if last.as_ref() != Some(&state) {
             if !emit(hub.watch_notice(id, &state).await).await {
                 return HandlerOutcome::Streamed;
@@ -551,7 +551,7 @@ where
                 crate::blocking::run_blocking("pairing window rewatch", move || rewatch.watch(id))
                     .await
             {
-                let state = receiver.borrow().clone();
+                let state = receiver.borrow().for_watch();
                 if last.as_ref() != Some(&state) {
                     emit(hub.watch_notice(id, &state).await).await;
                 }

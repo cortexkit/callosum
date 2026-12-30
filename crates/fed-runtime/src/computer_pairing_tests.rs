@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v15";
+const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v16";
 const UPDATE_ENV: &str = "UPDATE_COMPUTER_PAIRING_VECTORS";
 
 /// A fixed, valid X25519 public key whose 32 bytes all equal `byte`.
@@ -1240,6 +1240,29 @@ async fn ceremony_cases() -> Vec<Case> {
 
 /// A pairing that failed because the other computer is still paired here under
 /// another key, and the same after that device was unpaired.
+async fn peer_still_paired_case() -> Case {
+    let f = Fixture::new();
+    synced_registry(&f);
+    let hub = ceremony_hub(&f);
+    let window = hub.open(available()).unwrap();
+    let request = watch_request(window.id);
+    let mut watch = start_watch(&hub, direct(), request.clone());
+    let mut seen = vec![watch.next().await];
+    hub.note_refused_session(available());
+    seen.push(watch.next().await);
+    hub.test_publish(
+        window.id,
+        WatchState::Dialing {
+            peer_still_paired: true,
+        },
+    );
+    seen.push(watch.next().await);
+    hub.test_publish(window.id, WatchState::Connecting);
+    seen.push(watch.next().await);
+    hub.cancel(window.id).unwrap();
+    watch_case("watch_peer_still_paired", request, watch.finish(seen).await)
+}
+
 async fn machine_already_paired_cases() -> Vec<Case> {
     let f = Fixture::new();
     let _pairing = synced_registry(&f);
@@ -1936,11 +1959,12 @@ async fn generated_cases() -> String {
     cases.extend(account_online_cases().await);
     cases.push(copy_of_this_computer_case().await);
     cases.push(alfonso_allows_introductions_case().await);
+    cases.push(peer_still_paired_case().await);
 
     format!(
         "{}\n",
         serde_json::to_string_pretty(&Document {
-            version: "computer-pairing-ops-v15",
+            version: "computer-pairing-ops-v16",
             cases,
         })
         .unwrap()
@@ -2048,7 +2072,10 @@ async fn vectors_match_production() {
         v11[..],
         "v12 only adds cases to the end of v11"
     );
-    assert_eq!(cases.len(), v13.len() + 1);
+    let v15 = published("v15");
+    assert_eq!(cases.len(), v15.len() + 1);
+    assert_eq!(cases[..v15.len()], v15[..], "v16 only adds a watch case");
+    assert_eq!(v15.len(), v13.len() + 1);
     // Since version 14 of the samples, the reply of an opened window has one more member.
     let mut like_v13 = cases[..v13.len()].to_vec();
     for case in &mut like_v13 {
@@ -2149,7 +2176,7 @@ async fn vectors_match_production() {
 
 #[test]
 fn vector_checksums() {
-    for version in ["v10", "v11", "v12", "v13", "v15"] {
+    for version in ["v10", "v11", "v12", "v13", "v15", "v16"] {
         check_vector_checksums(
             &Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("../../test-vectors/computer-pairing-ops-{version}")),

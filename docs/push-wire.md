@@ -3380,7 +3380,7 @@ Connected Devices does so from 0.1.10 on, and the service listens from core 0.25
 These operations require the daemon-stamped `Principal::Direct`; module,
 unverified and absent principals receive `fed_not_authorized`. They are never
 federated (`fed_not_exposed`), even when explicitly exposed. Request and reply
-bytes are pinned in `test-vectors/computer-pairing-ops-v15/`.
+bytes are pinned in `test-vectors/computer-pairing-ops-v16/`.
 
 `callosum.pairing_candidates_read` (query) takes `{}` and replies
 `{"registry":"synced"|"waiting","devices":[{"fingerprint","name","platform","state","online"?,"last_seen_ms"?}],"automatic_shares":[{"module","share","label","description"?}]}`.
@@ -3931,18 +3931,28 @@ names one window across QR and computer pairing.
 `callosum.pairing_computer_watch` (query, `delivery: "watch"`) takes
 `{"window_id": <integer>}`. It emits the window's current state at once, then
 each change, and ends after a terminal state. An unknown id receives
-`fed_pairing_not_found`. Each event is one object:
+`fed_pairing_not_found`. Each event is one object. Readers ignore members they
+do not know:
 
 | `state` | Members | Meaning |
 | --- | --- | --- |
-| `waiting_for_device` | | Nothing to reach yet (dialer), or waiting to be dialed (acceptor) |
-| `connecting` | | An attempt is under way; no code yet |
+| `waiting_for_device` | `peer_still_paired` (optional) | Nothing to reach yet (dialer), or waiting to be dialed (acceptor) |
+| `connecting` | `peer_still_paired` (optional) | An attempt is under way; no code yet |
 | `code` | `code` (`"NNN NNN"`), `confirm_by_ms`, `also_pairs` | Compare this code; this operator must answer by `confirm_by_ms`, at first 120 s after the claim. After this operator's own yes, the same `code` comes once more with a later `confirm_by_ms`: the time that the other computer now has. Show that time; don't ask again |
 | `peer_confirmed` | `code`, `confirm_by_ms`, `also_pairs` | The other computer's operator said the codes match. `confirm_by_ms` starts anew then: this operator has 120 s from that yes |
 | `paired` (terminal) | `name`, `confirmed_with` (`"prompt"` or `"typed"`) | The local grant committed |
 | `declined` (terminal) | `by` (`"here"` or `"peer"`) | An operator said the codes don't match |
 | `expired` (terminal) | `by` (`"here"` or `"peer"`) | The deadline passed, or the window was cancelled or replaced, here or on the other computer |
 | `failed` (terminal) | `reason`, `old_device` or `this_computer` (only with `machine_already_paired`) | See below |
+
+`peer_still_paired: true` means the computer named by this window tried to
+connect as a paired computer, not to start pairing. Show it as a hint to
+unpair this computer on the other one, then pair again there. The command
+uses `self.fingerprint` from `callosum.devices_read` for `ck callosum unpair`.
+The hint stays while outgoing attempts go unanswered. It is omitted once a
+pairing handshake with that computer succeeds, and is never stored or shown
+on a terminal state. It does not change the window's deadline. See
+[`computer-pairing-ops-v16`](../test-vectors/computer-pairing-ops-v16/README.md).
 
 `also_pairs: [{"fingerprint","name"}]` names this computer's other paired
 computers. After the pairing it introduces the new computer to each of them
@@ -7201,6 +7211,7 @@ the test-vector set that publishes them.
 | `computer-pairing-ops-v12` | Added the optional `online` and `last_seen_ms` to the rows of `callosum.pairing_candidates_read` and `callosum.pairing_candidates_watch`: whether a computer of the account is connected to the account service now, and when it last was. Absent means "not known". Readers ignore members that they don't know, so nothing else changes. |
 | `computer-pairing-ops-v14` | `callosum.pairing_computer_confirm` takes `app` together with `allow_introductions: true`, and one question names both. The new member `app_may_allow_introductions: true` in the reply of `callosum.pairing_computer_open` says so before the request; without it the two are refused together, as before. |
 | `computer-pairing-ops-v13` | A computer isn't paired with its own copy any more: `callosum.pairing_computer_watch` ends as `failed` with `machine_already_paired` and the new member `this_computer: true`. Before, the two were paired and one was missing from the list of computers. Readers ignore members that they don't know. |
+| `computer-pairing-ops-v16` | `callosum.pairing_computer_watch` can include `peer_still_paired: true` while the window waits. Readers that do not know the member ignore it as before. |
 | `device-approval-ops-v1.8` | One request that callosum can't read no longer makes the whole list fail. `callosum.device_approvals_read` and `callosum.device_approvals_watch` have the optional member `unreadable`, the number of such requests, and an answer to one is refused with the new `detail.reason` `unreadable`. Readers ignore members that they don't know, so they show the requests that can be read. |
 | `presence-marks-v1` | Added the optional member `marks` of `callosum.presence_watch`, announced by the hello feature `presence-marks-v1`: `{"replayed":true}` after the last replayed request, and `remaining_ms` in every request notice. A watch without the member keeps its bytes. |
 | `presence-words-v1` | Adds the optional member `words` of `callosum.presence_watch` for display phrases alongside `summary`. Announced from 0.1.8 on. |
