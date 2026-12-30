@@ -106,7 +106,7 @@ pub use device_access::{DeviceAccessChoices, DeviceAccessEdit, DeviceAccessWrite
 
 #[path = "store/hub.rs"]
 mod hub;
-pub use hub::hub_cli_chosen_fingerprint;
+pub use hub::{hub_cli_chosen_fingerprint, hub_cli_has_paired_computer};
 
 #[path = "store/hub_local.rs"]
 mod hub_local;
