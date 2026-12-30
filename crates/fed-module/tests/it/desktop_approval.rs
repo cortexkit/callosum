@@ -93,6 +93,7 @@ async fn desktop_approval_local_key_requires_the_stamp_and_a_real_operator_answe
     for (method, body) in [
         (local_approval_key::REGISTER, params(1)),
         (local_approval_key::STATUS, json!({})),
+        (local_approval_key::STANDING, json!({})),
         (local_approval_key::REMOVE, json!({})),
     ] {
         assert!(matches!(call(&client, method, body).await,
@@ -126,6 +127,13 @@ async fn desktop_approval_local_key_requires_the_stamp_and_a_real_operator_answe
             .await
             .unwrap(),
         registered
+    );
+    // The service itself says that it took the key with the person's answer.
+    assert_eq!(
+        desktop(&client, local_approval_key::STANDING, json!({}))
+            .await
+            .unwrap(),
+        json!({"approving": "counts", "fingerprint": second["fingerprint"]})
     );
     assert_eq!(
         desktop(&client, local_approval_key::REMOVE, json!({}))
