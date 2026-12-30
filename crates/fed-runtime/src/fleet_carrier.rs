@@ -21,6 +21,7 @@ pub(crate) use returned_card::command_question;
 mod service_reads;
 mod settings;
 mod shown;
+mod signer_lines;
 mod status;
 
 use std::{

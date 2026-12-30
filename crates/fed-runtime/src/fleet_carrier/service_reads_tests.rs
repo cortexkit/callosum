@@ -220,6 +220,15 @@ async fn a_computer_sees_that_the_service_of_another_one_got_newer() {
 #[tokio::test(start_paused = true)]
 async fn on_another_hub_only_the_computers_that_came_there_have_said_something() {
     let mut computer = Computer::new();
+    let signer_key = format!("signers.{SELF}");
+    let signer = fingerprint(
+        computer
+            .device
+            .verifying_key()
+            .to_encoded_point(false)
+            .as_bytes(),
+    );
+    let signer_value = json!({"signers":[signer]}).to_string();
     computer.service_says(&[LIST]);
     computer.list(&[OTHER_KEY], &[]);
     computer.use_own_hub();
@@ -228,6 +237,12 @@ async fn on_another_hub_only_the_computers_that_came_there_have_said_something()
     let own = row(SELF, Some(&[LIST]));
     let both = reply(true, &[own.clone(), row(OTHER, Some(&[LIST]))]);
     computer.shows("both have said it", both.clone()).await;
+    until("the original hub has its signer list", || {
+        computer
+            .line(&signer_key)
+            .is_some_and(|(_, line)| line == signer_value)
+    })
+    .await;
 
     computer.fixture.bucket.entries.lock().unwrap().clear();
     computer.use_others_hub();
@@ -241,8 +256,41 @@ async fn on_another_hub_only_the_computers_that_came_there_have_said_something()
         computer.own_line() == Some(value(&[LIST]))
     })
     .await;
+    assert!(
+        computer.line(&signer_key).is_none(),
+        "the previous write was less than a minute ago"
+    );
+    tokio::time::advance(Duration::from_secs(60)).await;
+    until("the new hub also has its signer list", || {
+        computer
+            .line(&signer_key)
+            .is_some_and(|(_, line)| line == signer_value)
+    })
+    .await;
+    let (written, _) = computer.line(&signer_key).unwrap();
     computer.others_line(OTHERS_LINE, &value(&[LIST])).await;
     computer.shows("the other one has come", both).await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(
+        computer.line(&signer_key).unwrap().0,
+        written,
+        "unchanged signers are not rewritten"
+    );
+
+    let tap = crate::tap_key::fixture::public_key(0x71);
+    computer
+        .store()
+        .local_tap_key_register(&crate::tap_key::fixture::signed(42, 0x71), || 100, || true)
+        .unwrap();
+    let mut keys = [signer, fingerprint(&tap)];
+    keys.sort();
+    let with_tap = json!({"signers": keys}).to_string();
+    until("the changed book reaches the hub", || {
+        computer
+            .line(&signer_key)
+            .is_some_and(|(revision, line)| revision > written && line == with_tap)
+    })
+    .await;
     computer.stop().await;
 }
 

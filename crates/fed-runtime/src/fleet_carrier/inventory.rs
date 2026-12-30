@@ -18,8 +18,8 @@ use subc_protocol::fleet_settings::FleetDeliverRecord;
 use super::{
     keybook::FleetKeyBook,
     protocol::{
-        decode_record, is_known_kind, is_removal, key_takes_away, prefilter, unread_kind, Decision,
-        Meta, CLOCK_SKEW_MS, PERMISSIONS,
+        decode_record, device_signer, is_known_kind, is_removal, key_takes_away, prefilter,
+        unread_kind, Decision, Meta, CLOCK_SKEW_MS, PERMISSIONS,
     },
     settings::{self, SettingDelivery, SettingsSweep},
     shown, BucketEntry, FleetCarrier, FleetLease, Guard, Guards, SETTING,
@@ -69,6 +69,7 @@ struct CheckedRecord {
     kind: Kind,
     kind_name: &'static str,
     canonical: Vec<u8>,
+    signer_fingerprint: Option<String>,
 }
 
 struct Slot {
@@ -781,6 +782,7 @@ impl FleetCarrier {
                 kind: record.kind(),
                 kind_name: meta.kind,
                 canonical,
+                signer_fingerprint: device_signer(bytes),
             }),
         })
     }
@@ -812,6 +814,10 @@ impl FleetCarrier {
                             record.canonical.as_slice(),
                         )
                     }),
+                    signer_fingerprint: checked
+                        .record
+                        .as_ref()
+                        .and_then(|record| record.signer_fingerprint.as_deref()),
                 });
             }
         }

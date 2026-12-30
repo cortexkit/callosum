@@ -72,7 +72,11 @@ fn acknowledgement_needs_a_matching_row_and_a_retained_copy() {
     assert!(store.fleet_publications("fleet").unwrap().is_empty());
     assert_eq!(
         status(),
-        Some((pending.value.clone(), "published_local".into()))
+        Some(SeenFleetRecord {
+            record: pending.value.clone(),
+            outcome: "published_local".into(),
+            signer_fingerprint: None,
+        })
     );
     assert_eq!(retained(), [("deny.1".into(), "hash".into(), true)]);
     assert_eq!(
@@ -92,4 +96,24 @@ fn acknowledgement_needs_a_matching_row_and_a_retained_copy() {
         )
         .unwrap());
     assert_eq!(retained().len(), 1);
+
+    let signer = "42".repeat(32);
+    let seen = SeenFleetContainer {
+        hash: "hash",
+        key: "deny.1",
+        outcome: "published_local",
+        record: Some(("1", "digest", "guard", &pending.value)),
+        signer_fingerprint: Some(&signer),
+    };
+    assert!(store.fleet_seen("fleet", &[seen]).unwrap());
+    // This is the update an older writer can make to the exact same container.
+    database
+        .execute(
+            "UPDATE fleet_containers_seen SET outcome = 'deliver' WHERE container_hash = 'hash'",
+            [],
+        )
+        .unwrap();
+    let row = status().unwrap();
+    assert_eq!(row.outcome, "deliver");
+    assert_eq!(row.signer_fingerprint, Some(signer));
 }

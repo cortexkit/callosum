@@ -2756,6 +2756,10 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: FLEET_SEEN_SIGNER_SCHEMA,
+        statements: "ALTER TABLE fleet_containers_seen ADD COLUMN signer_fingerprint TEXT;",
+    },
 ];
 
 /// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store
@@ -2795,6 +2799,10 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
     HarmlessStep {
         version: KEPT_SETTINGS_SCHEMA,
         because: "Older programs ignore the separate settings table and still read and write settings on the hub. A newer program can merge what the hub holds with the saved containers. No permission or catch-up decision depends on this table.",
+    },
+    HarmlessStep {
+        version: FLEET_SEEN_SIGNER_SCHEMA,
+        because: "Older programs name the columns they write and never change which container a row describes. If they insert a row, the signer is unknown until a newer program sees the signed container. The column explains status and changes no permission decision.",
     },
 ];
 

@@ -790,9 +790,9 @@ impl FleetCarrier {
                         .store
                         .fleet_record_from_bucket(&fleet, &id, &digest)
                         .map_err(Error::backend)?
-                        .is_some_and(|(record, outcome)| {
-                            outcome == "signer_unknown"
-                                && matches!(Record::decode(&record), Ok(Record::Grant(_)))
+                        .is_some_and(|seen| {
+                            seen.outcome == "signer_unknown"
+                                && matches!(Record::decode(&seen.record), Ok(Record::Grant(_)))
                         })
                 {
                     return Err(Error::denied());

@@ -6948,6 +6948,22 @@ setting alone.
 **Keys that begin with `reads.` aren't results either,** and they have nothing to do with the
 waiting after a return. Whoever reads this bucket passes over them.
 
+#### Which device signers a computer knows
+
+Each computer also keeps `signers.<box id>` in `fleet-record-results` on the hub it
+reads. The box id is its own 32 lowercase hex digits. The value is compact JSON:
+`{"signers":["<64 lowercase hex digits>"]}`. It lists the fingerprints in the
+computer's current key book under `devices` and `tap_devices`, sorted by bytes,
+each once. `{"signers":[]}` is a complete, empty list. If the book has more than
+128 distinct fingerprints, the computer writes `{"signers":null}` instead: the
+absence of a fingerprint then says nothing.
+
+Like `reads.<box id>`, the line is written when the hub has a different value or
+no value, including after a change of hub. A computer writes it at most once a
+minute and not while it is outside its account. Nobody deletes it. A missing or
+malformed line says nothing. Keys that begin with `signers.` are not results,
+regardless of their value.
+
 ### Second keys in the key book
 
 A device can have a second key, which signs without asking the person
@@ -6991,8 +7007,8 @@ paired computer. Each target has `machine_id`, `state` and, when applicable,
 | --- | --- |
 | `queued` | The local revoke, deny or answer is durable but not yet published. |
 | `pending` | There is no local guard answer yet. |
-| `waiting` | A prerequisite is missing: `signer_unknown`, `guard_unavailable`, for a lift `deny_unknown` (the computer doesn't have the deny, so the lift has had no effect there), or for a grant `needs_check` (it was signed by a tap, and that computer wants the person's check). |
-| `unconfirmed` | The other computer's key is known, but there is no valid result for this record in its slot. |
+| `waiting` | A prerequisite is missing: `signer_unknown`, `guard_unavailable`, for a lift `deny_unknown` (the computer doesn't have the deny, so the lift has had no effect there), or for a grant `needs_check` (it was signed by a tap, and that computer wants the person's check). An otherwise unconfirmed computer also gets `signer_unknown` if its complete `signers.<box id>` list on this hub omits the record's device signer. A valid result takes precedence. |
+| `unconfirmed` | The other computer's key is known, but there is no valid result for this record in its slot and no complete list showing that it doesn't know the record's device signer. |
 | `unverifiable` | No authenticated fleet-record key is available: `reason: "not_paired"` for an unpaired computer, or `"key_unknown"` for a paired computer that has not announced a key. |
 | `applied`, `applied_overridden`, `refused`, `expired`, `removed`, `superseded` | The guard's answer. A remote answer shows its signed time and revision, not an assertion that it is current. |
 | `refused` with `reason` `revoke_not_requested`, without `result_at_ms` and `revision` | The vault doesn't know this removal any more and will never sign it, so no other computer gets it. Only this computer's row can say so. Tell the person to remove the permission again. |
@@ -7002,7 +7018,8 @@ paired computer. Each target has `machine_id`, `state` and, when applicable,
 Treat a `state` that you don't know as one without an answer.
 
 `callosum.fleet_record_status_watch` takes the same parameters and sends the
-same bare status object initially and on change. Both status operations are local
+same bare status object initially and on change, including when a computer's
+signer list changes the reason it hasn't confirmed. Both status operations are local
 and never federated. They admit:
 
 - the direct caller and `reserved:cingulate` (Approvals), which see every record

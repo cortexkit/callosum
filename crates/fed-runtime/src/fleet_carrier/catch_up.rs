@@ -29,8 +29,8 @@ use fed_core::identity::PublicKey;
 use serde_json::Value;
 
 use super::{
-    protocol::id_hex, publish::PublishError, service_reads::ReadsLines, BucketEntry, FleetBucket,
-    FleetCarrier, FleetLease, HubLink,
+    protocol::id_hex, publish::PublishError, service_reads::ReadsLines, signer_lines::SignerLines,
+    BucketEntry, FleetBucket, FleetCarrier, FleetLease, HubLink,
 };
 use crate::{
     blocking::run_blocking,
@@ -151,6 +151,7 @@ pub(super) struct Lines {
     answers: BTreeMap<(String, String), Line>,
     /// What the CortexKit service of each computer can read. No part of the catching up.
     pub(super) reads: ReadsLines,
+    signers: SignerLines,
 }
 
 fn value_of(nonce: &str) -> Vec<u8> {
@@ -223,7 +224,9 @@ impl<'a> LinesWatch<'a> {
             link,
             ..Lines::default()
         };
-        entries.retain(|entry| !lines.apply(entry) && !lines.reads.apply(entry));
+        entries.retain(|entry| {
+            !lines.apply(entry) && !lines.reads.apply(entry) && !lines.signers.apply(entry)
+        });
         *carrier.lines.lock().unwrap_or_else(|p| p.into_inner()) = Some(lines);
         let watch = Self(carrier);
         watch.tell();
@@ -233,22 +236,27 @@ impl<'a> LinesWatch<'a> {
 
     /// Takes the lines out of a batch of changes.
     pub(super) fn follow(&self, entries: &mut Vec<BucketEntry>) {
-        let (mut catch_up, mut reads) = (false, false);
+        let (mut catch_up, mut reads, mut signers) = (false, false, false);
         if let Some(lines) = &mut *self.0.lines.lock().unwrap_or_else(|p| p.into_inner()) {
             entries.retain(|entry| {
                 let (is_catch_up, is_reads) = (lines.apply(entry), lines.reads.apply(entry));
+                let is_signers = lines.signers.apply(entry);
                 catch_up |= is_catch_up;
                 reads |= is_reads;
-                !is_catch_up && !is_reads
+                signers |= is_signers;
+                !is_catch_up && !is_reads && !is_signers
             });
         }
         if catch_up {
             self.tell();
-        } else if reads {
+        } else if reads || signers {
             self.0.lines_wanted.notify_one();
         }
         if reads {
             self.0.log_broken_reads();
+        }
+        if signers {
+            self.0.signal();
         }
     }
 
@@ -262,6 +270,7 @@ impl<'a> LinesWatch<'a> {
 impl Drop for LinesWatch<'_> {
     fn drop(&mut self) {
         *self.0.lines.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.0.signal();
     }
 }
 
@@ -374,6 +383,15 @@ impl FleetCarrier {
             .filter(|lines| link.is_some() && lines.link.as_ref() == link)
     }
 
+    pub(super) fn signer_lines_over(&self, link: Option<&HubLink>) -> Option<SignerLines> {
+        let link = link?;
+        let lines = self.lines.lock().unwrap_or_else(|p| p.into_inner());
+        lines
+            .as_ref()
+            .filter(|lines| lines.link.as_ref() == Some(link))
+            .map(|lines| lines.signers.clone())
+    }
+
     /// Write and delete this computer's own lines as they become due.
     pub(super) async fn drive_lines(self: &Arc<Self>) {
         let Some(bucket) = &self.bucket else { return };
@@ -382,21 +400,34 @@ impl FleetCarrier {
         let mut hub = signals.subscribe_hub();
         let mut pairing = signals.subscribe_pairing();
         let mut service = self.service_reads.clone();
+        let mut next_signers = None;
         loop {
             let mut retry = None;
+            next_signers.take_if(|until| *until <= tokio::time::Instant::now());
             service.borrow_and_update();
             if let Some(lease) = self.active() {
                 let keep = async {
                     let reads = self.keep_own_reads(&lease, bucket.as_ref()).await;
-                    (reads, self.keep_lines(&lease, bucket.as_ref()).await)
+                    let signers = self
+                        .keep_own_signers(&lease, bucket.as_ref(), &mut next_signers)
+                        .await;
+                    (
+                        reads,
+                        signers,
+                        self.keep_lines(&lease, bucket.as_ref()).await,
+                    )
                 };
-                let (reads, kept) = tokio::select! {
+                let (reads, signers, kept) = tokio::select! {
                     biased;
-                    () = lease.cancelled.cancelled() => (Ok(()), Ok(())),
+                    () = lease.cancelled.cancelled() => (Ok(()), Ok(()), Ok(())),
                     kept = keep => kept,
                 };
                 if let Err(error) = reads {
                     tracing::debug!(target: "runtime", %error, "could not tell the person's other computers what the CortexKit service here can read; trying again soon");
+                    retry = Some(LINES_RETRY);
+                }
+                if let Err(error) = signers {
+                    tracing::debug!(target: "runtime", %error, "could not tell the person's other computers which device signers are known here; trying again soon");
                     retry = Some(LINES_RETRY);
                 }
                 if let Err(error) = kept {
@@ -410,6 +441,12 @@ impl FleetCarrier {
                 _ = hub.changed() => {},
                 _ = pairing.changed() => {},
                 Ok(()) = service.changed() => {},
+                () = async {
+                    match next_signers {
+                        Some(until) => tokio::time::sleep_until(until).await,
+                        None => std::future::pending().await,
+                    }
+                } => {},
                 () = async {
                     match retry {
                         Some(delay) => tokio::time::sleep(delay).await,

@@ -268,7 +268,7 @@ impl FleetCarrier {
             .as_ref()
             .map(|answer| &answer.record)
             .or(local.as_ref().map(|local| &local.record))
-            .or(seen.as_ref().map(|(record, _)| record))
+            .or(seen.as_ref().map(|seen| &seen.record))
         else {
             return Ok(unknown(lookup));
         };
@@ -282,6 +282,14 @@ impl FleetCarrier {
         if issuer.is_some_and(|only| meta.issuer != only) {
             return Ok(unknown(lookup));
         }
+        let signer = seen
+            .as_ref()
+            .and_then(|seen| seen.signer_fingerprint.as_deref());
+        let signers = signer.and_then(|signer| {
+            let link = self.bucket.as_ref()?.link(&lease.id)?;
+            self.signer_lines_over(Some(&link))
+                .map(|lines| (signer, lines))
+        });
         let mut verified = if results.fleet == lease.id {
             results.verify_result(lease, keys, lookup, meta.issuer)
         } else {
@@ -334,25 +342,22 @@ impl FleetCarrier {
                     }
                 } else if local.is_some() {
                     json!({"machine_id":machine,"state":"queued"})
-                } else if let Some(reason) =
-                    match seen.as_ref().map(|(_, outcome)| outcome.as_str()) {
-                        Some("signer_unknown") => Some("signer_unknown"),
-                        Some("deliver")
-                            if meta.kind == super::SETTING
-                                && meta.issuer == super::settings::GUARD =>
-                        {
-                            (!self.settings_available()).then_some("guard_unavailable")
-                        }
-                        Some("deliver")
-                            if !guards.get(meta.issuer).is_some_and(|guard| {
-                                guard.ready && guard.kinds.contains(&record.kind())
-                            }) =>
-                        {
-                            Some("guard_unavailable")
-                        }
-                        _ => None,
+                } else if let Some(reason) = match seen.as_ref().map(|seen| seen.outcome.as_str()) {
+                    Some("signer_unknown") => Some("signer_unknown"),
+                    Some("deliver")
+                        if meta.kind == super::SETTING && meta.issuer == super::settings::GUARD =>
+                    {
+                        (!self.settings_available()).then_some("guard_unavailable")
                     }
-                {
+                    Some("deliver")
+                        if !guards.get(meta.issuer).is_some_and(|guard| {
+                            guard.ready && guard.kinds.contains(&record.kind())
+                        }) =>
+                    {
+                        Some("guard_unavailable")
+                    }
+                    _ => None,
+                } {
                     json!({"machine_id":machine,"state":"waiting","reason":reason})
                 } else {
                     json!({"machine_id":machine,"state":"pending"})
@@ -366,6 +371,11 @@ impl FleetCarrier {
                 json!({"machine_id":machine,"state":"unverifiable","reason":reason})
             } else if let Some(answer) = verified.get(&machine) {
                 answer_row(answer)
+            } else if signers
+                .as_ref()
+                .is_some_and(|(signer, lines)| lines.misses(&machine, signer))
+            {
+                json!({"machine_id":machine,"state":"waiting","reason":"signer_unknown"})
             } else {
                 json!({"machine_id":machine,"state":"unconfirmed"})
             };

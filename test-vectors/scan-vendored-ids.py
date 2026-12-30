@@ -537,6 +537,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated fleet-record-status-v1.2 vectors)",
         "source_path": "crates/fed-runtime/src/fleet_carrier/status_vectors_tests.rs",
     },
+    "test-vectors/fleet-record-status-v1.3/README.md": {
+        "sha256": "9f2a592c50339efa598252497ed1745a76350beea1ebe2d920ed34b9f5f7f40d",
+        "source_repo": "callosum (fleet-record-status-v1.3 vectors)",
+        "source_path": "test-vectors/fleet-record-status-v1.3/README.md",
+    },
+    "test-vectors/fleet-record-status-v1.3/SHA256SUMS": {
+        "sha256": "5e0a3e03e44e6914276604f3390b890bf03cd932bef45812cf6e5e12b545ad23",
+        "source_repo": "callosum (fleet-record-status-v1.3 vectors)",
+        "source_path": "test-vectors/fleet-record-status-v1.3/SHA256SUMS",
+    },
+    "test-vectors/fleet-record-status-v1.3/cases.json": {
+        "sha256": "0e05ddba2512ca32ac834a338b6fb173f5e82743a35786adafb7a23fae1de9a4",
+        "source_repo": "callosum (production-generated fleet-record-status-v1.3 vectors)",
+        "source_path": "crates/fed-runtime/src/fleet_carrier/status_vectors_tests.rs",
+    },
     "test-vectors/fleet-status-for-guards-v1/README.md": {
         "sha256": "9289f20e5dffb72e8b8c00bd40980a77439788d59e206d7b3141f8f4a41ba71b",
         "source_repo": "callosum (fleet-status-for-guards-v1 vectors)",
