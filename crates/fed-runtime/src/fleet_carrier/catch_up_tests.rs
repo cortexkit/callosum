@@ -1087,10 +1087,14 @@ async fn a_second_removal_and_a_strangers_account_dont_end_the_catching_up() {
     // In somebody else's account it is the only computer.
     computer.sign_in(STRANGERS);
     computer.list(&[], &[]);
+    assert_eq!(
+        computer.catching_up(),
+        None,
+        "it stands outside until somebody confirms the work for this account"
+    );
     computer
         .never_told("this isn't the account of the return", 0)
         .await;
-    assert_eq!(computer.catching_up().unwrap()["nonce"], first["nonce"]);
     // Not even after a removal from that account and a return to it.
     computer.remove(STRANGERS);
     assert_eq!(computer.catching_up(), None);
