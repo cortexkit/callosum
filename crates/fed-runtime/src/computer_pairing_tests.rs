@@ -1238,8 +1238,7 @@ async fn ceremony_cases() -> Vec<Case> {
     cases
 }
 
-/// A pairing that failed because the other computer is still paired here under
-/// another key, and the same after that device was unpaired.
+/// The other computer dials as if it were paired, while a window waits for it.
 async fn peer_still_paired_case() -> Case {
     let f = Fixture::new();
     synced_registry(&f);
@@ -1263,6 +1262,8 @@ async fn peer_still_paired_case() -> Case {
     watch_case("watch_peer_still_paired", request, watch.finish(seen).await)
 }
 
+/// A pairing that failed because the other computer is still paired here under
+/// another key, and the same after that device was unpaired.
 async fn machine_already_paired_cases() -> Vec<Case> {
     let f = Fixture::new();
     let _pairing = synced_registry(&f);
