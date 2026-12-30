@@ -2717,7 +2717,9 @@ impl RendezvousRuntime {
                                     *pubkey,
                                     candidates.to_vec(),
                                     *generation,
-                                    generation.map(|_| row.enrollment_id.clone()),
+                                    (generation.is_some()
+                                        || *pubkey == self.shared.keypair.public())
+                                    .then(|| row.enrollment_id.clone()),
                                     row.reenrolled_after_tombstone
                                         && *pubkey != self.shared.keypair.public(),
                                 )

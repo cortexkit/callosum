@@ -583,6 +583,23 @@ mod tests {
             .unwrap();
         assert_eq!(read_self()["account_joined_ms"], json!(OWN_JOINED_MS));
 
+        // A list can name the exact enrollment without changing the saved
+        // enrollment history used for the join time.
+        f.store
+            .rdv_apply_authoritative_registry_snapshot_retaining(
+                &[(own, &[][..], None, Some(CRED_ULID), false)],
+                2,
+                &[],
+                &[(own, "Desk")],
+                Some(&binding),
+                &[],
+                Some(own),
+                None,
+                &Default::default(),
+            )
+            .unwrap();
+        assert_eq!(read_self()["account_joined_ms"], json!(OWN_JOINED_MS));
+
         // Own's row is in the list but its id is not a ULID: never fall back or
         // substitute another number.
         f.store

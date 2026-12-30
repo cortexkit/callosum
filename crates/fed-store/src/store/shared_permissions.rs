@@ -337,7 +337,8 @@ fn known_computers(conn: &rusqlite::Connection) -> rusqlite::Result<KnownCompute
     let mut known = KnownComputers::new();
     let mut query = conn.prepare_cached(
         "SELECT peer_pubkey_hex, enrollment_id, capabilities FROM rdv_registry_platform
-         WHERE enrollment_id IS NOT NULL",
+         WHERE enrollment_id IS NOT NULL
+           AND peer_pubkey_hex IS NOT (SELECT public_key_hex FROM fed_identity WHERE id = 0)",
     )?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
@@ -360,7 +361,8 @@ fn witnesses(
     }
     let mut query = conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM rdv_registry_platform
-             WHERE peer_pubkey_hex = ?1 AND enrollment_id = ?2)",
+             WHERE peer_pubkey_hex = ?1 AND enrollment_id = ?2
+               AND peer_pubkey_hex IS NOT (SELECT public_key_hex FROM fed_identity WHERE id = 0))",
     )?;
     for (key, enrollment) in &state.known_computers {
         if query.query_row([key, enrollment], |row| row.get(0))? {

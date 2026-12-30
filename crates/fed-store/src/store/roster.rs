@@ -509,14 +509,15 @@ impl FedStore {
         })
     }
 
+    /// `account_for` is the local key when the caller can see account details.
     pub fn paired_computers(
         &self,
         includes: impl Fn(&str) -> bool,
-        read_account: bool,
+        account_for: Option<PublicKey>,
     ) -> Result<Computers, StoreError> {
         self.store.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let bound = read_account && account_fact(super::pairing::bound(&tx)) == Some(true);
+            let bound = account_for.is_some() && account_fact(pairing::bound(&tx)) == Some(true);
             let mut paired = Vec::new();
             let mut paired_ids = std::collections::HashSet::new();
             let mut introduced = super::introduce::introduced_computers_conn(&tx)?;
@@ -555,7 +556,7 @@ impl FedStore {
                 });
             }
             let mut removed = Vec::new();
-            if read_account {
+            if account_for.is_some() {
                 // A computer that was started as a new one keeps its machine id and has a new
                 // key. The removal of its former key says nothing about it.
                 removed = removed_computers_conn(&tx)?;
@@ -563,8 +564,28 @@ impl FedStore {
                     includes(&computer.machine_id) && !paired_ids.contains(&computer.machine_id)
                 });
             }
+            let own_enrollment_id = account_for
+                .filter(|_| bound)
+                .and_then(|own| own_enrollment_on_bound_list(&tx, own).ok().flatten());
+            // Read the name here too, so it describes the same account as the id.
+            let own_account_name = account_for
+                .and_then(|own| match rendezvous::own_registry_name_conn(&tx, own) {
+                    Ok(name) => name,
+                    Err(error) => {
+                        tracing::warn!(target: "store", %error,
+                            "could not read this computer's account name; leaving the name out");
+                        None
+                    }
+                })
+                .map(|name| fed_core::pairing::display_safe(&name))
+                .filter(|name| !name.is_empty());
             tx.commit()?;
-            Ok(Computers { paired, removed })
+            Ok(Computers {
+                paired,
+                removed,
+                own_enrollment_id,
+                own_account_name,
+            })
         })
     }
 
@@ -1897,6 +1918,24 @@ fn removed_computers_conn(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<R
         }
     }
     Ok(removed)
+}
+
+fn own_enrollment_on_bound_list(
+    conn: &rusqlite::Connection,
+    own: PublicKey,
+) -> rusqlite::Result<Option<String>> {
+    if shared_permissions::is_outside(conn)?
+        || pairing::live_device_on_bound_list(conn, own)?.is_none()
+    {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT enrollment_id FROM rdv_registry_platform
+         WHERE peer_pubkey_hex = ?1 AND enrollment_id <> ''",
+        [own.to_hex()],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 /// Whether the account's signed device list, as saved here, has the device.
