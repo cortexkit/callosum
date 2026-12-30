@@ -405,6 +405,7 @@ fn hub_move_refinement_ignores_late_ack_after_detachment_or_merge() {
                         }),
                         ..Default::default()
                     },
+                    hub_local::hello_role_state(&tx)?.1,
                 )?;
                 tx.commit()
             })

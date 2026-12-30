@@ -1026,22 +1026,22 @@ impl FedStore {
                     )?;
                 }
             }
-            let (hub, alignment_changed) = if entry.device_class == Some(DeviceClass::Computer) {
-                let (revision, suppressed) = hub_local::hello_role_state(tx)?;
-                if revision != hub_attempt.role_revision
-                    || (suppressed && hub_attempt.pairing != Some(ceremony_counter))
-                {
-                    (hub::HubMerge::default(), false)
+            let (hub, alignment_changed, hub_peer_aligned) =
+                if entry.device_class == Some(DeviceClass::Computer) {
+                    let (revision, suppressed) = hub_local::hello_role_state(tx)?;
+                    if revision != hub_attempt.role_revision
+                        || (suppressed && hub_attempt.pairing != Some(ceremony_counter))
+                    {
+                        (hub::HubMerge::default(), false, false)
+                    } else {
+                        let was_aligned = suppressed && hub_local::peer_aligned(tx, &peer_hex)?;
+                        let hub = hub::record_announcement(tx, peer, announced, suppressed)?;
+                        let aligned = suppressed && hub_local::peer_aligned(tx, &peer_hex)?;
+                        (hub, aligned != was_aligned, aligned && !was_aligned)
+                    }
                 } else {
-                    let was_aligned = suppressed && hub_local::peer_aligned(tx, &peer_hex)?;
-                    let hub = hub::record_announcement(tx, peer, announced)?;
-                    let changed =
-                        suppressed && hub_local::peer_aligned(tx, &peer_hex)? != was_aligned;
-                    (hub, changed)
-                }
-            } else {
-                (hub::HubMerge::default(), false)
-            };
+                    (hub::HubMerge::default(), false, false)
+                };
             Ok((
                 (
                     SessionFactsOutcome::Applied {
@@ -1049,6 +1049,7 @@ impl FedStore {
                         keys: outcomes,
                         hub_changed: hub.stored,
                         hub_announcement_changed: hub.announced,
+                        hub_peer_aligned,
                         remote_hub_change: hub.remote_hub_change,
                     },
                     facts_changed || fleet_key_learned,

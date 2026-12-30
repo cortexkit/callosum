@@ -715,6 +715,426 @@ fn hub_choice(fingerprint: Option<&str>, generation: u64, set_by: &str) -> HubCh
     }
 }
 
+async fn stage_hub_hello(
+    manager: &ConnectionManager,
+    remote: &DeviceKeypair,
+    announcement: &HelloAnnouncement,
+    hub_attempt: HubHelloAttempt,
+    local_dials: bool,
+    carrier: CarrierKind,
+) -> (RawConnection, DuplexStream, NoiseSession) {
+    let local = Arc::clone(&manager.runtime.shared.keypair);
+    let remote = Arc::new(remote.clone());
+    let (mut a, mut b) = tokio::io::duplex(1 << 20);
+    let (local_noise, remote_noise) = if local_dials {
+        let pins = [local.public()];
+        let key = remote.public();
+        tokio::join!(initiate(&mut a, local, key), respond(&mut b, remote, &pins))
+    } else {
+        let pins = [remote.public()];
+        let key = local.public();
+        tokio::join!(respond(&mut a, local, &pins), initiate(&mut b, remote, key))
+    };
+    let mut remote_noise = remote_noise.unwrap();
+    let mut params = remote_params();
+    params.features.clear();
+    let header = fed_core::session::encode_hello(&params, announcement);
+    remote_noise
+        .send_all(&mut b, &encode_frame(&header, &[]).unwrap())
+        .await
+        .unwrap();
+    (
+        RawConnection {
+            stream: Box::new(a),
+            noise: local_noise.unwrap(),
+            local_attempt_id: None,
+            source: CandidateSource::StaticProfile,
+            carrier,
+            remote_endpoint: RemoteEndpoint::Unknown,
+            hub_attempt,
+        },
+        b,
+        remote_noise,
+    )
+}
+
+async fn prepare_hub_hello(
+    manager: &ConnectionManager,
+    remote: &DeviceKeypair,
+    hub: Option<HubAnnouncement>,
+) -> (PreparedSession, DuplexStream, Vec<u8>) {
+    let store = &manager.runtime.shared.store;
+    let attempt = super::super::hub_sessions::capture_hub_attempt(store, remote.public())
+        .await
+        .unwrap();
+    let (raw, mut b, mut remote_noise) = stage_hub_hello(
+        manager,
+        remote,
+        &HelloAnnouncement {
+            hub,
+            ..Default::default()
+        },
+        attempt,
+        true,
+        CarrierKind::Tcp,
+    )
+    .await;
+    let (prepared, frame) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(manager.prepare_session(raw), async {
+            let mut frame = Vec::new();
+            remote_noise.recv_chunk(&mut b, &mut frame).await.unwrap();
+            let len = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+            frame[4..4 + len].to_vec()
+        })
+    })
+    .await
+    .expect("hello exchange hung");
+    (prepared.expect("hello must prepare"), b, frame)
+}
+
+fn receive_quay_hello(
+    quay: &Node,
+    sender: PublicKey,
+    released: bool,
+    bytes: &[u8],
+) -> HelloAnnouncement {
+    if released {
+        let db = rusqlite::Connection::open(store_path(&quay.root)).unwrap();
+        let hub = released_hello::announcement(bytes).unwrap();
+        released_hello::merge(&db, sender, hub.as_ref()).unwrap();
+        HelloAnnouncement {
+            hub,
+            ..Default::default()
+        }
+    } else {
+        let fed_core::frame::FedHeader::Hello(header) =
+            fed_core::frame::parse_header(bytes).unwrap()
+        else {
+            panic!("expected a hello header");
+        };
+        let announcement = header.announcement().unwrap();
+        let attempt = quay.shared.store.hub_hello_attempt(sender).unwrap();
+        quay.shared
+            .store
+            .record_session_facts(sender, attempt.pairing.unwrap(), attempt, &announcement, 1)
+            .unwrap();
+        announcement
+    }
+}
+
+fn rejoin_for_hello_test(sender: &Node, third: PublicKey, chosen: &HubAnnouncement) {
+    use crate::store::{HubMoveHold, HubMoveTarget, HubMoveWrite};
+    let store = &sender.shared.store;
+    let plan = store
+        .hub_targeted_move_plan(sender.keypair.public(), HubMoveTarget::Peer(third))
+        .unwrap()
+        .with_confirmation(true);
+    let key = "ae".repeat(16);
+    assert_eq!(
+        store
+            .hub_move_begin_checked(&plan, &key, |peer, pairing| {
+                (peer, pairing) == (third, plan.target_pairing())
+            })
+            .unwrap(),
+        HubMoveWrite::Done
+    );
+    assert_eq!(
+        store
+            .hub_move_commit_hold(&plan, &key, HubMoveHold::Persistent, |peer, _| {
+                assert_eq!(peer, third);
+                Some(((), chosen.clone()))
+            })
+            .unwrap(),
+        HubMoveWrite::Done
+    );
+}
+
+#[tokio::test]
+async fn hub_alignment_after_rejoin_protects_old_peers_and_rotates_only_the_aligned_peer() {
+    for (released, online) in [(true, true), (true, false), (false, true), (false, false)] {
+        let context = (released, online);
+        let [quay_keys, old_keys, third_keys] =
+            std::array::from_fn(|_| DeviceKeypair::generate().unwrap());
+        let [quay_key, old, third] =
+            [&quay_keys, &old_keys, &third_keys].map(DeviceKeypair::public);
+        let paired = [(quay_key, None), (old, None), (third, None)];
+        let mut sender = node(
+            &format!("hub-alignment-{context:?}"),
+            Some(ID_LOCAL),
+            &paired,
+        );
+        let sender_key = sender.keypair.public();
+        let own = sender_key.fingerprint();
+        let old_fp = old.fingerprint();
+        let third_fp = third.fingerprint();
+        let quay = node(
+            &format!("quay-{context:?}"),
+            Some(ID_X),
+            &[(sender_key, None)],
+        );
+        quay.set_class(sender_key, DeviceClass::Computer);
+        for (peer, _) in paired {
+            sender.set_class(peer, DeviceClass::Computer);
+        }
+        let to_quay = sender.manager_for(quay_key);
+        let store = &sender.shared.store;
+        store.hub_set(Some(&old_fp), &own, None).unwrap();
+        let (_, _, bytes) = prepare_hub_hello(&to_quay, &quay_keys, None).await;
+        let before = receive_quay_hello(&quay, sender_key, released, &bytes)
+            .hub
+            .unwrap();
+        assert_eq!(before.choice.fingerprint.as_deref(), Some(old_fp.as_str()));
+        assert_eq!(quay.shared.store.hub_joined().unwrap(), vec![sender_key]);
+        let quay_fp = quay_key.fingerprint();
+        for _ in 0..7 {
+            quay.shared
+                .store
+                .hub_set(Some(&old_fp), &quay_fp, None)
+                .unwrap();
+        }
+        let quay_choice = quay.shared.store.hub_read().unwrap();
+
+        detach_for_hello_test(&sender);
+        if online {
+            let (_, _, bytes) = prepare_hub_hello(&to_quay, &quay_keys, quay_choice.clone()).await;
+            let detached = receive_quay_hello(&quay, sender_key, released, &bytes);
+            assert!(detached.hub.is_none());
+            assert_eq!(detached.hub_detached, !released);
+        }
+        let quay_members = if online && !released {
+            vec![]
+        } else {
+            vec![sender_key]
+        };
+        assert_eq!(
+            quay.shared.store.hub_joined().unwrap(),
+            quay_members,
+            "{context:?}"
+        );
+        let rejoined = HubAnnouncement {
+            choice: hub_choice(Some(&third_fp), 7, &third_fp),
+            pin: None,
+        };
+        rejoin_for_hello_test(&sender, third, &rejoined);
+        let root = sender.root.clone();
+        let keys = Arc::clone(&sender.keypair);
+        drop(to_quay);
+        sender.stop();
+
+        let mut sender = Node::start(&root, keys, &[quay_key, old, third]);
+        let mut to_quay = sender.manager_for(quay_key);
+        let mut to_old = sender.manager_for(old);
+        let to_third = sender.manager_for(third);
+        let store = &sender.shared.store;
+        let sessions = sender.shared.health.own_record_sessions();
+        let generation = sessions.generation();
+        let (_, _, bytes) = prepare_hub_hello(&to_quay, &quay_keys, quay_choice.clone()).await;
+        assert!(receive_quay_hello(&quay, sender_key, released, &bytes)
+            .hub
+            .is_none());
+        assert_eq!(
+            quay.shared.store.hub_read().unwrap(),
+            quay_choice,
+            "{context:?}"
+        );
+        assert_eq!(
+            quay.shared.store.hub_joined().unwrap(),
+            quay_members,
+            "{context:?}"
+        );
+        assert!(quay_choice.unwrap().choice.generation > rejoined.choice.generation);
+        assert_eq!(store.hub_read().unwrap(), Some(rejoined.clone()));
+        assert!(store.hub_joined().unwrap().is_empty());
+        assert_eq!(
+            store.hub_inventory(&own).unwrap().conflicts[&quay_key.to_hex()],
+            old_fp
+        );
+        assert_eq!(sessions.generation(), generation);
+
+        let (_, _, bytes) = prepare_hub_hello(&to_third, &third_keys, Some(rejoined.clone())).await;
+        assert_eq!(
+            released_hello::announcement(&bytes).unwrap(),
+            Some(rejoined)
+        );
+        assert_eq!(store.hub_joined().unwrap(), vec![third]);
+        let self_choice = HubAnnouncement {
+            choice: hub_choice(Some(&own), 10, &third_fp),
+            pin: None,
+        };
+        prepare_hub_hello(&to_third, &third_keys, Some(self_choice.clone())).await;
+        assert_eq!(store.hub_read().unwrap(), Some(self_choice));
+        let pin = HubPin {
+            spki_sha256: "bd".repeat(32),
+            leaf_port: 7422,
+        };
+        assert!(store.hub_update_local_pin(&own, Some(pin.clone())).unwrap());
+
+        let (old_prepared, old_wire, _) = prepare_hub_hello(&to_old, &old_keys, None).await;
+        let mut old_active = None;
+        let opened = to_old
+            .activate_prepared_with_recovery(old_prepared, ActivationRecovery::Background, None)
+            .await
+            .unwrap();
+        to_old.install_active_session(&mut old_active, opened);
+
+        let (winner, quay_wire, bytes) = prepare_hub_hello(&to_quay, &quay_keys, None).await;
+        assert!(released_hello::announcement(&bytes).unwrap().is_none());
+        // Quay learns the new choice elsewhere before its crossing hello. It
+        // can't have learned it from the winning session, which omitted it.
+        quay.shared
+            .store
+            .hub_set(Some(&own), &quay_fp, None)
+            .unwrap();
+        let align = || quay.shared.store.hub_read().unwrap();
+        let generation = sessions.generation();
+        if online {
+            // The crossing hello wins no session and arrives before tracking.
+            prepare_hub_hello(&to_quay, &quay_keys, align()).await;
+        }
+        let mut active = None;
+        let opened = to_quay
+            .activate_prepared_with_recovery(winner, ActivationRecovery::Background, None)
+            .await
+            .unwrap();
+        to_quay.install_active_session(&mut active, opened);
+        if !online {
+            // The crossing hello loses to the session already installed.
+            prepare_hub_hello(&to_quay, &quay_keys, align()).await;
+        }
+        let notice = tokio::time::timeout(
+            Duration::from_secs(30),
+            active.as_mut().unwrap().notices.recv(),
+        )
+        .await;
+        assert!(
+            matches!(notice, Ok(Some(SessionNotice::RekeyDue(_)))),
+            "{context:?}"
+        );
+        assert_eq!(
+            sessions.generation(),
+            generation,
+            "alignment must not rotate all peers"
+        );
+        assert!(old_active.as_mut().unwrap().notices.try_recv().is_err());
+
+        // The rotation's successor gets the self choice and pin, even though
+        // the connection that established the alignment never became active.
+        let (_, _, bytes) = prepare_hub_hello(&to_quay, &quay_keys, align()).await;
+        let announced = receive_quay_hello(&quay, sender_key, released, &bytes)
+            .hub
+            .unwrap();
+        assert_eq!(announced.choice.fingerprint.as_deref(), Some(own.as_str()));
+        assert_eq!(announced.pin, Some(pin));
+        drop((quay_wire, old_wire));
+        for active in [
+            to_quay.take_active_session(&mut active),
+            to_old.take_active_session(&mut old_active),
+        ] {
+            tokio::time::timeout(Duration::from_secs(30), active.unwrap().task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        drop((to_quay, to_old, to_third));
+        sender.stop();
+        quay.stop();
+    }
+}
+
+#[tokio::test]
+async fn hub_alignment_refuses_a_waiting_hello_from_an_old_role_or_pairing() {
+    for (local_dials, carrier) in [
+        (true, CarrierKind::Tcp),
+        (false, CarrierKind::Tcp),
+        (true, CarrierKind::RelayWs),
+        (false, CarrierKind::RelayWs),
+    ] {
+        for from_detached in [false, true] {
+            let context = (local_dials, carrier, from_detached);
+            let quay = DeviceKeypair::generate().unwrap();
+            let quay_key = quay.public();
+            let third = DeviceKeypair::generate().unwrap().public();
+            let third_fp = third.fingerprint();
+            let mut sender = node(
+                &format!("hub-attempt-{context:?}"),
+                Some(ID_LOCAL),
+                &[(quay_key, Some(ID_X)), (third, None)],
+            );
+            sender.set_class(quay_key, DeviceClass::Computer);
+            sender.set_class(third, DeviceClass::Computer);
+            let manager = sender.manager_for(quay_key);
+            let store = &sender.shared.store;
+            let own = sender.keypair.public().fingerprint();
+            store
+                .hub_set(Some(&quay_key.fingerprint()), &own, None)
+                .unwrap();
+            detach_for_hello_test(&sender);
+            let rejoined = HubAnnouncement {
+                choice: hub_choice(Some(&third_fp), 7, &third_fp),
+                pin: None,
+            };
+            if !from_detached {
+                rejoin_for_hello_test(&sender, third, &rejoined);
+            }
+            let attempt = if local_dials || carrier == CarrierKind::RelayWs {
+                super::super::hub_sessions::capture_hub_attempt(store, quay_key)
+                    .await
+                    .unwrap()
+            } else {
+                store.hub_hello_attempts().unwrap().for_peer(quay_key)
+            };
+            let (raw, mut wire, _) = stage_hub_hello(
+                &manager,
+                &quay,
+                &HelloAnnouncement {
+                    hub: Some(rejoined.clone()),
+                    ..Default::default()
+                },
+                attempt,
+                local_dials,
+                carrier,
+            )
+            .await;
+            // Noise has finished and Quay's old hello is waiting in the pipe.
+            if from_detached {
+                rejoin_for_hello_test(&sender, third, &rejoined);
+            } else {
+                pair(&sender.root, quay_key, Some(ID_X));
+                sender
+                    .admission(quay_key)
+                    .publish_roster_entry(store.roster_entry(quay_key).unwrap().unwrap());
+                assert_ne!(
+                    store.hub_hello_attempt(quay_key).unwrap().pairing,
+                    attempt.pairing
+                );
+            }
+            let sessions = sender.shared.health.own_record_sessions();
+            let generation = sessions.generation();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(30), manager.prepare_session(raw))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{context:?}"
+            );
+            let mut bytes = vec![];
+            wire.read_to_end(&mut bytes).await.unwrap();
+            assert!(
+                bytes.is_empty(),
+                "the stale attempt sent a hello or bye: {context:?}"
+            );
+            assert_eq!(store.hub_read().unwrap(), Some(rejoined.clone()));
+            assert!(store.hub_joined().unwrap().is_empty());
+            assert_eq!(sessions.generation(), generation);
+
+            prepare_hub_hello(&manager, &quay, Some(rejoined)).await;
+            assert_eq!(store.hub_joined().unwrap(), vec![quay_key]);
+            drop(manager);
+            sender.stop();
+        }
+    }
+}
+
 #[tokio::test]
 async fn hub_notice_names_the_computers_without_taking_the_senders_word_as_proof() {
     let [studio, den, laptop, workshop, unknown] =

@@ -2986,8 +2986,7 @@ impl ConnectionManager {
             .management_signals
             .android_proofs()
             .track_session(peer.public_key, &release_build, rotate.clone());
-        // This session's hello carried our own key record; a later change to
-        // that record rotates it so the peer hears the new one.
+        let omitted_hub = prepared.own_record_hello.omitted_hub;
         self.runtime.shared.health.own_record_sessions().track(
             peer.public_key,
             &self.link.admission,
@@ -2995,6 +2994,16 @@ impl ConnectionManager {
             prepared.own_record_hello,
             &self.runtime.shared.health,
         );
+        if let Some(attempt) = omitted_hub {
+            // Track first so a crossing hello can either find this session or
+            // commit alignment that the following read can see.
+            let shared = Arc::clone(&self.runtime.shared);
+            let peer = peer.public_key;
+            let _ = run_blocking("tracked hub hello alignment", move || {
+                super::session_preparation::check_tracked_hub_alignment(&shared, peer, attempt);
+            })
+            .await;
+        }
         let session = PeerSession {
             shared: Arc::clone(&self.runtime.shared),
             peer: Arc::clone(&session_peer),

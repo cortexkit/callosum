@@ -275,6 +275,15 @@ impl OwnRecordSessions {
         state.sessions.insert(peer, session);
     }
 
+    pub(super) fn hub_peer_aligned(&self, peer: PublicKey, attempt: HubHelloAttempt) {
+        if let Some(session) = self.lock().sessions.get_mut(&peer) {
+            if session.hello.omitted_hub == Some(attempt) {
+                session.hello.omitted_hub = None;
+                session.rotate_if_computer();
+            }
+        }
+    }
+
     /// The announced record gained a kind or changed a kind's key: rotate
     /// every live session whose peer is a computer. Returns how many were
     /// asked to rotate.

@@ -410,6 +410,7 @@ pub(super) fn record_announcement(
     conn: &rusqlite::Connection,
     sender: PublicKey,
     announced: &fed_core::frame::HelloAnnouncement,
+    outbound_suppressed: bool,
 ) -> rusqlite::Result<HubMerge> {
     let detached = conn
         .query_row(
@@ -447,13 +448,14 @@ pub(super) fn record_announcement(
         record_peer_choice(conn, &key, None)?;
         return Ok(HubMerge::default());
     }
-    merge(conn, sender, incoming)
+    merge(conn, sender, incoming, outbound_suppressed)
 }
 
 fn merge(
     conn: &rusqlite::Connection,
     sender: PublicKey,
     incoming: Option<&HubAnnouncement>,
+    outbound_suppressed: bool,
 ) -> rusqlite::Result<HubMerge> {
     let key = sender.to_hex();
     let already_joined: bool = conn.query_row(
@@ -470,14 +472,18 @@ fn merge(
             record_peer_choice(conn, &key, None)?;
             return Ok(HubMerge::default());
         };
-        if old
+        let current = old
             .as_ref()
-            .is_some_and(|hub| hub.choice.fingerprint.as_deref() != Some(fingerprint))
-        {
+            .and_then(|hub| hub.choice.fingerprint.as_deref());
+        // A missing choice can bootstrap an ordinary store but cannot revive
+        // membership from before a rejoin, for example after a trust import.
+        if current != Some(fingerprint) && (outbound_suppressed || old.is_some()) {
             record_peer_choice(conn, &key, Some(fingerprint))?;
             return Ok(HubMerge::default());
         }
-        if !is_too_far {
+        // Alignment is agreement on the computer, not on the generation.
+        // The generation limit below still applies to merging its choice.
+        if outbound_suppressed || !is_too_far {
             conn.execute("INSERT INTO hub_joined (peer_key_hex) VALUES (?1)", [&key])?;
         }
         record_peer_choice(conn, &key, None)?;
@@ -522,7 +528,17 @@ fn merge(
     let changed = old.as_ref() != Some(&next);
     if changed {
         write(conn, &next)?;
-        if old.as_ref().map(|hub| &hub.choice.fingerprint) != Some(&next.choice.fingerprint) {
+        let fingerprint_changed =
+            old.as_ref().map(|hub| &hub.choice.fingerprint) != Some(&next.choice.fingerprint);
+        if outbound_suppressed {
+            if next.choice.fingerprint.is_none() {
+                conn.execute("DELETE FROM hub_joined", [])?;
+            } else if fingerprint_changed {
+                // Only the sender has announced the new hub under its pairing.
+                conn.execute("DELETE FROM hub_joined WHERE peer_key_hex != ?1", [&key])?;
+            }
+        }
+        if fingerprint_changed {
             hub_move::end_refinement_for_merge(conn, next.choice.fingerprint.as_deref())?;
         }
     }
