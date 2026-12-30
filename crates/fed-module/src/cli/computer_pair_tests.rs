@@ -348,6 +348,8 @@ fn hub_cli_does_not_offer_to_switch_to_an_unpaired_other_hub() {
 async fn pair_computer_prints_the_code_takes_a_typed_answer_and_reports_the_outcome() {
     let ops = FakeOps::new(vec![
         serde_json::json!({"state": "waiting_for_device"}),
+        serde_json::json!({"state": "waiting_for_device", "peer_still_paired": true}),
+        serde_json::json!({"state": "connecting", "peer_still_paired": true}),
         serde_json::json!({"state": "connecting"}),
         serde_json::json!({"state": "code", "code": "082 917", "confirm_by_ms": 1}),
         serde_json::json!({"state": "paired", "name": "Build box", "confirmed_with": "prompt"}),
@@ -367,6 +369,13 @@ async fn pair_computer_prints_the_code_takes_a_typed_answer_and_reports_the_outc
     .unwrap();
     assert!(paired);
     let output = String::from_utf8(output).unwrap();
+    let hint = "Build box still has this computer as paired. Run this there, then pair again there: ck callosum unpair 33333333333333333333333333333333";
+    assert!(
+        output.starts_with(&format!("Waiting for the other computer…\n{hint}\n")),
+        "{output}"
+    );
+    assert_eq!(output.matches(hint).count(), 1, "{output}");
+    assert!(output.contains("Connecting…"), "{output}");
     assert!(output.contains("Code: 082 917"), "{output}");
     assert!(
         output.contains("Paired with Build box on this computer."),
@@ -382,6 +391,10 @@ async fn pair_computer_prints_the_code_takes_a_typed_answer_and_reports_the_outc
     );
     assert_eq!(
         calls[2],
+        ("callosum.devices_read".to_string(), serde_json::json!({}))
+    );
+    assert_eq!(
+        calls[3],
         (
             "callosum.pairing_computer_confirm".to_string(),
             serde_json::json!({"window_id": 4294967297_i64, "match": true, "allow_remote_pairing": true, "allow_introductions": true})

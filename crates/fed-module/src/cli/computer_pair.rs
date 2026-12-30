@@ -206,7 +206,9 @@ pub(crate) async fn pair_computer(
         .ok_or_else(|| CliError::new(EXIT_FAILURE, "Connected Devices returned no window id"))?;
     let mut events = ops.watch(window_id).await.map_err(ops_error)?;
     let mut asked = false;
+    let mut showed_paired_hint = false;
     let mut last = String::new();
+    let waiting = "Waiting for the other computer…";
     // This computer's other computers. It introduces the new one to them.
     let mut others = Vec::new();
     let mut question = Some(Question::Match);
@@ -280,6 +282,33 @@ pub(crate) async fn pair_computer(
             return Ok(false);
         };
         let state = event["state"].as_str().unwrap_or_default().to_string();
+        // A hint can arrive without a change of state, including on the first notice.
+        if !showed_paired_hint
+            && event["peer_still_paired"] == true
+            && matches!(state.as_str(), "waiting_for_device" | "connecting")
+        {
+            if last != "waiting_for_device" {
+                writeln!(output, "{waiting}").map_err(io)?;
+            }
+            let devices = ops
+                .call("callosum.devices_read", serde_json::json!({}))
+                .await;
+            if let Some(own) = devices.as_ref().ok().and_then(|devices| {
+                devices["self"]["fingerprint"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+            }) {
+                writeln!(output, "{name} still has this computer as paired. Run this there, then pair again there: ck callosum unpair {own}").map_err(io)?;
+            } else {
+                writeln!(output, "{name} still has this computer as paired. Unpair this computer there, then pair again there.").map_err(io)?;
+            }
+            output.flush().map_err(io)?;
+            showed_paired_hint = true;
+            if state == "waiting_for_device" {
+                last = state;
+                continue;
+            }
+        }
         if state == last {
             continue;
         }
@@ -288,9 +317,7 @@ pub(crate) async fn pair_computer(
             others.clone_from(also);
         }
         match state.as_str() {
-            "waiting_for_device" => {
-                writeln!(output, "Waiting for the other computer…").map_err(io)?
-            }
+            "waiting_for_device" => writeln!(output, "{waiting}").map_err(io)?,
             "connecting" => writeln!(output, "Connecting…").map_err(io)?,
             "code" if !asked => {
                 asked = true;

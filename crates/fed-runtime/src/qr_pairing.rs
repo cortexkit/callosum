@@ -711,6 +711,9 @@ pub(crate) async fn accept_direct<S: AsyncRead + AsyncWrite + Unpin>(
             return Ok(DirectAccepted::Unpaired(Box::new(handshake)));
         }
         if !pinned {
+            if let Some((hub, _)) = cpair {
+                hub.note_refused_session(key);
+            }
             return Err(AcceptError::Unknown(key));
         }
         let noise = handshake

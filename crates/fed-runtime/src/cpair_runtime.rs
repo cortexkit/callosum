@@ -29,7 +29,7 @@ use fed_core::{
         CONFIRM_DEADLINE_MS, CPAIR_HEADER_MAX, MESSAGE_1_LEN,
     },
     identity::{DeviceKeypair, PublicKey},
-    pairing::display_safe,
+    pairing::{authenticate_plain_message1, display_safe},
     transport::{NoiseSession, RecordReader, TransportError},
 };
 use serde::Serialize;
@@ -92,8 +92,17 @@ const PEER_READ_BUDGET: Duration = Duration::from_secs(2);
 pub enum WatchState {
     /// No attempt is in progress: the dialer has nothing to reach yet, or
     /// the acceptor waits for the other computer to dial.
-    WaitingForDevice,
-    /// An attempt is under way but no code is shown yet.
+    WaitingForDevice {
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        peer_still_paired: bool,
+    },
+    /// A dial is under way but the target has not answered the pairing handshake.
+    #[serde(rename = "connecting")]
+    Dialing {
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        peer_still_paired: bool,
+    },
+    /// The pairing handshake succeeded but no code is shown yet.
     Connecting,
     /// The code to compare, rendered `NNN NNN`, and when the confirmation
     /// deadline ends: 120 s after the claim, and after the first yes 120 s after
@@ -150,6 +159,20 @@ pub struct OtherComputer {
 }
 
 impl WatchState {
+    const WAITING: Self = Self::WaitingForDevice {
+        peer_still_paired: false,
+    };
+
+    pub(crate) fn for_watch(&self) -> Self {
+        match self {
+            // Without a hint, both stages of connecting are the same notice.
+            Self::Dialing {
+                peer_still_paired: false,
+            } => Self::Connecting,
+            state => state.clone(),
+        }
+    }
+
     fn failed(reason: &str) -> Self {
         Self::Failed {
             reason: reason.into(),
@@ -216,7 +239,7 @@ impl WatchState {
     pub fn from_window(row: &CpairWindow) -> Self {
         let detail = || row.end_detail.clone().unwrap_or_else(|| "here".into());
         match row.state {
-            CpairState::Open => Self::WaitingForDevice,
+            CpairState::Open => Self::WAITING,
             CpairState::Held | CpairState::Owned | CpairState::Consumed => Self::Connecting,
             CpairState::Granted
                 if row.end_detail.as_deref() == Some(crate::store::GRANT_WITHDRAWN) =>
@@ -294,6 +317,44 @@ struct LiveWindow {
 }
 
 impl LiveWindow {
+    fn note_paired_session(&self, now: u64) {
+        self.status.send_if_modified(|state| {
+            if self.cancel.is_cancelled() || now >= self.window.expires_at_ms {
+                return false;
+            }
+            match state {
+                WatchState::WaitingForDevice { peer_still_paired }
+                | WatchState::Dialing { peer_still_paired } => {
+                    !std::mem::replace(peer_still_paired, true)
+                }
+                _ => false,
+            }
+        });
+    }
+
+    // Keep an observed session dial across retries that have not yet reached
+    // the other computer. A completed pairing handshake publishes Connecting.
+    fn publish_dial_status(&self, dialing: bool) {
+        self.status.send_if_modified(|state| {
+            let peer_still_paired = match state {
+                WatchState::WaitingForDevice { peer_still_paired }
+                | WatchState::Dialing { peer_still_paired } => *peer_still_paired,
+                WatchState::Connecting => false,
+                _ => return false,
+            };
+            let next = if dialing {
+                WatchState::Dialing { peer_still_paired }
+            } else {
+                WatchState::WaitingForDevice { peer_still_paired }
+            };
+            if *state == next {
+                return false;
+            }
+            *state = next;
+            true
+        });
+    }
+
     /// The token that ends the wait of a relay grant that just came. The grant
     /// before it stops waiting: the dialer asks for a new pipe only after it
     /// gave up the old one.
@@ -817,7 +878,7 @@ impl CpairHub {
             // A newer window is live; this one already ended in the store.
             return;
         }
-        let (status, _) = watch::channel(WatchState::WaitingForDevice);
+        let (status, _) = watch::channel(WatchState::WAITING);
         // Shutdown cancels every window's token, so each pairing task sees
         // shutdown the way it sees the window being replaced or cancelled.
         let cancel = match self.config.get() {
@@ -1011,6 +1072,18 @@ impl CpairHub {
         }
     }
 
+    /// An ordinary handshake proved the key but was refused without a reply.
+    pub(crate) fn note_refused_session(&self, key: PublicKey) {
+        let live = self
+            .live()
+            .values()
+            .find(|live| live.window.target == key)
+            .cloned();
+        if let Some(live) = live {
+            live.note_paired_session(self.clock_ms());
+        }
+    }
+
     /// Publish how the store says the window ended, and forget it.
     async fn publish_end(self: &Arc<Self>, id: i64) {
         let ended = self.read_window_end(id).await;
@@ -1049,7 +1122,7 @@ impl CpairHub {
         if let Some(live) = self.live_window(id) {
             let attempts = live.attempts.lock().unwrap_or_else(|p| p.into_inner());
             if *attempts == attempt {
-                live.status.send_replace(WatchState::WaitingForDevice);
+                live.status.send_replace(WatchState::WAITING);
             }
         }
     }
@@ -1063,7 +1136,7 @@ impl CpairHub {
             Some(Ok(Some(_))) => {
                 // An attempt ended without ending the window (a hold that
                 // lapsed): back to waiting.
-                self.publish(id, WatchState::WaitingForDevice);
+                self.publish(id, WatchState::WAITING);
                 return;
             }
             _ => WatchState::Expired { by: "here".into() },
@@ -1283,7 +1356,18 @@ impl CpairHub {
                     return Ok((carrier, noise, accepted));
                 }
                 Ok(CpairTrial::RefusedAccountDevice) => {}
-                Ok(CpairTrial::Refused) => return Err(failed("handshake_refused")),
+                Ok(CpairTrial::Refused) => {
+                    // The grant selects the window, but only a complete ordinary
+                    // handshake message proves that its target sent a session dial.
+                    if authenticate_plain_message1(&message1, keypair.clone()).is_ok_and(
+                        |handshake| {
+                            handshake.is_some_and(|hs| hs.initiator_static == live.window.target)
+                        },
+                    ) {
+                        live.note_paired_session(self.clock_ms());
+                    }
+                    return Err(failed("handshake_refused"));
+                }
                 Err(_) => return Err(failed("handshake_timed_out")),
             }
             #[cfg(test)]
@@ -2477,7 +2561,7 @@ async fn dial_loop(hub: Arc<CpairHub>, live: Arc<LiveWindow>) {
         let relay_due = config.relay_control.is_some()
             && last_relay.is_none_or(|at| at.elapsed() >= RELAY_RETRY);
         if !candidates.is_empty() || relay_due {
-            hub.publish(id, WatchState::Connecting);
+            live.publish_dial_status(true);
         }
         // Setup gives way at once to the window ending (or shutdown).
         let dialed = tokio::select! {
@@ -2487,11 +2571,12 @@ async fn dial_loop(hub: Arc<CpairHub>, live: Arc<LiveWindow>) {
         // The other way was dropped with the pass, so no second session can
         // reach an attempt while this one runs.
         if let Some((via, (stream, noise))) = dialed {
+            hub.publish(id, WatchState::Connecting);
             if attempt(&hub, &live.window, via, stream, noise).await == SessionResult::Owned {
                 return;
             }
         }
-        hub.publish(id, WatchState::WaitingForDevice);
+        live.publish_dial_status(false);
         tokio::select! {
             () = live.cancel.cancelled() => return,
             () = tokio::time::sleep(DIAL_RETRY) => {}

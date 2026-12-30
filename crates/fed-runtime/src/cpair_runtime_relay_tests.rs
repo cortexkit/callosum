@@ -247,12 +247,63 @@ async fn the_relay_wins_while_a_direct_handshake_hangs() {
 async fn the_relay_wins_after_a_direct_connection_that_had_the_hold() {
     let (a, b, mut requests) = pair_with_relay().await;
     let id_b = b.open(a.key()).id;
+    let stranger = DeviceKeypair::generate().unwrap();
+    for (from, expected) in [(&stranger, false), (&*a.keypair, true)] {
+        let (relay, _task) = stand_in_relay().await;
+        b.hub
+            .accept_relay_grant(relay_ticket(relay, PipeSide::B, a.key()), a.key());
+        let ticket = relay_ticket(relay, PipeSide::A, b.key());
+        let mut pipe = shared_pipe(&signing(&a.keypair), b.key(), &ticket, &a.store, HANG_GUARD)
+            .await
+            .unwrap();
+        let message = recorded_ik_message_1(from, b.key(), true).await;
+        send_record(&mut pipe, &message).await;
+        let mut byte = [0; 1];
+        match tokio::time::timeout(HANG_GUARD, pipe.read(&mut byte))
+            .await
+            .unwrap()
+        {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            reply => panic!("expected a silent close, got {reply:?}"),
+        }
+        assert_eq!(
+            b.status(id_b),
+            WatchState::WaitingForDevice {
+                peer_still_paired: expected
+            }
+        );
+    }
     let direct = hold_directly(&a, &b).await;
+    b.wait_status(id_b, |state| *state == WatchState::Connecting)
+        .await;
     let id_a = start_dialing(&a, b.key(), Vec::new());
+    a.wait_status(id_a, |state| matches!(state, WatchState::Dialing { .. }))
+        .await;
+    let mut stale_session = TcpStream::connect(a.addr).await.unwrap();
+    let message = recorded_ik_message_1(&b.keypair, a.key(), true).await;
+    send_record(&mut stale_session, &message).await;
+    assert_eq!(
+        read_to_close(&mut stale_session, HANG_GUARD).await,
+        Some(vec![])
+    );
+    assert_eq!(
+        a.status(id_a),
+        WatchState::Dialing {
+            peer_still_paired: true
+        }
+    );
     grant_one_pipe(&a, &b, &mut requests).await;
     hold_waits_settle_at(&b, 1).await;
     assert_eq!(b.window(id_b).state, CpairState::Held);
     drop(direct);
+    let code = a
+        .wait_status(id_a, |state| matches!(state, WatchState::Code { .. }))
+        .await;
+    assert!(serde_json::to_value(code)
+        .unwrap()
+        .get("peer_still_paired")
+        .is_none());
     finish_pairing(&a, id_a, &b, id_b).await;
     assert!(requests.recv().now_or_never().is_none());
 }
