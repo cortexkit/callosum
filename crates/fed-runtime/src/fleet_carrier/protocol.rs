@@ -138,6 +138,19 @@ pub(super) fn decode_record(container: &[u8]) -> Option<Record> {
     decode_any(container).filter(|record| record.kind() != Kind::Result)
 }
 
+/// Device and tap signatures name a fingerprint. A computer signature names a box instead.
+pub(super) fn device_signer(container: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Outer {
+        signer: Signer,
+    }
+    let outer: Outer = serde_json::from_slice(container).ok()?;
+    match outer.signer {
+        Signer::Device { fingerprint } if id_hex(&fingerprint, 64) => Some(fingerprint),
+        _ => None,
+    }
+}
+
 /// A signed container from a guard's `containers_b64url`, with its record. `None`
 /// for an entry that no container can have been.
 pub(super) fn decode_held(entry: &serde_json::Value) -> Option<(Vec<u8>, Record)> {

@@ -248,6 +248,7 @@ const PERMISSION_RECOVERY_SCHEMA: u32 = 125;
 const REMOVAL_OTHER_SCHEMA: u32 = 126;
 const KEPT_SETTINGS_SCHEMA: u32 = 127;
 const OWN_APP_KEYS_SCHEMA: u32 = 128;
+const FLEET_SEEN_SIGNER_SCHEMA: u32 = 129;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -2723,7 +2724,7 @@ mod fleet_settings;
 mod permission_recovery;
 pub use fleet_carrier::{
     FleetDenyWrite, FleetPublication, FleetRecordKeys, FleetRemoval, FleetReportWrite, QueuedDeny,
-    SeenFleetContainer,
+    SeenFleetContainer, SeenFleetRecord,
 };
 pub use fleet_settings::{FleetSetting, FleetSettingRank};
 pub use permission_recovery::{

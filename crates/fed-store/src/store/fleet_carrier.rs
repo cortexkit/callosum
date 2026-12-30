@@ -9,6 +9,14 @@ pub struct SeenFleetContainer<'a> {
     pub key: &'a str,
     pub outcome: &'a str,
     pub record: Option<(&'a str, &'a str, &'a str, &'a [u8])>,
+    pub signer_fingerprint: Option<&'a str>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SeenFleetRecord {
+    pub record: Vec<u8>,
+    pub outcome: String,
+    pub signer_fingerprint: Option<String>,
 }
 
 /// A revoke, deny or lift that this computer has seen on a hub of its group.
@@ -258,14 +266,16 @@ impl FedStore {
             let mut changed = 0;
             {
                 let mut accepted = tx.prepare(
-                    "INSERT INTO fleet_containers_seen (fleet_id, container_hash, bucket_key, outcome, record_id, record_digest, issuer, record)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    "INSERT INTO fleet_containers_seen (fleet_id, container_hash, bucket_key, outcome, record_id, record_digest, issuer, record, signer_fingerprint)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                      ON CONFLICT(fleet_id, container_hash) DO UPDATE SET
                         outcome = excluded.outcome, bucket_key = excluded.bucket_key,
                         record_id = COALESCE(record_id, excluded.record_id),
                         record_digest = COALESCE(record_digest, excluded.record_digest),
-                        issuer = COALESCE(issuer, excluded.issuer), record = COALESCE(record, excluded.record)
-                     WHERE outcome != excluded.outcome OR bucket_key != excluded.bucket_key",
+                         issuer = COALESCE(issuer, excluded.issuer), record = COALESCE(record, excluded.record),
+                         signer_fingerprint = COALESCE(signer_fingerprint, excluded.signer_fingerprint)
+                      WHERE outcome != excluded.outcome OR bucket_key != excluded.bucket_key
+                         OR (signer_fingerprint IS NULL AND excluded.signer_fingerprint IS NOT NULL)",
                 )?;
                 // A copy in another record's place says nothing about the
                 // same container in its own.
@@ -276,7 +286,7 @@ impl FedStore {
                 for row in seen {
                     changed += match row.record {
                         Some((id, digest, issuer, record)) => accepted.execute(rusqlite::params![
-                            fleet, row.hash, row.key, row.outcome, id, digest, issuer, record
+                            fleet, row.hash, row.key, row.outcome, id, digest, issuer, record, row.signer_fingerprint
                         ])?,
                         None => refused
                             .execute(rusqlite::params![fleet, row.hash, row.key, row.outcome])?,
@@ -496,13 +506,15 @@ impl FedStore {
         fleet: &str,
         id: &str,
         digest: &str,
-    ) -> Result<Option<(Vec<u8>, String)>, StoreError> {
+    ) -> Result<Option<SeenFleetRecord>, StoreError> {
         self.store.with_read(|conn| {
             conn.query_row(
-                "SELECT record, outcome FROM fleet_containers_seen
+                "SELECT record, outcome, signer_fingerprint FROM fleet_containers_seen
                  WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3 AND (delivered_at_ms IS NOT NULL OR outcome IN ('deliver', 'signer_unknown', 'issued_in_future', 'not_addressed', 'published_local'))
                  ORDER BY (delivered_at_ms IS NOT NULL) DESC, (outcome = 'deliver') DESC, container_hash LIMIT 1",
-                rusqlite::params![fleet, id, digest], |row| Ok((row.get(0)?, row.get(1)?)),
+                rusqlite::params![fleet, id, digest], |row| Ok(SeenFleetRecord {
+                    record: row.get(0)?, outcome: row.get(1)?, signer_fingerprint: row.get(2)?,
+                }),
             ).optional()
         })
     }

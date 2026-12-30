@@ -244,6 +244,7 @@ impl FleetCarrier {
                 if changed {
                     self.signal();
                     self.want_records();
+                    self.lines_wanted.notify_one();
                 }
             }
             tokio::select! {

@@ -310,7 +310,7 @@ async fn fleet_record_shown_vectors_match_production() {
             .store
             .fleet_record_from_bucket(FLEET, &id(&record), &digest)
             .unwrap()
-            .is_none_or(|(_, outcome)| outcome != "deliver")
+            .is_none_or(|seen| seen.outcome != "deliver")
     })
     .await;
     assert_eq!(

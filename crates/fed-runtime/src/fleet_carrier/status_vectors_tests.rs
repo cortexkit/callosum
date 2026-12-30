@@ -774,14 +774,176 @@ async fn fleet_carrier_status_vectors_v1_1_match_production() {
 
 #[tokio::test]
 async fn fleet_carrier_status_vectors_v1_2_match_production() {
+    check_status_vector_bytes(
+        status_samples_with_daemon_settings("fleet-record-status-v1.2").await,
+        "FLEET_RECORD_STATUS_V1_2_VECTOR_OUTPUT",
+    );
+}
+
+async fn status_samples_with_daemon_settings(version: &str) -> Value {
     let mut samples = fleet_record_status_samples(true).await;
     before_guards_read_status(&mut samples);
-    samples["version"] = json!("fleet-record-status-v1.2");
+    samples["version"] = json!(version);
     samples["cases"]
         .as_array_mut()
         .unwrap()
         .extend(daemon_setting_status_samples().await);
-    check_status_vector_bytes(samples, "FLEET_RECORD_STATUS_V1_2_VECTOR_OUTPUT");
+    samples
+}
+
+#[tokio::test]
+async fn fleet_carrier_status_vectors_v1_3_match_production() {
+    let mut samples = status_samples_with_daemon_settings("fleet-record-status-v1.3").await;
+    samples["cases"]
+        .as_array_mut()
+        .unwrap()
+        .extend(remote_signer_status_samples().await);
+    check_status_vector_bytes(samples, "FLEET_RECORD_STATUS_V1_3_VECTOR_OUTPUT");
+}
+
+async fn remote_signer_status_samples() -> Vec<Value> {
+    use super::lanes_tests::until;
+
+    let mut fixture = Fixture::new();
+    let peer = SigningKey::from_bytes(&[33; 32]);
+    configure_carrier(
+        &mut fixture,
+        OTHER,
+        peer.verifying_key().to_bytes(),
+        Arc::new(Members::default()),
+    );
+    let device = p256::ecdsa::SigningKey::from_slice(&[42; 32]).unwrap();
+    let point = device.verifying_key().to_encoded_point(false);
+    let signer = fingerprint(point.as_bytes());
+    fixture
+        .carrier
+        .store
+        .local_approval_key_register(
+            None,
+            ApprovalKey::parse(point.as_bytes()).unwrap(),
+            || TIME - 1,
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+    let record = grant(32, &[SELF, OTHER], ISSUER);
+    stage_record(&fixture, &record, &device);
+
+    let carrier = &fixture.carrier;
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(carrier.clone().run(stop.clone()));
+    let lookup = lookup(&record);
+    let id = lookup["id"].as_str().unwrap();
+    let digest = lookup["digest"].as_str().unwrap();
+    until("the signed record was seen", || {
+        carrier
+            .store
+            .fleet_record_from_bucket(FLEET, id, digest)
+            .unwrap()
+            .is_some()
+    })
+    .await;
+
+    let mut app = Client::new(&fixture, "direct").await;
+    let mut watch = Client::new(&fixture, "direct").await;
+    let request = request(STATUS_WATCH, vec![lookup.clone()]);
+    let watch_id = watch.send(&request).await;
+    let initial = watch.notice(watch_id).await;
+    let missing = app.status_case("remote_signers_not_written", &record).await;
+    assert_target(&missing, 1, OTHER, "unconfirmed", None);
+    assert_eq!(initial, missing["reply"]);
+    let mut cases = vec![missing];
+    let signers_key = format!("signers.{OTHER}");
+    let known = json!({"signers":[signer]}).to_string();
+    let mut revision = None;
+    let empty = r#"{"signers":[]}"#;
+    for (name, value, state, reason, notice) in [
+        (
+            "remote_signer_unknown",
+            empty,
+            "waiting",
+            Some("signer_unknown"),
+            true,
+        ),
+        (
+            "remote_signer_now_known",
+            known.as_str(),
+            "unconfirmed",
+            None,
+            true,
+        ),
+        (
+            "remote_signers_overflow",
+            r#"{"signers":null}"#,
+            "unconfirmed",
+            None,
+            false,
+        ),
+        (
+            "remote_signer_unknown_again",
+            empty,
+            "waiting",
+            Some("signer_unknown"),
+            true,
+        ),
+        (
+            "remote_signers_malformed",
+            r#"{"signers":[1]}"#,
+            "unconfirmed",
+            None,
+            true,
+        ),
+        (
+            "remote_signers_before_confirmation",
+            empty,
+            "waiting",
+            Some("signer_unknown"),
+            true,
+        ),
+    ] {
+        fixture
+            .bucket
+            .write(FLEET, Bucket::Results, &signers_key, value.into(), revision)
+            .unwrap();
+        revision = fixture
+            .bucket
+            .get(FLEET, Bucket::Results, &signers_key)
+            .await
+            .unwrap()
+            .map(|entry| entry.revision);
+        until("the signers line was seen", || {
+            let link = fixture.bucket.link(FLEET);
+            carrier
+                .signer_lines_over(link.as_ref())
+                .and_then(|lines| lines.revision(OTHER))
+                == revision
+        })
+        .await;
+        let mut case = app.status_case(name, &record).await;
+        assert_target(&case, 1, OTHER, state, reason);
+        case["signers_line"] = json!({"key": signers_key, "value": value});
+        if notice {
+            let update = watch.notice(watch_id).await;
+            assert_eq!(update, case["reply"], "{name}");
+            case["watch"] = json!({"request": request, "notice": update});
+        }
+        cases.push(case);
+    }
+
+    stage_result(&fixture, &peer, &record, State::Applied, None);
+    let update = watch.notice(watch_id).await;
+    let mut confirmed = app
+        .status_case("remote_result_wins_over_signers", &record)
+        .await;
+    assert_target(&confirmed, 1, OTHER, "applied", None);
+    assert_eq!(update, confirmed["reply"]);
+    confirmed["watch"] = json!({"request": request, "notice": update});
+    cases.push(confirmed);
+    watch.module.shutdown().await;
+    app.module.shutdown().await;
+    stop.cancel();
+    task.await.unwrap();
+    cases
 }
 
 async fn daemon_setting_status_samples() -> Vec<Value> {

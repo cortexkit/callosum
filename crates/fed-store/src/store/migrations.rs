@@ -2834,6 +2834,10 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             END;
         ",
     },
+    Migration {
+        version: FLEET_SEEN_SIGNER_SCHEMA,
+        statements: "ALTER TABLE fleet_containers_seen ADD COLUMN signer_fingerprint TEXT;",
+    },
 ];
 
 /// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store
@@ -2877,6 +2881,10 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
     HarmlessStep {
         version: OWN_APP_KEYS_SCHEMA,
         because: "Older programs ignore the record-only keys and their bytes never enter the legacy key book. Triggers preserve the cutoff when an older program ends a key by removing its computer's app permission.",
+    },
+    HarmlessStep {
+        version: FLEET_SEEN_SIGNER_SCHEMA,
+        because: "Older programs name the columns they write and never change which container a row describes. If they insert a row, the signer is unknown until a newer program sees the signed container. The column explains status and changes no permission decision.",
     },
 ];
 

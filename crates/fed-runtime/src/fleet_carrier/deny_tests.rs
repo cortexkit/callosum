@@ -733,6 +733,7 @@ async fn fleet_carrier_only_a_lift_can_wait_for_a_deny() {
                         hash: "lift",
                         key: "lift.2",
                         outcome: "deliver",
+                        signer_fingerprint: None,
                         record: Some((
                             &id(&record),
                             &record.canonical_digest().unwrap(),
