@@ -209,7 +209,9 @@ def check_build_paths(executable, checkout):
 
 
 def verify_version(executable, version, revision, label):
-    reported = subprocess.check_output([str(executable), "--version"], text=True, timeout=15).strip()
+    # Rosetta translates the whole Intel program at its first start on an Arm Mac,
+    # which takes about 20 seconds on GitHub's runners.
+    reported = subprocess.check_output([str(executable), "--version"], text=True, timeout=120).strip()
     if reported != f"{BINARY} {version} ({reported_commit(revision)})":
         raise ValueError(f"{label}: unexpected --version for {version} at {revision}: {reported!r}")
     print(f"{label}: {reported}")
