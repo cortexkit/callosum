@@ -44,7 +44,7 @@ pub(in crate::runtime) struct FinalizeRetries(Mutex<RetryState>);
 #[derive(Default)]
 struct RetryState {
     role_revision: Option<u64>,
-    logged: BTreeSet<String>,
+    logged: BTreeSet<(&'static str, String)>,
     schedule: Option<Schedule>,
 }
 
@@ -57,7 +57,6 @@ enum Schedule {
     },
 }
 
-#[derive(Debug)]
 enum Reason {
     Provider(ProviderError),
     OwnHubMissing,
@@ -113,17 +112,34 @@ impl Failure {
         }
     }
 
-    fn reason_key(&self) -> String {
-        // Details such as a new hold deadline are not new reasons to warn.
+    /// One lowercase word, as a log line may carry it in public. Details such as
+    /// a new hold deadline are left out: they are no new reason to warn.
+    fn reason_word(&self) -> &str {
         match &self.reason {
             Reason::Provider(
                 ProviderError::Refused { code, .. }
                 | ProviderError::NotSent(Some(code))
                 | ProviderError::Unclear(Some(code)),
-            ) => {
-                format!("{:?}: {code:?}", self.program)
-            }
-            reason => format!("{:?}: {reason:?}", self.program),
+            ) => code,
+            Reason::Provider(ProviderError::Unavailable) => "unavailable",
+            Reason::Provider(ProviderError::Unsupported) => "unsupported",
+            Reason::Provider(ProviderError::InvalidRequest) => "invalid_request",
+            Reason::Provider(ProviderError::MalformedReply) => "malformed_reply",
+            Reason::Provider(ProviderError::NotSent(None)) => "not_sent",
+            Reason::Provider(ProviderError::Unclear(None)) => "unclear",
+            Reason::OwnHubMissing => "own_hub_missing",
+            Reason::OwnHubChanged => "own_hub_changed",
+            Reason::OwnHubNotLinked => "own_hub_not_linked",
+            Reason::SaveUnconfirmed => "save_unconfirmed",
+            Reason::ReadUnavailable => "read_unavailable",
+        }
+    }
+
+    fn module_name(&self) -> &'static str {
+        match self.program {
+            Some(Program::Bus) => "ckbus",
+            Some(Program::Ento) => "entorhinal",
+            None => "callosum",
         }
     }
 }
@@ -256,9 +272,10 @@ impl Finalize {
             return None;
         }
         if let Attempt::Pending(failure) = answer {
-            let reason = failure.reason_key();
-            if failure.permanent && state.logged.insert(reason.clone()) {
-                tracing::warn!(target: "runtime", %reason, "main computer leave remains pending");
+            let (module_name, reason) = (failure.module_name(), failure.reason_word());
+            if failure.permanent && state.logged.insert((module_name, reason.to_owned())) {
+                tracing::warn!(target: "runtime", module_name, reason,
+                    "leaving the unfinished join with a main computer can't be completed yet");
             }
         }
         if !self.is_latest(&state) {
