@@ -661,6 +661,48 @@ fn vault_recorded_identity_missing_refuses_instead_of_minting() {
         Some(old.public().to_hex())
     );
 }
+
+#[tokio::test]
+async fn start_anew_first_start_key_is_a_stranger_to_the_old_paired_computer() {
+    let starting_over = Harness::new();
+    let paired_computer = Harness::new();
+    let old = Arc::new(DeviceKeypair::generate().unwrap());
+    let fresh = starting_over.start().unwrap().keypair();
+    let receiver = paired_computer.stored_identity();
+    let limits = crate::qr_pairing::TrialLimits::default();
+    let pins = [old.public()];
+    for (outgoing, known) in [(old, true), (fresh, false)] {
+        let (mut client, server) = tokio::io::duplex(8192);
+        let (initiator, responder) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                tokio::join!(
+                    fed_core::transport::initiate(&mut client, outgoing.clone(), receiver.public()),
+                    async {
+                        let mut server = server;
+                        crate::qr_pairing::accept(
+                            &mut server,
+                            &receiver,
+                            &pins,
+                            paired_computer.store.clone(),
+                            "127.0.0.1:1234".parse().unwrap(),
+                            &limits,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        if known {
+            assert!(initiator.is_ok() && responder.is_ok());
+        } else {
+            assert!(
+                matches!(responder, Err(crate::qr_pairing::AcceptError::Unknown(key)) if key == outgoing.public())
+            );
+            assert!(initiator.is_err());
+        }
+    }
+}
 #[test]
 fn vault_attestation_list_failure_never_creates_identity() {
     let h = Harness::new();
@@ -698,8 +740,8 @@ async fn vault_unavailable_start_waits_reports_safe_health_then_recovers() {
 /// creates nothing, says what helps, and goes on by itself once the right one is back.
 #[tokio::test(start_paused = true)]
 async fn a_start_waits_until_this_computers_own_identity_is_back() {
-    const MISSING: &str = "This computer's identity isn't in the Credential Vault any more, so no device can connect. Put the vault's data from before back.";
-    const ANOTHER: &str = "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back.";
+    const MISSING: &str = "This computer's identity isn't in the Credential Vault any more, so no device can connect. Put the vault's data from before back. If you don't have it, run ck callosum start-anew.";
+    const ANOTHER: &str = "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back. If you don't have it, run ck callosum start-anew.";
     let original = DeviceKeypair::generate().unwrap();
     let own = original.secret_bytes().unwrap().to_vec();
     let mut other_ed25519 = own.clone();
@@ -707,6 +749,7 @@ async fn a_start_waits_until_this_computers_own_identity_is_back() {
     let another = DeviceKeypair::generate().unwrap().secret_bytes().unwrap();
     for (found, code, sentence) in [
         (None, "identity_missing", MISSING),
+        (Some(vec![0]), "identity_missing", MISSING),
         (
             Some(another.to_vec()),
             "identity_of_another_computer",

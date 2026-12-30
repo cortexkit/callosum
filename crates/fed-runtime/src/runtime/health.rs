@@ -35,11 +35,11 @@ impl IdentityBoot {
                 causes::vault_too_old(),
             )),
             Self::Missing => Some(HealthReason::new(
-                "This computer's identity isn't in the Credential Vault any more, so no device can connect. Put the vault's data from before back.",
+                "This computer's identity isn't in the Credential Vault any more, so no device can connect. Put the vault's data from before back. If you don't have it, run ck callosum start-anew.",
                 causes::identity_missing(),
             )),
             Self::OfAnotherComputer => Some(HealthReason::new(
-                "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back.",
+                "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back. If you don't have it, run ck callosum start-anew.",
                 causes::identity_of_another_computer(),
             )),
         }

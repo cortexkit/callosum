@@ -160,9 +160,9 @@ define_causes! {
     identity_in_two_places() => SETTINGS,
         "Another computer runs with the same identity, usually after a home folder was copied. Devices reach now one, now the other. Stop CortexKit on one of the two.";
     identity_missing() => NOT_FOUND,
-        "The vault doesn't have this computer's key any more, so no paired device can connect. Put the vault's earlier data back.";
+        "The vault doesn't have this computer's identity any more, so no paired device can connect. Put the vault's earlier data back. If you don't have it, run ck callosum start-anew.";
     identity_of_another_computer() => SETTINGS,
-        "The vault's data is from another computer, so no paired device can connect. Put this computer's own vault data back.";
+        "The vault's data is from another computer, so no paired device can connect. Put this computer's own vault data back. If you don't have it, run ck callosum start-anew.";
     identity_waiting() => WAIT,
         "The vault hasn't answered yet, so this computer's key isn't loaded and no device can connect.";
     internal_fault() => DEFECT,

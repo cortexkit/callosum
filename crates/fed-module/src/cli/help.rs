@@ -323,6 +323,11 @@ Use the device's name or full fingerprint."),
 Use the permissions for all your computers on this computer without waiting for the others.
 What you took away on another computer meanwhile is allowed on this computer again until that computer is on.
 The CortexKit service asks you to verify it's you."),
+        ("start-anew", _) => ("start-anew", "
+
+ Start over if this computer's identity is missing from Credential Vault.
+ The vault asks whether it's you. This computer gets a new identity and you
+ must pair its devices again. The old files are kept in a separate folder."),
         ("keep-as-new", _) => ("keep-as-new", "
 
 Keep this computer as a new one when another computer of your account replaced it.
@@ -447,6 +452,7 @@ More commands:
   fingerprint   Show this computer's fingerprint.
   join          Used by ck account when it adds this computer to your account.
   keep-as-new   Keep a replaced computer as new. This can delete Fonsos and chats.
+  start-anew    Start over if this computer's identity is missing.
   login         Repair this computer's sign-in with a device token you already have.
   peer          Give a paired device another permission group.
   remote-pair   Add a phone or Alfonso to another of your computers from here.

@@ -27,6 +27,7 @@ mod keep_as_new;
 pub(crate) mod qr_pair;
 mod remote_pair_ops;
 mod secret_ops;
+mod start_anew;
 mod unpair_device;
 mod verify_you;
 
@@ -175,6 +176,7 @@ fn dispatch(args: &[OsString], json: bool) -> Result<(), CliError> {
         "vault-hold" => remote_pair_ops::run_vault_hold(args),
         "use-shared-permissions" => cmd_use_shared_permissions(args),
         "keep-as-new" => keep_as_new::run(args, json),
+        "start-anew" => start_anew::run(args),
         "share" => computer_pair::run_share(args),
         "hub" => computer_pair::run_hub(args, json),
         "introduce" => introduce::run(args),

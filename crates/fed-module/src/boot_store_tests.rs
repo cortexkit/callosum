@@ -37,7 +37,7 @@ async fn boot_store_open_leaves_the_async_worker_free() {
     });
 
     let machine_id = MachineId::parse("fedcba9876543210fedcba9876543210").unwrap();
-    let store = open_boot_store_off_worker(descriptor(&root), Some(machine_id.clone()))
+    let store = open_boot_store_off_worker(descriptor(&root), Some(machine_id.clone()), None)
         .await
         .unwrap();
     ping.await.unwrap();
@@ -93,14 +93,14 @@ async fn a_damaged_store_differs_from_one_of_a_newer_version() {
     let garbage = vec![0x5a_u8; 8192];
     std::fs::write(&path, &garbage).unwrap();
     assert!(matches!(
-        open_boot_store_off_worker(descriptor(&root), None).await,
+        open_boot_store_off_worker(descriptor(&root), None, None).await,
         Err(BootStoreError::Damaged(_))
     ));
     assert_eq!(std::fs::read(&path).unwrap(), garbage);
 
     std::fs::remove_file(&path).unwrap();
     drop(
-        open_boot_store_off_worker(descriptor(&root), None)
+        open_boot_store_off_worker(descriptor(&root), None, None)
             .await
             .unwrap(),
     );
@@ -113,7 +113,7 @@ async fn a_damaged_store_differs_from_one_of_a_newer_version() {
         .unwrap();
     drop(connection);
     assert!(matches!(
-        open_boot_store_off_worker(descriptor(&root), None).await,
+        open_boot_store_off_worker(descriptor(&root), None, None).await,
         Err(BootStoreError::Other(_))
     ));
     std::fs::remove_dir_all(root).ok();

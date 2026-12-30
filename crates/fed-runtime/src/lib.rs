@@ -43,6 +43,7 @@ pub const PAIRING_CANDIDATES_READ_OPERATION: &str = "callosum.pairing_candidates
 pub const PAIRING_CANDIDATES_WATCH_OPERATION: &str = "callosum.pairing_candidates_watch";
 /// Local management mutation that removes a peer from the profile and the roster.
 pub const UNPAIR_OPERATION: &str = "callosum.unpair";
+pub const START_ANEW_OPERATION: &str = "callosum.start_anew";
 /// Local management mutation that opens a computer pairing window (fed-wire §3.8).
 pub const PAIRING_COMPUTER_OPEN_OPERATION: &str = "callosum.pairing_computer_open";
 /// Local management watch over one computer pairing window.

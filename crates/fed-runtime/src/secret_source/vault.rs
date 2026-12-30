@@ -1,6 +1,7 @@
 //! Synchronous facade used only from the daemon's blocking secret workflows.
 use cortexkit_claustrum_client::{
-    ClaustrumCredentialResolver, CredentialErrorClass, ModuleSecretError, Secret,
+    ClaustrumCredentialResolver, CredentialErrorClass, ModuleSecretError, ModuleSecretState,
+    ModuleSecretSummary, Secret,
 };
 use std::{
     collections::BTreeMap,
@@ -15,6 +16,8 @@ pub const PUSH_CURRENT: &str = "push-seal.current";
 pub const PUSH_PREFIX: &str = "push-seal.";
 pub const PENDING: &str = "pending-enrollment";
 pub const TRANSITION: &str = "enroll-transition";
+const VAULT_MODULE: &str = "claustrum";
+const SET_ASIDE_CAPABILITY: &str = "module-secret-set-aside/v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VaultError {
@@ -24,6 +27,7 @@ pub enum VaultError {
     Limit,
     TooOld,
     Unavailable,
+    Corrupt,
 }
 impl std::fmt::Display for VaultError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -34,6 +38,7 @@ impl std::fmt::Display for VaultError {
             Self::Limit => "module secret limit",
             Self::TooOld => "vault requires module secrets (claustrum client 0.13.0)",
             Self::Unavailable => "vault unavailable",
+            Self::Corrupt => "module secret unreadable",
         })
     }
 }
@@ -43,6 +48,7 @@ impl From<ModuleSecretError> for VaultError {
             ModuleSecretError::VersionConflict => Self::Conflict,
             ModuleSecretError::Protected => Self::Protected,
             ModuleSecretError::Limit => Self::Limit,
+            ModuleSecretError::Other(error) if error.code() == "corrupt" => Self::Corrupt,
             ModuleSecretError::Other(error) if error.code() == "unknown_method" => Self::TooOld,
             ModuleSecretError::Other(error)
                 if error.class == CredentialErrorClass::CredentialAbsent =>
@@ -70,16 +76,76 @@ pub trait Vault: Send + Sync {
         protected: bool,
     ) -> Result<u64, VaultError>;
     fn delete(&self, name: &str, expected: u64) -> Result<(), VaultError>;
+
+    fn item_summary(&self, name: &str) -> Result<Option<ModuleSecretSummary>, VaultError> {
+        match self.get(name) {
+            Ok(item) => Ok(Some(ModuleSecretSummary {
+                name: name.into(),
+                version: item.version,
+                protected: item.protected,
+                state: ModuleSecretState::Active,
+                updated_at_ms: 0,
+            })),
+            Err(VaultError::Absent) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn supports_set_aside(&self) -> Result<bool, VaultError> {
+        Ok(false)
+    }
+
+    fn set_aside_identity(&self, _expected_version: Option<u64>) -> Result<(), SetAsideError> {
+        Err(SetAsideError::TooOld)
+    }
+}
+
+/// A get failure alone doesn't prove the item is corrupt. The metadata must
+/// confirm it and supply a version that the vault can check before approval.
+pub(super) fn corrupt_identity_version(vault: &dyn Vault) -> Result<u64, VaultError> {
+    match vault.item_summary(IDENTITY)? {
+        Some(item) if item.name == IDENTITY && item.state == ModuleSecretState::Corrupt => {
+            Ok(item.version)
+        }
+        _ => Err(VaultError::Unavailable),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetAsideError {
+    TooOld,
+    Unavailable,
+    Conflict,
+    Protected,
+    Limit,
+    ApprovalDeclined,
+    ApprovalUnavailable,
+}
+
+impl SetAsideError {
+    fn from_code(code: &str) -> Self {
+        match code {
+            "module_secret_version_conflict" => Self::Conflict,
+            "module_secret_protected" => Self::Protected,
+            "module_secret_limit" => Self::Limit,
+            "approval_declined" => Self::ApprovalDeclined,
+            "approval_unavailable" => Self::ApprovalUnavailable,
+            "unknown_method" => Self::TooOld,
+            _ => Self::Unavailable,
+        }
+    }
 }
 
 pub struct LiveVault {
     resolver: ClaustrumCredentialResolver,
+    consumer: Arc<subc_client_rs::SubcConsumer>,
     runtime: tokio::runtime::Handle,
 }
 impl LiveVault {
     pub fn new(consumer: Arc<subc_client_rs::SubcConsumer>) -> Self {
         Self {
-            resolver: ClaustrumCredentialResolver::with_consumer(consumer),
+            resolver: ClaustrumCredentialResolver::with_consumer(Arc::clone(&consumer)),
+            consumer,
             runtime: tokio::runtime::Handle::current(),
         }
     }
@@ -143,6 +209,81 @@ impl Vault for LiveVault {
         self.runtime
             .block_on(self.resolver.module_secret_delete(name, Some(expected)))
             .map_err(|error| live_vault_failure(&log, error))
+    }
+
+    fn item_summary(&self, name: &str) -> Result<Option<ModuleSecretSummary>, VaultError> {
+        let log = VaultCallLog::new(VaultOperation::ModuleSecretList);
+        self.runtime
+            .block_on(self.resolver.module_secret_list())
+            .map(|items| items.into_iter().find(|item| item.name == name))
+            .map_err(|error| live_vault_failure(&log, error))
+    }
+
+    fn supports_set_aside(&self) -> Result<bool, VaultError> {
+        let catalog = self
+            .runtime
+            .block_on(self.consumer.catalog_list())
+            .map_err(|_| VaultError::Unavailable)?;
+        let entry = catalog
+            .modules
+            .into_iter()
+            .find(|entry| {
+                entry.module_id == VAULT_MODULE
+                    && matches!(
+                        entry.state,
+                        None | Some(subc_control::CatalogState::Running)
+                    )
+            })
+            .ok_or(VaultError::Unavailable)?;
+        Ok(entry.capabilities.is_some_and(|caps| {
+            caps.provides
+                .iter()
+                .any(|name| name == SET_ASIDE_CAPABILITY)
+        }))
+    }
+
+    fn set_aside_identity(&self, expected_version: Option<u64>) -> Result<(), SetAsideError> {
+        use std::time::Duration;
+        use subc_client_rs::{CallError, CallOptions};
+        use subc_protocol::RouteTarget;
+
+        // The released vault client does not yet expose set_aside. Use the same
+        // authenticated SDK consumer and management surface as its other secret calls.
+        let request = serde_json::json!({
+            "method": "module_secret.set_aside",
+            "params": { "name": IDENTITY, "expected_version": expected_version },
+        });
+        let reply = self
+            .runtime
+            .block_on(self.consumer.call(
+                RouteTarget::ManagementSurface {
+                    module_id: VAULT_MODULE.to_owned(),
+                },
+                crate::subc::own_key_bind_identity(),
+                serde_json::to_vec(&request).map_err(|_| SetAsideError::Unavailable)?,
+                CallOptions {
+                    timeout: Duration::from_secs(240),
+                    ..Default::default()
+                },
+            ))
+            .map_err(|error| match error {
+                CallError::Module(body) => SetAsideError::from_code(&body.code),
+                _ => SetAsideError::Unavailable,
+            })?;
+        let reply: serde_json::Value =
+            serde_json::from_slice(&reply).map_err(|_| SetAsideError::Unavailable)?;
+        let result = reply.get("result").ok_or(SetAsideError::Unavailable)?;
+        if let Some(code) = result
+            .pointer("/error/code")
+            .and_then(serde_json::Value::as_str)
+        {
+            return Err(SetAsideError::from_code(code));
+        }
+        match result.get("set_aside") {
+            Some(serde_json::Value::String(_)) if expected_version.is_some() => Ok(()),
+            Some(serde_json::Value::Null) if expected_version.is_none() => Ok(()),
+            _ => Err(SetAsideError::Unavailable),
+        }
     }
 }
 
