@@ -2953,8 +2953,10 @@ pub use own_key::spawn_own_key_record_refresh;
 #[cfg(test)]
 use own_key::*;
 
+mod peer_defaults;
 mod peer_link;
 mod peer_restart;
+use peer_defaults::*;
 use peer_link::*;
 
 mod peer_session;

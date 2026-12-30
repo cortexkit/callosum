@@ -765,6 +765,10 @@ pub(crate) async fn wait_for_callosum_address(
             if frame.header.ty != FrameType::Response {
                 continue;
             }
+            // With a damaged store it never listens, and this is all that it will report.
+            if !accepting && last_health["metrics"]["startup_stage"] == "store_damaged" {
+                return String::new();
+            }
             let address = last_health["metrics"]["listen_addr"]
                 .as_str()
                 .and_then(|address| address.parse::<std::net::SocketAddr>().ok());
