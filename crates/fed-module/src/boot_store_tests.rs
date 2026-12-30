@@ -83,3 +83,38 @@ fn run_module_opens_the_store_through_the_blocking_pool() {
 
     assert!(run_module_opens_store_off_worker(include_str!("main.rs")));
 }
+
+/// Only a file that SQLite calls damaged keeps the module registered. A store
+/// of a newer version ends the start, so that an update goes back by itself.
+#[tokio::test]
+async fn a_damaged_store_differs_from_one_of_a_newer_version() {
+    let root = super::tests::temp_dir("boot-store-damaged");
+    let path = root.join("store.db");
+    let garbage = vec![0x5a_u8; 8192];
+    std::fs::write(&path, &garbage).unwrap();
+    assert!(matches!(
+        open_boot_store_off_worker(descriptor(&root), None).await,
+        Err(BootStoreError::Damaged(_))
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), garbage);
+
+    std::fs::remove_file(&path).unwrap();
+    drop(
+        open_boot_store_off_worker(descriptor(&root), None)
+            .await
+            .unwrap(),
+    );
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO cortexkit_schema_version VALUES ('fed', 100000, 0);
+             UPDATE cortexkit_schema_needed SET version = 100000 WHERE namespace = 'fed';",
+        )
+        .unwrap();
+    drop(connection);
+    assert!(matches!(
+        open_boot_store_off_worker(descriptor(&root), None).await,
+        Err(BootStoreError::Other(_))
+    ));
+    std::fs::remove_dir_all(root).ok();
+}

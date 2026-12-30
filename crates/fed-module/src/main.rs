@@ -942,6 +942,23 @@ fn record_daemon_machine_id(
 static BOOT_STORE_OPEN_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
     std::sync::Mutex::new(None);
 
+/// The stage of a start whose store SQLite calls damaged. It stays until the
+/// next start, and the health answer is `failing` as long as it does.
+const STORE_DAMAGED: (&str, &str) = (
+    "store_damaged",
+    "The database of Connected Devices is damaged, so this computer and your paired devices \
+     can't reach each other. The page about Connected Devices says what to do, under 'Repair a \
+     damaged store'.",
+);
+
+/// Why the store didn't open.
+#[derive(Debug)]
+enum BootStoreError {
+    /// SQLite calls the file damaged, so another start wouldn't help.
+    Damaged(String),
+    Other(String),
+}
+
 /// Open the managed store, then record the daemon's machine id in it and
 /// write the engram backup catalog beside it.
 ///
@@ -950,7 +967,7 @@ static BOOT_STORE_OPEN_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> 
 fn open_boot_store(
     descriptor: &cortexkit_store_types::StorageDescriptor,
     machine_id: Option<&MachineId>,
-) -> Result<FedStore, String> {
+) -> Result<FedStore, BootStoreError> {
     #[cfg(test)]
     if let Some(hook) = BOOT_STORE_OPEN_HOOK
         .lock()
@@ -959,7 +976,14 @@ fn open_boot_store(
     {
         hook();
     }
-    let store = FedStore::open_for_serving(descriptor).map_err(|e| format!("store open: {e}"))?;
+    let store = FedStore::open_for_serving(descriptor).map_err(|error| {
+        let message = format!("store open: {error}");
+        if error.is_damaged() {
+            BootStoreError::Damaged(message)
+        } else {
+            BootStoreError::Other(message)
+        }
+    })?;
     // A failed write of the machine id is logged, not fatal: the id is a name,
     // and failing to record it must not take federation down. The cost is
     // weaker protection for this one store: it exports no `machine_id`, so a
@@ -995,12 +1019,12 @@ fn open_boot_store(
 async fn open_boot_store_off_worker(
     descriptor: cortexkit_store_types::StorageDescriptor,
     machine_id: Option<MachineId>,
-) -> Result<Arc<FedStore>, String> {
+) -> Result<Arc<FedStore>, BootStoreError> {
     run_blocking("boot store setup", move || {
         open_boot_store(&descriptor, machine_id.as_ref())
     })
     .await
-    .map_err(|error| format!("store open task failed: {error}"))?
+    .map_err(|error| BootStoreError::Other(format!("store open task failed: {error}")))?
     .map(Arc::new)
 }
 
@@ -1106,7 +1130,21 @@ async fn run_module(
     // it touch the disk, so all three run on the blocking pool rather than
     // holding an async worker for their duration.
     let store =
-        open_boot_store_off_worker(descriptor.clone(), handle.machine_id().cloned()).await?;
+        match open_boot_store_off_worker(descriptor.clone(), handle.machine_id().cloned()).await {
+            Ok(store) => store,
+            // Stay registered but never ready, so that setup and the other modules go on and the
+            // health answer says what to do. The file stays untouched. Any other failure ends the
+            // start: a store of a newer version or a failed migration must make an update go back.
+            Err(BootStoreError::Damaged(error)) => {
+                tracing::error!(target: "callosum", %error,
+                    "the store is damaged; waiting without serving any device");
+                handler_state.set_startup_stage(Some(STORE_DAMAGED));
+                return Ok(Stop::Closed(
+                    connection_end.await.unwrap_or(ConnectionEnd::Closed),
+                ));
+            }
+            Err(BootStoreError::Other(error)) => return Err(error),
+        };
     store.install_safety_levels(Arc::new(fed_module::kept_yes::DaemonSafetyLevels {
         handle: handle.clone(),
         connection_file: connection_file.clone(),
@@ -2198,6 +2236,11 @@ impl FedModuleHandler {
         }
         if let Some((stage, message)) = stage {
             metrics["startup_stage"] = serde_json::json!(stage);
+            if stage == STORE_DAMAGED.0 {
+                status = subc_protocol::session::HealthStatus::Failing;
+                summary = Some(message.into());
+                causes = Some(fed_core::causes::store_damaged().into());
+            }
             // The daemon delays opening new routes until the module is ready.
             // Waiting for the first vault attempt is normal. Once an attempt
             // failed, keep its non-OK status until the vault answers.
@@ -5520,6 +5563,16 @@ mod tests {
         assert!(causes.is_none());
         let sent = serde_json::to_value(handler.health_answer().await).unwrap();
         assert!(sent.get("causes").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_damaged_store_fails_health_and_says_what_to_do() {
+        let handler = test_handler();
+        handler.state.set_startup_stage(Some(STORE_DAMAGED));
+        let (report, causes) = handler.health_report_and_causes().await;
+        assert_eq!(report.status, subc_protocol::session::HealthStatus::Failing);
+        assert!(report.summary.unwrap().contains("'Repair a damaged store'"));
+        assert_eq!(causes.unwrap().first(), &fed_core::causes::store_damaged());
     }
 
     /// The first answer comes before the store is open, and each new connection can be to another

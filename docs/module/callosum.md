@@ -1374,8 +1374,8 @@ devices still connect directly. Nothing needs to change; you can set
 
 ### Repair a damaged store
 
-`ck doctor` says that Connected Devices' store can't be read, or that it failed its
-integrity check. The store holds your paired devices and what each of them may do, but
+`ck health` says that the database of Connected Devices is damaged, or `ck doctor` says
+that its store can't be read or failed its integrity check. The store holds your paired devices and what each of them may do, but
 no keys, chats or Fonsos. Start with an empty one:
 
 1. Run `ck module stop callosum`.
