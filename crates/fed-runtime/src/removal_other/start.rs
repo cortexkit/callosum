@@ -48,6 +48,8 @@ impl RemovalOther {
     /// Dropping the calling route detaches only its wait, not the work that
     /// reserved the id. A second waiter can therefore use the same result.
     pub async fn start(self: &Arc<Self>, app: &str, input: StartInput) -> StartResult {
+        self.require_reconciled_identity()
+            .map_err(|_| StartReason::Unavailable)?;
         let (this, caller, pending_input) = (Arc::clone(self), app.to_owned(), input.clone());
         let reply = tokio::spawn(async move { this.start_owned(caller, pending_input).await })
             .await

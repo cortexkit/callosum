@@ -65,6 +65,82 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn removal_other_startup_hides_a_review_until_actor_and_credential_are_reconciled() {
+    let logs = crate::rdv_control::test_log::CapturedLog::up_to(tracing::Level::WARN);
+    let _capture = logs.start();
+    let mut f = Fixture::with_origin(true, true).await;
+    let (input, maintenance, value, _) = f.review(429).await;
+    abort(maintenance).await;
+    let mut op = f.operation(&input);
+    op.claim.actor.x25519_pubkey_hex = "55".repeat(32);
+    let sql = rusqlite::Connection::open(f.root.join("store.db")).unwrap();
+    sql.execute(
+        "UPDATE device_removal_other_operations SET operation_json = ?1 WHERE id = ?2",
+        rusqlite::params![serde_json::to_string(&op).unwrap(), input.id],
+    )
+    .unwrap();
+
+    f.restart(true);
+    assert_eq!(
+        f.removal.state(APP, &input.id).await,
+        Err(StateError::Unavailable)
+    );
+    f.removal
+        .secrets
+        .fail_read_for_test("test credential outage");
+    let app = APP;
+    assert_eq!(
+        f.removal.state(app, &input.id).await,
+        Err(StateError::Unavailable)
+    );
+    assert_eq!(
+        f.removal.confirm(app, &input.id, &value).await,
+        Err(StateError::Unavailable)
+    );
+    assert_eq!(
+        f.removal.cancel(app, &input.id).await,
+        Err(StateError::Unavailable)
+    );
+    assert_eq!(
+        f.removal
+            .start(app, input.clone())
+            .await
+            .unwrap_err()
+            .reason,
+        StartReason::Unavailable
+    );
+    let maintenance = f.maintain();
+    until(|| {
+        f.removal
+            .maintenance_counts
+            .reconciles
+            .load(Ordering::Relaxed)
+            != 0
+    })
+    .await;
+    assert_eq!(
+        f.removal.state(app, &input.id).await,
+        Err(StateError::Unavailable)
+    );
+    assert!(matches!(
+        f.operation(&input).step,
+        RemovalOtherStep::Review { .. }
+    ));
+
+    // The test clock never advances to the scheduled retry; polling state wakes maintenance.
+    f.sign_in("original");
+    let reply = f.expect_state(&input, State::Refused).await;
+    assert_eq!(
+        reply.reason,
+        Some(crate::store::removal_other::RemovalOtherRefusal::AccountChanged)
+    );
+    assert!(reply.review.is_none());
+    assert!(logs.text().contains("reason=credential"));
+    f.no_request().await;
+    abort(maintenance).await;
+}
+
 fn decision(op: &RemovalOtherOperation, state: &str) -> RemovalView {
     let RemovalOtherStep::Removing { review, .. } = &op.step else {
         panic!("missing review");
@@ -98,6 +174,138 @@ fn final_reply(view: &RemovalView) -> String {
         .to_string()
 }
 
+fn assert_no_removal_secrets(
+    f: &Fixture,
+    log_mark: usize,
+    reply: &StateReply,
+    secrets: &[(&str, Vec<u8>)],
+) {
+    let assert_clean = |place: &str, bytes: &[u8]| {
+        for (name, secret) in secrets {
+            assert!(!secret.is_empty());
+            assert!(
+                !bytes.windows(secret.len()).any(|window| window == secret),
+                "{name} appeared in {place}"
+            );
+        }
+    };
+    for file in std::fs::read_dir(&f.root).unwrap() {
+        let file = file.unwrap();
+        // The preexisting host credential file is not written by the removal feature.
+        if file.file_name() == "device-token.json" || !file.file_type().unwrap().is_file() {
+            continue;
+        }
+        assert_clean(
+            "a fixture file (including SQLite and its audit rows)",
+            &std::fs::read(file.path()).unwrap(),
+        );
+    }
+    assert_clean(
+        "the captured log",
+        crate::rdv_control::test_log::test_log_since(log_mark)
+            .join("\n")
+            .as_bytes(),
+    );
+    assert_clean(
+        "the reply's debug representation",
+        format!("{reply:?}").as_bytes(),
+    );
+    let mut json = serde_json::to_value(reply).unwrap();
+    if let Some(url) = json.as_object_mut().unwrap().remove("approval_url") {
+        assert_eq!(json["state"], "browser");
+        assert!(json.get("callback_received").is_none());
+        assert!(url.as_str().unwrap().contains("open_token="));
+    }
+    assert_clean(
+        "the reply outside its allowed approval URL",
+        &serde_json::to_vec(&json).unwrap(),
+    );
+}
+
+#[tokio::test]
+async fn removal_other_keeps_browser_and_send_material_out_of_public_storage_and_replies() {
+    let log_mark = crate::rdv_control::test_log::install_test_logger();
+    let f = Fixture::with_origin(true, true).await;
+    let (input, port, params) = f.start_browser(430).await;
+    let op = f.operation(&input);
+    let hand_name = item_name(&input.id, &op.claim.attempt_id, ItemKind::Hand);
+    let hand: HandItem = serde_json::from_slice(&f.vault.get(&hand_name).unwrap().bytes).unwrap();
+    let code = URL_SAFE_NO_PAD.encode([3; 32]);
+    let mut secrets = vec![
+        (
+            "device token",
+            f.removal.secrets.token().unwrap().into_bytes(),
+        ),
+        ("open token", URL_SAFE_NO_PAD.encode([9; 32]).into_bytes()),
+        ("handoff secret", hand.handoff_secret.into_bytes()),
+        ("hand-back seed", hand.ed25519_seed.to_vec()),
+        (
+            "hand-back seed as JSON",
+            serde_json::to_vec(&hand.ed25519_seed).unwrap(),
+        ),
+        ("completion code", code.clone().into_bytes()),
+    ];
+    let sample = |state: StateReply, secrets: &[(&str, Vec<u8>)]| {
+        assert_no_removal_secrets(&f, log_mark, &state, secrets);
+    };
+    sample(f.expect_state(&input, State::Browser).await, &secrets);
+
+    let maintenance = f.maintain();
+    callback_accepted(port, &code_query(&params, &code)).await;
+    let (challenge, _) = f.request(COMPLETE_CHALLENGE).await;
+    let reply = f.expect_state(&input, State::Browser).await;
+    assert_eq!(reply.callback_received, Some(true));
+    assert!(reply.approval_url.is_none());
+    sample(reply, &secrets);
+    let (_, _, body) = completion_challenge(&params, &code, now_ms() + 20_000);
+    respond(challenge, "200 OK", "", &body).await;
+    let (complete, _) = f.request(COMPLETE).await;
+    let (attestation, _) = proof(TARGET);
+    secrets.push(("step-up proof", attestation.as_bytes().to_vec()));
+    respond(
+        complete,
+        "200 OK",
+        "",
+        &json!({"attestation": attestation}).to_string(),
+    )
+    .await;
+    let (challenge, _) = f.request(REMOVAL_CHALLENGE).await;
+    sample(f.expect_state(&input, State::Browser).await, &secrets);
+    let actor = f.removal.secrets.removal_other_actor().unwrap();
+    let wire = removal_challenge(&actor.x25519_pubkey_hex, CHALLENGE, now_ms() + 30_000);
+    respond(
+        challenge,
+        "200 OK",
+        &format!("CK-Removal-Scope: entry\r\nCK-Removal-Entries: rendezvous:{TARGET}\r\n"),
+        &wire,
+    )
+    .await;
+    let review = f.expect_state(&input, State::Review).await;
+    let value = review.review.clone().unwrap();
+    sample(review, &secrets);
+
+    let confirming = f.removal.confirm(APP, &input.id, &value).await.unwrap();
+    assert_eq!(confirming.state, State::Confirming);
+    sample(confirming, &secrets);
+    let (http, bytes, _) = f.raw_request(FINAL).await;
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    secrets.push((
+        "removal signature",
+        body["signature"].as_str().unwrap().as_bytes().to_vec(),
+    ));
+    secrets.push(("signed request body", bytes));
+    sample(f.expect_state(&input, State::Removing).await, &secrets);
+    respond(
+        http,
+        "200 OK",
+        "",
+        &final_reply(&decision(&f.operation(&input), "retiring")),
+    )
+    .await;
+    sample(f.expect_state(&input, State::Retiring).await, &secrets);
+    abort(maintenance).await;
+}
+
 #[tokio::test]
 async fn removal_other_late_decision_stays_removing_until_the_answer_and_only_exact_view_promotes()
 {
@@ -116,7 +324,19 @@ async fn removal_other_late_decision_stays_removing_until_the_answer_and_only_ex
     f.advance(24 * 60 * 60 * 1000 + 1);
     f.removal.observe_removal_view(&removed);
     assert_eq!(
-        f.removal.state(APP, &input.id).await.unwrap().state,
+        timeout(WAIT, f.removal.state(APP, &input.id))
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        State::Removing
+    );
+    assert_eq!(
+        timeout(WAIT, f.removal.cancel(APP, &input.id))
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
         State::Removing
     );
     respond(http, "200 OK", "", &final_reply(&retiring)).await;

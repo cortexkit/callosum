@@ -72,9 +72,10 @@ impl Fixture {
     async fn expect_state(&self, input: &StartInput, expected: State) -> StateReply {
         timeout(WAIT, async {
             loop {
-                let reply = self.removal.state(APP, &input.id).await.unwrap();
-                if reply.state == expected {
-                    return reply;
+                match self.removal.state(APP, &input.id).await {
+                    Ok(reply) if reply.state == expected => return reply,
+                    Ok(_) | Err(StateError::Unavailable) => {}
+                    Err(error) => panic!("expected {expected:?}, got {error:?}"),
                 }
                 sleep(Duration::from_millis(5)).await;
             }

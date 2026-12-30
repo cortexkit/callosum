@@ -45,6 +45,11 @@ pub use browser::ConfirmationStop;
 pub use reply::{StartError, StartReason, State, StateError, StateReply};
 use time::ServiceTime;
 
+pub const START: &str = "callosum.device_removal_other_start";
+pub const STATE: &str = "callosum.device_removal_other_state";
+pub const CONFIRM: &str = "callosum.device_removal_other_confirm";
+pub const CANCEL: &str = "callosum.device_removal_other_cancel";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartInput {
     pub id: String,
@@ -184,6 +189,7 @@ pub struct RemovalOther {
     #[cfg(test)]
     confirm_signer: std::sync::OnceLock<Arc<dyn fed_core::identity::CloudSigner>>,
     maintenance_errors: AtomicU8,
+    reconcile_wake: Notify,
     maintenance_wake: Notify,
     sweep_wake: Notify,
 }
@@ -216,6 +222,7 @@ impl RemovalOther {
             #[cfg(test)]
             confirm_signer: Default::default(),
             maintenance_errors: AtomicU8::new(0),
+            reconcile_wake: Notify::new(),
             maintenance_wake: Notify::new(),
             sweep_wake: Notify::new(),
         })
@@ -223,6 +230,15 @@ impl RemovalOther {
 
     fn run(&self) -> Result<MutexGuard<'_, Run>, StateError> {
         self.run.lock().map_err(|_| StateError::Unavailable)
+    }
+
+    fn require_reconciled_identity(&self) -> Result<(), StateError> {
+        if self.startup_reconciled.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            self.reconcile_wake.notify_one();
+            Err(StateError::Unavailable)
+        }
     }
 
     pub fn route_closed(&self, route: RemovalRoute) -> bool {
@@ -274,6 +290,7 @@ impl RemovalOther {
         id: &str,
         cancel: bool,
     ) -> Result<StateReply, StateError> {
+        self.require_reconciled_identity()?;
         let (this, owned_app, owned_id) = (Arc::clone(self), app.to_owned(), id.to_owned());
         let reply = run_blocking("device removal status", move || {
             this.read_or_cancel_sync(&owned_app, &owned_id, cancel)

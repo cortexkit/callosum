@@ -60,4 +60,53 @@ impl Fixture {
             )
             .unwrap();
     }
+
+    /// Local device-removal tests need the real coordinator, but no daemon or relay.
+    pub fn removal_other_shared(
+        &self,
+        profile: fed_core::profile::Profile,
+    ) -> Arc<crate::runtime::Shared> {
+        use crate::{roster, runtime, subc};
+        let connection_file = self.dir.join("not-connected.json");
+        Arc::new(runtime::Shared {
+            settings: None,
+            secrets: std::sync::OnceLock::from(self.secrets.clone()),
+            remote_pairing: Default::default(),
+            keypair: self.local.clone(),
+            profile,
+            store: self.store.clone(),
+            roster: roster::RosterAuthority::new(),
+            local_membership: roster::LocalMembershipAuthority::new(),
+            authority_domains: runtime::AuthorityDomains::reconstruct(&self.store),
+            catalog: subc::CatalogClient::new(&connection_file),
+            catalog_tx: runtime::new_catalog_watch(),
+            active_peers: Default::default(),
+            sharing: Default::default(),
+            catalog_hub_wake: Default::default(),
+            dispatch: subc::ConsumerDispatchShared::disconnected(),
+            relay_control: None,
+            connection_file,
+            own_module_id: "callosum".into(),
+            health: Default::default(),
+            probe_watch: Default::default(),
+            shutdown: Default::default(),
+            catalog_credit_pool: runtime::new_catalog_credit_pool(),
+            catalog_parse_permits: runtime::new_catalog_parse_permits(),
+            startup_buffer_budget: runtime::new_startup_buffer_budget(),
+            leaf_bridges: Default::default(),
+        })
+    }
+
+    pub fn removal_other_list_live(&self, shared: &crate::runtime::Shared, live: bool) {
+        if live {
+            let binding = self.store.qr_account_binding().unwrap().unwrap();
+            let generation = shared.roster.begin_reconnect();
+            shared.roster.removal_other_connection_status(true);
+            shared
+                .roster
+                .note_removal_other_snapshot(generation, &binding);
+        } else {
+            shared.roster.removal_other_connection_status(false);
+        }
+    }
 }

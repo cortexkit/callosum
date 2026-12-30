@@ -50,6 +50,7 @@ impl RemovalOther {
         id: &str,
         review: &str,
     ) -> Result<StateReply, StateError> {
+        self.require_reconciled_identity()?;
         let (this, owned_app, owned_id, review) = (
             Arc::clone(self),
             app.to_owned(),

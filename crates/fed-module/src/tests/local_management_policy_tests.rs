@@ -118,6 +118,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.self_removal_preview", "direct caller"),
         ("callosum.device_remove", "direct caller"),
         ("callosum.device_removal_cancel", "direct caller"),
+        ("callosum.device_removal_other_start", "operator-app stamp"),
+        ("callosum.device_removal_other_state", "operator-app stamp"),
+        ("callosum.device_removal_other_confirm", "operator-app stamp"),
+        ("callosum.device_removal_other_cancel", "operator-app stamp"),
         ("callosum.withdraw", "direct caller"),
         ("callosum.join_material", "direct caller"),
         ("callosum.join_proofs", "direct caller"),
@@ -321,6 +325,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("push_submit::handle_value(")
                 || body.contains("secret_ops::handle(")
                 || body.contains("secret_ops::cancel_removal(")
+                || (pattern == "removal_other::START|removal_other::STATE|removal_other::CONFIRM|removal_other::CANCEL"
+                    && body.contains("removal_other_surface::handle_value("))
                 // Authorizes the caller before it reads the params.
                 || body.contains("pair_join::accept_new_key(")
                 || body.contains("paired_devices_read::handle_value(")
@@ -375,6 +381,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "secret_ops::SELF_REMOVAL_PREVIEW" => "callosum.self_removal_preview",
                 "secret_ops::REMOVE" => "callosum.device_remove",
                 "secret_ops::REMOVAL_CANCEL" => "callosum.device_removal_cancel",
+                "removal_other::START" => "callosum.device_removal_other_start",
+                "removal_other::STATE" => "callosum.device_removal_other_state",
+                "removal_other::CONFIRM" => "callosum.device_removal_other_confirm",
+                "removal_other::CANCEL" => "callosum.device_removal_other_cancel",
                 "secret_ops::WITHDRAW" => "callosum.withdraw",
                 "pair_join::MATERIAL" => "callosum.join_material",
                 "pair_join::PROOFS" => "callosum.join_proofs",

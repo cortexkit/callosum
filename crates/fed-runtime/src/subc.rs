@@ -2873,13 +2873,17 @@ impl ConsumerDispatchShared {
         self.target_pins
             .store(true, std::sync::atomic::Ordering::Release);
     }
+}
 
+#[cfg(any(test, feature = "fault-hooks"))]
+impl ConsumerDispatchShared {
     pub(crate) fn disconnected() -> Arc<Self> {
         Arc::new(Self {
             target_pins: Default::default(),
             catalog_refresh_requested: tokio::sync::Notify::new(),
             consumer: None,
             remote_provider_registrations: Default::default(),
+            #[cfg(test)]
             test_hooks: DispatchTestHooks::default(),
             route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             route_build_classes: std::sync::Mutex::new(HashMap::new()),
@@ -2889,7 +2893,10 @@ impl ConsumerDispatchShared {
             presence: Default::default(),
         })
     }
+}
 
+#[cfg(test)]
+impl ConsumerDispatchShared {
     pub(crate) fn set_scripted_outcome(&self, outcome: DispatchOutcome) {
         *self
             .test_hooks

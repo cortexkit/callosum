@@ -35,6 +35,18 @@ pub(super) enum BrowserError {
     Worker,
 }
 
+impl BrowserError {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Store => "store",
+            Self::Vault => "vault",
+            Self::Credential => "credential",
+            Self::Registry => "registry",
+            Self::Worker => "worker",
+        }
+    }
+}
+
 type BrowserResult<T> = Result<T, BrowserError>;
 
 pub(super) struct WaitingMaterial {
@@ -123,7 +135,6 @@ impl RemovalOther {
                 .await
                 {
                     Ok(()) => {
-                        self.startup_reconciled.store(true, Ordering::Release);
                         if sweep_started {
                             self.sweep_wake.notify_one();
                         }
@@ -175,6 +186,10 @@ impl RemovalOther {
                 tokio::select! {
                     _ = &mut timer, if delay.is_some() => break,
                     _ = self.maintenance_wake.notified() => break,
+                    _ = self.reconcile_wake.notified(), if reconcile_wait.is_some() => {
+                        reconcile_at = Duration::ZERO;
+                        break;
+                    }
                     // The worker's guard already wakes the scan on exit.
                     result = tasks.join_next(), if !tasks.is_empty() => {
                         match result {
@@ -223,7 +238,7 @@ impl RemovalOther {
         }
     }
 
-    fn browser_reconcile_startup(&self) -> BrowserResult<()> {
+    pub(super) fn browser_reconcile_startup(&self) -> BrowserResult<()> {
         #[cfg(test)]
         self.maintenance_counts
             .reconciles
@@ -233,7 +248,9 @@ impl RemovalOther {
             .map_err(|error| match error {
                 CredentialError::Store(_) => BrowserError::Store,
                 _ => BrowserError::Credential,
-            })
+            })?;
+        self.startup_reconciled.store(true, Ordering::Release);
+        Ok(())
     }
 
     fn browser_scan(&self) -> BrowserResult<(Vec<RemovalOtherOperation>, Option<Duration>)> {
@@ -868,7 +885,7 @@ impl RemovalOther {
     fn log_browser_error(&self, reason: BrowserError) {
         let bit = 1 << (reason as u8);
         if self.maintenance_errors.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
-            tracing::warn!(target: "device-removal", ?reason, "device removal browser maintenance will retry");
+            tracing::warn!(target: "device-removal", reason = reason.code(), "device removal browser maintenance will retry");
         }
     }
 }

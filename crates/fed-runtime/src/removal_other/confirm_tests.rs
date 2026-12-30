@@ -108,6 +108,7 @@ async fn removal_other_confirm_orders_errors_and_cancel_wins_before_reservation(
         Arc::clone(&removal.vault),
         Arc::clone(&removal.clock),
     );
+    disabled.browser_reconcile_startup().unwrap();
     assert_eq!(
         disabled.confirm("other-app", &input.id, &value).await,
         Err(StateError::NotFound)

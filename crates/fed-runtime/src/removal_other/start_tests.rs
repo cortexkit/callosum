@@ -265,6 +265,7 @@ impl Fixture {
         };
         fixture.sign_in("original");
         fixture.install_list();
+        fixture.removal.browser_reconcile_startup().unwrap();
         fixture
     }
 
