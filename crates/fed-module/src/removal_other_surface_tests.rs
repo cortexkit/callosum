@@ -62,8 +62,8 @@ async fn call(
 }
 
 #[test]
-fn desktop_removal_public_build_is_off() {
-    assert!(!removal_other_surface::enabled_in_build());
+fn desktop_removal_public_build_is_on() {
+    assert!(removal_other_surface::enabled_in_build());
 }
 
 #[test]

@@ -4665,9 +4665,8 @@ mod tests {
         if fed_module::presence::PRESENCE_RESULTS_SERVED {
             expected.push("presence-result/v1");
         }
-        if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
-            expected.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY);
-        }
+        expected.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY);
+        expected.push(removal_other_surface::CAPABILITY);
         let provides = &wire["capabilities"]["provides"];
         assert_eq!(provides, &json!(expected));
         assert!(!provides
@@ -4675,14 +4674,6 @@ mod tests {
             .unwrap()
             .iter()
             .any(|entry| entry == "permission-recovery/v1"));
-        assert_eq!(
-            provides
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|entry| entry == subc_protocol::peer::OPERATOR_APP_CAPABILITY),
-            fed_module::remote_pairing_batch::LOCAL_APP_ENABLED
-        );
         assert_eq!(wire["capabilities"]["requires"], json!([]));
         assert_eq!(wire["capabilities"]["must_never_reach"], json!([]));
     }

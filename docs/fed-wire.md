@@ -1714,6 +1714,10 @@ sign the same settings-change statement (`ck-config-consent/v3`; see
     person said no to it. Its approvals don't count. The app registers the same
     key again only when the person asks for that, never by itself.
 
+  The service's list never changes `state`: a key that the service doesn't have
+  stays `registered` here, so an app that registers at `none` doesn't bring back
+  a key that a person said no to.
+
   The member is absent when the computer can't say, because its service is older
   or didn't answer in time. Absent never means that the key doesn't count. The
   computer asks the service at each read, so an app that shows the state reads it

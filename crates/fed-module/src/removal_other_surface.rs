@@ -15,8 +15,9 @@ pub(super) const DESKTOP_APP: &str = "alfonso-desktop";
 pub(super) const CAPABILITY: &str = "device-removal-other/v1";
 
 pub(super) const fn enabled_in_build() -> bool {
-    // Keep new removal work off in public builds until it has been approved for release.
-    const ENABLED: bool = false;
+    // While this is off, the manifest names no capability, and only removals that were already
+    // under way are finished.
+    const ENABLED: bool = true;
     ENABLED
 }
 
