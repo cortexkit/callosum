@@ -638,7 +638,14 @@ async fn hub_move_after_account_confirmation_retries_on_registration() {
     let runtime = rig.f.runtime.clone();
     rig.holds.absent.store(true, Ordering::SeqCst);
     let task = tokio::spawn(async move {
-        recover_moves(&runtime.shared, &holds, false, registration, Some(&runtime)).await;
+        recover_moves(
+            &runtime.shared,
+            &holds,
+            false,
+            registration,
+            Some((&runtime, HubLeaveActivation::for_test(false))),
+        )
+        .await;
     });
     let expected_issue = |issue| {
         let rig = &rig;

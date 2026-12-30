@@ -1501,7 +1501,7 @@ pub fn spawn_hub_move_recovery(runtime: Arc<RendezvousRuntime>) -> tokio::task::
     tokio::spawn(async move {
         tokio::select! {
             () = shared.shutdown.cancelled() => {}
-            () = recover_moves(&shared, &holds, false, registration, Some(&runtime)) => {}
+            () = recover_moves(&shared, &holds, false, registration, Some((&runtime, HUB_LEAVE_ACTIVATION))) => {}
         }
     })
 }
@@ -1532,7 +1532,7 @@ async fn recover_moves(
     holds: &Arc<dyn MoveHolds>,
     stop_when_settled: bool,
     mut registration: watch::Receiver<Option<Value>>,
-    runtime: Option<&Arc<RendezvousRuntime>>,
+    account_move: Option<(&Arc<RendezvousRuntime>, HubLeaveActivation)>,
 ) {
     use super::hub_leave::{recover_finalize, recover_leave_under_turn, Registrations};
     let mut catalog = shared.catalog_tx.subscribe();
@@ -1566,8 +1566,8 @@ async fn recover_moves(
         };
         let move_settled = moves_settled && refine(shared, holds).await;
         if move_settled {
-            if let Some(runtime) = runtime {
-                recover_account_move(runtime, holds, &mut attempted_account_move).await;
+            if let Some((runtime, activation)) = account_move {
+                recover_account_move(runtime, holds, &mut attempted_account_move, activation).await;
             }
         }
         let retry = !move_settled || abort_unsettled;
@@ -1597,6 +1597,7 @@ async fn recover_account_move(
     runtime: &Arc<RendezvousRuntime>,
     holds: &Arc<dyn MoveHolds>,
     attempted: &mut Option<String>,
+    activation: HubLeaveActivation,
 ) {
     let store = &runtime.shared.store;
     let Some(Some(saved)) = on_store(store, FedStore::account_hub_move).await else {
@@ -1621,7 +1622,7 @@ async fn recover_account_move(
         request,
         Arc::clone(holds),
         false,
-        HUB_LEAVE_ACTIVATION,
+        activation,
         |_| async { Err(OperatorConfirmError::OperationInvalid) },
     )
     .await

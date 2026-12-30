@@ -14,6 +14,11 @@ mod released_hello {
     include!("released_hub_hello_tests.rs");
 }
 
+#[cfg(test)]
+mod activation {
+    include!("hub_activation_tests.rs");
+}
+
 #[tokio::test]
 async fn conflicting_hub_hello_does_not_rotate_sessions_or_latch_the_peer_pin() {
     let remote_keys = DeviceKeypair::generate().unwrap();
