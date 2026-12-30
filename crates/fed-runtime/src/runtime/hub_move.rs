@@ -20,8 +20,8 @@ use crate::{
     fleet_carrier::ENTORHINAL_MODULE,
     hub::{HubLeaveActivation, HUB_LEAVE_ACTIVATION},
     store::{
-        EffectiveHubChoice, EffectiveHubRole, HubMoveHold, HubMovePlan, HubMoveTarget,
-        HubMoveWrite, PendingHubMove,
+        EffectiveHubChoice, EffectiveHubRole, HubMoveHold, HubMoveNotification, HubMovePlan,
+        HubMoveRefinement, HubMoveTarget, HubMoveWrite, PendingHubMove,
     },
     subc::LocalManagementCallError,
     trust_confirmation::Question,
@@ -542,13 +542,7 @@ async fn carry_out(
                         match store.hub_move_commit_hold(&plan, &key, hold, |peer, pairing| {
                             let sessions = current.shared.health.hub_sessions();
                             let announced = sessions.read(peer, pairing)?;
-                            let hub = announced.hub.as_ref().filter(|hub| {
-                                !announced.detached
-                                    && hub.choice.kind == "computer"
-                                    && hub.choice.fingerprint.as_deref()
-                                        == Some(&peer.fingerprint())
-                            })?;
-                            let pin = hub.pin.as_ref()?.spki_sha256.clone();
+                            let pin = announced.own_pin(peer)?.to_owned();
                             Some((sessions.lock_current(peer, pairing, &announced)?, pin))
                         }) {
                             Ok(HubMoveWrite::Done) => Committed::Changed,
@@ -821,11 +815,31 @@ pub(super) async fn settle_previous(
     let Some(sent) = saved.notification else {
         return true;
     };
+    deliver(store, holds, health, sent, false).await
+}
+
+async fn deliver(
+    store: &Arc<FedStore>,
+    holds: &Arc<dyn MoveHolds>,
+    health: &HealthState,
+    sent: HubMoveNotification,
+    refining: bool,
+) -> bool {
     let answer = match Arc::clone(holds)
         .connect(ProviderRequirement::TargetAdmission)
         .await
     {
         Ok(pinned) => {
+            if refining {
+                // Connecting can wait for the local daemon. Recheck after it
+                // in case a leave, merge or superseding move committed meanwhile.
+                let expected = HubMoveRefinement::Saved(sent.clone());
+                match on_store(store, FedStore::hub_move_refinement).await {
+                    Some(current) if current.as_ref() == Some(&expected) => {}
+                    Some(_) => return true,
+                    None => return false,
+                }
+            }
             pinned
                 .call(HubRequest::MoveCommitted {
                     request_key: &sent.request_key,
@@ -841,9 +855,75 @@ pub(super) async fn settle_previous(
         }
         return false;
     }
-    on_store(store, move |store| store.hub_move_acknowledge(&sent))
-        .await
-        .is_some()
+    on_store(store, move |store| {
+        if refining {
+            store.hub_move_acknowledge_refinement(&sent)
+        } else {
+            store.hub_move_acknowledge(&sent)
+        }
+    })
+    .await
+    .is_some()
+}
+
+/// Send refinements without the lock that serializes moves and leaves. A
+/// superseding move or leave can commit before the reply, and the acknowledgment
+/// must then do nothing.
+async fn refine(shared: &Shared, holds: &Arc<dyn MoveHolds>) -> bool {
+    let store = &shared.store;
+    let Some(state) = on_store(store, FedStore::hub_move_refinement).await else {
+        return false;
+    };
+    let sent = match state {
+        None => return true,
+        Some(HubMoveRefinement::Saved(sent)) => sent,
+        Some(HubMoveRefinement::WaitingForPin {
+            request_key,
+            target_fingerprint,
+        }) => {
+            if target_fingerprint == shared.keypair.public().fingerprint() {
+                let read = async {
+                    let request = super::hub::HubPinRead::capture(shared).await?;
+                    let pin = request.read(shared, None).await?;
+                    request.publish(shared, pin).await
+                };
+                if read.await.is_err() {
+                    return false;
+                }
+            } else {
+                let sessions = shared.health.hub_sessions();
+                let Some((peer, announced)) = sessions.refinement_candidate(&target_fingerprint)
+                else {
+                    return true;
+                };
+                let Some(pin) = announced.own_pin(peer).map(str::to_owned) else {
+                    return true;
+                };
+                let health = Arc::clone(&shared.health);
+                if on_store(store, move |store| {
+                    store.hub_move_refine_peer(&request_key, peer, |pairing| {
+                        Some((
+                            health
+                                .hub_sessions()
+                                .lock_current(peer, pairing, &announced)?,
+                            pin,
+                        ))
+                    })
+                })
+                .await
+                .is_none()
+                {
+                    return false;
+                }
+            }
+            match on_store(store, FedStore::hub_move_refinement).await {
+                Some(Some(HubMoveRefinement::Saved(sent))) => sent,
+                Some(_) => return true,
+                None => return false,
+            }
+        }
+    };
+    deliver(store, holds, &shared.health, sent, true).await
 }
 
 /// Recover unfinished moves at startup and after a save, regardless of activation.
@@ -859,18 +939,25 @@ pub fn spawn_hub_move_recovery(shared: Arc<Shared>) -> tokio::task::JoinHandle<(
 
 async fn recover(shared: &Shared, holds: &Arc<dyn MoveHolds>, stop_when_settled: bool) {
     let mut registration = shared.catalog.entorhinal_registration();
+    let mut hub_updates = shared.store.management_signals.subscribe_hub();
+    let sessions = shared.health.hub_sessions();
     loop {
         // Mark it seen first, so a restart during the attempt causes another one.
         registration.borrow_and_update();
+        hub_updates.borrow_and_update();
         let settled = {
             let _turn = shared.store.hub_move_turn.lock().await;
             settle_previous(&shared.store, holds, &shared.health).await
         };
-        if settled {
+        if settled && refine(shared, holds).await {
             if stop_when_settled {
                 return;
             }
-            shared.store.hub_move_wake.notified().await;
+            tokio::select! {
+                () = shared.store.hub_move_wake.notified() => {}
+                () = sessions.installed_pin.notified() => {}
+                _ = hub_updates.changed() => {}
+            }
         } else {
             // A new registration may have the required capability again.
             tokio::select! {

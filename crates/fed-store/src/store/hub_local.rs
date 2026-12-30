@@ -70,7 +70,10 @@ pub(super) fn hello_role_state(conn: &rusqlite::Connection) -> rusqlite::Result<
     )
 }
 
-fn pairing(conn: &rusqlite::Connection, peer_hex: &str) -> rusqlite::Result<Option<i64>> {
+pub(super) fn pairing(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+) -> rusqlite::Result<Option<i64>> {
     conn.query_row(
         "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
         [peer_hex],

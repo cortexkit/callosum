@@ -29,13 +29,26 @@ pub struct PeerHubAnnouncement {
     pub pairing: i64,
 }
 
+impl PeerHubAnnouncement {
+    pub(super) fn own_pin(&self, peer: PublicKey) -> Option<&str> {
+        let hub = self.hub.as_ref()?;
+        (!self.detached
+            && hub.choice.kind == "computer"
+            && hub.choice.fingerprint.as_deref() == Some(&peer.fingerprint()))
+        .then_some(hub.pin.as_ref()?.spki_sha256.as_str())
+    }
+}
+
 struct Installed {
     handle: SessionHandle,
     announcement: Arc<PeerHubAnnouncement>,
 }
 
 #[derive(Default)]
-pub struct HubSessions(StdMutex<HashMap<PublicKey, Installed>>);
+pub struct HubSessions {
+    sessions: StdMutex<HashMap<PublicKey, Installed>>,
+    pub(super) installed_pin: tokio::sync::Notify,
+}
 
 #[must_use = "keep the session guard alive through the store commit"]
 pub struct HubSessionGuard<'a> {
@@ -49,22 +62,29 @@ impl HubSessions {
         active: &mut Option<ActivePeerSession>,
         session: ActivePeerSession,
     ) {
-        let mut sessions = self.0.lock();
+        let mut sessions = self.sessions.lock();
+        let mut pin_installed = false;
         if let (Ok(sessions), Some(pairing)) = (&mut sessions, session.hub_pairing) {
             let hello = &session.negotiated.peer_announcement;
+            let announcement = Arc::new(PeerHubAnnouncement {
+                hub: hello.hub.clone(),
+                detached: hello.hub_detached,
+                pairing,
+            });
+            pin_installed = announcement.own_pin(peer).is_some();
             sessions.insert(
                 peer,
                 Installed {
                     handle: session.handle.clone(),
-                    announcement: Arc::new(PeerHubAnnouncement {
-                        hub: hello.hub.clone(),
-                        detached: hello.hub_detached,
-                        pairing,
-                    }),
+                    announcement,
                 },
             );
         }
         *active = Some(session);
+        drop(sessions);
+        if pin_installed {
+            self.installed_pin.notify_one();
+        }
     }
 
     pub(super) fn take(
@@ -72,7 +92,7 @@ impl HubSessions {
         peer: PublicKey,
         active: &mut Option<ActivePeerSession>,
     ) -> Option<ActivePeerSession> {
-        let mut sessions = self.0.lock();
+        let mut sessions = self.sessions.lock();
         if let Ok(sessions) = &mut sessions {
             sessions.remove(&peer);
         }
@@ -85,8 +105,24 @@ impl HubSessions {
         peer: PublicKey,
         current_pairing: Option<i64>,
     ) -> Option<Arc<PeerHubAnnouncement>> {
-        let sessions = self.0.lock().ok()?;
+        let sessions = self.sessions.lock().ok()?;
         Some(Self::usable(&sessions, peer, current_pairing)?.clone())
+    }
+
+    /// Find a candidate to revalidate in the write transaction, not a value
+    /// that can be saved on its own.
+    pub(super) fn refinement_candidate(
+        &self,
+        fingerprint: &str,
+    ) -> Option<(PublicKey, Arc<PeerHubAnnouncement>)> {
+        self.sessions
+            .lock()
+            .ok()?
+            .iter()
+            .find_map(|(&peer, session)| {
+                (!session.handle.is_closed() && peer.fingerprint() == fingerprint)
+                    .then(|| (peer, Arc::clone(&session.announcement)))
+            })
     }
 
     /// Begin the immediate SQLite transaction and read the current pairing
@@ -99,7 +135,7 @@ impl HubSessions {
         current_pairing: Option<i64>,
         expected: &Arc<PeerHubAnnouncement>,
     ) -> Option<HubSessionGuard<'_>> {
-        let sessions = self.0.lock().ok()?;
+        let sessions = self.sessions.lock().ok()?;
         let installed = Self::usable(&sessions, peer, current_pairing)?;
         Arc::ptr_eq(installed, expected).then_some(HubSessionGuard {
             _sessions: sessions,

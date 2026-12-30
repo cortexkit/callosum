@@ -118,8 +118,8 @@ pub use hub_local::{
 #[path = "store/hub_move.rs"]
 mod hub_move;
 pub use hub_move::{
-    HubMoveHold, HubMoveNotification, HubMovePlan, HubMoveRecovery, HubMoveTarget, HubMoveWrite,
-    PendingHubMove,
+    HubMoveHold, HubMoveNotification, HubMovePlan, HubMoveRecovery, HubMoveRefinement,
+    HubMoveTarget, HubMoveWrite, PendingHubMove,
 };
 
 #[path = "store/consent_key.rs"]
