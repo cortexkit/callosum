@@ -41,6 +41,8 @@ use super::{check_now::HandClock, GUARD};
 mod other_removal;
 #[path = "own_removal.rs"]
 mod own_removal;
+#[path = "removal_other.rs"]
+mod removal_other;
 
 const ACCOUNT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
@@ -779,7 +781,16 @@ async fn approvals_lists_recorded_pages_and_refuses_bad_ones() {
         LINKS,
         [ok(json!({"merges": [closing, link], "cursor": null}))],
     );
-    let pending = list(&service).await.unwrap();
+    let mut observed_removals = Vec::new();
+    let pending = guarded(
+        service
+            .client()
+            .list_with_removal_views(&token_for(PHONE), |view| {
+                observed_removals.push(json!(view));
+            }),
+    )
+    .await
+    .unwrap();
     let mut paths: Vec<_> = service
         .take_requests()
         .into_iter()
@@ -823,6 +834,7 @@ async fn approvals_lists_recorded_pages_and_refuses_bad_ones() {
     };
     assert_eq!(new, pending_only(&recorded_views[0]));
     assert_eq!(leaving, pending_only(&recorded_views[1]));
+    assert_eq!(observed_removals, *recorded_views[1].as_array().unwrap());
     assert!(!new.is_empty() && !leaving.is_empty());
 
     for (route, path) in [(&devices, DEVICES), (&removals, REMOVALS)] {

@@ -148,6 +148,7 @@ pub mod reachability;
 mod recovery;
 pub mod reexport;
 pub mod remote_providers;
+pub mod removal_other;
 pub mod replacement;
 pub mod restore_status;
 pub mod roster;
@@ -191,6 +192,11 @@ mod logger_name_tests {
     /// which the logger renders as the bare root `callosum`.
     const LOGGING_FILES: &[(&str, &str, &str)] = &[
         ("approvers.rs", include_str!("approvers.rs"), "approvers"),
+        (
+            "removal_other/browser.rs",
+            include_str!("removal_other/browser.rs"),
+            "device-removal",
+        ),
         (
             "blocking.rs",
             include_str!("../../fed-base/src/blocking.rs"),

@@ -2969,6 +2969,25 @@ async fn an_unpair_keeps_the_enrollment_only_while_the_account_lists_the_device(
             a.store.rdv_supersession_for(b.key()).unwrap().is_some(),
             listed
         );
+        let list = a.store.removal_other_device_list().unwrap();
+        let target = list
+            .rows
+            .iter()
+            .find(|row| row.x25519_pubkey_hex == b.key().to_hex());
+        if listed {
+            let target = target.and_then(|row| row.target()).unwrap();
+            assert_eq!(target.keys.ed25519_pubkey_hex, "22".repeat(32));
+            assert_eq!(
+                target.enrollment_id,
+                format!("enrollment-{}", &b.key().to_hex()[..8])
+            );
+            assert_eq!(
+                target.kind,
+                crate::store::removal_other::RemovalOtherKind::Computer
+            );
+        } else {
+            assert!(target.is_none());
+        }
     }
 }
 

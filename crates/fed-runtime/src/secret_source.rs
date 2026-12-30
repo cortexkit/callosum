@@ -3,8 +3,10 @@
 //! Callers consume memory and public store state, not per-request vault reads.
 mod auxiliary;
 pub(crate) mod files;
+mod removal_other;
 mod startup;
 pub mod vault;
+pub use removal_other::{RemovalOtherCredentialError, RemovalOtherCredentialSnapshot};
 pub use startup::{wait_for_identity, StartupError};
 #[cfg(any(test, feature = "fault-hooks"))]
 mod test_support;
@@ -41,6 +43,7 @@ struct TokenState {
     dirty: bool,
     backend: Option<Arc<vault::Backend>>,
     cloud_session: CancellationToken,
+    removal_sign_in: removal_other::SignInHistory,
 }
 
 /// Why this computer is signed out of an account that it had joined.
@@ -161,6 +164,7 @@ pub struct SecretSource {
     boot_transition_present: bool,
     boot_recovered_key_id: Mutex<Option<String>>,
     device_copy: std::sync::OnceLock<crate::replacement::DeviceCopyFacts>,
+    removal_other_roster: std::sync::OnceLock<Arc<crate::roster::RosterAuthority>>,
     account_told: watch::Sender<bool>,
 }
 
@@ -205,6 +209,7 @@ impl SecretSource {
                 dirty: false,
                 backend: None,
                 cloud_session: CancellationToken::new(),
+                removal_sign_in: Default::default(),
             }),
             enrollment_changes: watch::Sender::new(()),
             approval_account: watch::Sender::new(None),
@@ -213,6 +218,7 @@ impl SecretSource {
             boot_transition_present: false,
             boot_recovered_key_id: Mutex::default(),
             device_copy: Default::default(),
+            removal_other_roster: Default::default(),
             account_told: watch::Sender::new(false),
         }
     }
@@ -359,6 +365,7 @@ impl SecretSource {
                     Some(record.device_token)
                 })
                 .map_err(|_| CREDENTIAL_BINDING_ERROR.to_owned());
+            state.remember_loaded_removal_sign_in();
             return Ok(());
         }
         let token = document.get("device_token").and_then(Value::as_str);
@@ -386,6 +393,7 @@ impl SecretSource {
             return Ok(());
         };
         state.token = Ok(Some(token.to_owned()));
+        state.remember_loaded_removal_sign_in();
         // Join notices and acknowledgements already have authoritative store
         // tables. The unused legacy lists are deliberately discarded here.
         if document.as_object().is_some_and(|object| object.len() != 1) {
@@ -584,6 +592,21 @@ impl SecretSource {
         &self,
     ) -> Result<Option<RendezvousCredential>, String> {
         let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(self
+            .authentication_bearer_locked(&state)?
+            .map(|(device_token, account_signing_key)| RendezvousCredential {
+                device_token: device_token.to_owned(),
+                account_signing_key,
+                tombstones: Vec::new(),
+                device_joined: Vec::new(),
+                acked_device_fingerprints: Vec::new(),
+            }))
+    }
+
+    fn authentication_bearer_locked<'a>(
+        &self,
+        state: &'a TokenState,
+    ) -> Result<Option<(&'a str, AccountSigningKeyPin)>, String> {
         #[cfg(test)]
         if let Some(path) = &state.path {
             files::record_credential_load_thread(path);
@@ -591,7 +614,7 @@ impl SecretSource {
         if state.cloud_session.is_cancelled() {
             return Ok(None);
         }
-        let Some(device_token) = state.token.clone()? else {
+        let Some(device_token) = state.token.as_ref().map_err(Clone::clone)?.as_deref() else {
             // A sign-in leaves public account metadata even if its secret is
             // later lost. That computer needs repair, not a first enrollment.
             if self.read_pin()?.is_some() || self.stored_account()?.is_some() {
@@ -600,16 +623,10 @@ impl SecretSource {
             return Ok(None);
         };
         let pin = self.read_pin()?;
-        self.check_binding(&state, pin.as_ref())?;
+        self.check_binding(state, pin.as_ref())?;
         let account_signing_key =
             pin.ok_or("account signing pin is missing; run ck account login --pair")?;
-        Ok(Some(RendezvousCredential {
-            device_token,
-            account_signing_key,
-            tombstones: Vec::new(),
-            device_joined: Vec::new(),
-            acked_device_fingerprints: Vec::new(),
-        }))
+        Ok(Some((device_token, account_signing_key)))
     }
 
     /// One writer updates memory first, then persists the exact current token.
@@ -656,6 +673,7 @@ impl SecretSource {
     pub fn publish_sign_in(&self, token: String, pin: AccountSigningKeyPin) -> Result<(), String> {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         let account = enrollment_account(&token).ok();
+        let identity = removal_other::sign_in(&token);
         if account.is_some() && self.deleted_account_id()? == account {
             return Err("the account was deleted".into());
         }
@@ -666,10 +684,13 @@ impl SecretSource {
             Self::write_token_record(&state, state.path.as_deref(), &token, Some(&digest))
                 .and_then(|()| {
                     self.store
-                        .set_sign_in_fields(&[
-                            ("account_signing_key", json!(pin)),
-                            ("account_id", json!(account)),
-                        ])
+                        .set_sign_in_fields_with_removal_identity(
+                            &[
+                                ("account_signing_key", json!(pin)),
+                                ("account_id", json!(account)),
+                            ],
+                            identity.as_ref(),
+                        )
                         .map_err(|e| e.to_string())
                 });
         // Do not serve an unacknowledged bearer or retry a superseded renewal.
@@ -692,6 +713,12 @@ impl SecretSource {
         if previous != account || state.cloud_session.is_cancelled() {
             state.cloud_session.cancel();
             state.cloud_session = CancellationToken::new();
+        }
+        if state
+            .removal_sign_in
+            .published(account.as_deref(), identity)
+        {
+            self.invalidate_removal_other_snapshots();
         }
         state.token = Ok(Some(token));
         let has_account = account.is_some();
@@ -757,6 +784,10 @@ impl SecretSource {
 
     pub(crate) fn sign_out_deleted_account(&self, account: &str) -> bool {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        self.sign_out_deleted_account_locked(&mut state, account)
+    }
+
+    fn sign_out_deleted_account_locked(&self, state: &mut TokenState, account: &str) -> bool {
         let current = state
             .token
             .as_ref()
@@ -769,7 +800,7 @@ impl SecretSource {
         }
         let ended = state.token.as_ref().ok().and_then(Option::as_deref);
         let ended = ended.map_or(Value::Null, sign_in_of);
-        self.fence_cloud_session(&mut state);
+        self.fence_cloud_session(state);
         // The record comes first, as for a removed computer: a credential that is gone without
         // one looks lost. If the record can't be written, the credential stays. After the next
         // start the service says once more that the account is gone.
@@ -778,7 +809,7 @@ impl SecretSource {
             &ended,
             crate::qr_pairing::now_ms(),
         ) {
-            Ok(()) => self.remove_signed_out_bearer(&state),
+            Ok(()) => self.remove_signed_out_bearer(state),
             Err(error) => {
                 tracing::error!(target: "secret-source", %error, "could not record deleted account; keeping its credential until the next check");
             }
@@ -945,7 +976,10 @@ impl SecretSource {
         tracing::warn!(target: "secret-source", key_known = fields.is_some(),
             "the store says that an earlier sign-in ended, probably because an older copy of it was put back; keeping the newer sign-in");
         self.store
-            .set_sign_in_fields(&fields.unwrap_or_default())
+            .set_sign_in_fields_with_removal_identity(
+                &fields.unwrap_or_default(),
+                removal_other::sign_in(&stored.device_token).as_ref(),
+            )
             .map_err(|error| error.to_string())
     }
 
@@ -993,12 +1027,27 @@ impl SecretSource {
 
     fn fence_cloud_session(&self, state: &mut TokenState) {
         state.cloud_session.cancel();
+        state.removal_sign_in.fence();
+        self.invalidate_removal_other_snapshots();
         state.token = Ok(None);
         state.refused_account = None;
         state.pin_digest = None;
         state.dirty = false;
         self.set_approval_account(None);
         self.enrollment_changes.send_replace(());
+    }
+
+    pub(crate) fn track_removal_other_snapshots(
+        &self,
+        roster: &Arc<crate::roster::RosterAuthority>,
+    ) {
+        self.removal_other_roster.get_or_init(|| Arc::clone(roster));
+    }
+
+    fn invalidate_removal_other_snapshots(&self) {
+        if let Some(roster) = self.removal_other_roster.get() {
+            roster.removal_other_sign_in_changed();
+        }
     }
 
     fn remove_signed_out_bearer(&self, state: &TokenState) {

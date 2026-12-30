@@ -53,8 +53,7 @@ fn hub_local_role_migrates_projects_and_survives_restart() {
     let dir = TestDir::new("hub-local-role");
     let path = dir.join("store.db");
     let desc = trust_store_descriptor(&path);
-    let steps = MIGRATIONS.partition_point(|step| step.version < HUB_LOCAL_STATE_SCHEMA);
-    let previous = MarkedChain::new(&MIGRATIONS[..steps], HARMLESS);
+    let previous = migrations::chain_before(HUB_LOCAL_STATE_SCHEMA);
     let sqlite = open_sqlite(&desc).unwrap();
     sqlite.migrate_marked("fed", previous).unwrap();
     sqlite

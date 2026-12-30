@@ -55,6 +55,8 @@ mod test_adapters;
 mod device_notices;
 #[path = "rdv_control/local_network_refusal.rs"]
 mod local_network_refusal;
+#[path = "rdv_control/removal_other_list.rs"]
+mod removal_other_list;
 use local_network_refusal::{LocalNetworkRefusal, LocalSender};
 
 const CAPABILITIES_UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -190,6 +192,9 @@ pub fn spawn_control_client(
     renewal: Arc<Renewal>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let config = shared.profile.rendezvous.clone()?;
+    if let Ok(secrets) = shared.secrets() {
+        secrets.track_removal_other_snapshots(&shared.roster);
+    }
     let shutdown = shared.shutdown.clone();
     Some(spawn_needed_until_shutdown(shutdown, async move {
         let host = CallosumControl {
@@ -222,6 +227,7 @@ pub fn spawn_control_client(
             }
         }
         host.account_online().clear();
+        shared.roster.removal_other_connection_status(false);
     }))
 }
 
@@ -366,11 +372,18 @@ impl ControlHooks for CallosumControl<'_> {
         self.runtime.begin_control_reconnect()
     }
 
+    fn needs_account_reconnect(&self) -> bool {
+        self.shared.roster.removal_other_needs_reconnect()
+    }
+
     async fn commit_reconnect(&self, generation: u64) -> Result<(), ControlError> {
         commit_reconnect_resync(self.runtime, generation).await
     }
 
     fn status(&self, status: ControlStatus) {
+        self.shared
+            .roster
+            .removal_other_connection_status(status == ControlStatus::Connected);
         if status != ControlStatus::Connected {
             self.account_online().clear();
         }
@@ -401,6 +414,7 @@ impl ControlHooks for CallosumControl<'_> {
         account: &str,
         reason: cortexkit_fed_client::renewal::TerminalReason,
     ) -> bool {
+        self.shared.roster.removal_other_connection_status(false);
         self.account_online().clear();
         if reason == cortexkit_fed_client::renewal::TerminalReason::AccountDeleted {
             sign_out_deleted_account(self.shared, account.to_owned()).await;
@@ -470,6 +484,7 @@ impl ControlHooks for CallosumControl<'_> {
         _local: PublicKey,
         update: RegistryUpdate,
     ) -> Result<(), ControlError> {
+        let roster = &self.shared.roster;
         let removal_self = update.removal_self();
         match update.into_view() {
             RegistryUpdateView::Snapshot {
@@ -477,6 +492,7 @@ impl ControlHooks for CallosumControl<'_> {
                 rows,
                 retained,
             } => {
+                let generation = roster.begin_removal_other_snapshot();
                 let store = Arc::clone(&self.shared.store);
                 blocking_control_unit(move || store.rdv_prune_device_notice_marks(unix_now_ms()))
                     .await?
@@ -495,6 +511,18 @@ impl ControlHooks for CallosumControl<'_> {
                 {
                     return Err(ControlError::RegistrySnapshotNotDurable);
                 }
+                // The store merges repeated devices into one row, so the
+                // original signed list must be checked before trusting it.
+                let mut keys = HashSet::new();
+                if let Some(binding) = binding.filter(|_| {
+                    retained.is_empty()
+                        && rows.iter().all(|row| {
+                            PublicKey::from_hex(&row.x25519_pubkey_hex)
+                                .is_ok_and(|key| keys.insert(key))
+                        })
+                }) {
+                    roster.note_removal_other_snapshot(generation, binding);
+                }
                 self.account_online().replace(binding, &rows, unix_now_ms());
                 if let Ok(secrets) = self.shared.secrets() {
                     secrets.account_contact_succeeded();
@@ -506,9 +534,13 @@ impl ControlHooks for CallosumControl<'_> {
                 row,
             } => {
                 if matches!(change, RegistryChange::Removed) {
-                    let peer = PublicKey::from_hex(&row.x25519_pubkey_hex).map_err(|e| {
-                        ControlError::Protocol(format!("registry row has invalid public key: {e}"))
-                    })?;
+                    let peer = PublicKey::from_hex(&row.x25519_pubkey_hex)
+                        .map_err(|e| {
+                            ControlError::Protocol(format!(
+                                "registry row has invalid public key: {e}"
+                            ))
+                        })
+                        .inspect_err(|_| roster.clear_removal_other_snapshot())?;
                     self.runtime
                         .withdraw_registry_peer(peer, binding.map(str::to_owned))
                         .await
@@ -516,8 +548,11 @@ impl ControlHooks for CallosumControl<'_> {
                             ControlError::Protocol(format!(
                                 "registry withdrawal task failed: {error}"
                             ))
-                        })?
-                        .map_err(|_| ControlError::RegistryDeltaNotDurable)?;
+                        })
+                        .and_then(|result| {
+                            result.map_err(|_| ControlError::RegistryDeltaNotDurable)
+                        })
+                        .inspect_err(|_| roster.clear_removal_other_snapshot())?;
                     self.account_online().remove(binding, peer, unix_now_ms());
                 } else {
                     self.runtime
@@ -533,7 +568,8 @@ impl ControlHooks for CallosumControl<'_> {
                                 %error,
                                 "could not save a change from the account's device list");
                             ControlError::RegistryDeltaNotDurable
-                        })?;
+                        })
+                        .inspect_err(|_| roster.clear_removal_other_snapshot())?;
                     self.account_online().update(binding, &row, unix_now_ms());
                 }
             }
@@ -547,6 +583,7 @@ impl ControlHooks for CallosumControl<'_> {
                     .apply_tombstone_with_origin(&record, binding, removal_self)
                     .await
                 {
+                    roster.clear_removal_other_snapshot();
                     return Err(ControlError::TombstoneNotDurable);
                 }
             }

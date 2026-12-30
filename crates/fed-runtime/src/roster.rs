@@ -289,6 +289,42 @@ pub struct RosterAuthority {
 struct ReconnectFreshness {
     generation: u64,
     fresh_peers: HashMap<PublicKey, u64>,
+    removal_other: RemovalOtherConnection,
+}
+
+impl ReconnectFreshness {
+    fn removal_other_snapshot(&self) -> Option<&Arc<RemovalOtherSnapshot>> {
+        self.removal_other.snapshot.as_ref().filter(|snapshot| {
+            self.removal_other.connected
+                && !self.removal_other.sign_in_changed
+                && snapshot.generation == self.generation
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct RemovalOtherConnection {
+    connected: bool,
+    sign_in_changed: bool,
+    snapshot: Option<Arc<RemovalOtherSnapshot>>,
+}
+
+/// A durable signed account list observed on a particular live connection.
+#[derive(Debug)]
+pub struct RemovalOtherSnapshot {
+    generation: u64,
+    binding: String,
+}
+
+impl RemovalOtherSnapshot {
+    pub fn binding(&self) -> &str {
+        &self.binding
+    }
+}
+
+/// Keeps the checked snapshot current until the SQLite transaction commits.
+pub struct RemovalOtherSnapshotGuard<'a> {
+    _held: RwLockReadGuard<'a, ReconnectFreshness>,
 }
 
 impl RosterAuthority {
@@ -406,11 +442,79 @@ impl RosterAuthority {
         let (mut reconnect, _) = self.write_reconnect();
         reconnect.generation = reconnect.generation.saturating_add(1);
         reconnect.fresh_peers.clear();
+        reconnect.removal_other = RemovalOtherConnection::default();
         reconnect.generation
     }
 
     pub fn reconnect_generation(&self) -> u64 {
         self.read_reconnect().0.generation
+    }
+
+    pub(crate) fn removal_other_connection_status(&self, connected: bool) {
+        let (mut reconnect, _) = self.write_reconnect();
+        reconnect.removal_other.connected = connected;
+        if !connected {
+            reconnect.removal_other.snapshot = None;
+        }
+    }
+
+    pub(crate) fn removal_other_sign_in_changed(&self) {
+        let (mut reconnect, _) = self.write_reconnect();
+        reconnect.removal_other.sign_in_changed = true;
+        reconnect.removal_other.snapshot = None;
+    }
+
+    pub(crate) fn removal_other_needs_reconnect(&self) -> bool {
+        self.read_reconnect().0.removal_other.sign_in_changed
+    }
+
+    pub(crate) fn clear_removal_other_snapshot(&self) {
+        self.write_reconnect().0.removal_other.snapshot = None;
+    }
+
+    pub(crate) fn begin_removal_other_snapshot(&self) -> u64 {
+        let (mut reconnect, _) = self.write_reconnect();
+        reconnect.removal_other.snapshot = None;
+        reconnect.generation
+    }
+
+    pub(crate) fn note_removal_other_snapshot(&self, generation: u64, binding: &str) {
+        let (mut reconnect, poisoned) = self.write_reconnect();
+        if !poisoned
+            && reconnect.generation == generation
+            && reconnect.removal_other.connected
+            && !reconnect.removal_other.sign_in_changed
+        {
+            reconnect.removal_other.snapshot = Some(Arc::new(RemovalOtherSnapshot {
+                generation,
+                binding: binding.to_owned(),
+            }));
+        }
+    }
+
+    pub fn removal_other_snapshot(&self) -> Option<Arc<RemovalOtherSnapshot>> {
+        let (reconnect, poisoned) = self.read_reconnect();
+        if poisoned {
+            return None;
+        }
+        reconnect.removal_other_snapshot().cloned()
+    }
+
+    /// Called inside the store transaction, after reading the target. No code
+    /// under the reconnect lock may enter the store or credential lock or await.
+    pub fn lock_removal_other_snapshot(
+        &self,
+        expected: &Arc<RemovalOtherSnapshot>,
+    ) -> Option<RemovalOtherSnapshotGuard<'_>> {
+        let (reconnect, poisoned) = self.read_reconnect();
+        if poisoned
+            || !reconnect
+                .removal_other_snapshot()
+                .is_some_and(|snapshot| Arc::ptr_eq(snapshot, expected))
+        {
+            return None;
+        }
+        Some(RemovalOtherSnapshotGuard { _held: reconnect })
     }
 
     /// Mark one verified authority fresh only for the reconnect that verified it.

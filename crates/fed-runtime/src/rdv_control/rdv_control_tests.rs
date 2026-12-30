@@ -5411,6 +5411,12 @@ async fn historical_device_joined_preserves_snapshot_candidates_and_receipt_time
 #[tokio::test]
 async fn failed_authoritative_snapshot_forces_reconnect_and_fresh_barrier_replay() {
     let (root, shared, runtime) = test_runtime("failed-snapshot-replay");
+    let generation = runtime.begin_control_reconnect();
+    shared.roster.removal_other_connection_status(true);
+    shared
+        .roster
+        .note_removal_other_snapshot(generation, "account-binding");
+    assert!(shared.roster.removal_other_snapshot().is_some());
     let account_key = AccountSigningKeyPair::from_seed("account-key-test", [13; 32]);
     let peer = DeviceKeypair::generate().unwrap().public();
     let payload = serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
@@ -5435,6 +5441,7 @@ async fn failed_authoritative_snapshot_forces_reconnect_and_fresh_barrier_replay
     .await
     .expect_err("a failed authoritative snapshot must terminate the control session");
     assert!(matches!(error, ControlError::RegistrySnapshotNotDurable));
+    assert!(shared.roster.removal_other_snapshot().is_none());
     assert_eq!(
         failed_state.server_cursor.expected_next,
         Some(2),
@@ -5501,6 +5508,12 @@ async fn failed_authoritative_delta_forces_reconnect_and_snapshot_replay() {
         .fault_hooks()
         .arm(FaultPoint::RdvApplyAuthoritativeRow);
 
+    let generation = runtime.begin_control_reconnect();
+    shared.roster.removal_other_connection_status(true);
+    shared
+        .roster
+        .note_removal_other_snapshot(generation, "account-binding");
+    assert!(shared.roster.removal_other_snapshot().is_some());
     let error = deliver_signed_value(
         &runtime,
         &shared,
@@ -5517,6 +5530,7 @@ async fn failed_authoritative_delta_forces_reconnect_and_snapshot_replay() {
     .await
     .expect_err("a failed authoritative delta must terminate the control session");
     assert!(matches!(error, ControlError::RegistryDeltaNotDurable));
+    assert!(shared.roster.removal_other_snapshot().is_none());
     assert_eq!(failed_state.server_cursor.expected_next, Some(3));
     assert_eq!(
         runtime.peer_count(),
@@ -5546,7 +5560,7 @@ async fn failed_authoritative_delta_forces_reconnect_and_snapshot_replay() {
         &mut replay_sink,
         serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
             server_seq: DecimalString::from(1),
-            devices: vec![row],
+            devices: vec![row.clone()],
         }))
         .unwrap(),
     )
@@ -5570,6 +5584,22 @@ async fn failed_authoritative_delta_forces_reconnect_and_snapshot_replay() {
         HashSet::from([peer]),
         "the replayed row is handled to the end; its device isn't paired, so it isn't asked"
     );
+
+    // The host can also receive a row without the wire parser. An invalid
+    // supersession generation can be skipped, but the old list is no longer usable.
+    let generation = runtime.begin_control_reconnect();
+    shared.roster.removal_other_connection_status(true);
+    shared
+        .roster
+        .note_removal_other_snapshot(generation, "account-binding");
+    assert!(shared.roster.removal_other_snapshot().is_some());
+    let mut skipped = row;
+    skipped.supersession_generation = Some(DecimalString::new("18446744073709551616").unwrap());
+    runtime
+        .apply_registry_row_bound(&skipped, 2, None, Some(RegistryChange::Updated))
+        .await
+        .unwrap();
+    assert!(shared.roster.removal_other_snapshot().is_none());
 
     shared.shutdown.cancel();
     drop(runtime);

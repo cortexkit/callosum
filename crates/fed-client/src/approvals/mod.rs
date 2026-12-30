@@ -31,6 +31,8 @@ mod other_removal;
 mod own_removal;
 mod patience;
 mod removal;
+/// Single-attempt wire calls for the host's durable desktop removal workflow.
+pub mod removal_other;
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
@@ -371,6 +373,16 @@ impl ApprovalClient {
 
     /// Read what waits for an answer: new devices first, then removals, then links.
     pub async fn list(&self, device_token: &str) -> Result<PendingCards, ApprovalError> {
+        self.list_with_removal_views(device_token, |_| {}).await
+    }
+
+    /// Also observe validated removal views for this account, including settled rows.
+    /// These are from the same read and do not change the pending cards returned.
+    pub async fn list_with_removal_views(
+        &self,
+        device_token: &str,
+        mut observe: impl FnMut(&RemovalView),
+    ) -> Result<PendingCards, ApprovalError> {
         let account = self.account(device_token)?;
         let (devices, removals, links) = tokio::try_join!(
             self.rows(device_token, &account, CardKind::Device),
@@ -380,8 +392,17 @@ impl ApprovalClient {
         let mut pending = PendingCards::default();
         for row in devices.into_iter().chain(removals).chain(links) {
             match row.read {
-                Read::Waiting(card) => pending.cards.push(*card),
-                Read::Settled { .. } => {}
+                Read::Waiting(card) => {
+                    if let Card::Removal(card) = card.as_ref() {
+                        observe(card.view());
+                    }
+                    pending.cards.push(*card);
+                }
+                Read::Settled { removal, .. } => {
+                    if let Some(view) = removal.as_deref() {
+                        observe(view);
+                    }
+                }
                 Read::Unreadable => pending.unreadable.push(UnreadableCard {
                     kind: row.kind,
                     id: row.id,
@@ -676,7 +697,7 @@ impl ApprovalClient {
             Ok(None) => CardNow::NotWaiting { state: None },
             Ok(Some(read)) => match read {
                 Read::Waiting(card) => CardNow::Waiting(card),
-                Read::Settled { state } => CardNow::NotWaiting { state: Some(state) },
+                Read::Settled { state, .. } => CardNow::NotWaiting { state: Some(state) },
                 Read::Unreadable => CardNow::Unknown(ApprovalError::InvalidReply),
             },
         }
@@ -847,7 +868,10 @@ struct Row {
 
 enum Read {
     Waiting(Box<Card>),
-    Settled { state: String },
+    Settled {
+        state: String,
+        removal: Option<Box<RemovalView>>,
+    },
     Unreadable,
 }
 
@@ -888,6 +912,10 @@ impl Row {
             Some(card) if card.state() == "pending" => Read::Waiting(Box::new(card)),
             Some(card) => Read::Settled {
                 state: card.state().to_owned(),
+                removal: match card {
+                    Card::Removal(card) => Some(Box::new(card.view)),
+                    _ => None,
+                },
             },
             None => Read::Unreadable,
         };

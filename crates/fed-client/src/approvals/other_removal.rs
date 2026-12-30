@@ -3,26 +3,21 @@
 use std::{fmt, sync::Arc, time::Duration};
 
 use fed_core::{
-    rdv::{
-        approval_wire::fingerprint_code,
-        device_approval::{self as wire, DeviceId, RemovalAction, RemovalKind},
-        message::RegistryRow,
-    },
+    rdv::{approval_wire::fingerprint_code, device_approval as wire, message::RegistryRow},
     time::SleepClock,
 };
-use reqwest::header::HeaderMap;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+pub use super::removal::{OtherRemovalResult, RemovalEntry, RemovalRoster, RemovalScope};
 use super::{
     http::{Route, SignedFailure},
-    removal::{is_stored, single_header, ReviewedChallenge},
+    removal::{entries_from_headers, ReviewedChallenge},
     sign_with_approval_key, ApprovalClient, ApprovalError, ApprovalKey, LastApproverWarning,
-    PhoneRegistration, Proof, RemovalChallenge, RemovalView, Transcript,
+    PhoneRegistration, Proof, RemovalChallenge, Transcript,
 };
 
-const CHALLENGE_PATH: &str = "/v1/device/removals/other/challenge";
-const MAX_RENDEZVOUS_ENTRIES: usize = 50;
+pub(super) const CHALLENGE_PATH: &str = "/v1/device/removals/other/challenge";
 const RETRY_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A selected computer's Connected Devices entry, bound to the account that listed it.
@@ -32,7 +27,6 @@ pub struct OtherRemovalTarget {
     device_id: String,
     ed25519_pubkey_hex: String,
     platform: String,
-    fingerprint: String,
 }
 
 impl OtherRemovalTarget {
@@ -45,7 +39,7 @@ impl OtherRemovalTarget {
         if matches!(row.platform.as_str(), "ios" | "android") {
             return Err(ApprovalError::UnsupportedRemovalTarget);
         }
-        let (fingerprint, _) = fingerprint_code(
+        fingerprint_code(
             "rendezvous",
             &row.x25519_pubkey_hex,
             &row.ed25519_pubkey_hex,
@@ -57,7 +51,6 @@ impl OtherRemovalTarget {
             device_id: row.x25519_pubkey_hex.clone(),
             ed25519_pubkey_hex: row.ed25519_pubkey_hex.clone(),
             platform: row.platform.clone(),
-            fingerprint,
         })
     }
 
@@ -76,44 +69,6 @@ impl OtherRemovalTarget {
 
     pub fn platform(&self) -> &str {
         &self.platform
-    }
-}
-
-/// How much of the selected computer this action takes off the account.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemovalScope {
-    /// The selected rendezvous entry and any linked rendezvous entries, without a machine entry.
-    Entry,
-    /// The selected rendezvous entry, its machine entry, and any linked rendezvous entries.
-    /// This does not describe backup access or other credentials.
-    Account,
-}
-
-/// Which roster issued an entry's device identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemovalRoster {
-    Rendezvous,
-    Machine,
-}
-
-/// An entry included in the decision, in one of the two device rosters.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RemovalEntry {
-    roster: RemovalRoster,
-    device_id: String,
-}
-
-impl RemovalEntry {
-    pub fn roster(&self) -> RemovalRoster {
-        self.roster
-    }
-
-    /// The X25519 public key for a Connected Devices entry, or a machine key ULID.
-    pub fn device_id(&self) -> &str {
-        &self.device_id
     }
 }
 
@@ -152,15 +107,6 @@ impl PreparedOtherRemoval {
     pub fn expires_at_ms(&self) -> u64 {
         self.checked.expires_at_ms
     }
-}
-
-/// The confirmed result. `retiring` is a final decision, even while cleanup continues.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OtherRemovalResult {
-    pub removal: RemovalView,
-    pub scope: RemovalScope,
-    pub entries: Vec<RemovalEntry>,
 }
 
 /// How the signed removal ended.
@@ -219,10 +165,14 @@ impl OtherRemovalRetry {
 
 impl RetryDecision {
     fn read(&self, result: OtherRemovalResult) -> Result<OtherRemoval, ApprovalError> {
-        if is_stored(&result.removal, &self.challenge)
-            && result.removal.platform == self.platform
-            && result.scope == self.scope
-            && result.entries == self.entries
+        if result.removal.platform == self.platform
+            && result.matches_review(
+                &self.challenge,
+                self.scope,
+                self.entries
+                    .iter()
+                    .map(|entry| (entry.roster(), entry.device_id())),
+            )
         {
             Ok(OtherRemoval::Removed(Box::new(result)))
         } else {
@@ -271,7 +221,12 @@ impl ApprovalClient {
             )
             .await?;
         let line = check_other_challenge(&reply.value, registration, &target)?;
-        let (scope, entries) = entries_from_headers(&reply.removal_headers, &target, &own_device)?;
+        let (scope, entries) = entries_from_headers(
+            &reply.removal_headers,
+            &target.device_id,
+            &own_device,
+            false,
+        )?;
         let warning = LastApproverWarning::read(&reply.removal_headers)?;
         let checked = ReviewedChallenge::new(self, reply.value, line, warning, reply.date_ms)?;
         Ok(PreparedOtherRemoval {
@@ -399,110 +354,19 @@ fn check_other_challenge(
     registration: &PhoneRegistration,
     target: &OtherRemovalTarget,
 ) -> Result<Transcript, ApprovalError> {
-    if challenge.account != target.account
-        || challenge.action != "authorize"
-        || challenge.kind != "revoke"
-        || challenge.removal_version != "1"
-        || challenge.target_roster != "rendezvous"
-        || challenge.target_device_id != target.device_id
-        || challenge.x25519_pubkey_hex.as_deref() != Some(&target.device_id)
-        || challenge.ed25519_pubkey_hex != target.ed25519_pubkey_hex
-        || challenge.target_approval_fingerprint != target.fingerprint
-        || challenge.actor_roster != "rendezvous"
-        || challenge.actor_device_id != registration.device_id
-        || challenge.actor_approval_generation != registration.approval_generation
-        || challenge.actor_key_id != registration.phone_key_id
+    if challenge.actor_approval_generation != registration.approval_generation
         || challenge.lifecycle_generation != registration.lifecycle_generation
     {
         return Err(ApprovalError::ChallengeMismatch);
     }
 
-    // The challenge allocates the removal ID. There is no existing card to build from.
-    let build = || -> Result<_, wire::Error> {
-        wire::Removal {
-            account: challenge.account.parse()?,
-            lifecycle_generation: challenge.lifecycle_generation.parse()?,
-            removal_id: challenge.removal_id.parse()?,
-            removal_version: challenge.removal_version.parse()?,
-            kind: RemovalKind::Revoke,
-            target: DeviceId::Rendezvous(challenge.target_device_id.parse()?),
-            target_approval_generation: challenge.target_approval_generation.parse()?,
-            target_approval_fingerprint: challenge.target_approval_fingerprint.parse()?,
-            actor: challenge.actor_device_id.parse()?,
-            actor_approval_generation: challenge.actor_approval_generation.parse()?,
-            actor_key_id: challenge.actor_key_id.parse()?,
-            challenge: wire::Challenge {
-                id: challenge.challenge_id.parse()?,
-                nonce: challenge.nonce.parse()?,
-                expires_at_ms: challenge.expires_at_ms.parse()?,
-            },
-        }
-        .build(RemovalAction::Authorize)
-    };
-    let line = build().map_err(|_| ApprovalError::ChallengeMismatch)?;
-    if line.as_str() != challenge.transcript {
-        return Err(ApprovalError::ChallengeMismatch);
-    }
-    Ok(line)
-}
-
-fn entries_from_headers(
-    headers: &HeaderMap,
-    target: &OtherRemovalTarget,
-    actor_device_id: &str,
-) -> Result<(RemovalScope, Vec<RemovalEntry>), ApprovalError> {
-    let invalid = ApprovalError::InvalidReply;
-    let scope = match single_header(headers, "ck-removal-scope")? {
-        Some("entry") => RemovalScope::Entry,
-        Some("account") => RemovalScope::Account,
-        _ => return Err(invalid),
-    };
-    let mut listed = single_header(headers, "ck-removal-entries")?
-        .ok_or(ApprovalError::InvalidReply)?
-        .split(',')
-        .map(|entry| entry.trim_matches([' ', '\t']));
-    let Some(("rendezvous", id)) = listed.next().and_then(|entry| entry.split_once(':')) else {
-        return Err(invalid);
-    };
-    if id != target.device_id {
-        return Err(invalid);
-    }
-    let mut entries = vec![RemovalEntry {
-        roster: RemovalRoster::Rendezvous,
-        device_id: id.into(),
-    }];
-    if scope == RemovalScope::Account {
-        let Some(("machine", id)) = listed.next().and_then(|entry| entry.split_once(':')) else {
-            return Err(invalid);
-        };
-        id.parse::<wire::Ulid>()
-            .map_err(|_| ApprovalError::InvalidReply)?;
-        entries.push(RemovalEntry {
-            roster: RemovalRoster::Machine,
-            device_id: id.into(),
-        });
-    }
-    // The target stays first even if a linked entry's ID sorts before it. Only the linked
-    // entries are sorted, so check separately that none repeats the target or names the actor.
-    let mut previous = None;
-    for (index, entry) in listed.enumerate() {
-        let Some(("rendezvous", id)) = entry.split_once(':') else {
-            return Err(invalid);
-        };
-        if index >= MAX_RENDEZVOUS_ENTRIES - 1
-            || id == target.device_id
-            || id == actor_device_id
-            || previous.is_some_and(|earlier| id <= earlier)
-        {
-            return Err(invalid);
-        }
-        id.parse::<wire::X25519PublicKey>()
-            .map_err(|_| ApprovalError::InvalidReply)?;
-        entries.push(RemovalEntry {
-            roster: RemovalRoster::Rendezvous,
-            device_id: id.into(),
-        });
-        previous = Some(id);
-    }
-    Ok((scope, entries))
+    challenge
+        .build_other(
+            &target.account,
+            &target.device_id,
+            &target.ed25519_pubkey_hex,
+            &registration.device_id,
+            &registration.phone_key_id,
+        )
+        .map_err(|_| ApprovalError::ChallengeMismatch)
 }

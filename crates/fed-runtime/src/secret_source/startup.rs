@@ -94,6 +94,7 @@ impl SecretSource {
                     })
                 });
                 match source.checked_token(&state).map(|_| ()) {
+                    Ok(()) => state.remember_loaded_removal_sign_in(),
                     Err(error) if error == CREDENTIAL_BINDING_ERROR => {
                         state.refused_account = token_account(&state);
                         state.token = Err(error);

@@ -71,13 +71,14 @@ use fed_module::{
     REMOTE_PAIRING_PERMISSION_SET_OPERATION, REMOTE_PAIRING_WATCH_OPERATION,
     VAULT_HOLD_CLEAR_OPERATION,
 };
-use fed_runtime::restore_status;
+use fed_runtime::{removal_other, restore_status};
 mod approval_service;
 mod local_service;
 mod management_request_pools;
 mod push_submit;
 mod push_targets;
 mod recovery_guard_routes;
+mod removal_other_surface;
 mod settings_health;
 use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
@@ -349,6 +350,10 @@ const MANAGEMENT_WATCHES: &[&str] = &[
 /// (nothing read it, so nothing failed); a declaration that can only be false
 /// is left absent rather than fenced.
 fn local_manifest(module_id: &str) -> ModuleManifest {
+    local_manifest_with_removal(module_id, removal_other_surface::enabled_in_build())
+}
+
+fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> ModuleManifest {
     // Neither bind handler reads a route project; request-level scope stays in
     // the forwarded body. Declare that the daemon can omit bind projects.
     // The one self-signal is `Busy`, anchored to the `ledgered_in_flight` health
@@ -448,8 +453,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
     if fed_module::presence::PRESENCE_RESULTS_SERVED {
         provided_capabilities.push(subc_protocol::session::PRESENCE_RESULT_CAPABILITY.into());
     }
-    if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
+    if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED || removal_enabled {
         provided_capabilities.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY.into());
+    }
+    if removal_enabled {
+        provided_capabilities.push(removal_other_surface::CAPABILITY.into());
     }
     let mut manifest = ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
         .ready(false)
@@ -863,7 +871,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
             ].into_iter().chain(fed_module::remote_pairing::OPERATIONS.iter().chain(fed_module::remote_pairing_batch::OPERATIONS).map(|&(name, description, mutate)| ManagementOperation {
                 name: name.into(), description: Some(description.into()),
                 kind: if mutate { ManagementOperationKind::Mutate } else { ManagementOperationKind::Query },
-            })).chain(restore_status::operations()).collect(),
+            })).chain(restore_status::operations()).chain(removal_other_surface::operations()).collect(),
             config_schema: serde_json::json!({ "type": "object" }),
             observability: vec![],
             identity_scope: vec![],
@@ -1060,7 +1068,8 @@ async fn run_module(
 
     // Register the federation control surface on this module's own id. Remote
     // tools still appear as separately registered fed:* providers.
-    let manifest = local_manifest(&module_id);
+    let removal_enabled = removal_other_surface::enabled_in_build();
+    let manifest = local_manifest_with_removal(&module_id, removal_enabled);
 
     // Register: the storage descriptor arrives on HELLO_ACK.
     let health = Arc::new(HealthState::default());
@@ -1094,6 +1103,7 @@ async fn run_module(
         listen_addr: std::sync::OnceLock::new(),
         pairing_qr: std::sync::OnceLock::new(),
         device_approvals: std::sync::OnceLock::new(),
+        removal_other: Default::default(),
         secret_commands: std::sync::OnceLock::new(),
         local_pairing: std::sync::OnceLock::new(),
         cpair: std::sync::OnceLock::new(),
@@ -1170,7 +1180,7 @@ async fn run_module(
         "Waiting for the vault to load this computer's identity",
     )));
     let secrets = tokio::select! {
-        result = fed_module::secret_source::wait_for_identity(device_key_path.clone(), store.clone(), vault, health.clone()) => result?,
+        result = fed_module::secret_source::wait_for_identity(device_key_path.clone(), store.clone(), Arc::clone(&vault), health.clone()) => result?,
         end = &mut connection_end => return Ok(Stop::Closed(end.unwrap_or(ConnectionEnd::Closed))),
     };
     handler_state.set_startup_stage(Some((
@@ -1264,13 +1274,22 @@ async fn run_module(
         health.attach_renewal_health(renewal);
     }
     if let (Some(config), Some(renewal)) = (profile.rendezvous.as_ref(), renewal.as_ref()) {
-        let _ = handler_state
-            .device_approvals
-            .set(device_approvals::Cloud::new(
+        let state = Arc::downgrade(&handler_state);
+        let _ = handler_state.device_approvals.set(
+            device_approvals::Cloud::new(
                 Arc::clone(&secrets),
                 config.control_url.clone(),
                 Arc::clone(renewal),
-            ));
+            )
+            .with_removal_view_observer(move |view| {
+                if let Some(coordinator) = state
+                    .upgrade()
+                    .and_then(|state| state.removal_other.get().cloned())
+                {
+                    coordinator.observe_removal_view(view);
+                }
+            }),
+        );
     }
     if let (Some(config), Some(renewal)) = (profile.rendezvous.as_ref(), renewal.as_ref()) {
         if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
@@ -1408,6 +1427,16 @@ async fn run_module(
         startup_buffer_budget: fed_module::runtime::new_startup_buffer_budget(),
         leaf_bridges: Default::default(),
     });
+    if let Some(renewal) = renewal.as_ref() {
+        removal_other_surface::install(
+            &handler_state,
+            &shared,
+            secrets.clone(),
+            renewal.clone(),
+            vault,
+            removal_enabled,
+        );
+    }
     // Health degrades while this store's audit rows go unrecorded.
     health.attach_audit_store(&store);
 
@@ -2056,6 +2085,7 @@ struct FedModuleHandlerState {
     listen_addr: std::sync::OnceLock<std::net::SocketAddr>,
     pairing_qr: std::sync::OnceLock<Arc<fed_module::pairing_qr::PairingQr>>,
     device_approvals: std::sync::OnceLock<device_approvals::Cloud>,
+    removal_other: std::sync::OnceLock<Arc<removal_other::RemovalOther>>,
     secret_commands: std::sync::OnceLock<Arc<secret_ops::Context>>,
     /// Computer pairing candidates and unpair, set once the profile and
     /// store paths are known.
@@ -2442,10 +2472,17 @@ impl ModuleHandler for FedModuleHandler {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let app_route = self
+            .state
+            .batch_app_routes
+            .lock()
+            .unwrap()
+            .get(&(route.channel, route.epoch))
+            .cloned();
         let Some(store) = store.clone().filter(|_| self.state.health.identity_ready()) else {
-            // The account inventory only needs the store, not a running identity
-            // or pairing runtime. Its caller and params are checked even before
-            // the store opens. Other calls still report their attempted operation.
+            // Account inventory can run without the pairing runtime. Both the
+            // inventory and desktop removal check caller and params even while
+            // the store or identity is opening.
             let operation = match LocalManagementRequest::decode(&body) {
                 Ok(request) if request.method == fed_module::ACCOUNT_DEVICES_READ_OPERATION => {
                     finish!(
@@ -2456,6 +2493,27 @@ impl ModuleHandler for FedModuleHandler {
                             caller.as_ref(),
                             &request.value,
                             fed_module::pairing_qr::system_computer_name,
+                        )
+                        .await
+                    );
+                }
+                Ok(request)
+                    if matches!(
+                        request.method.as_str(),
+                        removal_other::START
+                            | removal_other::STATE
+                            | removal_other::CONFIRM
+                            | removal_other::CANCEL
+                    ) =>
+                {
+                    finish!(
+                        request.method,
+                        removal_other_surface::handle_value(
+                            None,
+                            caller.as_ref(),
+                            app_route.as_ref(),
+                            &request.method,
+                            &request.value,
                         )
                         .await
                     );
@@ -2484,13 +2542,6 @@ impl ModuleHandler for FedModuleHandler {
             }
         };
         let operation = request.method.clone();
-        let app_route = self
-            .state
-            .batch_app_routes
-            .lock()
-            .unwrap()
-            .get(&(route.channel, route.epoch))
-            .cloned();
         let allow_widening = self
             .state
             .settings
@@ -3301,6 +3352,19 @@ impl ModuleHandler for FedModuleHandler {
                 )
                 .await
             }
+            removal_other::START
+            | removal_other::STATE
+            | removal_other::CONFIRM
+            | removal_other::CANCEL => {
+                removal_other_surface::handle_value(
+                    self.state.removal_other.get(),
+                    caller.as_ref(),
+                    app_route.as_ref(),
+                    &request.method,
+                    &request.value,
+                )
+                .await
+            }
             pair_join::ACCEPT_NEW_KEY => {
                 let route = ctx.route_handle();
                 pair_join::accept_new_key(
@@ -3395,7 +3459,7 @@ impl ModuleHandler for FedModuleHandler {
                 .peer
                 .operator_app
                 .as_ref()
-                .is_some_and(|stamp| stamp.app == "alfonso-desktop")
+                .is_some_and(|stamp| stamp.app == removal_other_surface::DESKTOP_APP)
             {
                 apps.insert(route, CancellationToken::new());
             }
@@ -4145,6 +4209,9 @@ mod replacement_vectors_tests;
 
 #[cfg(test)]
 mod account_devices_vectors_tests;
+
+#[cfg(test)]
+mod removal_other_surface_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5140,6 +5207,7 @@ mod tests {
             listen_addr: std::sync::OnceLock::new(),
             pairing_qr: std::sync::OnceLock::new(),
             device_approvals: std::sync::OnceLock::new(),
+            removal_other: Default::default(),
             secret_commands: std::sync::OnceLock::new(),
             local_pairing: std::sync::OnceLock::new(),
             cpair: std::sync::OnceLock::new(),
@@ -5530,6 +5598,7 @@ mod tests {
                 listen_addr: std::sync::OnceLock::new(),
                 pairing_qr: std::sync::OnceLock::new(),
                 device_approvals: std::sync::OnceLock::new(),
+                removal_other: Default::default(),
                 secret_commands: std::sync::OnceLock::new(),
                 local_pairing: std::sync::OnceLock::new(),
                 cpair: std::sync::OnceLock::new(),

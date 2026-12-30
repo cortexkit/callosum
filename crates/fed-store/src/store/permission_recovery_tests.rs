@@ -215,11 +215,7 @@ fn migration_records_reader_mode_and_requires_a_reader_on_undo() {
 
     let existing = TestDir::new("recovery-schema-existing");
     let descriptor = trust_store_descriptor(&existing.join("store.db"));
-    let before_hold = MIGRATIONS
-        .iter()
-        .position(|step| step.version == PERMISSION_RECOVERY_SCHEMA)
-        .unwrap();
-    let old = MarkedChain::new(&MIGRATIONS[..before_hold], HARMLESS);
+    let old = migrations::chain_before(PERMISSION_RECOVERY_SCHEMA);
     let sqlite = open_sqlite(&descriptor).unwrap();
     assert!(sqlite.migrate_marked("fed", old).unwrap().can_serve());
     drop(sqlite);

@@ -151,6 +151,9 @@ pub use enrollment::{
 };
 pub use enrollment::{DELETED_ACCOUNT, REMOVED_FROM_ACCOUNT};
 
+#[path = "store/removal_other.rs"]
+pub mod removal_other;
+
 #[path = "store/replacement.rs"]
 mod replacement;
 pub use replacement::{
@@ -231,6 +234,7 @@ const HUB_MOVE_PENDING_SCHEMA: u32 = 122;
 const HUB_LOCAL_STATE_SCHEMA: u32 = 123;
 const TOMBSTONE_SELF_SCHEMA: u32 = 124;
 const PERMISSION_RECOVERY_SCHEMA: u32 = 125;
+const REMOVAL_OTHER_SCHEMA: u32 = 126;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -648,6 +652,8 @@ const DERIVED_TABLES: &[&str] = &[
     "permission_recovery_conflict_overflow",
     "permission_recovery_debts",
     "permission_recovery_questions",
+    // Removal decisions belong to this computer's account and vault, not its imported trust.
+    "device_removal_other_operations",
 ];
 
 const EPHEMERAL_TABLES: &[&str] = &[

@@ -4740,6 +4740,10 @@ it.
 | `callosum.self_removal_preview` | Direct caller (`ck`); checks only this computer's removal before asking for its code, without signing or deciding it | Never federated |
 | `callosum.device_remove` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.device_removal_cancel` | Direct caller (`ck` terminal app, desktop app, `ck` commands); operator confirmation | Never federated |
+| `callosum.device_removal_other_start` | Live local direct route with the daemon's `alfonso-desktop` operator-app stamp | Never federated |
+| `callosum.device_removal_other_state` | Live local direct route with the daemon's `alfonso-desktop` operator-app stamp | Never federated |
+| `callosum.device_removal_other_confirm` | Live local direct route with the daemon's `alfonso-desktop` operator-app stamp | Never federated |
+| `callosum.device_removal_other_cancel` | Live local direct route with the daemon's `alfonso-desktop` operator-app stamp | Never federated |
 | `callosum.withdraw` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.join_material` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_proofs` | Direct caller (`ck account`) | Never federated |
@@ -7119,6 +7123,7 @@ the test-vector set that publishes them.
 
 | Revision | Change |
 | --- | --- |
+| `device-removal-other/v1` | Adds four local, stamped [desktop device-removal operations](desktop-device-removal.md). The existing pending-card operations are unchanged. |
 | r1 | First specification of the push surface: routes (§3), submit (§4), gating (§5), content rules (§6) and the threat model (§7); a later r1 edit replaced an estimated sealed-blob cap of 2112 bytes (64 bytes of overhead, 15 bytes too permissive) with the measured 2097 (§4.1). |
 | r2 | Added the version-byte exception and the refusal of unknown versions (§2), the distinct submit refusals (§4.1a) and the three preconditions for the fingerprint refusal (§3.1a). |
 | r3 | Added the operational outcomes to the refusal table, removed the `route_dead` refusal, made `key_mismatch` read a durable flag and made a mismatch disable delivery in the refusing commit (§3.1a, §4.1a), and added the fourth gating condition (§5). |

@@ -2390,6 +2390,7 @@ fn empty_approval_lists(bearer: &'static str) -> Vec<Step> {
 /// sign in. It is counted while it waits. The others can be seen and answered.
 #[tokio::test]
 async fn daemon_read_counts_what_it_cannot_read_and_shows_the_rest() {
+    // Constructed: pending, settled, invalid and foreign rows from one list read.
     const OTHER: &str = "01ARZ3NDEKTSV4RRFFQ69G5FB1";
     let h = crate::rdv_renew::tests::Harness::new(60 * 86_400_000);
     let device = DeviceKeypair::generate().unwrap();
@@ -2432,16 +2433,31 @@ async fn daemon_read_counts_what_it_cannot_read_and_shows_the_rest() {
                         row["state"] = json!("removed");
                         row["new_member"] = json!(true);
                     }),
+                    gone(&|row| row["state"] = json!("removed")),
+                    gone(&|row| {
+                        row["state"] = json!("removed");
+                        row["account"] = json!(OTHER);
+                    }),
                 ]}),
             )
             .bearer(Some(bearer)),
         ]
     };
-    let server = Server::new(lists().into_iter().chain(lists()).collect());
+    let server = Server::new(lists().into_iter().chain(lists()).chain(lists()).collect());
     let cloud = daemon_cloud(&h, &server);
+    let subc_client_rs::HandlerOutcome::Response(before) = daemon_read(&cloud).await else {
+        panic!("the readable requests are listed");
+    };
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cloud = cloud.with_removal_view_observer({
+        let observed = observed.clone();
+        move |view| observed.lock().unwrap().push(view.state.clone())
+    });
     let subc_client_rs::HandlerOutcome::Response(reply) = daemon_read(&cloud).await else {
         panic!("the readable requests are listed");
     };
+    assert_eq!(before, reply, "observation does not change the card reply");
+    assert_eq!(*observed.lock().unwrap(), ["pending", "removed"]);
     let reply: Value = serde_json::from_slice(&reply).unwrap();
     let kinds: Vec<_> = reply["approvals"]
         .as_array()
@@ -2468,7 +2484,7 @@ async fn daemon_read_counts_what_it_cannot_read_and_shows_the_rest() {
         ),
         "{refused:?}"
     );
-    assert_eq!(server.finish(), 4, "nothing was signed or sent");
+    assert_eq!(server.finish(), 6, "nothing was signed or sent");
 }
 
 #[tokio::test]

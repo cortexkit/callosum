@@ -115,6 +115,12 @@ pub trait ControlHooks: Send + Sync {
         0
     }
 
+    /// A host can observe an intervening sign-in even if the current credential
+    /// matches the one on the socket again. That socket needs a fresh snapshot.
+    fn needs_account_reconnect(&self) -> bool {
+        false
+    }
+
     /// Durably prepare the host for the new snapshot before reporting Connected.
     async fn commit_reconnect(&self, _generation: u64) -> Result<(), ControlError> {
         Ok(())
@@ -1116,7 +1122,8 @@ impl SessionProgress<'_> {
                     ) != binding)
             }
         })
-        .await??;
+        .await??
+            || client.host.needs_account_reconnect();
         Ok(*self.credential_replaced)
     }
 }

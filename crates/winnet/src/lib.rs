@@ -28,7 +28,8 @@ use windows_sys::Win32::{
         IpSuffixOriginLinkLayerAddress as SUFFIX_LINK_LAYER, IpSuffixOriginManual as SUFFIX_MANUAL,
         IpSuffixOriginRandom as SUFFIX_RANDOM, IpSuffixOriginWellKnown as SUFFIX_WELL_KNOWN,
         WSAGetLastError, AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0, IPPROTO_IP,
-        IP_UNICAST_IF, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, SOCKET_ERROR,
+        IP_UNICAST_IF, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, SOCKET_ERROR, SOL_SOCKET,
+        SO_REUSEADDR,
     },
 };
 
@@ -249,6 +250,29 @@ pub fn bind_ipv4_unicast(socket: &impl AsRawSocket, index: u32) -> io::Result<()
     Ok(())
 }
 
+/// Prevent another Winsock socket from taking the address with `SO_REUSEADDR`.
+/// Set this on a fresh socket before binding it.
+pub fn set_exclusive_address_use(socket: &impl AsRawSocket) -> io::Result<()> {
+    // Winsock defines SO_EXCLUSIVEADDRUSE as the complement of SO_REUSEADDR.
+    let enabled = 1_i32;
+    // SAFETY: the borrowed socket stays alive and the pointer refers to exactly
+    // four initialized bytes for the duration of this synchronous call.
+    let status = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as usize,
+            SOL_SOCKET,
+            !SO_REUSEADDR,
+            ptr::from_ref(&enabled).cast(),
+            size_of::<i32>() as i32,
+        )
+    };
+    if status == SOCKET_ERROR {
+        // SAFETY: read Winsock's thread-local result immediately after failure.
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    Ok(())
+}
+
 /// Turn on ANSI escape processing for the console attached to stdout, so
 /// coloured terminal output renders instead of printing raw escape bytes.
 /// The classic console starts with this off; the call is a no-op where it
@@ -294,5 +318,71 @@ mod tests {
             .addresses
             .iter()
             .any(|row| { row.address == Ipv6Addr::LOCALHOST && row.interface_luid == best.luid }));
+    }
+
+    #[test]
+    fn windows_exclusive_loopback_bind_rejects_reuse_until_closed() {
+        use std::{
+            net::{Ipv4Addr, TcpListener},
+            os::windows::io::{FromRawSocket, OwnedSocket},
+        };
+        use windows_sys::Win32::Networking::WinSock::{
+            bind, socket, INVALID_SOCKET, IPPROTO_TCP, SOCK_STREAM,
+        };
+
+        fn tcp_socket() -> OwnedSocket {
+            // SAFETY: this test initializes Winsock through TcpListener before creating sockets.
+            let raw = unsafe { socket(i32::from(AF_INET), SOCK_STREAM, IPPROTO_TCP) };
+            assert_ne!(raw, INVALID_SOCKET);
+            // SAFETY: the successful call returned a fresh socket; this guard owns its only handle.
+            unsafe { OwnedSocket::from_raw_socket(raw as _) }
+        }
+
+        fn bind_loopback(socket: &OwnedSocket, port: u16) -> i32 {
+            let local = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: port.to_be(),
+                sin_addr: IN_ADDR {
+                    S_un: IN_ADDR_0 {
+                        S_addr: u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()),
+                    },
+                },
+                sin_zero: [0; 8],
+            };
+            // SAFETY: the address is an initialized sockaddr_in of the stated size;
+            // the borrowed socket remains open for the duration of bind.
+            unsafe {
+                bind(
+                    socket.as_raw_socket() as usize,
+                    ptr::from_ref(&local).cast(),
+                    size_of::<SOCKADDR_IN>() as i32,
+                )
+            }
+        }
+
+        let _winsock = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let exclusive = tcp_socket();
+        set_exclusive_address_use(&exclusive).unwrap();
+        assert_eq!(bind_loopback(&exclusive, 0), 0);
+        let listener = TcpListener::from(exclusive);
+        let port = listener.local_addr().unwrap().port();
+        let reuse = tcp_socket();
+        let enabled = 1_i32;
+        // SAFETY: the live socket and pointer to four initialized bytes remain valid for the call.
+        let result = unsafe {
+            setsockopt(
+                reuse.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_REUSEADDR,
+                ptr::from_ref(&enabled).cast(),
+                size_of::<i32>() as i32,
+            )
+        };
+        assert_eq!(result, 0);
+        assert_eq!(bind_loopback(&reuse, port), SOCKET_ERROR);
+        drop(listener);
+        assert_eq!(bind_loopback(&reuse, port), 0);
+        drop(reuse);
+        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
     }
 }

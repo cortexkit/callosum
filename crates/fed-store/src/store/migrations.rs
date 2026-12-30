@@ -2720,6 +2720,27 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     },
     // An older binary cannot serve while ignoring a permission hold.
     permission_recovery_step!(0),
+    Migration {
+        version: REMOVAL_OTHER_SCHEMA,
+        statements: "
+            CREATE TABLE device_removal_other_operations (
+                id TEXT PRIMARY KEY NOT NULL,
+                attempt_id TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                app TEXT NOT NULL,
+                target_key TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK (revision >= 0),
+                finished_at_ms INTEGER CHECK (finished_at_ms >= 0),
+                operation_json TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX removal_other_unfinished_target
+                ON device_removal_other_operations(account_id, target_key)
+                WHERE finished_at_ms IS NULL;
+            CREATE INDEX removal_other_finished_age
+                ON device_removal_other_operations(finished_at_ms)
+                WHERE finished_at_ms IS NOT NULL;
+        ",
+    },
 ];
 
 /// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store
@@ -2752,6 +2773,19 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
         version: HUB_MOVE_PENDING_SCHEMA,
         because: "Older programs ignore the table, and the hold that its key names expires by itself. A key that is still there when a newer program runs again can only cancel that same hold, never a later one. The table changes no choice and grants no trust.",
     },
+    HarmlessStep {
+        version: REMOVAL_OTHER_SCHEMA,
+        because: "Older programs ignore the table and neither start nor finish a removal. The account service decides one that was already sent, and its device list tells every version. A newer program picks an unfinished row up again and asks for the outcome. The table grants no trust.",
+    },
 ];
 
 pub(super) const CHAIN: MarkedChain<'static> = MarkedChain::new(MIGRATIONS, HARMLESS);
+
+/// The chain of a program from before the given step.
+#[cfg(test)]
+pub(super) fn chain_before(version: u32) -> MarkedChain<'static> {
+    MarkedChain::new(
+        &MIGRATIONS[..MIGRATIONS.partition_point(|step| step.version < version)],
+        &HARMLESS[..HARMLESS.partition_point(|step| step.version < version)],
+    )
+}

@@ -188,6 +188,9 @@ impl Backend for Cloud {
                 let view = serde_json::from_value::<RemovalView>(row.clone())
                     .ok()
                     .filter(|view| view.account == account && view.validate().is_ok());
+                if let (Some(observe), Some(view)) = (&this.removal_view_observer, &view) {
+                    observe(view);
+                }
                 match view {
                     Some(view) if view.state == "pending" => list.rows.push(Pending::Removal(view)),
                     Some(_) => {}

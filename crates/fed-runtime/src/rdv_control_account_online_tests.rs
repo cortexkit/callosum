@@ -249,17 +249,42 @@ fn connection_states(reply: &Value) -> Value {
 
 #[tokio::test]
 async fn account_online_follows_single_changes_and_ends_with_the_connection() {
+    use crate::store::removal_other::RemovalOtherKind;
+
     let mut setup = Setup::new("account-online-changes").await;
     let own = setup.shared.keypair.public();
     setup.shared.store.record_public_key(own, None).unwrap();
+    let read = |shared: &Shared| shared.removal_other_account_list("account-test").unwrap();
+    assert!(read(&setup.shared).is_none());
     let before_snapshot = unix_now_ms();
-    setup.device_list(vec![
-        seen(desk(), "Desk", true, 4),
-        seen(lamp(), "Lamp", false, 5),
-    ]);
+    let desk_row = seen(desk(), "Desk", true, 4);
+    let mut lamp_row = seen(lamp(), "Lamp", false, 5);
+    let mut phone_row = seen(mill(), "Phone", false, 5);
+    phone_row.platform = "ios".into();
+    setup.device_list(vec![desk_row.clone(), lamp_row.clone(), phone_row.clone()]);
     setup
         .notice(json!({"Desk": {"online": true}, "Lamp": {"online": false, "last_seen_ms": 5}}))
         .await;
+    let (marker, list) = read(&setup.shared).unwrap();
+    for (row, kind) in [
+        (&desk_row, RemovalOtherKind::Computer),
+        (&phone_row, RemovalOtherKind::Phone),
+    ] {
+        let target = list
+            .rows
+            .iter()
+            .find(|listed| listed.x25519_pubkey_hex == row.x25519_pubkey_hex)
+            .and_then(|listed| listed.target())
+            .unwrap();
+        assert_eq!(target.kind, kind);
+        assert_eq!(target.keys.ed25519_pubkey_hex, row.ed25519_pubkey_hex);
+        assert_eq!(target.enrollment_id, row.enrollment_id);
+    }
+    assert!(setup
+        .shared
+        .roster
+        .lock_removal_other_snapshot(&marker)
+        .is_some());
     let inventory = setup.read_account_devices().await;
     let snapshot_at = inventory["as_of_ms"].as_u64().unwrap();
     assert!((before_snapshot..=unix_now_ms()).contains(&snapshot_at));
@@ -294,10 +319,30 @@ async fn account_online_follows_single_changes_and_ends_with_the_connection() {
         .as_u64()
         .unwrap();
     assert!((snapshot_at + 1..=unix_now_ms()).contains(&delta_at));
-    setup.change(RegistryChange::Online, seen(lamp(), "Lamp", true, 8));
+    lamp_row.online = true;
+    lamp_row.last_seen_ms = 8u64.into();
+    lamp_row.ed25519_pubkey_hex = "55".repeat(32);
+    lamp_row.enrollment_id = "new-lamp-enrollment".into();
+    lamp_row.supersession_generation = Some(3u64.into());
+    lamp_row.platform = "linux".into();
+    setup.change(RegistryChange::Online, lamp_row.clone());
     setup
         .notice(json!({"Desk": {"online": false, "last_seen_ms": 7}, "Lamp": {"online": true}}))
         .await;
+    let (after_delta, list) = read(&setup.shared).unwrap();
+    assert!(Arc::ptr_eq(&marker, &after_delta));
+    let lamp_target = list
+        .rows
+        .iter()
+        .find(|row| row.x25519_pubkey_hex == lamp().to_hex())
+        .and_then(|row| row.target())
+        .unwrap();
+    assert_eq!(
+        lamp_target.keys.ed25519_pubkey_hex,
+        lamp_row.ed25519_pubkey_hex
+    );
+    assert_eq!(lamp_target.enrollment_id, lamp_row.enrollment_id);
+    assert_eq!(lamp_target.kind, RemovalOtherKind::Computer);
 
     assert!(setup.known().contains_key(&desk()));
     setup.change(RegistryChange::Removed, seen(desk(), "Desk", false, 7));
@@ -320,6 +365,15 @@ async fn account_online_follows_single_changes_and_ends_with_the_connection() {
     assert!(setup.steps.send(Step::Disconnect).is_ok());
     setup.notice(json!({"Lamp": {}})).await;
     setup.connection().await;
+    assert!(
+        read(&setup.shared).is_none(),
+        "a connection without a stored snapshot must not prove absence"
+    );
+    assert!(setup
+        .shared
+        .roster
+        .lock_removal_other_snapshot(&marker)
+        .is_none());
     assert_eq!(connection_states(&setup.read().await), json!({"Lamp": {}}));
     assert_eq!(
         setup.read_account_devices().await["as_of_ms"],
@@ -331,6 +385,7 @@ async fn account_online_follows_single_changes_and_ends_with_the_connection() {
     setup
         .notice(json!({"Lamp": {"online": false, "last_seen_ms": 9}}))
         .await;
+    assert!(read(&setup.shared).is_some());
     setup.end().await;
 }
 
@@ -399,6 +454,11 @@ async fn account_online_of_a_former_account_is_never_shown() {
         .notice(json!({"Desk": {"online": true}, "Lamp": {"online": true}}))
         .await;
     let former = setup.shared.store.qr_account_binding().unwrap();
+    let (former_marker, _) = setup
+        .shared
+        .removal_other_account_list("account-test")
+        .unwrap()
+        .unwrap();
 
     let account_key = AccountSigningKeyPair::from_seed("other-key-test", [42; 32]);
     let claims = json!({
@@ -408,15 +468,29 @@ async fn account_online_of_a_former_account_is_never_shown() {
         "token_version": "1",
         "expires_at_ms": "4102444800000",
     });
-    let bearer = format!("{}.test", URL_SAFE_NO_PAD.encode(claims.to_string()));
+    let bearer_for = |token_id: &str| {
+        let mut claims = claims.clone();
+        claims["token_id"] = json!(token_id);
+        format!("{}.test", URL_SAFE_NO_PAD.encode(claims.to_string()))
+    };
     setup
         .shared
         .secrets()
         .unwrap()
-        .publish_sign_in(bearer, account_key.pin())
+        .publish_sign_in(bearer_for("token-other"), account_key.pin())
         .unwrap();
     // From the sign-in on, whether or not the connection has noticed it yet.
     assert!(setup.known().is_empty());
+    assert!(setup
+        .shared
+        .roster
+        .lock_removal_other_snapshot(&former_marker)
+        .is_none());
+    assert!(setup
+        .shared
+        .removal_other_account_list("account-other")
+        .unwrap()
+        .is_none());
     setup.notice(json!({})).await;
     setup.connection().await;
     let online = &setup.shared.store.management_signals.account_online;
@@ -433,6 +507,190 @@ async fn account_online_of_a_former_account_is_never_shown() {
         .notice(json!({"Desk": {"online": false, "last_seen_ms": 9}}))
         .await;
     assert_eq!(setup.known().len(), 1);
+    assert!(setup
+        .shared
+        .removal_other_account_list("account-other")
+        .unwrap()
+        .is_some());
+    assert!(setup
+        .shared
+        .removal_other_account_list("account-test")
+        .unwrap()
+        .is_none());
+
+    // Both publications finish before the control loop sees its watch change.
+    // Restoring the first token must not restore the old socket's snapshot.
+    let secrets = setup.shared.secrets().unwrap();
+    for token_id in ["different-token", "token-other"] {
+        secrets
+            .publish_sign_in(bearer_for(token_id), setup.account_key.pin())
+            .unwrap();
+    }
+    assert!(setup.shared.roster.removal_other_snapshot().is_none());
+    setup.connection().await;
+    assert!(setup
+        .shared
+        .removal_other_account_list("account-other")
+        .unwrap()
+        .is_none());
+    setup.device_list(vec![seen(lamp(), "Lamp", true, 10)]);
+    setup.notice(json!({"Lamp": {"online": true}})).await;
+    assert!(setup
+        .shared
+        .removal_other_account_list("account-other")
+        .unwrap()
+        .is_some());
+    setup.end().await;
+}
+
+#[tokio::test]
+async fn removal_other_list_rejects_repeated_keys_in_a_stored_snapshot() {
+    let (root, shared, runtime) = test_runtime("removal-other-duplicate-snapshot");
+    let account_key = AccountSigningKeyPair::from_seed("duplicate-snapshot", [41; 32]);
+    seed_control_test_credential(&root, &shared, &account_key, "account-test");
+    shared
+        .store
+        .qr_select_credential(Some(&root.join("device-token.json")), unix_now_ms())
+        .unwrap();
+    let host = CallosumControl {
+        shared: &shared,
+        runtime: &runtime,
+    };
+    let row = seen(desk(), "Desk", true, 4);
+    let mut duplicate = row.clone();
+    duplicate.ed25519_pubkey_hex = "55".repeat(32);
+    for (rows, usable) in [(vec![row.clone(), duplicate], false), (vec![row], true)] {
+        host.begin_reconnect();
+        host.status(ControlStatus::Connected);
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut SessionState::new(),
+            &mut RecordingSink::default(),
+            serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: 1u64.into(),
+                devices: rows,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let binding = shared.store.qr_account_binding().unwrap().unwrap();
+        let stored = shared
+            .store
+            .removal_other_device_list_for("account-test", &binding)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.rows.len(), 1);
+        assert_eq!(shared.roster.removal_other_snapshot().is_some(), usable);
+        assert_eq!(
+            shared
+                .removal_other_account_list("account-test")
+                .unwrap()
+                .is_some(),
+            usable
+        );
+    }
+    shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn removal_other_list_stays_unavailable_after_an_unreadable_wire_change() {
+    let mut setup = Setup::new("removal-other-unreadable-delta").await;
+    let row = seen(desk(), "Desk", true, 4);
+    setup.device_list(vec![row]);
+    setup.notice(json!({"Desk": {"online": true}})).await;
+    assert!(setup
+        .shared
+        .removal_other_account_list("account-test")
+        .unwrap()
+        .is_some());
+
+    let mut invalid = seen(desk(), "Desk", true, 5);
+    invalid.supersession_generation = Some(DecimalString::new("18446744073709551616").unwrap());
+    // Send an authenticated frame without the fixture's outgoing validation, so
+    // it is the receiving control loop that rejects the unreadable generation.
+    setup.seq += 1;
+    let payload = serde_json::to_value(SignedPayload::RegistryDelta(RegistryDelta {
+        server_seq: setup.seq.into(),
+        device: invalid,
+        change: RegistryChange::Updated,
+    }))
+    .unwrap();
+    let (raw, _) = signed_raw(&setup.account_key, payload);
+    setup
+        .steps
+        .send(Step::Send(server_message_frame(&ServerMessage::Signed(
+            raw,
+        ))))
+        .unwrap();
+    setup.connection().await;
+    assert!(setup
+        .shared
+        .removal_other_account_list("account-test")
+        .unwrap()
+        .is_none());
+    setup.device_list(vec![seen(lamp(), "Lamp", true, 6)]);
+    setup.notice(json!({"Lamp": {"online": true}})).await;
+    assert!(setup
+        .shared
+        .removal_other_account_list("account-test")
+        .unwrap()
+        .is_some());
+    setup.end().await;
+}
+
+#[tokio::test]
+async fn removal_other_read_retries_across_reconnect_and_refuses_a_second_race() {
+    let mut setup = Setup::new("removal-other-reconnect-read").await;
+    setup.device_list(vec![seen(desk(), "Desk", true, 4)]);
+    setup.notice(json!({"Desk": {"online": true}})).await;
+
+    for reconnects in [1, 2] {
+        let (reads, mut started) = mpsc::unbounded_channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let shared = Arc::clone(&setup.shared);
+        let read = tokio::task::spawn_blocking(move || {
+            shared.read_removal_other_account_list(|binding| {
+                let list = shared
+                    .store
+                    .removal_other_device_list_for("account-test", binding);
+                reads.send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(30)).unwrap();
+                list
+            })
+        });
+        for generation in 0..reconnects {
+            timeout(Duration::from_secs(30), started.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            setup.steps.send(Step::Disconnect).unwrap();
+            setup.connection().await;
+            let name = format!("Snapshot {reconnects}/{generation}");
+            setup.device_list(vec![seen(lamp(), &name, true, 6)]);
+            setup.notice(json!({(name): {"online": true}})).await;
+            resume.send(()).unwrap();
+        }
+        if reconnects == 1 {
+            timeout(Duration::from_secs(30), started.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            resume.send(()).unwrap();
+        }
+        drop(resume);
+        let list = read.await.unwrap().unwrap();
+        if reconnects == 1 {
+            let (_, list) = list.unwrap();
+            assert_eq!(list.rows.len(), 1);
+            assert_eq!(list.rows[0].x25519_pubkey_hex, lamp().to_hex());
+        } else {
+            assert!(list.is_none());
+        }
+    }
     setup.end().await;
 }
 

@@ -1,0 +1,1176 @@
+{
+  "cases": [
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "unavailable"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "unavailable_start"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "unavailable"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "unavailable_state"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "unavailable"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "unavailable_confirm"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "unavailable"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "unavailable_cancel"
+    },
+    {
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "Device removal requires a live Alfonso Desktop route."
+      },
+      "name": "not_authorized"
+    },
+    {
+      "error": {
+        "code": "fed_bad_request",
+        "message": "Invalid device removal parameters."
+      },
+      "name": "missing_method"
+    },
+    {
+      "error": {
+        "code": "fed_bad_request",
+        "message": "Invalid device removal parameters."
+      },
+      "name": "method_not_string"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "unsupported_method"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "unsupported_method"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "account_list_unavailable"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "stale_list"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "not_in_account"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "paired_phone_outside_complete_current_list"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "target_is_self"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "self_target"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "target_uncertain"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "incomplete_target"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "unavailable"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "build_off"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "unavailable"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "feature_missing",
+      "service": [
+        {
+          "case": "record_without_feature",
+          "source": "constructed"
+        }
+      ]
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "unsupported_method"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "service_method_unsupported",
+      "service": [
+        {
+          "case": "record_with_feature",
+          "source": "constructed"
+        },
+        {
+          "case": "service_method_unsupported",
+          "source": "constructed"
+        }
+      ]
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "not_in_account"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "service_target_gone",
+      "service": [
+        {
+          "case": "record_with_feature",
+          "source": "constructed"
+        },
+        {
+          "case": "service_target_gone",
+          "source": "constructed"
+        }
+      ]
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "target_is_self"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "service_self_target",
+      "service": [
+        {
+          "case": "record_with_feature",
+          "source": "constructed"
+        },
+        {
+          "case": "service_self_target",
+          "source": "constructed"
+        }
+      ]
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "unavailable",
+          "retry_after_ms": 3600000
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "start_wait",
+      "service": [
+        {
+          "case": "record_with_feature",
+          "source": "constructed"
+        },
+        {
+          "case": "start_wait",
+          "source": "constructed"
+        }
+      ]
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "unavailable"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "service_unavailable",
+      "service": [
+        {
+          "case": "record_with_feature",
+          "source": "constructed"
+        },
+        {
+          "case": "service_unavailable",
+          "source": "constructed"
+        }
+      ]
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "unavailable"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "invalid_start_success",
+      "service": [
+        {
+          "case": "record_with_feature",
+          "source": "constructed"
+        },
+        {
+          "case": "invalid_start_success",
+          "source": "constructed"
+        }
+      ]
+    },
+    {
+      "name": "starting",
+      "reply": {
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "state": "starting",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "id_conflict"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "id_conflict"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "id": "00000000000000000000000000000001",
+          "reason": "removal_in_progress"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "removal_in_progress"
+    },
+    {
+      "name": "browser_waiting_with_url",
+      "reply": {
+        "approval_url": "https://account.cortexkit.io/v1/machine/enroll?flow_id=01ARZ3NDEKTSV4RRFFQ69G5FAV&open_token=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
+        "comparison_phrase": "blue tree",
+        "entries": [
+          {
+            "device_id": "3131313131313131313131313131313131313131313131313131313131313131",
+            "kind": "computer",
+            "name": "Test phone",
+            "roster": "rendezvous"
+          }
+        ],
+        "expires_at_ms": 4070908860000,
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "scope": "entry",
+        "state": "browser",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      },
+      "service": [
+        {
+          "case": "record_with_feature",
+          "source": "constructed"
+        },
+        {
+          "case": "valid_start",
+          "source": "constructed"
+        }
+      ]
+    },
+    {
+      "name": "browser_waiting_without_url",
+      "reply": {
+        "comparison_phrase": "blue tree",
+        "entries": [
+          {
+            "device_id": "3131313131313131313131313131313131313131313131313131313131313131",
+            "kind": "computer",
+            "name": "Test phone",
+            "roster": "rendezvous"
+          }
+        ],
+        "expires_at_ms": 4070908860000,
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "scope": "entry",
+        "state": "browser",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "browser_code_saved",
+      "reply": {
+        "callback_received": true,
+        "entries": [
+          {
+            "device_id": "3131313131313131313131313131313131313131313131313131313131313131",
+            "kind": "computer",
+            "name": "Test phone",
+            "roster": "rendezvous"
+          }
+        ],
+        "expires_at_ms": 4070908850000,
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "scope": "entry",
+        "state": "browser",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "browser_completion_may_have_been_sent",
+      "reply": {
+        "callback_received": true,
+        "entries": [
+          {
+            "device_id": "3131313131313131313131313131313131313131313131313131313131313131",
+            "kind": "computer",
+            "name": "Test phone",
+            "roster": "rendezvous"
+          }
+        ],
+        "expires_at_ms": 4070908840000,
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "scope": "entry",
+        "state": "browser",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "browser_proof_saved",
+      "reply": {
+        "callback_received": true,
+        "entries": [
+          {
+            "device_id": "3131313131313131313131313131313131313131313131313131313131313131",
+            "kind": "computer",
+            "name": "Test phone",
+            "roster": "rendezvous"
+          }
+        ],
+        "expires_at_ms": 4070908860000,
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "scope": "entry",
+        "state": "browser",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "review_without_challenge",
+      "reply": {
+        "expires_at_ms": 4070908860000,
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "state": "review",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "review_changed"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "no_current_review"
+    },
+    {
+      "name": "review_single_entry",
+      "reply": {
+        "entries": [
+          {
+            "device_id": "3131313131313131313131313131313131313131313131313131313131313131",
+            "kind": "computer",
+            "name": "Test phone",
+            "roster": "rendezvous"
+          }
+        ],
+        "expires_at_ms": 4070908860000,
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "review": "b30f0da3751631919df6873807472aef65e95c74469ff45e4e291253705e6f99",
+        "scope": "entry",
+        "state": "review",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "review_unnamed_links",
+      "reply": {
+        "entries": [
+          {
+            "device_id": "3131313131313131313131313131313131313131313131313131313131313131",
+            "kind": "computer",
+            "name": "Test phone",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "4040404040404040404040404040404040404040404040404040404040404040",
+            "kind": "connection",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "5050505050505050505050505050505050505050505050505050505050505050",
+            "kind": "connection",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "6060606060606060606060606060606060606060606060606060606060606060",
+            "kind": "connection",
+            "roster": "rendezvous"
+          }
+        ],
+        "expires_at_ms": 4070908860000,
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "review": "ba55a1478be42d2b44a292af72fbf2f8a7e6b96bf41a8d31f217c736e2ddb355",
+        "scope": "entry",
+        "state": "review",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "review_paired_with_links",
+      "reply": {
+        "entries": [
+          {
+            "device_id": "3131313131313131313131313131313131313131313131313131313131313131",
+            "kind": "computer",
+            "name": "Test phone",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "kind": "computer",
+            "roster": "machine"
+          },
+          {
+            "device_id": "4040404040404040404040404040404040404040404040404040404040404040",
+            "kind": "phone",
+            "name": "Pocket",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "5050505050505050505050505050505050505050505050505050505050505050",
+            "kind": "connection",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "6060606060606060606060606060606060606060606060606060606060606060",
+            "kind": "connection",
+            "roster": "rendezvous"
+          }
+        ],
+        "expires_at_ms": 4070908860000,
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "last_approver_warning": true,
+        "review": "243bcebd212a0438bf30e56eac8eb7796e69bab3218c8d627bac38d4a9732797",
+        "scope": "account",
+        "state": "review",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "review_changed"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "review_changed"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "unavailable"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "proof_unavailable"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "unavailable"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "confirm_build_off"
+    },
+    {
+      "name": "confirming",
+      "reply": {
+        "entries": [
+          {
+            "device_id": "3131313131313131313131313131313131313131313131313131313131313131",
+            "kind": "computer",
+            "name": "Test phone",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "kind": "computer",
+            "roster": "machine"
+          },
+          {
+            "device_id": "4040404040404040404040404040404040404040404040404040404040404040",
+            "kind": "phone",
+            "name": "Pocket",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "5050505050505050505050505050505050505050505050505050505050505050",
+            "kind": "connection",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "6060606060606060606060606060606060606060606060606060606060606060",
+            "kind": "connection",
+            "roster": "rendezvous"
+          }
+        ],
+        "expires_at_ms": 4070908860000,
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "last_approver_warning": true,
+        "scope": "account",
+        "state": "confirming",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "removing",
+      "reply": {
+        "entries": [
+          {
+            "device_id": "3131313131313131313131313131313131313131313131313131313131313131",
+            "kind": "computer",
+            "name": "Test phone",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "kind": "computer",
+            "roster": "machine"
+          },
+          {
+            "device_id": "4040404040404040404040404040404040404040404040404040404040404040",
+            "kind": "phone",
+            "name": "Pocket",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "5050505050505050505050505050505050505050505050505050505050505050",
+            "kind": "connection",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "6060606060606060606060606060606060606060606060606060606060606060",
+            "kind": "connection",
+            "roster": "rendezvous"
+          }
+        ],
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "last_approver_warning": true,
+        "scope": "account",
+        "state": "removing",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "cancel_too_late",
+      "reply": {
+        "entries": [
+          {
+            "device_id": "3131313131313131313131313131313131313131313131313131313131313131",
+            "kind": "computer",
+            "name": "Test phone",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "kind": "computer",
+            "roster": "machine"
+          },
+          {
+            "device_id": "4040404040404040404040404040404040404040404040404040404040404040",
+            "kind": "phone",
+            "name": "Pocket",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "5050505050505050505050505050505050505050505050505050505050505050",
+            "kind": "connection",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "6060606060606060606060606060606060606060606060606060606060606060",
+            "kind": "connection",
+            "roster": "rendezvous"
+          }
+        ],
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "last_approver_warning": true,
+        "scope": "account",
+        "state": "removing",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "removing_update_required",
+      "reply": {
+        "entries": [
+          {
+            "device_id": "3131313131313131313131313131313131313131313131313131313131313131",
+            "kind": "computer",
+            "name": "Test phone",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "kind": "computer",
+            "roster": "machine"
+          },
+          {
+            "device_id": "4040404040404040404040404040404040404040404040404040404040404040",
+            "kind": "phone",
+            "name": "Pocket",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "5050505050505050505050505050505050505050505050505050505050505050",
+            "kind": "connection",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "6060606060606060606060606060606060606060606060606060606060606060",
+            "kind": "connection",
+            "roster": "rendezvous"
+          }
+        ],
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "last_approver_warning": true,
+        "scope": "account",
+        "state": "removing",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda",
+        "update_required": true
+      },
+      "service": [
+        {
+          "case": "final_post_426",
+          "source": "constructed"
+        }
+      ]
+    },
+    {
+      "name": "cancelled",
+      "reply": {
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "state": "cancelled",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "expired",
+      "reply": {
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "state": "expired",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "retiring",
+      "reply": {
+        "entries": [
+          {
+            "device_id": "3131313131313131313131313131313131313131313131313131313131313131",
+            "kind": "computer",
+            "name": "Test phone",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "kind": "computer",
+            "roster": "machine"
+          },
+          {
+            "device_id": "4040404040404040404040404040404040404040404040404040404040404040",
+            "kind": "phone",
+            "name": "Pocket",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "5050505050505050505050505050505050505050505050505050505050505050",
+            "kind": "connection",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "6060606060606060606060606060606060606060606060606060606060606060",
+            "kind": "connection",
+            "roster": "rendezvous"
+          }
+        ],
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "removal_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "scope": "account",
+        "state": "retiring",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "removed",
+      "reply": {
+        "entries": [
+          {
+            "device_id": "3131313131313131313131313131313131313131313131313131313131313131",
+            "kind": "computer",
+            "name": "Test phone",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "kind": "computer",
+            "roster": "machine"
+          },
+          {
+            "device_id": "4040404040404040404040404040404040404040404040404040404040404040",
+            "kind": "phone",
+            "name": "Pocket",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "5050505050505050505050505050505050505050505050505050505050505050",
+            "kind": "connection",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "6060606060606060606060606060606060606060606060606060606060606060",
+            "kind": "connection",
+            "roster": "rendezvous"
+          }
+        ],
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "removal_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "scope": "account",
+        "state": "removed",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "refused_restart_required",
+      "reply": {
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "reason": "restart_required",
+        "state": "refused",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "refused_target_changed",
+      "reply": {
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "reason": "target_changed",
+        "state": "refused",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "refused_account_changed",
+      "reply": {
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "reason": "account_changed",
+        "state": "refused",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "refused_rate_limited",
+      "reply": {
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "reason": "rate_limited",
+        "retry_after_ms": 3600000,
+        "state": "refused",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "refused_rate_limited_wait_over",
+      "reply": {
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "reason": "rate_limited",
+        "retry_after_ms": 0,
+        "state": "refused",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "refused_service_refused",
+      "reply": {
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "reason": "service_refused",
+        "state": "refused",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "unconfirmed",
+      "reply": {
+        "entries": [
+          {
+            "device_id": "3131313131313131313131313131313131313131313131313131313131313131",
+            "kind": "computer",
+            "name": "Test phone",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "kind": "computer",
+            "roster": "machine"
+          },
+          {
+            "device_id": "4040404040404040404040404040404040404040404040404040404040404040",
+            "kind": "phone",
+            "name": "Pocket",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "5050505050505050505050505050505050505050505050505050505050505050",
+            "kind": "connection",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "6060606060606060606060606060606060606060606060606060606060606060",
+            "kind": "connection",
+            "roster": "rendezvous"
+          }
+        ],
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "last_approver_warning": true,
+        "scope": "account",
+        "state": "unconfirmed",
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "unconfirmed_target_absent",
+      "reply": {
+        "entries": [
+          {
+            "device_id": "3131313131313131313131313131313131313131313131313131313131313131",
+            "kind": "computer",
+            "name": "Test phone",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "kind": "computer",
+            "roster": "machine"
+          },
+          {
+            "device_id": "4040404040404040404040404040404040404040404040404040404040404040",
+            "kind": "phone",
+            "name": "Pocket",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "5050505050505050505050505050505050505050505050505050505050505050",
+            "kind": "connection",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "6060606060606060606060606060606060606060606060606060606060606060",
+            "kind": "connection",
+            "roster": "rendezvous"
+          }
+        ],
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "last_approver_warning": true,
+        "scope": "account",
+        "state": "unconfirmed",
+        "target_absent": true,
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "name": "retiring_target_absent",
+      "reply": {
+        "entries": [
+          {
+            "device_id": "3131313131313131313131313131313131313131313131313131313131313131",
+            "kind": "computer",
+            "name": "Test phone",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "kind": "computer",
+            "roster": "machine"
+          },
+          {
+            "device_id": "4040404040404040404040404040404040404040404040404040404040404040",
+            "kind": "phone",
+            "name": "Pocket",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "5050505050505050505050505050505050505050505050505050505050505050",
+            "kind": "connection",
+            "roster": "rendezvous"
+          },
+          {
+            "device_id": "6060606060606060606060606060606060606060606060606060606060606060",
+            "kind": "connection",
+            "roster": "rendezvous"
+          }
+        ],
+        "id": "00000000000000000000000000000001",
+        "kind": "computer",
+        "removal_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "scope": "account",
+        "state": "retiring",
+        "target_absent": true,
+        "target_fingerprint": "8a83665f3798727f14f92ad0e6c99fda"
+      }
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "not_found"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "unknown_state"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "not_found"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "unknown_confirm"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "not_found"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "unknown_cancel"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "not_found"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "another_account_state"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "not_found"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "another_account_confirm"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "not_found"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "another_account_cancel"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "id_conflict"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "another_accounts_start_id"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "not_found"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "purged_state"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "not_found"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "purged_confirm"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "not_found"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "purged_cancel"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "unavailable",
+          "update_required": true
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "start_update_required",
+      "service": [
+        {
+          "case": "record_426",
+          "source": "constructed"
+        }
+      ]
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "unavailable",
+          "update_required": true
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "later_start_route_closed"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "not_enrolled"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "account_deleted",
+      "service": [
+        {
+          "case": "record_account_deleted",
+          "source": "constructed"
+        }
+      ]
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "not_found"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "signed_out_state"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "not_found"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "signed_out_confirm"
+    },
+    {
+      "error": {
+        "code": "fed_operation_failed",
+        "detail": {
+          "reason": "not_found"
+        },
+        "message": "Device removal could not proceed."
+      },
+      "name": "signed_out_cancel"
+    }
+  ],
+  "test_only": "All names, identifiers and secrets are invented test data.",
+  "version": "device-removal-other/v1"
+}
