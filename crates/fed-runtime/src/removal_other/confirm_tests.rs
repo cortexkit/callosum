@@ -109,6 +109,15 @@ async fn removal_other_confirm_orders_errors_and_cancel_wins_before_reservation(
         Arc::clone(&removal.clock),
     );
     disabled.browser_reconcile_startup().unwrap();
+    // A sign-in would end the operation, so only the stored account changes.
+    let sql = rusqlite::Connection::open(f.root.join("store.db")).unwrap();
+    let set_account = |account: Value| {
+        let changed = sql.execute(
+            "UPDATE fed_enrollment_state SET value_json = ?1 WHERE name = 'account_id'",
+            [account.to_string()],
+        );
+        assert_eq!(changed.unwrap(), 1);
+    };
     assert_eq!(
         disabled.confirm("other-app", &input.id, &value).await,
         Err(StateError::NotFound)
@@ -117,20 +126,12 @@ async fn removal_other_confirm_orders_errors_and_cancel_wins_before_reservation(
         disabled.confirm(APP, &input.id, "old-review").await,
         Err(StateError::Unavailable)
     );
-    removal
-        .shared
-        .store
-        .set_enrollment_field("account_id", &json!("not-the-token-account"))
-        .unwrap();
+    set_account(json!("not-the-token-account"));
     assert_eq!(
         disabled.confirm("other-app", &input.id, &value).await,
         Err(StateError::Unavailable)
     );
-    removal
-        .shared
-        .store
-        .set_enrollment_field("account_id", &json!(ACCOUNT))
-        .unwrap();
+    set_account(json!(ACCOUNT));
     f.vault.unavailable_for_get.store(true, Ordering::Relaxed);
     removal.shared.roster.removal_other_connection_status(false);
     assert_eq!(

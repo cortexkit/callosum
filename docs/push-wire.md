@@ -4764,7 +4764,7 @@ it.
 | --- | --- | --- |
 | `fed.effect_status` | Any local caller (local effect-status consumers; a send-log miss proves non-execution only for change requests, because pure-call effect ids are never logged, fed-wire §8.8) | Never federated |
 | `callosum.identity_read` | Any local caller | Never federated |
-| `callosum.computers_read` | reserved:cingulate, reserved:cerebellum, reserved:claustrum, reserved:plexus, reserved:entorhinal, reserved:engram or direct caller | Never federated. Only reserved:engram receives `removed` and the optional `enrollment_id` on `self` and `removed` rows. |
+| `callosum.computers_read` | reserved:cingulate, reserved:cerebellum, reserved:claustrum, reserved:plexus, reserved:entorhinal, reserved:engram or direct caller | Never federated |
 | `callosum.device_names` | `reserved:cingulate` | Never federated |
 | `callosum.fleet_keybook_read` | nonce-verified `fleet-guard/v1` module, reserved:cingulate or reserved:entorhinal | Never federated |
 | `callosum.fleet_keybook_watch` | nonce-verified `fleet-guard/v1` module, reserved:cingulate or reserved:entorhinal | Never federated |

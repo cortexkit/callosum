@@ -1097,14 +1097,15 @@ async fn a_second_removal_and_a_strangers_account_dont_end_the_catching_up() {
     computer.never_told("it stands outside", 0).await;
     computer.sign_in(STRANGERS);
     computer.list(&[], &[]);
-    let second = computer.catching_up().unwrap();
-    assert_ne!(second["nonce"], first["nonce"]);
-    assert_eq!(second["account_id"], HOME);
+    assert_eq!(computer.catching_up(), None);
     computer
-        .never_told("it's still behind the first account", 0)
+        .never_told("nobody has confirmed the work for this account", 0)
         .await;
 
     computer.sign_in(HOME);
+    let second = computer.catching_up().unwrap();
+    assert_ne!(second["nonce"], first["nonce"]);
+    assert_eq!(second["account_id"], HOME);
     computer.never_told("the list is a stranger's", 0).await;
     computer.list(&[], &[]);
     computer
