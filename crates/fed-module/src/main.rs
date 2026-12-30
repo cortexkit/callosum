@@ -5821,7 +5821,10 @@ mod tests {
         handler.state.set_startup_stage(Some(STORE_DAMAGED));
         let (report, causes) = handler.health_report_and_causes().await;
         assert_eq!(report.status, subc_protocol::session::HealthStatus::Failing);
-        assert!(report.summary.unwrap().ends_with("#repair-a-damaged-store."));
+        assert!(report
+            .summary
+            .unwrap()
+            .ends_with("#repair-a-damaged-store."));
         assert_eq!(causes.unwrap().first(), &fed_core::causes::store_damaged());
     }
 
