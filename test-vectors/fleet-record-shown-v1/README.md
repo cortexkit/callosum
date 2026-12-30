@@ -1,4 +1,4 @@
-# Shown fleet records, version 1 pre-release samples
+# Shown fleet records, version 1 samples
 
 These samples follow one grant that this computer cannot check at first.
 It names both this computer and another, paired computer. The other computer
