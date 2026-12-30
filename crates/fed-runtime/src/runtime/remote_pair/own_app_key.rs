@@ -1,7 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use fed_core::approval_key::{OwnAppFrame, OwnAppRefusal};
+use fed_core::{
+    approval_key::{OwnAppFrame, OwnAppRefusal},
+    identity::PublicKey,
+};
 
 use super::{Control, RemotePairHub};
 use crate::{approval_public_key::KeyKind, blocking::run_blocking, store::FedStore};
@@ -64,6 +67,28 @@ impl RemotePairHub {
         let OwnAppFrame::Key(key) = frame else {
             return true;
         };
+        let mut heard = control.own_app_heard.lock().await;
+        heard.clone_from(&key);
+        self.keep_own_app_key(control, key).await
+    }
+
+    /// The person has just let `computer` add apps. It named its key before that and
+    /// doesn't name it again on this session, so take the one that was refused then.
+    pub(crate) async fn own_app_key_allowed(&self, computer: PublicKey) {
+        let control = self
+            .controls
+            .lock()
+            .ok()
+            .and_then(|controls| controls.get(&computer).cloned())
+            .filter(|control| control.own_app_key);
+        let Some(control) = control else { return };
+        let heard = control.own_app_heard.lock().await;
+        if heard.is_some() {
+            self.keep_own_app_key(&control, heard.clone()).await;
+        }
+    }
+
+    async fn keep_own_app_key(&self, control: &Control, key: Option<String>) -> bool {
         let key = key
             .as_deref()
             .map(|encoded| super::approval_key::decode_key(encoded).ok_or(OwnAppRefusal::BadKey))

@@ -2956,6 +2956,7 @@ impl ConnectionManager {
                     approval_key,
                     rsa_approval_key: approval_key && negotiated.peer_supports_rsa_approval_key(),
                     own_app_key,
+                    own_app_heard: Arc::default(),
                     introduce,
                     rotate: Some(rotate.clone()),
                 };

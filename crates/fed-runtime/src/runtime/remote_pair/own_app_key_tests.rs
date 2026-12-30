@@ -192,6 +192,72 @@ async fn own_app_key_checks_app_permission_after_the_frame_is_under_way() {
     );
 }
 
+#[tokio::test]
+async fn own_app_key_counts_as_soon_as_the_person_allows_apps() {
+    let rig = sample_rig();
+    let peer = rig.confirmer.public();
+    rig.db()
+        .execute(
+            "UPDATE roster SET peer_machine_id = ?1 WHERE peer_pubkey_hex = ?2",
+            rusqlite::params![BOX, peer.to_hex()],
+        )
+        .unwrap();
+    let mut link = rig
+        .control_with_approval_key(
+            &rig.confirmer,
+            rig.generation,
+            "confirmer",
+            None,
+            &[OWN_APP_FEATURE],
+        )
+        .await;
+    assert!(rig.hub.register(link.control.clone()));
+    assert_eq!(frame(&mut link).await, OwnAppFrame::Key(None));
+    let set_app = async |app: bool| {
+        let outcome = crate::remote_pairing::serve(
+            Some(&rig.hub),
+            Some(&subc_protocol::Principal::Direct),
+            &json!({"method": crate::REMOTE_PAIRING_PERMISSION_SET_OPERATION,
+                "params": {"fingerprint": peer.fingerprint(), "phone": false, "app": app}}),
+            true,
+            |_| std::future::ready(Ok(())),
+            |_| std::future::ready(true),
+            std::future::pending(),
+        )
+        .await;
+        assert!(
+            matches!(&outcome, subc_client_rs::HandlerOutcome::Response(_)),
+            "{outcome:?}"
+        );
+    };
+    let refused = OwnAppFrame::Result(OwnAppOutcome::Refused(OwnAppRefusal::NotAllowed));
+    let kept = OwnAppFrame::Result(OwnAppOutcome::Kept);
+    let fingerprints = || -> Vec<_> {
+        let rows = rig.hub.store.own_app_keys().unwrap();
+        rows.iter().map(|row| row.key.fingerprint()).collect()
+    };
+
+    // The computer names two keys one after the other, and only the later one may count.
+    for seed in [5, 6] {
+        let key = OwnAppFrame::Key(Some(approval_key(seed)));
+        assert!(rig.hub.own_app_key_frame(&link.control, key).await);
+        assert_eq!(frame(&mut link).await, refused);
+    }
+    set_app(true).await;
+    assert_eq!(frame(&mut link).await, kept);
+    let newer = ApprovalKey::parse(&STANDARD.decode(approval_key(6)).unwrap()).unwrap();
+    assert_eq!(fingerprints(), [newer.fingerprint()]);
+    set_app(false).await;
+    assert!(fingerprints().is_empty());
+
+    // A computer that took its key back gets nothing by the right alone.
+    let none = OwnAppFrame::Key(None);
+    assert!(rig.hub.own_app_key_frame(&link.control, none).await);
+    assert_eq!(frame(&mut link).await, refused);
+    set_app(true).await;
+    assert!(fingerprints().is_empty());
+}
+
 pub(crate) fn sample(name: &str, value: Value) {
     let generated = serde_json::to_string_pretty(&value).unwrap() + "\n";
     if let Some(dir) = std::env::var_os("WRITE_OWN_APP_KEY_VECTORS") {

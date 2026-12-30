@@ -111,6 +111,9 @@ pub(crate) struct Control {
     pub approval_key: bool,
     pub rsa_approval_key: bool,
     pub own_app_key: bool,
+    /// The key that this computer named last for its own Alfonso, also when it was refused.
+    /// Held while the key is saved, so that an older one can't end up behind a newer one.
+    pub own_app_heard: Arc<tokio::sync::Mutex<Option<String>>>,
     /// Introductions between computers travel on this session.
     pub introduce: bool,
     /// Asks the ordinary session to rotate, when its driver supplied one.

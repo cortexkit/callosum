@@ -631,7 +631,12 @@ where
             })
             .await
             {
-                Ok(Ok(true)) => response(json!({})),
+                Ok(Ok(true)) => {
+                    if permission.app && !expected.app {
+                        hub.own_app_key_allowed(key).await;
+                    }
+                    response(json!({}))
+                }
                 Ok(Ok(false)) => error_for_target(
                     "fed_not_paired",
                     Some(causes::target(&params.fingerprint, name.as_deref())),

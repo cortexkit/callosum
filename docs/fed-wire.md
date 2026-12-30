@@ -634,6 +634,10 @@ transaction that takes or ends the key. Without the permission the reason is
 Only `refused` carries `reason`. There is no request id or device key: the
 session identifies the computer, and the frame gives its full state.
 
+A sends the frame only after the hello and when its key changes. So if a person
+on B gives A the permission later, B takes the state that it heard last on this
+session, and sends another `own_app_key_result` for it.
+
 B stores the key separately from keys for answers. It counts only for shared
 records. A pairing ending, A leaving the account, permission being switched off,
 or A sending no key ends it, just as a removed device's key ends for records:

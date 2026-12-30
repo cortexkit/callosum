@@ -250,6 +250,7 @@ impl Rig {
             approval_key,
             rsa_approval_key,
             own_app_key,
+            own_app_heard: Arc::default(),
             introduce: false,
             rotate: Some(target_driver.rekey_trigger()),
         };

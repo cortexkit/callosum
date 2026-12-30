@@ -1118,6 +1118,7 @@ async fn report_links(
         approval_key: false,
         rsa_approval_key: false,
         own_app_key: false,
+        own_app_heard: Default::default(),
         introduce: true,
         rotate: None,
     };
