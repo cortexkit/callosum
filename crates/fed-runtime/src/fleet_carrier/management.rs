@@ -899,7 +899,7 @@ async fn watch(
         .subscribe_shared_permissions();
     let ended = crate::devices_watch::until_ended(carrier.runtime.as_ref(), ctx);
     tokio::pin!(ended);
-    let mut last = None;
+    let mut last: Option<(Value, u64)> = None;
     loop {
         // Seen before the read, so that a change during it wakes the loop again.
         guards.borrow_and_update();
@@ -922,7 +922,13 @@ async fn watch(
             tokio::select! { biased; () = &mut ended => return Ok(()), result = read => result? };
         match &watched {
             Watched::KeyBook(reader, route) => {
-                if last.as_ref() != Some(&value) {
+                // A new answer of the vault makes the same book worth sending
+                // again, because a guard acknowledges a hold for one answer.
+                // Without a group there is nothing to acknowledge.
+                let is_known = last.as_ref().is_some_and(|(book, generation)| {
+                    *book == value.0 && (*generation == value.1 || !book["fleet_id"].is_string())
+                });
+                if !is_known {
                     let bytes = body(&value.0);
                     let ctx = ctx.clone();
                     let send = carrier.hand_off_book(reader, route.as_ref(), &value, async move {

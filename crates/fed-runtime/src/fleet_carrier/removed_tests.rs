@@ -136,6 +136,8 @@ async fn a_key_book_watch_tells_a_removal_and_its_end_once_each() {
     set_fleet(&fixture, Ok(None)).await;
     let reply = client.reply(&read(), FrameType::Response).await;
     assert_eq!(reply, outside);
+    // Time for the watch to repeat the unchanged book, which it must not.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     set_fleet(&fixture, Ok(Some("another-fleet".into()))).await;
     assert_eq!(client.notice(corr).await["fleet_id"], "another-fleet");
 }
