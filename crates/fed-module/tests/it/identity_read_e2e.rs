@@ -14,7 +14,7 @@ use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 use crate::common::{
     catalog_modules, ckdev_callosum, ckdev_subc_with_config_store, connect_consumer, control_rpc,
-    fed_init, rig_profile, start_daemon_with_config_store, unique_temp_dir,
+    fed_init, rig_profile, start_daemon_with_config_store, start_installed_daemon, unique_temp_dir,
     wait_for_callosum_address, DaemonRig,
 };
 use fed_core::identity::DeviceKeypair;
@@ -270,4 +270,66 @@ async fn identity_read_returns_producer_real_vector() {
         health["metrics"]["settings_first_delivery"], "unstamped",
         "{health}"
     );
+}
+
+/// With a damaged database the module can do nothing, but it has to say so. The
+/// service asks callers of a module that isn't ready to try again, and
+/// `ck callosum` would then wait for its whole five minutes.
+#[tokio::test]
+#[ignore = "builds sibling binaries and binds loopback ports"]
+async fn a_damaged_store_refuses_calls_instead_of_keeping_them_waiting() {
+    let rig = unique_temp_dir("damaged-store-e2e");
+    let store = rig.join("data/cortexkit/callosum/store.db");
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    let garbage = vec![0x5a_u8; 8192];
+    std::fs::write(&store, &garbage).unwrap();
+    let daemon = start_installed_daemon(
+        &ckdev_subc_with_config_store(),
+        rig,
+        json!({
+            "version": 1,
+            "storage": { "backend": "sqlite" },
+            "modules": { "callosum": {
+                "program": ckdev_callosum(),
+                "reserved": true,
+                "reserved_prefixes": ["fed:"]
+            } }
+        }),
+        SETUP_TIMEOUT,
+        &[],
+    )
+    .await;
+    let consumer = SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
+        .await
+        .expect("connect local subc consumer");
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let refusal = loop {
+        let result = consumer
+            .call(
+                RouteTarget::ManagementSurface {
+                    module_id: "callosum".to_string(),
+                },
+                BindIdentity::new("damaged-store-e2e".to_string(), "session-1".to_string()),
+                br#"{"method":"callosum.identity_read","params":{}}"#.to_vec(),
+                CallOptions {
+                    timeout: Duration::from_secs(2),
+                    ..CallOptions::default()
+                },
+            )
+            .await;
+        match result {
+            Err(CallError::Module(error)) if error.message.contains("damaged") => break error,
+            result => assert!(
+                Instant::now() < deadline,
+                "a damaged database was never named: {result:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(refusal.code, "fed_not_ready");
+    assert_eq!(
+        refusal.detail.unwrap()["causes"][0]["code"],
+        "store_damaged"
+    );
+    assert_eq!(std::fs::read(&store).unwrap(), garbage);
 }

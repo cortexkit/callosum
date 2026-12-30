@@ -1223,13 +1223,18 @@ async fn run_module(
     .await
     {
         Ok(store) => store,
-        // Stay registered but never ready, so that setup and the other modules go on and the
-        // health answer says what to do. The file stays untouched. Any other failure ends the
-        // start: a store of a newer version or a failed migration must make an update go back.
+        // Stay registered, so that setup and the other modules go on and the health answer says
+        // what to do. The file stays untouched. Any other failure ends the start: a store of a
+        // newer version or a failed migration must make an update go back.
         Err(BootStoreError::Damaged(error)) => {
             tracing::error!(target: "callosum", %error,
                     "the store is damaged; waiting without serving any device");
             handler_state.set_startup_stage(Some(STORE_DAMAGED));
+            // The CortexKit service tells callers of a module that isn't ready to try again, so a
+            // command would wait for minutes. Ready, this module refuses each call itself.
+            if let Err(error) = handle.set_ready(true).await {
+                tracing::warn!(target: "callosum", %error, "could not publish the refusal of calls");
+            }
             return Ok(Stop::Closed(
                 connection_end.await.unwrap_or(ConnectionEnd::Closed),
             ));
@@ -2199,6 +2204,13 @@ impl FedModuleHandlerState {
             .is_some_and(|handle| handle.supports_approver_keys())
     }
 
+    fn store_damaged(&self) -> bool {
+        self.startup_stage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some_and(|(stage, _)| stage == STORE_DAMAGED.0)
+    }
+
     fn set_startup_stage(&self, stage: Option<(&'static str, &'static str)>) {
         *self
             .startup_stage
@@ -2579,6 +2591,17 @@ impl ModuleHandler for FedModuleHandler {
                         .await
                 );
             }
+        }
+        if self.state.store_damaged() {
+            finish!(
+                request.as_ref().map_or("unknown", |r| r.method.as_str()),
+                HandlerOutcome::ErrorWithDetail {
+                    code: "fed_not_ready".into(),
+                    message: STORE_DAMAGED.1.into(),
+                    detail: fed_core::causes::Causes::from(fed_core::causes::store_damaged())
+                        .add_to_detail(None),
+                }
+            );
         }
         if self.state.start_anew.active() || self.state.start_anew.blocked().is_some() {
             if let Ok(request) = &request {
