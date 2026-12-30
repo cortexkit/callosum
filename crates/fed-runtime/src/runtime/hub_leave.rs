@@ -1,0 +1,482 @@
+//! Proof and confirmation for leaving an unfinished join, before changing the local role.
+
+use super::hub_move::{settle_saved, MoveHolds, PinnedHolds};
+use super::hub_provider::{
+    HubReply, HubRequest, HubStatus, LeavePreview, OwnHub, ProviderError, ProviderRequirement,
+};
+use super::RendezvousRuntime;
+use crate::hub::{self, HubLeaveActivation, HubQuestion};
+use crate::store::{
+    FedStore, HubLeaveBegin, HubLeaveIntent, HubLeaveStatus, HubLeaveTarget, HubLeaveTargetRead,
+};
+use crate::trust_confirmation::Question;
+use cortexkit_store::StoreError;
+use serde_json::Value;
+use std::{future::Future, sync::Arc};
+use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
+use subc_protocol::Principal;
+use tokio::sync::MutexGuard;
+
+pub(super) struct PreparedLeave<'a> {
+    pub(super) intent: HubLeaveIntent,
+    pub(super) reservation_id: String,
+    _turn: MutexGuard<'a, ()>,
+}
+
+pub(super) enum AfterPrepare {
+    /// The continuation committed, or owns reconciliation of an uncertain commit.
+    Handled(HandlerOutcome),
+    /// The role was not changed; abort the intent before returning this refusal.
+    Abort(HandlerOutcome),
+}
+
+#[async_trait::async_trait]
+pub(super) trait ContinueLeave: Send + Sync {
+    async fn prepared(
+        &self,
+        runtime: &Arc<RendezvousRuntime>,
+        holds: &Arc<dyn MoveHolds>,
+        prepared: &PreparedLeave<'_>,
+    ) -> AfterPrepare;
+}
+
+pub(super) async fn direct<F, Fut>(
+    runtime: Option<Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    activation: HubLeaveActivation,
+    holds: Option<Arc<dyn MoveHolds>>,
+    confirm: F,
+    continuation: Option<Arc<dyn ContinueLeave>>,
+) -> HandlerOutcome
+where
+    F: FnOnce(Question) -> Fut,
+    Fut: Future<Output = Result<(), OperatorConfirmError>>,
+{
+    if let Err(refusal) = hub::authorize(caller, true).and_then(|()| hub::empty_params(value)) {
+        return refusal;
+    }
+    let Some(runtime) = runtime else {
+        return error("fed_not_ready", "The main computer is not ready.");
+    };
+    let holds = holds.unwrap_or_else(|| super::hub_move::local_holds(&runtime));
+    let proof = match before_question(&runtime, &holds, activation).await {
+        Ok(proof) => proof,
+        Err(outcome) => return outcome,
+    };
+    if let Err(refusal) = (HubQuestion::Leave {
+        paired_name: proof.target.target_name.as_deref(),
+        name_withheld: false,
+    })
+    .confirm(confirm, "This computer's hub is unchanged.")
+    .await
+    {
+        return refusal;
+    }
+    // Nothing durable was written while the caller could still decline. From here
+    // on, a disconnected caller must not interrupt the prepare or its cleanup.
+    tokio::spawn(async move {
+        let prepared = match prepare(&runtime, &holds, proof).await {
+            Ok(prepared) => prepared,
+            Err(outcome) => return outcome,
+        };
+        let next = match continuation {
+            Some(next) => next.prepared(&runtime, &holds, &prepared).await,
+            None => AfterPrepare::Abort(report_changed()),
+        };
+        match next {
+            AfterPrepare::Handled(outcome) => outcome,
+            AfterPrepare::Abort(refusal) => {
+                abort_or_refuse(
+                    &runtime.shared.store,
+                    &holds,
+                    &prepared.intent.request_key,
+                    refusal,
+                )
+                .await
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| pending())
+}
+
+struct Proof {
+    target: HubLeaveTarget,
+    own: OwnHub,
+    preview: LeavePreview,
+    ento: Box<dyn PinnedHolds>,
+}
+
+async fn before_question(
+    runtime: &RendezvousRuntime,
+    holds: &Arc<dyn MoveHolds>,
+    activation: HubLeaveActivation,
+) -> Result<Proof, HandlerOutcome> {
+    let store = &runtime.shared.store;
+    let target = {
+        // A running move can change which computer the leave would cancel.
+        // Wait for that move before reading the choice.
+        let _turn = store.hub_move_turn.lock().await;
+        check_outstanding(
+            store,
+            holds,
+            on_store(store, FedStore::hub_leave_status).await?,
+        )
+        .await?;
+        if !activation.enabled() {
+            return Err(error(
+                "hub_leave_unavailable",
+                "Update Connected Devices before cancelling this join.",
+            ));
+        }
+        let own = runtime.own_fingerprint();
+        let target = on_store(store, move |store| store.hub_leave_target(&own)).await?;
+        if target == HubLeaveTargetRead::NoRemoteChoice {
+            return Err(no_join());
+        }
+        settle_move(runtime, holds).await?;
+        target
+    };
+    let bus = Arc::clone(holds)
+        .connect(ProviderRequirement::OwnHubRead)
+        .await
+        .map_err(|why| before_intent(Program::Bus, why))?;
+    let (own, status) = read_bus(&*bus).await?;
+    let ento = Arc::clone(holds)
+        .connect(ProviderRequirement::Leave)
+        .await
+        .map_err(|why| before_intent(Program::Ento, why))?;
+    let preview = match ento.call(HubRequest::LeavePreview).await {
+        Ok(HubReply::LeavePreview(preview)) => preview,
+        Ok(_) => return Err(unusable(Program::Ento)),
+        Err(why) => return Err(before_intent(Program::Ento, why)),
+    };
+    let HubLeaveTargetRead::Remote(target) = target else {
+        return Err(report_changed());
+    };
+    if !status.linked
+        || status.hub_id.as_deref() != Some(&target.pin.spki_sha256)
+        || status.generation != target.generation.to_string()
+        || preview.hub_id != target.pin.spki_sha256
+        || preview.installed_hub_id != own.hub_id
+    {
+        return Err(report_changed());
+    }
+    Ok(Proof {
+        target,
+        own,
+        preview,
+        ento,
+    })
+}
+
+async fn read_bus(bus: &dyn PinnedHolds) -> Result<(OwnHub, HubStatus), HandlerOutcome> {
+    let own = match bus.call(HubRequest::OwnHubRead).await {
+        Ok(HubReply::OwnHub(Some(own))) => own,
+        Ok(HubReply::OwnHub(None)) => return Err(unreadable_hub()),
+        Ok(_) => return Err(unusable(Program::Bus)),
+        Err(why) => return Err(before_intent(Program::Bus, why)),
+    };
+    let status = match bus.call(HubRequest::HubStatus).await {
+        Ok(HubReply::HubStatus(status)) => status,
+        Ok(_) => return Err(unusable(Program::Bus)),
+        Err(why) => return Err(before_intent(Program::Bus, why)),
+    };
+    Ok((own, status))
+}
+
+async fn prepare<'a>(
+    runtime: &'a RendezvousRuntime,
+    holds: &Arc<dyn MoveHolds>,
+    proof: Proof,
+) -> Result<PreparedLeave<'a>, HandlerOutcome> {
+    let store = &runtime.shared.store;
+    let turn = store.hub_move_turn.lock().await;
+    check_outstanding(
+        store,
+        holds,
+        on_store(store, FedStore::hub_leave_status).await?,
+    )
+    .await?;
+    settle_move(runtime, holds).await?;
+    let intent = HubLeaveIntent {
+        request_key: format!("{:032x}", rand::random::<u128>()),
+        join_id: proof.preview.join_id.clone(),
+        fleet_id: proof.preview.fleet_id.clone(),
+        own_hub_id: proof.own.hub_id,
+        own_generation: proof.own.generation,
+        target: proof.target,
+    };
+    let saved = intent.clone();
+    let own = runtime.own_fingerprint();
+    let write = crate::blocking::run_blocking("save main computer leave intent", {
+        let store = Arc::clone(store);
+        move || store.hub_leave_begin(&own, &saved)
+    })
+    .await;
+    match write {
+        Ok(Ok(HubLeaveBegin::Saved)) => {}
+        Ok(Ok(HubLeaveBegin::Changed)) => return Err(report_changed()),
+        Ok(Ok(HubLeaveBegin::MoveHeld)) => return Err(move_held()),
+        Ok(Ok(HubLeaveBegin::Outstanding(state))) => {
+            check_outstanding(store, holds, state).await?;
+            return Err(store_error());
+        }
+        Ok(Err(why)) => {
+            log_store_error(&why);
+            return Err(store_error());
+        }
+        Ok(Ok(HubLeaveBegin::SaveUnknown)) | Err(_) => {
+            reconcile_intent_save(store, holds, &intent.request_key).await;
+            return Err(pending());
+        }
+    }
+    let reply = proof
+        .ento
+        .call(HubRequest::LeavePrepare {
+            request_key: &intent.request_key,
+            preview: &proof.preview,
+        })
+        .await;
+    let refusal = match reply {
+        Ok(HubReply::LeavePrepared(prepared)) if prepared.installed_hub_id == intent.own_hub_id => {
+            return Ok(PreparedLeave {
+                intent,
+                reservation_id: prepared.reservation_id,
+                _turn: turn,
+            });
+        }
+        Err(ProviderError::Refused { code, .. }) => {
+            leave_refusal(&code).unwrap_or_else(report_changed)
+        }
+        _ => report_changed(),
+    };
+    Err(abort_or_refuse(store, holds, &intent.request_key, refusal).await)
+}
+
+async fn settle_move(
+    runtime: &RendezvousRuntime,
+    holds: &Arc<dyn MoveHolds>,
+) -> Result<(), HandlerOutcome> {
+    let store = &runtime.shared.store;
+    let saved = on_store(store, FedStore::hub_move_recovery).await?;
+    if settle_saved(store, holds, &runtime.shared.health, saved).await {
+        Ok(())
+    } else {
+        Err(move_held())
+    }
+}
+
+async fn check_outstanding(
+    store: &Arc<FedStore>,
+    holds: &Arc<dyn MoveHolds>,
+    state: HubLeaveStatus,
+) -> Result<(), HandlerOutcome> {
+    match state {
+        HubLeaveStatus::None => Ok(()),
+        HubLeaveStatus::Intent(key) => {
+            // This call found an earlier intent. Even a clean abort doesn't make
+            // it a fresh request with permission to ask another question.
+            abort_intent(store, holds, &key).await;
+            Err(aborting())
+        }
+        HubLeaveStatus::Pending { .. } => Err(pending()),
+        HubLeaveStatus::Finalized => Err(HandlerOutcome::Response(b"{}".to_vec())),
+    }
+}
+
+pub(super) async fn reconcile_intent_save(
+    store: &Arc<FedStore>,
+    holds: &Arc<dyn MoveHolds>,
+    key: &str,
+) {
+    // No prepare went out. If the save did land, settle that exact key rather
+    // than treat the newly durable intent as permission to prepare.
+    if matches!(on_store(store, FedStore::hub_leave_status).await,
+        Ok(HubLeaveStatus::Intent(saved)) if saved == key)
+    {
+        abort_intent(store, holds, key).await;
+    }
+}
+
+async fn abort_or_refuse(
+    store: &Arc<FedStore>,
+    holds: &Arc<dyn MoveHolds>,
+    key: &str,
+    refusal: HandlerOutcome,
+) -> HandlerOutcome {
+    if abort_intent(store, holds, key).await {
+        refusal
+    } else {
+        aborting()
+    }
+}
+
+/// With the hub-move lock held, settle an intent known not to have committed.
+async fn abort_intent(store: &Arc<FedStore>, holds: &Arc<dyn MoveHolds>, key: &str) -> bool {
+    let Ok(ento) = Arc::clone(holds).connect(ProviderRequirement::Leave).await else {
+        return false;
+    };
+    if !matches!(
+        ento.call(HubRequest::LeaveAbort { request_key: key }).await,
+        Ok(HubReply::Acknowledged)
+    ) {
+        return false;
+    }
+    let saved = key.to_owned();
+    if on_store(store, move |store| store.hub_leave_forget_intent(&saved))
+        .await
+        .is_ok()
+    {
+        return true;
+    }
+    match on_store(store, FedStore::hub_leave_status).await {
+        Ok(HubLeaveStatus::Intent(saved)) => saved != key,
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+async fn on_store<T: Send + 'static>(
+    store: &Arc<FedStore>,
+    work: impl FnOnce(&FedStore) -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, HandlerOutcome> {
+    let store = Arc::clone(store);
+    match crate::blocking::run_blocking("main computer leave", move || work(&store)).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(why)) => {
+            log_store_error(&why);
+            Err(store_error())
+        }
+        Err(_) => Err(store_error()),
+    }
+}
+
+fn log_store_error(why: &StoreError) {
+    tracing::warn!(target: "runtime", %why, "could not use the saved state of a main computer leave");
+}
+
+#[derive(Clone, Copy)]
+enum Program {
+    Bus,
+    Ento,
+}
+
+fn before_intent(program: Program, why: ProviderError) -> HandlerOutcome {
+    match why {
+        ProviderError::NotSent(Some(code)) | ProviderError::Unclear(Some(code))
+            if code == "caller_forbidden" =>
+        {
+            unusable(program)
+        }
+        ProviderError::Unavailable | ProviderError::NotSent(_) | ProviderError::Unclear(_) => {
+            not_ready()
+        }
+        ProviderError::Unsupported => error(
+            "hub_leave_unavailable",
+            match program {
+                Program::Bus => "Update CortexKit before cancelling this join.",
+                Program::Ento => "Update Agents and Projects before cancelling this join.",
+            },
+        ),
+        ProviderError::Refused { code, .. } => match (program, code.as_str()) {
+            (_, "not_ready" | "hub_not_ready") => not_ready(),
+            (Program::Bus, "hub_record_unreadable") => unreadable_hub(),
+            (Program::Ento, code) => leave_refusal(code).unwrap_or_else(|| unusable(program)),
+            _ => unusable(program),
+        },
+        ProviderError::MalformedReply | ProviderError::InvalidRequest => unusable(program),
+    }
+}
+
+fn leave_refusal(code: &str) -> Option<HandlerOutcome> {
+    Some(match code {
+        "no_join_pending" => no_join(),
+        "join_not_cancellable" => error(
+            "join_not_cancellable",
+            "This join can no longer be cancelled.",
+        ),
+        "hub_has_other_members" => error(
+            "hub_has_other_members",
+            "Other computers still use this computer's own hub.",
+        ),
+        "join_report_changed" => report_changed(),
+        "hub_move_held" => move_held(),
+        "request_key_reused" => error(
+            "request_key_reused",
+            "Agents and Projects could not use this cancellation request. Try again.",
+        ),
+        "hub_not_ready" => not_ready(),
+        _ => return None,
+    })
+}
+
+fn error(code: &'static str, text: &'static str) -> HandlerOutcome {
+    crate::sharing::error(code, text)
+}
+
+fn unusable(program: Program) -> HandlerOutcome {
+    error(
+        "fed_target_unavailable",
+        match program {
+            Program::Bus => "CortexKit could not report the hubs needed to cancel this join.",
+            Program::Ento => {
+                "Agents and Projects could not report whether this join can be cancelled."
+            }
+        },
+    )
+}
+
+fn no_join() -> HandlerOutcome {
+    error("no_join_pending", "There is no unfinished join to cancel.")
+}
+
+fn unreadable_hub() -> HandlerOutcome {
+    error(
+        "hub_record_unreadable",
+        "CortexKit could not read this computer's own hub.",
+    )
+}
+
+fn not_ready() -> HandlerOutcome {
+    error(
+        "hub_not_ready",
+        "The hubs needed to cancel this join are not ready. Try again.",
+    )
+}
+
+fn report_changed() -> HandlerOutcome {
+    error(
+        "join_report_changed",
+        "This computer could not confirm the same join and hubs. Try again.",
+    )
+}
+
+fn store_error() -> HandlerOutcome {
+    error(
+        "fed_store_error",
+        "Connected Devices could not read or save this cancellation.",
+    )
+}
+
+fn move_held() -> HandlerOutcome {
+    error(
+        "hub_move_held",
+        "A previous change of the main computer has not finished. Try again later.",
+    )
+}
+
+fn aborting() -> HandlerOutcome {
+    error(
+        "hub_leave_aborting",
+        "The previous cancellation is still being ended. Try again later.",
+    )
+}
+
+fn pending() -> HandlerOutcome {
+    error(
+        "hub_leave_pending",
+        "The cancellation has not finished. Try again later.",
+    )
+}

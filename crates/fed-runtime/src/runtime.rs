@@ -2923,6 +2923,11 @@ mod health;
 use health::*;
 
 mod hub;
+#[allow(
+    dead_code,
+    reason = "Leave dispatch will use this workflow once commit and finalization are wired"
+)]
+mod hub_leave;
 pub mod hub_move;
 mod hub_notice;
 pub(crate) mod hub_provider;
