@@ -14,6 +14,7 @@ use super::hub::{pairing_changed, Committed, HubTarget};
 use super::hub_provider::{
     AdmissionHold, HubProvider, HubReply, HubRequest, ProviderError, ProviderRequirement,
 };
+use super::hub_sessions::PeerHubAnnouncement;
 use super::*;
 use crate::{
     cause_reply::refused,
@@ -153,8 +154,14 @@ fn plain(code: &str, message: &str) -> HandlerOutcome {
 }
 
 fn choice_changed(fingerprint: Option<String>) -> HandlerOutcome {
+    choice_changed_because(
+        fingerprint,
+        "The main computer was changed meanwhile. Check it, then try again.",
+    )
+}
+
+fn choice_changed_because(fingerprint: Option<String>, message: &str) -> HandlerOutcome {
     let code = "hub_choice_changed";
-    let message = "The main computer was changed meanwhile. Check it, then try again.";
     match fingerprint {
         Some(fingerprint) => HandlerOutcome::ErrorWithDetail {
             code: code.into(),
@@ -373,6 +380,7 @@ struct Wanted {
     target: HubTarget,
     plan: HubMovePlan,
     name: String,
+    rejoin: Option<Arc<PeerHubAnnouncement>>,
 }
 
 struct RequestedChoice {
@@ -458,8 +466,40 @@ impl RendezvousRuntime {
         if plan.after_pairing_choice() == Some(AfterPairingChoice::ConfirmationRequired) {
             return Err(not_covered());
         }
+        let rejoin = if let Some(peer) = target.peer_key().filter(|_| plan.is_rejoin()) {
+            let current = || role.fingerprint().map(str::to_owned);
+            let evidence = self
+                .shared
+                .health
+                .hub_sessions()
+                .read(peer, plan.target_pairing())
+                .ok_or_else(|| choice_changed(current()))?;
+            if evidence.detached {
+                return Err(choice_changed_because(current(),
+                    "The other computer uses its own hub alone, so others can't join it. Choose another computer."));
+            }
+            if evidence
+                .hub
+                .as_ref()
+                .is_none_or(|hub| hub.choice.kind == "none")
+            {
+                return Err(choice_changed_because(current(),
+                    "The other computer doesn't say which hub it uses. On that computer, set the hub again by its fingerprint and confirm it, then try again."));
+            }
+            if evidence.own_hub(peer).is_none() {
+                return Err(choice_changed(current()));
+            }
+            Some(evidence)
+        } else {
+            None
+        };
         let name = plan.target_name().unwrap_or(&target.name).to_owned();
-        Ok(Some(Wanted { target, plan, name }))
+        Ok(Some(Wanted {
+            target,
+            plan,
+            name,
+            rejoin,
+        }))
     }
 }
 
@@ -545,7 +585,7 @@ pub(super) async fn reader_turn<'a>(
     let mut turn = store.hub_move_turn.lock().await;
     let role = role_under_turn(runtime, &mut turn).await?;
     if let Some(fingerprint) = after_pairing {
-        if let Some(answer) = detached_selection(&role, Some(fingerprint), true) {
+        if let Some(answer) = detached_selection(&role, Some(fingerprint), true, false) {
             return Err(answer);
         }
         if role.fingerprint() == Some(fingerprint) {
@@ -587,6 +627,7 @@ fn detached_selection(
     role: &EffectiveHubRole,
     wanted: Option<&str>,
     after_pairing: bool,
+    active: bool,
 ) -> Option<HandlerOutcome> {
     if !matches!(role.choice, EffectiveHubChoice::Detached(_)) {
         return None;
@@ -595,7 +636,8 @@ fn detached_selection(
         Some(wanted) if role.fingerprint() == Some(wanted) => ok(),
         None => plain("hub_detached", "This computer uses its own hub alone."),
         Some(_) if after_pairing => not_covered(),
-        Some(_) => rejoin_unavailable(),
+        Some(_) if !active => rejoin_unavailable(),
+        Some(_) => return None,
     })
 }
 
@@ -622,7 +664,8 @@ where
         return choice_changed(role.fingerprint().map(str::to_owned));
     }
     let fingerprint = request.fingerprint.unwrap_or(own);
-    if let Some(answer) = detached_selection(&role, Some(&fingerprint), false) {
+    if let Some(answer) = detached_selection(&role, Some(&fingerprint), false, activation.enabled())
+    {
         return answer;
     }
     select(
@@ -674,6 +717,7 @@ where
         &role,
         fingerprint.as_deref(),
         matches!(selector, SetSelector::AfterPairing(_)),
+        activation.enabled(),
     ) {
         return answer;
     }
@@ -685,7 +729,12 @@ where
             let mut turn = runtime.shared.store.hub_move_turn.lock().await;
             match role_under_turn(&runtime, &mut turn).await {
                 Ok(role) => {
-                    if let Some(answer) = detached_selection(&role, fingerprint.as_deref(), false) {
+                    if let Some(answer) = detached_selection(
+                        &role,
+                        fingerprint.as_deref(),
+                        false,
+                        activation.enabled(),
+                    ) {
                         return answer;
                     }
                 }
@@ -805,7 +854,7 @@ where
             Ok(role) => role,
             Err(refusal) => return refusal,
         };
-        if let Some(answer) = detached_selection(&current, None, false) {
+        if let Some(answer) = detached_selection(&current, None, false, targeted) {
             return answer;
         }
         if let Err(refusal) = settle_for_clear(&runtime, &holds).await {
@@ -847,13 +896,20 @@ where
             "Agents and Projects on this computer can't take part in this change now.",
         );
     };
-    let question = HubQuestion::Ordinary {
-        ask,
-        name: wanted
-            .target
-            .fingerprint
-            .as_ref()
-            .map(|_| wanted.name.as_str()),
+    let question = if wanted.rejoin.is_some() {
+        HubQuestion::Rejoin {
+            paired_name: wanted.plan.target_name(),
+            name_withheld: wanted.plan.target_name_withheld(),
+        }
+    } else {
+        HubQuestion::Ordinary {
+            ask,
+            name: wanted
+                .target
+                .fingerprint
+                .as_ref()
+                .map(|_| wanted.name.as_str()),
+        }
     };
     let confirmed = match question.confirm(confirm, selection.unchanged()).await {
         Ok(confirmation) => confirmation == HubConfirmation::AnsweredYes,
@@ -916,12 +972,26 @@ async fn carry_out(
             None => return no_hold(),
         }
     }
-    let Wanted { target, plan, name } = wanted;
+    let Wanted {
+        target,
+        plan,
+        name,
+        rejoin,
+    } = wanted;
     let cause_target = target.cause_target();
     let key = format!("{:032x}", rand::random::<u128>());
     match on_store(&store, {
         let (plan, key) = (plan.clone(), key.clone());
-        move |store| store.hub_move_begin(&plan, &key)
+        let expected = rejoin.clone();
+        let runtime = Arc::clone(&runtime);
+        move |store| {
+            let sessions = runtime.shared.health.hub_sessions();
+            store.hub_move_begin_checked(&plan, &key, |peer, pairing| {
+                expected.as_ref().is_some_and(|expected| {
+                    sessions.lock_current(peer, pairing, expected).is_some()
+                })
+            })
+        }
     })
     .await
     {
@@ -991,9 +1061,12 @@ async fn carry_out(
                     Ok(
                         match store.hub_move_commit_hold(&plan, &key, hold, |peer, pairing| {
                             let sessions = current.shared.health.hub_sessions();
-                            let announced = sessions.read(peer, pairing)?;
-                            let pin = announced.own_pin(peer)?.to_owned();
-                            Some((sessions.lock_current(peer, pairing, &announced)?, pin))
+                            let announced = match rejoin {
+                                Some(expected) => expected,
+                                None => sessions.read(peer, pairing)?,
+                            };
+                            let hub = announced.own_hub(peer)?.clone();
+                            Some((sessions.lock_current(peer, pairing, &announced)?, hub))
                         }) {
                             Ok(HubMoveWrite::Done) => Committed::Changed,
                             Ok(

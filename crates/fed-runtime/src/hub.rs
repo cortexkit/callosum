@@ -390,7 +390,6 @@ pub(crate) enum HubQuestion<'a> {
         ask: bool,
         name: Option<&'a str>,
     },
-    #[allow(dead_code, reason = "the rejoin workflow will ask this question")]
     Rejoin {
         paired_name: Option<&'a str>,
         name_withheld: bool,

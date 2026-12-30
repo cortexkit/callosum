@@ -2506,7 +2506,40 @@ async fn announcing_session(
     pin: &str,
     generation: u64,
 ) -> ActivePeerSession {
+    let peer = remote.public().fingerprint();
+    let announces = announces_hub(&peer, generation, &peer, Some(pin));
+    announcing_session_with(rig, remote, &announces).await
+}
+
+fn announces_hub(
+    fingerprint: &str,
+    generation: u64,
+    set_by: &str,
+    pin: Option<&str>,
+) -> HelloAnnouncement {
     use fed_core::frame::HubPin;
+    HelloAnnouncement {
+        hub: Some(HubAnnouncement {
+            choice: HubChoice {
+                kind: "computer".into(),
+                fingerprint: Some(fingerprint.to_owned()),
+                generation,
+                set_by: set_by.to_owned(),
+            },
+            pin: pin.map(|pin| HubPin {
+                spki_sha256: pin.to_owned(),
+                leaf_port: 7422,
+            }),
+        }),
+        ..Default::default()
+    }
+}
+
+async fn announcing_session_with(
+    rig: &Rig,
+    remote: Arc<DeviceKeypair>,
+    announces: &HelloAnnouncement,
+) -> ActivePeerSession {
     use fed_core::session::{exchange_hello, exchange_hello_announcing, SessionDriver};
 
     let peer = remote.public();
@@ -2536,24 +2569,9 @@ async fn announcing_session(
         device_name: "remote".into(),
         ..ours.clone()
     };
-    let announces = HelloAnnouncement {
-        hub: Some(HubAnnouncement {
-            choice: HubChoice {
-                kind: "computer".into(),
-                fingerprint: Some(peer.fingerprint()),
-                generation,
-                set_by: peer.fingerprint(),
-            },
-            pin: Some(HubPin {
-                spki_sha256: pin.to_owned(),
-                leaf_port: 7422,
-            }),
-        }),
-        ..Default::default()
-    };
     let (negotiated, peer_negotiated) = tokio::join!(
         exchange_hello(&mut local, &mut local_noise, &ours),
-        exchange_hello_announcing(&mut far, &mut far_noise, &theirs, &announces),
+        exchange_hello_announcing(&mut far, &mut far_noise, &theirs, announces),
     );
     peer_negotiated.unwrap();
     let negotiated = negotiated.unwrap();
@@ -2618,6 +2636,336 @@ async fn hub_move_targeted_saves_the_installed_sessions_exact_pin() {
         &["hub.admit_move", "hub.move_committed", "hub.move_committed"],
         "exact pin retry",
     );
+}
+
+fn finish_detachment_for_rejoin(rig: &Rig) {
+    rig.sql(&format!(
+        "INSERT INTO hub_detachment (singleton, previous_generation, finalized) VALUES (1, '007', 1);
+         INSERT INTO hub_local_pin VALUES (1, '{}', 4321)",
+        "aa".repeat(32)
+    ));
+}
+
+#[tokio::test]
+async fn hub_rejoin_adopts_the_installed_choice_and_pin_without_publishing_a_local_choice() {
+    let remote = Arc::new(DeviceKeypair::generate().unwrap());
+    let peer = remote.public();
+    let fingerprint = peer.fingerprint();
+    let machine = "bc".repeat(16);
+    let new_pin = "dd".repeat(32);
+    let old_pin = "ee".repeat(32);
+    for (incoming, floor, pin, former, use_set, next) in [
+        (3, 2, Some(new_pin.as_str()), true, false, 4),
+        (2, 2, None, true, true, 3),
+        (1, 42, Some(new_pin.as_str()), false, true, 43),
+        (1, i64::MAX, None, true, false, 1_000_000_000),
+    ] {
+        let rig = Rig::with_peer("hub-rejoin-adopts", peer);
+        let own = rig.own();
+        rig.f
+            .apply_settings(json!({"devices": {"confirm_hub_change": false}}));
+        rig.bind_peer_machine(&machine);
+        rig.choose(Some(if former { &fingerprint } else { OTHER }));
+        rig.sql(&format!(
+            "UPDATE hub SET generation = 2, after_pairing = 1, spki_sha256 = '{old_pin}', leaf_port = 4000;
+             INSERT INTO hub_peer_choices VALUES ('{}', '{own}');
+             INSERT INTO cpair_windows (generation, target_pubkey_hex, role, pinned_roster_version,
+                                         opened_at_ms, expires_at_ms, state, end_detail, ended_at_ms)
+               VALUES (1, '{}', 'dialer', 0, 1, 2, 'granted', 'typed', {});
+             INSERT INTO cpair_peer_evidence (peer_pubkey_hex, window_id, generation, attempt, roster_version)
+               SELECT peer_pubkey_hex, last_insert_rowid(), 1, 'attempt', roster_version FROM roster;",
+            peer.to_hex(), peer.to_hex(), now_ms().saturating_sub(1000),
+        ));
+        if incoming == 2 {
+            rig.store()
+                .install_safety_levels(Arc::new(PairingSafety(AtomicBool::new(false))));
+            let plan = rig
+                .store()
+                .hub_after_pairing_move_plan(rig.account.local.public(), HubMoveTarget::Own)
+                .unwrap();
+            assert_eq!(
+                plan.after_pairing_choice(),
+                Some(AfterPairingChoice::Chosen)
+            );
+        }
+        let before_leave = rig.to_peer();
+        finish_detachment_for_rejoin(&rig);
+        rig.sql(&format!(
+            "UPDATE hub_local_state SET generation_floor = {floor};
+            INSERT INTO hub_joined SELECT peer_pubkey_hex FROM roster;"
+        ));
+        rig.sql(
+            "INSERT INTO paired_devices (public_key_hex, name, bind_session)
+                 SELECT peer_pubkey_hex, 'Studio', 'studio' FROM roster",
+        );
+        if !former {
+            let attempt = rig.store().hub_hello_attempt(peer).unwrap();
+            rig.store()
+                .record_session_facts(
+                    peer,
+                    attempt.pairing.unwrap(),
+                    attempt,
+                    &HelloAnnouncement {
+                        machine_id: Some(OTHER.into()),
+                        ..Default::default()
+                    },
+                    fed_core::time::now_ms(),
+                )
+                .unwrap();
+            rig.sql(&format!(
+                "INSERT INTO rdv_tombstones (x25519_pubkey_hex, enrollment_id, generation, issued_at_ms, record_json, created_ms)
+                 VALUES ('{}', 'enrollment', '1', '1', '{{}}', 1)",
+                rig.account.local.public().to_hex(),
+            ));
+        }
+        let setter = if incoming == 2 { &own } else { &fingerprint };
+        let announcement = announces_hub(&fingerprint, incoming, setter, pin);
+        let active = announcing_session_with(&rig, remote.clone(), &announcement).await;
+        let sessions = rig.f.shared.health.hub_sessions();
+        let mut slot = None;
+        sessions.install(peer, &mut slot, active);
+        let no_question = |_| async { panic!("a reader must not ask about a rejoin") };
+        assert_eq!(
+            error(
+                rig.ask_with_activation(before_leave.clone(), false, no_question)
+                    .await
+            ),
+            ("hub_choice_changed".into(), json!({"fingerprint": own}))
+        );
+        assert_plain(
+            rig.ask_with_activation(rig.to_peer(), false, no_question)
+                .await,
+            "hub_leave_unavailable",
+            "Update Connected Devices before using another computer's hub.",
+        );
+
+        let saved = rig.store().hub_read().unwrap();
+        let expected_question = if former {
+            "Make this computer use \"Studio\" as its hub? Your other computers don't change."
+        } else {
+            "Make this computer use the other computer as its hub? Your other computers don't change."
+        };
+        let no_prompt = |question: Question| async move {
+            assert_eq!(question.english(), expected_question);
+            Err(OperatorConfirmError::PresenceUnsupportedPlatform)
+        };
+        let refused = if use_set {
+            rig.set(json!({"fingerprint": fingerprint}), true, no_prompt)
+                .await
+        } else {
+            rig.ask_with_activation(rig.to_peer(), true, no_prompt)
+                .await
+        };
+        assert_eq!(error(refused).0, "fed_operator_confirmation_refused");
+        assert_eq!(rig.store().hub_read().unwrap(), saved);
+        assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+        rig.holds.assert_calls(&[], "without a real answer");
+
+        let mut changed = rig.store().management_signals.subscribe_hub();
+        rig.holds.script(persistent_hold);
+        let yes = |question: Question| async move {
+            assert_eq!(question.english(), expected_question);
+            Ok(())
+        };
+        let outcome = if use_set {
+            rig.set(json!({"fingerprint": fingerprint}), true, yes)
+                .await
+        } else {
+            rig.ask_with_activation(rig.to_peer(), true, yes).await
+        };
+        assert_done(outcome);
+        assert!(changed.has_changed().unwrap());
+        changed.borrow_and_update();
+        assert_eq!(rig.store().hub_read().unwrap(), announcement.hub);
+        let hello = rig.store().hub_hello_snapshot(&own, peer).unwrap();
+        assert_eq!(hello.role.role_revision, 2);
+        assert!(hello.outbound_suppressed);
+        assert!(!hello.aligned);
+        assert!(matches!(hello.role.choice, EffectiveHubChoice::Shared(_)));
+        assert!(rig.store().hub_joined().unwrap().is_empty());
+        let projection = rig.f.runtime.hub_read().unwrap();
+        if let Some(pin) = pin {
+            assert_eq!(projection["hub"]["spki_sha256"], pin);
+        } else {
+            assert!(projection["hub"].is_null());
+        }
+        let recovery = rig.store().hub_move_recovery().unwrap();
+        assert!(recovery.pending.is_none());
+        assert_eq!(recovery.notification.unwrap().target_hub_id.as_deref(), pin);
+        let admitted_machine = if former { json!(machine) } else { Value::Null };
+        assert_eq!(
+            rig.holds.recorded.lock().unwrap()[0]["params"]["target_machine_id"],
+            admitted_machine
+        );
+        rig.holds
+            .assert_calls(&["hub.admit_move"], "saved before notifying ENTO");
+        assert_eq!(
+            error(
+                rig.ask_with_activation(before_leave, true, no_question)
+                    .await
+            )
+            .0,
+            "hub_choice_changed"
+        );
+        let db = rusqlite::Connection::open(&rig.account.path).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT after_pairing, EXISTS (SELECT 1 FROM hub_local_pin) FROM hub",
+                [],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?))
+            )
+            .unwrap(),
+            (false, false)
+        );
+        if incoming == 2 {
+            assert_eq!(
+                error(
+                    rig.set(
+                        json!({"self": true, "after_pairing": true}),
+                        true,
+                        no_question
+                    )
+                    .await
+                )
+                .0,
+                "fed_hub_confirmation_required"
+            );
+        }
+        assert!(rig.settle().await);
+        rig.choose(Some(OTHER));
+        assert_eq!(rig.choice().unwrap().generation, next);
+        rig.choose(Some(OTHER));
+        assert_eq!(rig.choice().unwrap().generation, next + 1);
+        sessions.take(peer, &mut slot).unwrap().task.abort();
+    }
+}
+
+#[tokio::test]
+async fn hub_rejoin_rejects_missing_or_replaced_session_evidence_and_rolls_back_failed_commit() {
+    let remote = Arc::new(DeviceKeypair::generate().unwrap());
+    let peer = remote.public();
+    let fingerprint = peer.fingerprint();
+    let rig = Rig::with_peer("hub-rejoin-session", peer);
+    rig.bind_peer_machine(&"bc".repeat(16));
+    rig.choose(Some(&fingerprint));
+    finish_detachment_for_rejoin(&rig);
+    rig.sql(&format!(
+        "INSERT INTO hub_peer_choices VALUES ('{}', '{fingerprint}')",
+        peer.to_hex()
+    ));
+    let retained = rig.store().hub_read().unwrap();
+    let before = rig.f.runtime.hub_role().unwrap();
+    let sessions = rig.f.shared.health.hub_sessions();
+    let slot = Arc::new(StdMutex::new(None));
+    let no_question = |_| async { panic!("no question without the target's usable choice") };
+    let changed = "The main computer was changed meanwhile. Check it, then try again.";
+    let assert_changed = |outcome, expected| {
+        assert!(
+            matches!(outcome, HandlerOutcome::ErrorWithDetail { code, detail, message }
+            if code == "hub_choice_changed" && detail == json!({"fingerprint": rig.own()}) && message == expected)
+        );
+    };
+    assert_changed(
+        rig.ask_with_activation(rig.to_peer(), true, no_question)
+            .await,
+        changed,
+    );
+    let pin = "dd".repeat(32);
+    let good = announces_hub(&fingerprint, 3, &fingerprint, Some(&pin));
+    for (announcement, message) in [
+        (HelloAnnouncement { hub_detached: true, ..Default::default() },
+            "The other computer uses its own hub alone, so others can't join it. Choose another computer."),
+        (HelloAnnouncement::default(),
+            "The other computer doesn't say which hub it uses. On that computer, set the hub again by its fingerprint and confirm it, then try again."),
+        (announces_hub(OTHER, 5, &fingerprint, Some(&pin)), changed),
+    ] {
+        let session = announcing_session_with(&rig, remote.clone(), &announcement).await;
+        sessions.install(peer, &mut slot.lock().unwrap(), session);
+        assert_changed(rig.ask_with_activation(rig.to_peer(), true, no_question).await, message);
+        sessions.take(peer, &mut slot.lock().unwrap()).unwrap().task.abort();
+    }
+    let original = announcing_session_with(&rig, remote.clone(), &good).await;
+    let replacement = announcing_session_with(&rig, remote.clone(), &good).await;
+    sessions.install(peer, &mut slot.lock().unwrap(), original);
+    let replace_in_question = |_| async {
+        let mut slot = slot.lock().unwrap();
+        sessions.take(peer, &mut slot).unwrap().task.abort();
+        sessions.install(peer, &mut slot, replacement);
+        Ok(())
+    };
+    assert_changed(
+        rig.ask_with_activation(rig.to_peer(), true, replace_in_question)
+            .await,
+        changed,
+    );
+    rig.holds
+        .assert_calls(&[], "an identical replacement is still another session");
+
+    let shared = rig.f.shared.clone();
+    let active = slot.clone();
+    rig.holds.script(move || {
+        shared
+            .health
+            .hub_sessions()
+            .take(peer, &mut active.lock().unwrap())
+            .unwrap()
+            .task
+            .abort();
+        persistent_hold()
+    });
+    assert_changed(rig.yes_targeted(rig.to_peer()).await, changed);
+    rig.holds.assert_calls(
+        &["hub.admit_move", "hub.cancel_move"],
+        "removed during admission",
+    );
+    rig.holds.calls.lock().unwrap().clear();
+    assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+    assert_eq!(rig.f.runtime.hub_role().unwrap(), before);
+
+    let session = announcing_session_with(&rig, remote, &good).await;
+    sessions.install(peer, &mut slot.lock().unwrap(), session);
+    rig.sql(
+        "CREATE TRIGGER refuse_rejoin BEFORE DELETE ON hub_detachment
+             BEGIN SELECT RAISE(ABORT, 'could not end detachment'); END;",
+    );
+    rig.holds.script(persistent_hold);
+    assert_eq!(
+        error(rig.yes_targeted(rig.to_peer()).await).0,
+        "fed_target_unavailable"
+    );
+    rig.holds.assert_calls(
+        &["hub.admit_move", "hub.cancel_move"],
+        "rolled back before commit",
+    );
+    assert_eq!(rig.store().hub_read().unwrap(), retained);
+    assert_eq!(rig.f.runtime.hub_role().unwrap(), before);
+    assert!(
+        !rig.store()
+            .hub_hello_snapshot(&rig.own(), peer)
+            .unwrap()
+            .outbound_suppressed
+    );
+    assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+    rig.sql("DROP TRIGGER refuse_rejoin");
+    rig.holds.calls.lock().unwrap().clear();
+    assert_done(rig.yes_targeted(rig.to_peer()).await);
+    rig.holds.assert_calls(
+        &["hub.admit_move"],
+        "the timed rejoin committed with the same evidence",
+    );
+    assert_eq!(rig.store().hub_read().unwrap(), good.hub);
+    assert!(
+        rig.store()
+            .hub_hello_snapshot(&rig.own(), peer)
+            .unwrap()
+            .outbound_suppressed
+    );
+    assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+    sessions
+        .take(peer, &mut slot.lock().unwrap())
+        .unwrap()
+        .task
+        .abort();
 }
 
 #[tokio::test]

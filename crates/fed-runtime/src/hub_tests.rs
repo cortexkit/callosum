@@ -2617,7 +2617,7 @@ async fn hub_detached_readers_and_pin_refresh_use_the_private_role() {
             store
                 .hub_move_commit_hold(&plan, key, HubMoveHold::Persistent, |_, _| None::<(
                     (),
-                    String
+                    HubAnnouncement
                 )>)
                 .unwrap(),
             HubMoveWrite::Done

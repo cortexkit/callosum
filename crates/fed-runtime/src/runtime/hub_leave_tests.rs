@@ -1741,7 +1741,7 @@ async fn hub_leave_recovery_aborts_a_delayed_prepare_before_it_can_reserve() {
         .store()
         .hub_targeted_move_plan(rig.account.local.public(), HubMoveTarget::Own)
         .unwrap();
-    let no_session = |_, _| None::<((), String)>;
+    let no_session = |_, _| None::<((), fed_core::frame::HubAnnouncement)>;
     services.script("hub.leave_prepare", Err(ProviderError::Unclear(None)));
     services.script("hub.leave_abort", Err(ProviderError::Unclear(None)));
     assert_eq!(
