@@ -23,7 +23,8 @@ use crate::{
     },
     store::{
         EffectiveHubChoice, EffectiveHubRole, HubMoveHold, HubMoveNotification, HubMovePlan,
-        HubMoveRecovery, HubMoveRefinement, HubMoveTarget, HubMoveWrite, PendingHubMove,
+        HubMoveRecovery, HubMoveRefinement, HubMoveTarget, HubMoveTurn, HubMoveWrite,
+        PendingHubMove,
     },
     subc::LocalManagementCallError,
     trust_confirmation::Question,
@@ -459,10 +460,17 @@ async fn selection_role(runtime: &RendezvousRuntime) -> Result<EffectiveHubRole,
         Some(Ok(role)) => Ok(role),
         Some(Err(_)) => {
             // A running leave owns the turn until it has resolved its local write.
-            let _turn = runtime.shared.store.hub_move_turn.lock().await;
-            role_under_turn(runtime).await
+            let mut turn = runtime.shared.store.hub_move_turn.lock().await;
+            role_under_turn(runtime, &mut turn).await
         }
-        None => Err(unreadable()),
+        None => {
+            let turn = runtime.shared.store.hub_move_turn.lock().await;
+            Err(if turn.leave_commit_unknown {
+                overtaken(HubMoveWrite::LeavePending, None)
+            } else {
+                unreadable()
+            })
+        }
     }
 }
 
@@ -476,11 +484,18 @@ async fn selection_snapshot(
     .await
 }
 
-async fn role_under_turn(runtime: &RendezvousRuntime) -> Result<EffectiveHubRole, HandlerOutcome> {
-    selection_snapshot(runtime)
-        .await
-        .ok_or_else(unreadable)?
-        .map_err(|write| overtaken(write, None))
+async fn role_under_turn(
+    runtime: &RendezvousRuntime,
+    turn: &mut HubMoveTurn,
+) -> Result<EffectiveHubRole, HandlerOutcome> {
+    match selection_snapshot(runtime).await {
+        Some(role) => {
+            turn.leave_commit_unknown = false;
+            role.map_err(|write| overtaken(write, None))
+        }
+        None if turn.leave_commit_unknown => Err(overtaken(HubMoveWrite::LeavePending, None)),
+        None => Err(unreadable()),
+    }
 }
 
 fn reader_binding(clear: bool) -> HandlerOutcome {
@@ -517,10 +532,10 @@ pub(super) async fn reader_turn<'a>(
     holds: &Arc<dyn MoveHolds>,
     clear: bool,
     after_pairing: Option<&str>,
-) -> Result<tokio::sync::MutexGuard<'a, ()>, HandlerOutcome> {
+) -> Result<tokio::sync::MutexGuard<'a, HubMoveTurn>, HandlerOutcome> {
     let store = &runtime.shared.store;
-    let turn = store.hub_move_turn.lock().await;
-    let role = role_under_turn(runtime).await?;
+    let mut turn = store.hub_move_turn.lock().await;
+    let role = role_under_turn(runtime, &mut turn).await?;
     if let Some(fingerprint) = after_pairing {
         if let Some(answer) = detached_selection(&role, Some(fingerprint), true) {
             return Err(answer);
@@ -659,8 +674,8 @@ where
             || !activation.enabled()
             || matches!(role.choice, EffectiveHubChoice::Shared(None))
         {
-            let _turn = runtime.shared.store.hub_move_turn.lock().await;
-            match role_under_turn(&runtime).await {
+            let mut turn = runtime.shared.store.hub_move_turn.lock().await;
+            match role_under_turn(&runtime, &mut turn).await {
                 Ok(role) => {
                     if let Some(answer) = detached_selection(&role, fingerprint.as_deref(), false) {
                         return answer;
@@ -777,8 +792,8 @@ where
     if request.fingerprint.is_none() {
         // A withdrawal can't start while a previous hold is unresolved. Wait for any
         // running change, but release the turn before asking the operator.
-        let _turn = runtime.shared.store.hub_move_turn.lock().await;
-        let current = match role_under_turn(&runtime).await {
+        let mut turn = runtime.shared.store.hub_move_turn.lock().await;
+        let current = match role_under_turn(&runtime, &mut turn).await {
             Ok(role) => role,
             Err(refusal) => return refusal,
         };
@@ -873,8 +888,8 @@ async fn carry_out(
     pinned: Option<&dyn PinnedHolds>,
 ) -> HandlerOutcome {
     let store = Arc::clone(&runtime.shared.store);
-    let _turn = store.hub_move_turn.lock().await;
-    if let Err(refusal) = role_under_turn(&runtime).await {
+    let mut turn = store.hub_move_turn.lock().await;
+    if let Err(refusal) = role_under_turn(&runtime, &mut turn).await {
         return refusal;
     }
     let clear = wanted.target.fingerprint.is_none();
@@ -1366,7 +1381,7 @@ async fn refine(shared: &Shared, holds: &Arc<dyn MoveHolds>) -> bool {
     deliver(store, holds, &shared.health, sent, true).await
 }
 
-/// Recover unfinished moves at startup and after a save, regardless of activation.
+/// Recover unfinished moves and leave aborts, regardless of activation.
 pub fn spawn_hub_move_recovery(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
     let holds: Arc<dyn MoveHolds> = Arc::new(LocalHolds(Arc::clone(&shared)));
     tokio::spawn(async move {
@@ -1378,33 +1393,48 @@ pub fn spawn_hub_move_recovery(shared: Arc<Shared>) -> tokio::task::JoinHandle<(
 }
 
 async fn recover(shared: &Shared, holds: &Arc<dyn MoveHolds>, stop_when_settled: bool) {
-    let mut registration = shared.catalog.entorhinal_registration();
+    recover_on_registration(
+        shared,
+        holds,
+        stop_when_settled,
+        shared.catalog.entorhinal_registration(),
+    )
+    .await;
+}
+
+async fn recover_on_registration(
+    shared: &Shared,
+    holds: &Arc<dyn MoveHolds>,
+    stop_when_settled: bool,
+    mut registration: watch::Receiver<Option<Value>>,
+) {
     let mut hub_updates = shared.store.management_signals.subscribe_hub();
     let sessions = shared.health.hub_sessions();
     loop {
         // Mark it seen first, so a restart during the attempt causes another one.
         registration.borrow_and_update();
         hub_updates.borrow_and_update();
-        let settled = {
-            let _turn = shared.store.hub_move_turn.lock().await;
-            settle_previous(&shared.store, holds, &shared.health).await
+        let (moves_settled, abort_settled) = {
+            let mut turn = shared.store.hub_move_turn.lock().await;
+            let abort_settled =
+                super::hub_leave::recover_abort_under_turn(&shared.store, holds, &mut turn).await;
+            (
+                settle_previous(&shared.store, holds, &shared.health).await,
+                abort_settled,
+            )
         };
-        if settled && refine(shared, holds).await {
-            if stop_when_settled {
-                return;
-            }
-            tokio::select! {
-                () = shared.store.hub_move_wake.notified() => {}
-                () = sessions.installed_pin.notified() => {}
-                _ = hub_updates.changed() => {}
-            }
-        } else {
+        let move_settled = moves_settled && refine(shared, holds).await;
+        let retry = !move_settled || !abort_settled;
+        if stop_when_settled && !retry {
+            return;
+        }
+        tokio::select! {
+            () = shared.store.hub_move_wake.notified() => {}
+            () = sessions.installed_pin.notified(), if move_settled => {}
+            _ = hub_updates.changed(), if move_settled => {}
             // A new registration may have the required capability again.
-            tokio::select! {
-                _ = registration.changed() => {}
-                () = tokio::time::sleep(RECOVERY_INTERVAL) => {}
-                () = shared.store.hub_move_wake.notified() => {}
-            }
+            _ = registration.changed() => {}
+            () = tokio::time::sleep(RECOVERY_INTERVAL), if retry => {}
         }
     }
 }

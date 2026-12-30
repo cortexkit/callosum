@@ -3,6 +3,13 @@
 use super::*;
 use fed_core::frame::HubPin;
 
+#[derive(Default)]
+pub struct HubMoveTurn {
+    /// A leave commit did not report its outcome and still needs a durable read.
+    /// This only classifies read failures; the store decides whether to abort or finalize.
+    pub leave_commit_unknown: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum HubLeaveStatus {
     None,
@@ -190,13 +197,13 @@ impl FedStore {
     }
 
     /// Forget only the intent whose exact key Agents and Projects acknowledged.
-    pub fn hub_leave_forget_intent(&self, request_key: &str) -> Result<(), StoreError> {
+    pub fn hub_leave_forget_intent(&self, request_key: &str) -> Result<bool, StoreError> {
         self.store.with_conn(|conn| {
-            conn.execute(
+            let deleted = conn.execute(
                 "DELETE FROM hub_leave_intent WHERE request_key = ?1",
                 [request_key],
             )?;
-            Ok(())
+            Ok(deleted == 1)
         })
     }
 }
