@@ -4397,6 +4397,9 @@ receives `fed_operator_app_only`.
   computer's static public key. Use them as `local_key_fingerprint` and
   `computer` when signing a local settings answer. A reply without `computer`
   comes from an older version, which can't be signed for. No prompt runs.
+  From 0.1.13 a registered key also has `approving`, with the values and rules
+  of `callosum.consent_key_status` (fed-wire.md §8.3); samples are in
+  `test-vectors/approval-key-standing-v1/`.
 - `callosum.local_approval_key_remove {}` returns `{"removed":true}` if it deleted
   the key and recorded its removal, or `{"removed":false}` if it was absent.
   No prompt runs.

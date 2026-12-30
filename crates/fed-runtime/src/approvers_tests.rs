@@ -105,6 +105,7 @@ enum Call {
     Offer(ApproverKey),
     End(EndWhat),
     Announced(String),
+    List,
 }
 
 /// How the service fails to answer the next call.
@@ -279,6 +280,14 @@ impl Service for Arc<FakeService> {
         self.answer(Call::Announced(id), |kept| {
             kept.notice = None;
             Ok(())
+        })
+        .await
+    }
+
+    async fn list(&self) -> Result<Vec<ListedKey>, Failure> {
+        self.answer(Call::List, |kept| {
+            first_done(kept)?;
+            Ok(kept.keys.clone())
         })
         .await
     }
@@ -704,6 +713,42 @@ async fn an_offer_names_the_source_and_must_match_the_store() {
     a_while().await;
     assert_eq!(rig.service.ends(), []);
     assert_eq!(rig.kept().keys[1].kind, ApproverKind::Vault);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_stands_as_the_service_has_it_now() {
+    let (phone, other) = (peer(), peer());
+    let mut here = phones(&[(phone, "p:1", Some(1))]);
+    here.own = Some(2);
+    let rig = Rig::new(here).with_list(Vec::new(), &[]);
+    let (device, stranger) = (phone.to_hex(), other.to_hex());
+    let (mine, own) = (key(1).fingerprint(), key(2).fingerprint());
+
+    let standing = rig.approvers.standing(&mine, Some(&device)).await;
+    assert_eq!(standing, None, "nothing was handed over yet");
+    rig.approvers.compare_in_turn().await.unwrap();
+    let standing = rig.approvers.standing(&mine, Some(&device)).await;
+    assert_eq!(standing, Some("not_listed"));
+
+    rig.offer(&phone_key(phone, "p:1", 1)).await.unwrap();
+    let standing = rig.approvers.standing(&mine, Some(&device)).await;
+    assert_eq!(standing, Some("waits"));
+    // A person says yes. Nothing tells Connected Devices.
+    rig.kept().keys[0].state = ListedState::Taken;
+    let standing = rig.approvers.standing(&mine, Some(&device)).await;
+    assert_eq!(standing, Some("counts"));
+    for (key, device) in [
+        (&mine, Some(stranger.as_str())),
+        (&mine, None),
+        (&own, None),
+    ] {
+        let standing = rig.approvers.standing(key, device).await;
+        assert_eq!(standing, Some("not_listed"));
+    }
+
+    rig.kept().fault = Some(Fault::Refuses("approver_store_unavailable"));
+    let standing = rig.approvers.standing(&mine, Some(&device)).await;
+    assert_eq!(standing, None, "an app hears nothing instead of a guess");
 }
 
 /// An offer can wait longer than the connection lasts that brought the key.

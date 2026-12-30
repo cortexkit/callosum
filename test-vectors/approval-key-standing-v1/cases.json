@@ -1,0 +1,64 @@
+{
+  "paired": {
+    "counts": {
+      "approving": "counts",
+      "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+      "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+      "fingerprint": "256b1be32745d1d1c9d49121cc87bc451c4f2dfa756d89b4c910afaeb6258ae0",
+      "fleet_records": true,
+      "fleet_since_ms": 1798000000000,
+      "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+      "state": "registered"
+    },
+    "waits": {
+      "approving": "waits",
+      "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+      "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+      "fingerprint": "256b1be32745d1d1c9d49121cc87bc451c4f2dfa756d89b4c910afaeb6258ae0",
+      "fleet_records": true,
+      "fleet_since_ms": 1798000000000,
+      "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+      "state": "registered"
+    },
+    "not_listed": {
+      "approving": "not_listed",
+      "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+      "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+      "fingerprint": "256b1be32745d1d1c9d49121cc87bc451c4f2dfa756d89b4c910afaeb6258ae0",
+      "fleet_records": true,
+      "fleet_since_ms": 1798000000000,
+      "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+      "state": "registered"
+    },
+    "not_known": {
+      "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+      "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+      "fingerprint": "256b1be32745d1d1c9d49121cc87bc451c4f2dfa756d89b4c910afaeb6258ae0",
+      "fleet_records": true,
+      "fleet_since_ms": 1798000000000,
+      "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+      "state": "registered"
+    },
+    "no_key": {
+      "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+      "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+      "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+      "state": "none"
+    }
+  },
+  "local": {
+    "waits": {
+      "approving": "waits",
+      "computer": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+      "registered": true,
+      "registered_at_ms": 100
+    },
+    "not_known": {
+      "computer": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+      "registered": true,
+      "registered_at_ms": 100
+    }
+  }
+}

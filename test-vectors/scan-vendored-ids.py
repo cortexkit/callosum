@@ -3320,6 +3320,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated join-enroll-v2 vectors)",
         "source_path": "crates/fed-runtime/src/cli/device_approval_tests.rs",
     },
+    "test-vectors/approval-key-standing-v1/README.md": {
+        "sha256": "2634f38c98f638db86c532dc7b9b7e374623306bdc22c54610b496b459957e89",
+        "source_repo": "callosum (approval-key-standing-v1 samples, compared with production)",
+        "source_path": "test-vectors/approval-key-standing-v1/README.md",
+    },
+    "test-vectors/approval-key-standing-v1/SHA256SUMS": {
+        "sha256": "ca72a27579f9c2d834cae2ba909286d1b36adcce64cba08245ac6c3df2d7806d",
+        "source_repo": "callosum (approval-key-standing-v1 samples, compared with production)",
+        "source_path": "crates/fed-runtime/src/consent_key_tests.rs",
+    },
+    "test-vectors/approval-key-standing-v1/cases.json": {
+        "sha256": "41db3a795d96d688fa8e8d4332c388c270512aea253efc6215da0056d21de78d",
+        "source_repo": "callosum (approval-key-standing-v1 samples, compared with production)",
+        "source_path": "crates/fed-runtime/src/consent_key_tests.rs",
+    },
     "test-vectors/join-waiting-date-v1/README.md": {
         "sha256": "e790e2786cffdcb0c4e17834693e1708dd75de67791394fbb9baae06fb68611c",
         "source_repo": "callosum (production-generated join-waiting-date-v1 vectors)",

@@ -128,6 +128,12 @@ where
                     if let Some(computer) = computer {
                         reply["computer"] = json!(computer.to_hex());
                     }
+                    if let (Some(row), Some(approvers)) = (&row, approvers) {
+                        let standing = approvers.standing(&row.key.fingerprint(), None).await;
+                        if let Some(standing) = standing {
+                            reply["approving"] = json!(standing);
+                        }
+                    }
                     response(reply)
                 }
                 Ok(Ok(_)) => cancelled(),

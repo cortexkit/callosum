@@ -38,6 +38,9 @@ use crate::{
 const CALL_WAIT: Duration = Duration::from_secs(10);
 /// The longest wait of a device that registers its key.
 const OFFER_WAIT: Duration = Duration::from_secs(30);
+/// The longest wait of an app that asks how its key stands. Without an answer it is told
+/// nothing about that, so it shouldn't wait long.
+const STANDING_WAIT: Duration = Duration::from_secs(3);
 /// The pause after a failure that can pass by itself.
 const RETRY: Duration = Duration::from_secs(5);
 /// The pause before the notice to the person is posted again.
@@ -56,6 +59,8 @@ trait Service: Send + Sync {
     async fn offer(&self, device: ApproverKey) -> Result<ListedState, Failure>;
     async fn end(&self, what: EndWhat) -> Result<(), Failure>;
     async fn announced(&self, id: String) -> Result<(), Failure>;
+    /// The keys as the service has them now. A service that can't be asked refuses.
+    async fn list(&self) -> Result<Vec<ListedKey>, Failure>;
 }
 
 #[async_trait::async_trait]
@@ -79,6 +84,10 @@ impl Service for ModuleHandle {
 
     async fn announced(&self, id: String) -> Result<(), Failure> {
         Ok(self.approver_announced(id).await?)
+    }
+
+    async fn list(&self) -> Result<Vec<ListedKey>, Failure> {
+        Ok(self.approver_read().await?.keys)
     }
 }
 
@@ -500,6 +509,29 @@ impl Approvers {
         answer
             .unwrap_or(Err(Failure::Unanswered))
             .map_err(|failure| failure.to_string())
+    }
+
+    /// Whether the service counts what this key signs: `counts`, `waits` or `not_listed`.
+    /// `None` if the service can't say, because it is older or didn't answer in time.
+    /// `device` is the paired device's static key, and `None` for this computer's own key.
+    ///
+    /// This asks the service each time instead of using what it answered before, because a
+    /// person can say yes or no to a waiting key at any moment.
+    pub async fn standing(&self, key: &str, device: Option<&str>) -> Option<&'static str> {
+        let listed = timeout(STANDING_WAIT, self.service.list())
+            .await
+            .ok()?
+            .ok()?;
+        let mine = listed
+            .iter()
+            .find(|listed| listed.key == key && listed.device_key.as_deref() == device);
+        match mine.map(|listed| listed.state) {
+            Some(ListedState::Taken) => Some("counts"),
+            Some(ListedState::Waits) => Some("waits"),
+            None => Some("not_listed"),
+            // A state that this version doesn't know.
+            Some(_) => None,
+        }
     }
 
     async fn offer_in_turn(

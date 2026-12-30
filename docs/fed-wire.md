@@ -1701,6 +1701,24 @@ sign the same settings-change statement (`ck-config-consent/v3`; see
   for the key registered under the calling device's current pairing, or `{"state": "none"}`.
   The phone reads it after connecting and registers when it sees `none` or a
   fingerprint that is not its own key's.
+
+  From 0.1.13 a registered key also has `approving`, which says whether the
+  CortexKit service on this computer counts what the key signs. The service keeps
+  its own list of the keys that may approve:
+  - `"counts"`: an approval with this key counts.
+  - `"waits"`: a person still has to say yes to this key. The service asks after
+    the first approval that this device signs, on the computer and on other
+    devices that may approve. The app says that the key is waiting. It sends
+    nothing to bring the question about.
+  - `"not_listed"`: the service doesn't have the key, for example because a
+    person said no to it. Its approvals don't count. The app registers the same
+    key again only when the person asks for that, never by itself.
+
+  The member is absent when the computer can't say, because its service is older
+  or didn't answer in time. Absent never means that the key doesn't count. The
+  computer asks the service at each read, so an app that shows the state reads it
+  again when its page opens. An app ignores a value it doesn't know, as if the
+  member were absent.
 - `callosum.consent_key_remove {}`: deletes only the approval key of the calling
   device's current pairing without prompting. It answers `{"state":"removed"}`
   if a key was deleted or `{"state":"none"}` if none was registered. No other

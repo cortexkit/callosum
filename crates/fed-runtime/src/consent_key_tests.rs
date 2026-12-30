@@ -18,7 +18,13 @@ const COMPUTER_HEX: &str = "0101010101010101010101010101010101010101010101010101
 const INCARNATION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 
 #[derive(Default)]
-pub(crate) struct RecordingOffers(Mutex<Vec<ApproverKey>>);
+pub(crate) struct RecordingOffers(
+    Mutex<Vec<ApproverKey>>,
+    /// What the service says about every key.
+    pub(crate) Mutex<Option<&'static str>>,
+    /// The last key that a status asked about, and its device.
+    pub(crate) Mutex<Option<(String, Option<String>)>>,
+);
 
 impl RecordingOffers {
     pub(crate) fn take(&self) -> Vec<ApproverKey> {
@@ -34,6 +40,10 @@ impl LiveApproverOffers for RecordingOffers {
     async fn offer_live(&self, device: ApproverKey, live: &(dyn Fn() -> bool + Send + Sync)) {
         assert!(live(), "a closed route cannot offer a key");
         self.0.lock().unwrap().push(device);
+    }
+    async fn standing(&self, key: &str, device: Option<&str>) -> Option<&'static str> {
+        *self.2.lock().unwrap() = Some((key.into(), device.map(Into::into)));
+        *self.1.lock().unwrap()
     }
 }
 
@@ -167,6 +177,53 @@ fn public_key(seed: u8) -> [u8; 65] {
         .as_bytes()
         .try_into()
         .unwrap()
+}
+
+/// What the two status operations say about a registered key on a service that keeps the
+/// list of keys that may approve.
+#[tokio::test]
+async fn a_status_says_whether_the_service_counts_the_key() {
+    let recorded = standing_samples();
+    let mut fixture = Fixture::new("standing");
+    let offers = Arc::new(RecordingOffers::default());
+    fixture.keys = ConsentKeys::new(
+        Arc::clone(&fixture.store),
+        PublicKey::from_hex(COMPUTER_HEX).unwrap(),
+    )
+    .with_approvers(Arc::clone(&offers) as Arc<dyn LiveApproverOffers>);
+    let notices = Arc::new(Notices::default());
+    let status = || json!({"method": STATUS_OPERATION, "params": {}});
+
+    *offers.1.lock().unwrap() = Some("not_listed");
+    let (ok, reply) = fixture.call(status(), &notices).await;
+    assert!(ok);
+    assert_eq!(reply, recorded["paired"]["no_key"]);
+    assert_eq!(*offers.2.lock().unwrap(), None, "nothing to ask about");
+
+    assert!(fixture.call(register(&public_key(1)), &notices).await.0);
+    for (name, standing) in [
+        ("counts", Some("counts")),
+        ("waits", Some("waits")),
+        ("not_listed", Some("not_listed")),
+        ("not_known", None),
+    ] {
+        *offers.1.lock().unwrap() = standing;
+        let (ok, mut reply) = fixture.call(status(), &notices).await;
+        assert!(ok);
+        assert!(reply["fleet_since_ms"].is_u64(), "{name}");
+        reply["fleet_since_ms"] = recorded["paired"][name]["fleet_since_ms"].clone();
+        assert_eq!(reply, recorded["paired"][name], "{name}");
+        let asked = offers.2.lock().unwrap().take();
+        let mine = key_fingerprint(&public_key(1));
+        assert_eq!(asked, Some((mine, Some("02".repeat(32)))));
+    }
+}
+
+pub(crate) fn standing_samples() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../test-vectors/approval-key-standing-v1/cases.json"
+    ))
+    .unwrap()
 }
 
 fn register(key: &[u8]) -> Value {

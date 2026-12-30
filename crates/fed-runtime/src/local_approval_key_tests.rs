@@ -212,6 +212,40 @@ pub(crate) fn published_with_todays_questions(set: &str) -> String {
         )
 }
 
+/// An app on this computer reads the same about its own key.
+#[tokio::test]
+async fn the_local_status_says_whether_the_service_counts_the_key() {
+    let recorded = crate::consent_key::tests::standing_samples();
+    let fixture = Fixture::new();
+    let offers = RecordingOffers::default();
+    fixture
+        .store
+        .local_approval_key_register(None, ApprovalKey::parse(&p256()).unwrap(), || 100, || true)
+        .unwrap();
+    for (name, standing) in [("waits", Some("waits")), ("not_known", None)] {
+        *offers.1.lock().unwrap() = standing;
+        let reply = serve(
+            Arc::clone(&fixture.store),
+            Some(PublicKey::from_hex(&"a1".repeat(32)).unwrap()),
+            Some(CancellationToken::new()),
+            (7, 3),
+            CancellationToken::new(),
+            &request(STATUS, json!({})),
+            |_| -> std::future::Ready<_> { panic!("reading the status never prompts") },
+            || 200,
+            Some(&offers),
+        )
+        .await;
+        let HandlerOutcome::Response(bytes) = reply else {
+            panic!("{name}: {reply:?}")
+        };
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply, recorded["local"][name], "{name}");
+        let asked = offers.2.lock().unwrap().take();
+        assert_eq!(asked, Some((key_fingerprint(&p256()), None)));
+    }
+}
+
 /// The status also names this computer, with and without a registered key.
 #[tokio::test]
 async fn local_approval_key_status_vectors_match_production() {

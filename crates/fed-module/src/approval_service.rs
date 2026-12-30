@@ -20,6 +20,9 @@ impl LiveApproverOffers for Offers {
             tracing::debug!(target: "consent", "the service did not accept the approval key offer");
         }
     }
+    async fn standing(&self, key: &str, device: Option<&str>) -> Option<&'static str> {
+        self.0.standing(key, device).await
+    }
 }
 
 pub(super) fn proof(supported: bool, verified: Option<VerifiedProof>) -> Option<ApprovalProof> {

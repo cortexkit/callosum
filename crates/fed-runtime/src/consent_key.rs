@@ -168,6 +168,8 @@ pub(crate) fn add_management_operations(
 pub trait LiveApproverOffers: Send + Sync {
     async fn before_registration(&self) -> bool;
     async fn offer_live(&self, device: ApproverKey, live: &(dyn Fn() -> bool + Send + Sync));
+    /// See [`crate::approvers::Approvers::standing`].
+    async fn standing(&self, key: &str, device: Option<&str>) -> Option<&'static str>;
 }
 
 pub(crate) fn approver_alg(key: &ApprovalKey) -> Option<ApproverAlg> {
@@ -473,7 +475,16 @@ impl ConsentKeys {
                     "pairing_id": pairing,
                 });
                 if let Some(key) = key {
-                    reply["fingerprint"] = json!(key.key.fingerprint());
+                    let fingerprint = key.key.fingerprint();
+                    if let Some(approvers) = &self.approvers {
+                        let device = peer.to_hex();
+                        if let Some(standing) =
+                            approvers.standing(&fingerprint, Some(&device)).await
+                        {
+                            reply["approving"] = json!(standing);
+                        }
+                    }
+                    reply["fingerprint"] = json!(fingerprint);
                     reply["fleet_records"] = json!(key.fleet.fleet_records);
                     reply["fleet_since_ms"] = json!(key.fleet.fleet_since_ms);
                 }
