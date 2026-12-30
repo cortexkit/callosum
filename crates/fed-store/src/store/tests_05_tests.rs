@@ -132,6 +132,11 @@
             if line.contains("'local_pending', 'local_verified'") {
                 continue;
             }
+            // `IN (` only compares, so SQL can't write with it. A plain `=` stays
+            // a finding, because it reads the same in SET and in WHERE.
+            if production[..offset].ends_with("provenance IN (") {
+                continue;
+            }
             let fn_offset = code[..offset]
                 .rfind("fn ")
                 .expect("every mint sits inside a named function");
@@ -201,6 +206,9 @@
             "the mint scanner must find planted production mints and skip test code, comments \
              and the CHECK list"
         );
+        let compared = "fn reads(tx: &Tx) {\n    tx.execute(\"DELETE FROM d WHERE provenance IN ('local_verified', 'org_member')\");\n}\n\
+                        fn writes(tx: &Tx) {\n    tx.execute(\"UPDATE roster SET provenance = 'local_verified' WHERE provenance IN ('local_verified')\");\n}\n";
+        assert_eq!(verified_trust_mint_sites(compared), vec!["writes"]);
         let deceptive = "fn real_mint(tx: &Tx) {\n/* fn decoy() {} */\n// #[cfg(test)]\ntx.execute(\"UPDATE roster SET provenance = 'local_verified'\");\n}";
         assert_eq!(verified_trust_mint_sites(deceptive), vec!["real_mint"]);
 

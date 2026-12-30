@@ -144,6 +144,27 @@ enum Outcome {
     Unavailable(Duration),
 }
 
+impl Outcome {
+    /// One word for the log, which a problem report publishes.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Fenced => "fenced",
+            Self::AlreadyLinked => "already_linked",
+            Self::Linked => "linked",
+            Self::Mismatch => "mismatch",
+            Self::InvalidReply => "invalid_reply",
+            Self::VaultNotFound => "vault_not_found",
+            Self::Terminal => "refused",
+            Self::Offline => "offline",
+            Self::FormerHalfInUse => "former_half_in_use",
+            Self::RemovalPending => "removal_pending",
+            Self::DevicePending => "device_pending",
+            Self::ChallengeExpired => "challenge_expired",
+            Self::Unavailable(_) => "unavailable",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Token {
     jwt: String,
@@ -356,7 +377,7 @@ async fn run_session<F: Future<Output = Result<Outcome, Outcome>>>(
             }
             Outcome::Fenced => {}
             _ => {
-                tracing::debug!(target: "computer-link", outcome = ?outcome, "computer link check finished")
+                tracing::debug!(target: "computer-link", outcome = outcome.name(), "computer link check finished")
             }
         }
         let schedule = retry.schedule(outcome, &spread);
