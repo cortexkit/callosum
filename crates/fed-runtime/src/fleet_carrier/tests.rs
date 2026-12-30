@@ -761,6 +761,16 @@ struct MemoryBucket {
     pause_next_get: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
+/// Each bucket of a real hub counts its own writes.
+fn last_revision(entries: &BTreeMap<BucketKey, BucketEntry>, bucket: Bucket) -> u64 {
+    entries
+        .iter()
+        .filter(|((_, kind, _), _)| *kind == bucket)
+        .map(|(_, entry)| entry.revision)
+        .max()
+        .unwrap_or(0)
+}
+
 impl MemoryBucket {
     fn new() -> Self {
         Self {
@@ -796,12 +806,7 @@ impl MemoryBucket {
             (Some(expected), old) if expected == old.map_or(0, |row| row.revision) => {}
             _ => return Err(BucketWriteError::Race),
         }
-        let revision = entries
-            .values()
-            .map(|entry| entry.revision)
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let revision = last_revision(&entries, bucket) + 1;
         let entry = BucketEntry {
             key: key.2.clone(),
             revision,
@@ -832,10 +837,10 @@ impl FleetBucket for MemoryBucket {
         if present.map(|entry| entry.revision) != expected {
             return Err(BucketWriteError::Race);
         }
-        let last = entries.values().map(|entry| entry.revision).max();
+        let revision = last_revision(&entries, Bucket::Results) + 1;
         let entry = BucketEntry {
             key: key.2.clone(),
-            revision: last.unwrap_or(0) + 1,
+            revision,
             bytes: value,
         };
         entries.insert(key.clone(), entry.clone());
@@ -913,7 +918,7 @@ impl FleetBucket for MemoryBucket {
             })
             .map(|(_, entry)| entry.clone())
             .collect();
-        let through = all.values().map(|entry| entry.revision).max().unwrap_or(0);
+        let through = last_revision(&all, bucket);
         let changes = futures_util::stream::unfold(
             (
                 self.updates.subscribe(),

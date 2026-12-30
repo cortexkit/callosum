@@ -2827,7 +2827,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                             AND d.provenance IN ('local_verified', 'org_member')
                             AND ((k.source = 'self' AND d.device_class = 'phone')
                                 OR (k.source = 'vouched' AND d.device_class = 'app'
-                                    AND v.device_class = 'computer' AND v.provenance = 'local_verified'
+                                    AND v.device_class = 'computer' AND v.provenance IN ('local_verified')
                                     AND v.gone_from_account = 0 AND v.resync_required = 0 AND p.app = 1))
                     )
                     ON CONFLICT(fingerprint) DO UPDATE SET removed_ms = MAX(removed_ms, excluded.removed_ms);

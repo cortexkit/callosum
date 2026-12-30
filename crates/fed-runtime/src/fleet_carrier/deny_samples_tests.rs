@@ -390,13 +390,18 @@ async fn records_held_sample() -> Value {
     let stop = CancellationToken::new();
     let run = tokio::spawn(fixture.carrier.clone().run(stop.clone()));
     until("both records are on the hub again", || {
-        fixture.bucket.entries.lock().unwrap().len() == lost.len()
+        let entries = fixture.bucket.entries.lock().unwrap();
+        lost.keys().all(|slot| entries.contains_key(slot))
     })
     .await;
     stop.cancel();
     run.await.unwrap();
     let entries = fixture.bucket.entries.lock().unwrap();
-    let keys: Vec<_> = entries.keys().map(|(_, _, key)| key.clone()).collect();
+    let keys: Vec<_> = entries
+        .keys()
+        .filter(|(_, bucket, _)| *bucket == Bucket::Records)
+        .map(|(_, _, key)| key.clone())
+        .collect();
     for (slot, entry) in &lost {
         assert_eq!(entries[slot].bytes, entry.bytes);
     }
