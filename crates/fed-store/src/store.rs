@@ -716,6 +716,8 @@ const EPHEMERAL_TABLES: &[&str] = &[
     // A phone's config-approval key belongs to one pairing on this store.
     // An import replaces the pairings, so phones register their keys again.
     "consent_keys",
+    // A paired computer names its own Alfonso's key again at its next connection.
+    "own_app_keys",
     "presence_opt_ins",
     // Phones with an Android proof prove themselves again after an import, and
     // Google's list is fetched again.
