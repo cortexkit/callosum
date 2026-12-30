@@ -2741,6 +2741,21 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 WHERE finished_at_ms IS NOT NULL;
         ",
     },
+    Migration {
+        version: KEPT_SETTINGS_SCHEMA,
+        statements: "
+            CREATE TABLE fleet_settings_kept (
+                fleet_id TEXT NOT NULL,
+                bucket_key TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                record_id TEXT NOT NULL,
+                record_digest BLOB NOT NULL CHECK (length(record_digest) = 32),
+                container BLOB NOT NULL,
+                signature_verified INTEGER NOT NULL CHECK (signature_verified IN (0, 1)),
+                PRIMARY KEY (fleet_id, bucket_key)
+            );
+        ",
+    },
 ];
 
 /// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store
@@ -2776,6 +2791,10 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
     HarmlessStep {
         version: REMOVAL_OTHER_SCHEMA,
         because: "Older programs ignore the table and neither start nor finish a removal. The account service decides one that was already sent, and its device list tells every version. A newer program picks an unfinished row up again and asks for the outcome. The table grants no trust.",
+    },
+    HarmlessStep {
+        version: KEPT_SETTINGS_SCHEMA,
+        because: "Older programs ignore the separate settings table and still read and write settings on the hub. A newer program can merge what the hub holds with the saved containers. No permission or catch-up decision depends on this table.",
     },
 ];
 

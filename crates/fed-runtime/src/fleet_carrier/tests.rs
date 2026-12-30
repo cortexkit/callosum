@@ -35,6 +35,8 @@ mod guard_replies_tests;
 mod hold_book_tests;
 #[path = "kept_removals_tests.rs"]
 mod kept_removals_tests;
+#[path = "kept_settings_tests.rs"]
+mod kept_settings_tests;
 #[path = "lanes_tests.rs"]
 mod lanes_tests;
 #[path = "membership_tests.rs"]
@@ -586,6 +588,7 @@ impl Fixture {
             recovery_status: Mutex::default(),
             lines_wanted: tokio::sync::Notify::new(),
             republish: tokio::sync::Notify::new(),
+            settings_republish: tokio::sync::Notify::new(),
             records_wanted: watch::Sender::new(0),
             queued: watch::Sender::new(0),
             queued_records: watch::Sender::new(0),

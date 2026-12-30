@@ -867,7 +867,11 @@ impl FedStore {
 
         self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            for table in ["fleet_answers", "fleet_containers_seen"] {
+            for table in [
+                "fleet_answers",
+                "fleet_containers_seen",
+                "fleet_settings_kept",
+            ] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE ?1 IS NULL OR fleet_id != ?1"),
                     [fleet],
