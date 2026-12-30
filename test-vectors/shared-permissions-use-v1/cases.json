@@ -45,6 +45,38 @@
       }
     },
     {
+      "error": {
+        "code": "fed_operator_confirmation_refused",
+        "detail": {
+          "reason": "declined"
+        },
+        "message": "You declined. No change was made."
+      },
+      "name": "person_declined",
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "use": true
+        }
+      }
+    },
+    {
+      "name": "yes_after_join_devices_to_pair_again",
+      "reply": {
+        "changed": true,
+        "pair_again": [
+          "Pocket",
+          "Unnamed device"
+        ]
+      },
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "use": true
+        }
+      }
+    },
+    {
       "name": "nothing_to_confirm",
       "reply": {
         "changed": false

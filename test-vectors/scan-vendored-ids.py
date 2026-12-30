@@ -3026,14 +3026,14 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
                 "cases.json": "5e88cb9a1af730c2c40a94964c16e91d53cb0a5a665c1363b7442766088b289e",
             }),
             ("key-book-removed-v3", "fleet_carrier/removed_tests.rs", {
-                "README.md": "0855f3623ba3d519b2bf3ac28ab295df398fec516fac8f7c4dbae5813253e90a",
-                "SHA256SUMS": "e7a769e51f99e4f6863f3b396312081f35b82bfdac07dbd32ec76215cf73424d",
-                "cases.json": "29517418a98e68eb7b57063f59a8a83285483af57a1d3d210c1d4fa1fbe11c61",
+                "README.md": "1fac4fe7b6556665faf9ded030eca1c85525c0b57e7d3756aea7671a9c89f837",
+                "SHA256SUMS": "b5617f743a26127eef76770c7660a5a67768e2dfdb0e1c130e857d0278025a22",
+                "cases.json": "20d80723b5020d3664d94806b21954c470700ae61adb839096789969d4cb8582",
             }),
             ("shared-permissions-use-v1", "fleet_carrier/removed_tests.rs", {
-                "README.md": "edd498980236c40323e378f951bd793f2ba685d6b952d948db057926ebf91f3c",
-                "SHA256SUMS": "8a0fe15fdcbafa7a69c64341d010cb1f04a466e395e9f32cc5ae817ddfe10109",
-                "cases.json": "3b9130c6c2e5bc2332fd52e751c3b954ff149b86eae3930eb5491c9f518f0543",
+                "README.md": "cb957dce15b8826569c1fe6e2c363372091344643481d501ef023c8bcf6dc96f",
+                "SHA256SUMS": "ab794239300f3ae943b8e8d0c8a2bd1d3a71aa2863cd7922396624b4c3af2bd3",
+                "cases.json": "107e826720800520d12464f5370ea0b540e80ef049277965a819a8464e10caea",
             }),
         ]
         for file, digest in hashes.items()

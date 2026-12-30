@@ -21,7 +21,7 @@
             "registered_at_ms": 100
           }
         ],
-        "fleet_id": "fixture-fleet",
+        "fleet_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "membership": "11111111111111111111111111111111"
       },
       "request": {
@@ -76,7 +76,7 @@
             "registered_at_ms": 100
           }
         ],
-        "fleet_id": "fixture-fleet",
+        "fleet_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "membership": "22222222222222222222222222222222"
       },
       "request": {
@@ -131,7 +131,7 @@
             "registered_at_ms": 100
           }
         ],
-        "fleet_id": "fixture-fleet",
+        "fleet_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "membership": "33333333333333333333333333333333"
       },
       "request": {

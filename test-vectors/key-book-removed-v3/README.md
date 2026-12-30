@@ -8,5 +8,5 @@ the group again with a new `membership`.
 Generate the samples on Linux, from the repository root:
 
 ```sh
-CARGO_PROFILE_DEV_DEBUG=line-tables-only WRITE_KEY_BOOK_REMOVED_V3_VECTORS="$PWD/key-book-removed-v3-output.json" cargo test --locked -p fed-runtime --lib fleet_carrier::removed_tests::key_book_removed_vectors_match_production -- --exact
+CARGO_PROFILE_DEV_DEBUG=line-tables-only WRITE_KEY_BOOK_REMOVED_V3_VECTORS="$PWD/key-book-removed-v3-output.json" cargo test --locked -p fed-runtime --lib fleet_carrier::tests::removed_tests::key_book_removed_vectors_match_production -- --exact
 ```

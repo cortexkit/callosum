@@ -68,6 +68,7 @@ fn question_phrases_render_the_same_english() {
     }
     let fixed = [
         "accept_new_account_key",
+        "keep_work_in_new_account",
         "use_shared_permissions_before_sync",
     ];
     for code in codes {

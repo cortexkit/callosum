@@ -36,9 +36,52 @@ fn read() -> Value {
 /// Compare each version's production samples, or write the requested version.
 #[tokio::test]
 async fn key_book_removed_vectors_match_production() {
+    let legacy = key_book_removed_cases(FLEET, false).await;
+    for (version, folder, env) in [
+        (1, "key-book-removed-v1", "WRITE_KEY_BOOK_REMOVED_VECTORS"),
+        (
+            2,
+            "key-book-removed-v2",
+            "WRITE_KEY_BOOK_REMOVED_V2_VECTORS",
+        ),
+        (
+            3,
+            "key-book-removed-v3",
+            "WRITE_KEY_BOOK_REMOVED_V3_VECTORS",
+        ),
+    ] {
+        let cases = if version == 3 {
+            key_book_removed_cases("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true).await
+        } else {
+            let mut cases = legacy.clone();
+            if version == 1 {
+                for case in &mut cases {
+                    case["reply"].as_object_mut().unwrap().remove("membership");
+                }
+            }
+            cases
+        };
+        let generated = json!({"version": version, "caller": "a guard", "cases": cases});
+        let generated = serde_json::to_string_pretty(&generated).unwrap() + "\n";
+        if let Some(output) = std::env::var_os(env) {
+            std::fs::write(output, generated).unwrap();
+            return;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../test-vectors/{folder}/cases.json"));
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            generated,
+            "{folder}"
+        );
+    }
+}
+
+async fn key_book_removed_cases(fleet: &str, include_move: bool) -> Vec<Value> {
     const BEFORE: &str = "11111111111111111111111111111111";
     const BACK: &str = "22222222222222222222222222222222";
     let mut fixture = with_second_keys();
+    assert!(set_fleet(&fixture, Ok(Some(fleet.into()))).await);
     let peer_key = SigningKey::from_bytes(&[33; 32]).verifying_key().to_bytes();
     configure_carrier(&mut fixture, OTHER, peer_key, Arc::default());
     let store = &fixture.carrier.store;
@@ -58,7 +101,7 @@ async fn key_book_removed_vectors_match_production() {
         cases.push(json!({"name": name, "request": read(), "reply": reply}));
     }
     let before = &cases[0]["reply"];
-    assert_eq!(before["fleet_id"], FLEET);
+    assert_eq!(before["fleet_id"], fleet);
     assert_eq!(before["membership"], BEFORE);
     for rows in ["devices", "computers"] {
         assert!(!before[rows].as_array().unwrap().is_empty(), "{rows}");
@@ -71,56 +114,23 @@ async fn key_book_removed_vectors_match_production() {
     back["membership"] = json!(BACK);
     assert_eq!(cases[2]["reply"], back);
 
-    for (version, folder, env) in [
-        (1, "key-book-removed-v1", "WRITE_KEY_BOOK_REMOVED_VECTORS"),
-        (
-            2,
-            "key-book-removed-v2",
-            "WRITE_KEY_BOOK_REMOVED_V2_VECTORS",
-        ),
-        (
-            3,
-            "key-book-removed-v3",
-            "WRITE_KEY_BOOK_REMOVED_V3_VECTORS",
-        ),
-    ] {
-        let mut cases = cases.clone();
-        if version == 3 {
-            let other = "01ARZ3NDEKTSV4RRFFQ69G5FB1";
-            sign_in(&fixture, other);
-            let reply = guard.reply(&read(), FrameType::Response).await;
-            assert_eq!(reply, outside);
-            cases.push(json!({"name":"account_move_before_yes","request":read(),"reply":reply}));
-            let asked = store.account_move(None).unwrap().unwrap();
-            assert!(matches!(
-                store.accept_account_move(&asked).unwrap(),
-                AccountMoveResult::Moved(_)
-            ));
-            let moved = "33333333333333333333333333333333";
-            let mut reply = guard.reply(&read(), FrameType::Response).await;
-            assert_ne!(reply["membership"], BACK);
-            assert_eq!(reply["fleet_id"], FLEET);
-            reply["membership"] = json!(moved);
-            cases.push(json!({"name":"account_move_after_yes","request":read(),"reply":reply}));
-        } else if version == 1 {
-            for case in &mut cases {
-                case["reply"].as_object_mut().unwrap().remove("membership");
-            }
-        }
-        let generated = json!({"version": version, "caller": "a guard", "cases": cases});
-        let generated = serde_json::to_string_pretty(&generated).unwrap() + "\n";
-        if let Some(output) = std::env::var_os(env) {
-            std::fs::write(output, generated).unwrap();
-            return;
-        }
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("../../test-vectors/{folder}/cases.json"));
-        assert_eq!(
-            std::fs::read_to_string(path).unwrap(),
-            generated,
-            "{folder}"
-        );
+    if include_move {
+        sign_in(&fixture, OTHER_ACCOUNT);
+        let reply = guard.reply(&read(), FrameType::Response).await;
+        assert_eq!(reply, outside);
+        cases.push(json!({"name":"account_move_before_yes","request":read(),"reply":reply}));
+        let asked = store.account_move(None).unwrap().unwrap();
+        assert!(matches!(
+            store.accept_account_move(&asked).unwrap(),
+            AccountMoveResult::Moved(_)
+        ));
+        let mut reply = guard.reply(&read(), FrameType::Response).await;
+        assert_ne!(reply["membership"], BACK);
+        assert_eq!(reply["fleet_id"], fleet);
+        reply["membership"] = json!("33333333333333333333333333333333");
+        cases.push(json!({"name":"account_move_after_yes","request":read(),"reply":reply}));
     }
+    cases
 }
 
 #[tokio::test]
@@ -180,6 +190,92 @@ async fn shared_permissions_use_account_move_vectors_match_production() {
     let changed = reply(run(plain.clone(), Ok(())).await);
     assert_eq!(changed, json!({"changed":true,"pair_again":[]}));
     cases.push(json!({"name":"yes_after_join","request":plain,"reply":changed}));
+
+    let path = fixture._dir.join("store.db");
+    let [named, unnamed] = [41, 42]
+        .map(|byte| fed_core::identity::PublicKey::from_hex(&hex::encode([byte; 32])).unwrap());
+    let peers = [named, unnamed];
+    for peer in peers {
+        crate::store::rdv_cli_begin_pairing_ceremony(&path, peer, i64::MAX as u64).unwrap();
+        assert_eq!(
+            crate::store::rdv_cli_confirm_pairing_ceremony_for_device(
+                &path, peer, None, "computer"
+            )
+            .unwrap(),
+            crate::store::RdvPairingConfirmationOutcome::Granted
+        );
+    }
+    store
+        .edit_device_configuration(|config| {
+            config
+                .devices
+                .retain(|entry| !peers.contains(&entry.public_key));
+            config.devices.push(crate::store::PairedDevice {
+                public_key: named,
+                name: "Pocket".into(),
+                address: None,
+                bind_session: "sample-session".into(),
+                permission_group: None,
+            });
+            Ok(())
+        })
+        .unwrap();
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed(HOME, [7; 32]).pin();
+    store
+        .set_sign_in_fields(&[
+            ("account_id", json!(HOME)),
+            ("account_signing_key", json!(pin)),
+        ])
+        .unwrap();
+    store.qr_select_vault_credential(true, 1).unwrap();
+    let binding = store.qr_account_binding().unwrap().unwrap();
+    let registry = peers.map(|peer| (peer, &[][..], Some(1), Some("sample-enrollment"), false));
+    store
+        .rdv_apply_authoritative_registry_snapshot_bound(
+            &registry,
+            1,
+            &[],
+            &[],
+            Some(&binding),
+            &[],
+        )
+        .unwrap();
+    sign_in(&fixture, OTHER_ACCOUNT);
+    let trusted = || {
+        peers.map(|peer| {
+            store
+                .roster_entry(peer)
+                .unwrap()
+                .unwrap()
+                .effective_verified()
+        })
+    };
+    assert_eq!(trusted(), [true, true]);
+
+    let HandlerOutcome::ErrorWithDetail {
+        code,
+        detail,
+        message,
+    } = run(plain.clone(), Err(OperatorConfirmError::Declined)).await
+    else {
+        panic!("expected a refusal");
+    };
+    assert_eq!(code, crate::trust_confirmation::REFUSED);
+    assert_eq!(detail["reason"], "declined");
+    assert!(store.work_not_confirmed().unwrap());
+    assert_eq!(trusted(), [true, true]);
+    cases.push(json!({"name":"person_declined","request":plain,"error":{"code":code,"detail":detail,"message":message}}));
+
+    let changed = reply(run(plain.clone(), Ok(())).await);
+    assert_eq!(
+        changed,
+        json!({"changed":true,"pair_again":["Pocket","Unnamed device"]})
+    );
+    assert_eq!(trusted(), [false, false]);
+    cases.push(
+        json!({"name":"yes_after_join_devices_to_pair_again","request":plain,"reply":changed}),
+    );
+
     // An explicit account id before a first sign-in needs no question.
     let fresh = Fixture::new();
     let request = body(json!({"use":true,"account":HOME}));

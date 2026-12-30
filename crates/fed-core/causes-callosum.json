@@ -1257,6 +1257,11 @@
       ]
     },
     {
+      "code": "keep_work_in_new_account",
+      "as": "sentence",
+      "about": "Asked when a computer moves to a different account. Yes keeps its work and permissions for the new account."
+    },
+    {
       "code": "pair_computer",
       "as": "sentence",
       "about": "Asked before two computers pair. Yes pairs with the named target computer and short fingerprint key, only if the digits shown match. Access says what else the pairing allows, including whether the target may add computers with the same sharing; answers says whether Alfonso can answer confirmations on the target. Introduces says whether the question includes the target pairing with the person's other computers; others is their count.",
