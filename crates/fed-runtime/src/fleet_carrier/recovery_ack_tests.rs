@@ -87,7 +87,11 @@ async fn recovery_ack_requires_the_attested_watch_and_current_registration() {
     assert!(!acknowledged(&fixture, &token, &initial_guard));
 
     assert!(fixture.carrier.refresh_fleet().await);
-    let current_book = watch.notice(corr).await;
+    // `held` renewed the membership, which the watch may tell before the fleet.
+    let mut current_book = watch.notice(corr).await;
+    while current_book.get("fleet_id").is_none() {
+        current_book = watch.notice(corr).await;
+    }
     let token = current_book["hold"].as_str().unwrap();
     assert_eq!(current_book["fleet_id"], A);
     let request = ack(token);
