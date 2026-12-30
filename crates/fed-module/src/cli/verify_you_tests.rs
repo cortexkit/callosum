@@ -152,6 +152,10 @@ const CONFIRMING: &[(&str, &str)] = &[
         "use-shared-permissions",
         crate::SHARED_PERMISSIONS_USE_OPERATION,
     ),
+    (
+        "use-shared-permissions --account a",
+        crate::SHARED_PERMISSIONS_USE_OPERATION,
+    ),
     ("keep-as-new", crate::REPLACEMENT_KEEP_OPERATION),
     ("start-anew", crate::START_ANEW_OPERATION),
     ("share studio aft/tools on", crate::SHARING_SET_OPERATION),
@@ -201,6 +205,19 @@ fn a_command_that_can_ask_gets_its_terminal_ready_before_it_runs() {
         .chain([&crate::runtime::hub_leave::LEAVE])
         .collect();
     assert_eq!(used, ASKING.iter().collect());
+}
+
+#[test]
+fn missing_account_id_stops_before_preparing_the_terminal() {
+    let args = args("use-shared-permissions --account");
+    let error = with_terminal_from(
+        &args,
+        || panic!("the terminal was prepared for an invalid command"),
+        || dispatch(&args, false),
+    )
+    .unwrap_err();
+    assert_eq!(error.exit_code, 1);
+    assert_eq!(error.message, "--account needs an account id");
 }
 
 #[test]

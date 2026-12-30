@@ -108,16 +108,29 @@ impl FleetCarrier {
         let _read = self.identity_read.lock().await;
         let current = self.identity.current().await;
         let carrier = self.clone();
-        run_blocking("fleet identity fence", move || carrier.set_fleet(current))
-            .await
-            .unwrap_or(false)
+        run_blocking("fleet identity fence", move || {
+            carrier.set_fleet_answer(current)
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// A vault that can't answer hasn't said that this computer left its
     /// fleet, so only a successful read ends the current one. Returns whether
     /// the answer is in force; if not, it's read again soon.
+    #[cfg(test)]
     pub(super) fn set_fleet(&self, current: Result<Option<String>, String>) -> bool {
-        let current = match current {
+        self.set_fleet_answer(current.map(|id| super::CurrentFleet {
+            id,
+            confirmed_account_id: None,
+        }))
+    }
+
+    pub(super) fn set_fleet_answer(&self, answer: Result<super::CurrentFleet, String>) -> bool {
+        let super::CurrentFleet {
+            id: current,
+            confirmed_account_id,
+        } = match answer {
             Ok(current) => current,
             Err(error) => {
                 tracing::debug!(target: "runtime", %error, "could not read the current fleet; keeping the last answer");
@@ -135,6 +148,10 @@ impl FleetCarrier {
                 old.cancelled.cancel();
                 self.current.send_replace(None);
             }
+        }
+        // Check for a possible account move before naming a group or delivering its records.
+        if !self.note_group(current.as_deref(), confirmed_account_id.as_deref()) {
+            return false;
         }
         if is_news {
             if let Err(error) = self
@@ -157,9 +174,8 @@ impl FleetCarrier {
             if is_news {
                 self.signal();
             }
-            return self.note_group(current.as_deref());
+            return true;
         }
-        let noted = self.note_group(current.as_deref());
         let fenced = self.store.fleet_drop_others(current.as_deref());
         if let Err(error) = &fenced {
             log_fleet_reset(error);
@@ -177,14 +193,12 @@ impl FleetCarrier {
         if !unchanged || is_news {
             self.signal();
         }
-        fenced.is_ok() && noted
+        fenced.is_ok()
     }
 
-    /// Tell the store which group the vault named, because another one ends the
-    /// time that a computer removed from its account stands outside. Returns
-    /// whether that worked.
-    fn note_group(&self, group: Option<&str>) -> bool {
-        let noted = self.store.vault_answered_group(group);
+    /// Give the store the vault's account hint before publishing the group.
+    fn note_group(&self, group: Option<&str>, account: Option<&str>) -> bool {
+        let noted = self.store.vault_answered_group(group, account);
         if let Err(error) = &noted {
             tracing::warn!(target: "runtime", %error, "could not check whether shared permissions count here again; it's checked again soon");
         }

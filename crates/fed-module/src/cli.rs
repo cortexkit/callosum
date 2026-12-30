@@ -189,8 +189,24 @@ fn dispatch(args: &[OsString], json: bool) -> Result<(), CliError> {
     }
 }
 
+fn shared_permissions_account(args: &[OsString]) -> Result<Option<&str>, CliError> {
+    let Some(flag) = args.first() else {
+        return Ok(None);
+    };
+    if flag != "--account" {
+        no_extra_arguments(Some(flag))?;
+    }
+    let account = args
+        .get(1)
+        .and_then(|arg| arg.to_str())
+        .filter(|text| !text.trim().is_empty() && !text.starts_with('-'))
+        .ok_or_else(|| CliError::new(EXIT_FAILURE, "--account needs an account id"))?;
+    no_extra_arguments(args.get(2))?;
+    Ok(Some(account))
+}
+
 fn cmd_use_shared_permissions(args: &[OsString]) -> Result<(), CliError> {
-    no_extra_arguments(args.first())?;
+    let account = shared_permissions_account(args)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -200,11 +216,27 @@ fn cmd_use_shared_permissions(args: &[OsString]) -> Result<(), CliError> {
             .await
             .map_err(|error| CliError::new(EXIT_FAILURE, format!("could not reach the CortexKit service: {error}")))?;
         let ops = computer_pair::DaemonOps { consumer: consumer.into() };
-        let reply = ops.call_management(crate::SHARED_PERMISSIONS_USE_OPERATION, serde_json::json!({"use":true}))
+        let params = match account {
+            Some(account) => serde_json::json!({"use":true,"account":account}),
+            None => serde_json::json!({"use":true}),
+        };
+        let reply = ops.call_management(crate::SHARED_PERMISSIONS_USE_OPERATION, params)
             .await.map_err(|error| CliError::new(EXIT_FAILURE, refusal_text(&error.code, &error.message)))?;
         match reply["changed"].as_bool() {
+            Some(true) if reply.get("pair_again").is_some() => {
+                let names: Option<Vec<_>> = reply["pair_again"].as_array()
+                    .and_then(|names| names.iter().map(serde_json::Value::as_str).collect());
+                let names = names.ok_or_else(|| CliError::new(EXIT_FAILURE, "Connected Devices returned no valid answer"))?;
+                if account.is_some() {
+                    write_stdout(format_args!("Everything on this computer goes on when it has joined the new account.\n"))
+                } else if names.is_empty() {
+                    write_stdout(format_args!("Everything on this computer goes on in the new account.\n"))
+                } else {
+                    write_stdout(format_args!("Everything on this computer goes on in the new account. Pair these devices again: {}.\n", names.join(", ")))
+                }
+            }
             Some(true) => write_stdout(format_args!("This computer will use the permissions for all your computers without waiting for the others.\n{}\n", crate::fleet_carrier::SHARED_PERMISSIONS_USE_WARNING)),
-            Some(false) => write_stdout(format_args!("Nothing changed: this computer isn't waiting to use the permissions for all your computers.\n")),
+            Some(false) => write_stdout(format_args!("Nothing changed. There is nothing to confirm.\n")),
             None => Err(CliError::new(EXIT_FAILURE, "Connected Devices returned no valid answer")),
         }
     })

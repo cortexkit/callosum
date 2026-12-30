@@ -694,6 +694,11 @@ impl FedStore {
                 local_approval_key,
                 outside_shared_permissions: outside,
                 membership,
+                confirmed_account_id: if include_approvals && !outside {
+                    super::shared_permissions::confirmed_account(tx)?
+                } else {
+                    None
+                },
             })
         })
     }

@@ -150,43 +150,39 @@ fn a_later_account_cannot_end_the_removal_from_the_first_one() {
 }
 
 #[test]
-fn only_another_group_ends_it_and_no_group_is_not_another_one() {
+fn a_vault_answer_cannot_end_the_time_outside() {
     let dir = TestDir::new("outside-another-group");
     let store = open(&dir);
-    store.vault_answered_group(Some("first")).unwrap();
+    store.vault_answered_group(Some("first"), None).unwrap();
     remove(&store, HOME);
     let membership = store.enrollment_field(SHARED_MEMBERSHIP).unwrap();
     let changes = store.management_signals.subscribe_shared_permissions();
-    for group in [Some("first"), None, Some("first")] {
-        store.vault_answered_group(group).unwrap();
+    for group in [Some("first"), None, Some("second")] {
+        store.vault_answered_group(group, Some(OTHER)).unwrap();
         assert!(store.outside_shared_permissions().unwrap(), "{group:?}");
     }
     assert!(!changes.has_changed().unwrap());
     drop(store);
 
     let store = open(&dir);
-    store.vault_answered_group(Some("first")).unwrap();
+    store.vault_answered_group(Some("first"), None).unwrap();
     assert!(store.outside_shared_permissions().unwrap());
     let changes = store.management_signals.subscribe_shared_permissions();
-    store.vault_answered_group(Some("second")).unwrap();
-    assert!(!store.outside_shared_permissions().unwrap());
+    store
+        .vault_answered_group(Some("second"), Some(OTHER))
+        .unwrap();
+    assert!(store.outside_shared_permissions().unwrap());
     assert_eq!(
         store.enrollment_field(SHARED_MEMBERSHIP).unwrap(),
         membership
     );
-    assert_eq!(*changes.borrow(), 1);
-
-    // Removed in no group: the first one that the vault names is another one.
-    store.vault_answered_group(None).unwrap();
-    remove(&store, HOME);
-    store.vault_answered_group(None).unwrap();
-    assert!(store.outside_shared_permissions().unwrap());
-    store.vault_answered_group(Some("second")).unwrap();
+    assert_eq!(*changes.borrow(), 0);
+    sign_in(&store, HOME);
     assert!(!store.outside_shared_permissions().unwrap());
 }
 
 #[test]
-fn the_first_group_after_a_removal_before_the_vaults_answer_is_the_one_it_was_in() {
+fn a_removal_before_the_vault_answers_stays_even_when_group_changes() {
     let dir = TestDir::new("outside-unknown-group");
     drop(open(&dir));
     let store = open(&dir);
@@ -199,15 +195,14 @@ fn the_first_group_after_a_removal_before_the_vaults_answer_is_the_one_it_was_in
         "it survives a restart, also without the vault"
     );
     for group in [None, Some("first"), Some("first")] {
-        store.vault_answered_group(group).unwrap();
+        store.vault_answered_group(group, None).unwrap();
         assert!(store.outside_shared_permissions().unwrap(), "{group:?}");
     }
     drop(store);
 
-    // The group is settled for good, not only in the run that learned it.
     let store = open(&dir);
-    store.vault_answered_group(Some("second")).unwrap();
-    assert!(!store.outside_shared_permissions().unwrap());
+    store.vault_answered_group(Some("second"), None).unwrap();
+    assert!(store.outside_shared_permissions().unwrap());
 }
 
 #[test]
@@ -257,10 +252,10 @@ fn a_computer_that_was_removed_before_the_migration_stands_outside_in_an_unknown
         store.enrollment_field(OUTSIDE_SHARED_PERMISSIONS).unwrap(),
         Some(json!({"account_id": HOME, "group": "unknown"}))
     );
-    store.vault_answered_group(Some("first")).unwrap();
+    store.vault_answered_group(Some("first"), None).unwrap();
     assert!(store.outside_shared_permissions().unwrap());
-    store.vault_answered_group(Some("second")).unwrap();
-    assert!(!store.outside_shared_permissions().unwrap());
+    store.vault_answered_group(Some("second"), None).unwrap();
+    assert!(store.outside_shared_permissions().unwrap());
     drop(store);
 
     let dir = account_state(
@@ -280,4 +275,133 @@ fn a_computer_that_was_removed_before_the_migration_stands_outside_in_an_unknown
         let dir = account_state(name, value);
         assert!(!open(&dir).outside_shared_permissions().unwrap(), "{name}");
     }
+}
+
+#[test]
+fn a_missing_confirmation_waits_for_both_sign_in_and_the_vault() {
+    for (vault_first, hint) in [
+        (true, Some(HOME)),
+        (false, Some(HOME)),
+        (false, Some(OTHER)),
+        (false, None),
+    ] {
+        let dir = TestDir::new("account-confirmation-order");
+        let store = open(&dir);
+        if vault_first {
+            store.vault_answered_group(Some("fleet"), hint).unwrap();
+        }
+        sign_in(&store, OTHER);
+        let store = if vault_first {
+            store
+        } else {
+            assert!(store.enrollment_field(CONFIRMED_ACCOUNT).unwrap().is_none());
+            drop(store);
+            let store = open(&dir);
+            assert!(store.enrollment_field(CONFIRMED_ACCOUNT).unwrap().is_none());
+            store.vault_answered_group(Some("fleet"), hint).unwrap();
+            store
+        };
+        let confirmed = hint.unwrap_or(OTHER);
+        assert_eq!(
+            store.enrollment_field(CONFIRMED_ACCOUNT).unwrap(),
+            Some(json!({"account":confirmed}))
+        );
+        assert_eq!(store.work_not_confirmed().unwrap(), confirmed != OTHER);
+    }
+}
+
+#[test]
+fn account_move_checks_the_sign_in_again_and_each_new_account_needs_a_yes() {
+    let dir = TestDir::new("account-move-stale");
+    let store = open(&dir);
+    store.vault_answered_group(Some("fleet"), None).unwrap();
+    sign_in(&store, HOME);
+    let before = store.shared_membership().unwrap().unwrap();
+    store.record_deleted_account(HOME, 1).unwrap();
+    sign_in(&store, OTHER);
+    let asked = store.account_move(None).unwrap().unwrap();
+    assert!(store.shared_membership().unwrap().is_none());
+    sign_in(&store, THIRD);
+    assert!(matches!(
+        store.accept_account_move(&asked).unwrap(),
+        AccountMoveResult::Stale
+    ));
+    assert!(store.work_not_confirmed().unwrap());
+    assert_eq!(
+        store.enrollment_field(CONFIRMED_ACCOUNT).unwrap(),
+        Some(json!({"account":HOME}))
+    );
+    sign_in(&store, OTHER);
+    assert_eq!(
+        store.waiting_notices().unwrap().len(),
+        2,
+        "one notice per account"
+    );
+    assert!(
+        matches!(
+            store.accept_account_move(&asked).unwrap(),
+            AccountMoveResult::Stale
+        ),
+        "a sign-in changed even if the same account returned"
+    );
+    let asked = store.account_move(None).unwrap().unwrap();
+    assert!(matches!(
+        store.accept_account_move(&asked).unwrap(),
+        AccountMoveResult::Moved(_)
+    ));
+    assert!(!store.work_not_confirmed().unwrap());
+    assert_ne!(store.shared_membership().unwrap().unwrap(), before);
+    assert!(store
+        .shared_standing(None)
+        .unwrap()
+        .catching_up
+        .unwrap()
+        .known_computers
+        .is_empty());
+    sign_in(&store, HOME);
+    assert!(
+        store.work_not_confirmed().unwrap(),
+        "going back is another move after the first yes"
+    );
+}
+
+#[test]
+fn advance_account_approval_is_specific_to_one_sign_in_and_expires() {
+    let dir = TestDir::new("account-move-in-advance");
+    let store = open(&dir);
+    store
+        .vault_answered_group(Some("fleet"), Some(HOME))
+        .unwrap();
+    let asked = store.account_move(Some(OTHER)).unwrap().unwrap();
+    assert!(matches!(
+        store.accept_account_move(&asked).unwrap(),
+        AccountMoveResult::AllowedBeforeJoin
+    ));
+    let allowed = store.enrollment_field(ALLOWED_ACCOUNT).unwrap();
+    drop(store);
+    let store = open(&dir);
+    sign_in(&store, THIRD);
+    assert!(store.work_not_confirmed().unwrap());
+    assert_eq!(store.enrollment_field(ALLOWED_ACCOUNT).unwrap(), allowed);
+    sign_in(&store, OTHER);
+    drop(store);
+
+    let store = open(&dir);
+    assert!(!store.outside_shared_permissions().unwrap());
+    assert!(store.enrollment_field(ALLOWED_ACCOUNT).unwrap().is_none());
+    assert!(store.shared_standing(None).unwrap().catching_up.is_some());
+    remove(&store, OTHER);
+    let asked = store.account_move(Some(HOME)).unwrap().unwrap();
+    assert!(matches!(
+        store.accept_account_move(&asked).unwrap(),
+        AccountMoveResult::AllowedBeforeJoin
+    ));
+    store
+        .set_enrollment_field(ALLOWED_ACCOUNT, &json!({"account":HOME,"until_ms":1}))
+        .unwrap();
+    sign_in(&store, HOME);
+    assert!(
+        store.work_not_confirmed().unwrap(),
+        "an expired yes cannot open access"
+    );
 }

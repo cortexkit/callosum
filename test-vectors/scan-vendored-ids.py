@@ -3010,6 +3010,34 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated paired-devices-v11 vectors)",
         "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
+    **{
+        f"test-vectors/{folder}/{file}": {
+            "sha256": digest,
+            "source_repo": f"callosum (production-generated {folder} vectors)",
+            "source_path": (
+                f"test-vectors/{folder}/{file}" if file == "README.md"
+                else f"crates/fed-runtime/src/{source}"
+            ),
+        }
+        for folder, source, hashes in [
+            ("paired-devices-v12", "paired_devices_read/tests.rs", {
+                "README.md": "9d74bd13cb41de07787a693a6a90bf68962504dfb87f58c0831e9d90dc9b694a",
+                "SHA256SUMS": "f6c34edf9816f4488411cb993d5ce38b19fd38a906d011eda81d77df51f57afd",
+                "cases.json": "5e88cb9a1af730c2c40a94964c16e91d53cb0a5a665c1363b7442766088b289e",
+            }),
+            ("key-book-removed-v3", "fleet_carrier/removed_tests.rs", {
+                "README.md": "0855f3623ba3d519b2bf3ac28ab295df398fec516fac8f7c4dbae5813253e90a",
+                "SHA256SUMS": "e7a769e51f99e4f6863f3b396312081f35b82bfdac07dbd32ec76215cf73424d",
+                "cases.json": "29517418a98e68eb7b57063f59a8a83285483af57a1d3d210c1d4fa1fbe11c61",
+            }),
+            ("shared-permissions-use-v1", "fleet_carrier/removed_tests.rs", {
+                "README.md": "edd498980236c40323e378f951bd793f2ba685d6b952d948db057926ebf91f3c",
+                "SHA256SUMS": "8a0fe15fdcbafa7a69c64341d010cb1f04a466e395e9f32cc5ae817ddfe10109",
+                "cases.json": "3b9130c6c2e5bc2332fd52e751c3b954ff149b86eae3930eb5491c9f518f0543",
+            }),
+        ]
+        for file, digest in hashes.items()
+    },
     "test-vectors/key-book-removed-v1/README.md": {
         "sha256": "c40b44aad6e037ce6ec2bdcebdad7aae60ef696d1d3d8f4040dea1eabdef3c94",
         "source_repo": "callosum (production-generated key-book-removed-v1 vectors)",

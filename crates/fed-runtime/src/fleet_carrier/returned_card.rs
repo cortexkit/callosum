@@ -21,7 +21,7 @@ use super::{
 use crate::{
     blocking::run_blocking,
     config_consent::{ModuleService, ServiceError},
-    store::ReturnDecision,
+    store::{AccountMoveResult, ReturnDecision},
     trust_confirmation::Question,
 };
 
@@ -32,6 +32,14 @@ const COMMAND_QUESTION: &str = "Use the permissions for all your computers here 
 
 pub(crate) fn command_question() -> Question {
     Question::new("use_shared_permissions_before_sync", COMMAND_QUESTION, [])
+}
+
+pub(crate) fn account_move_question() -> Question {
+    Question::new(
+        "keep_work_in_new_account",
+        "This computer was in another CortexKit account. Keep its chats, projects, saved keys and permissions, and go on here?",
+        [],
+    )
 }
 const STARTUP_WAIT: Duration = Duration::from_secs(120);
 /// How often to look while this computer waits for the others or a card may be open.
@@ -599,9 +607,8 @@ pub async fn handle_shared_permissions_use(
         caller,
         value,
         allow_widening,
-        async {
+        |question: Question| async move {
             let handle = handle.ok_or(OperatorConfirmError::OperationInvalid)?;
-            let question = command_question();
             handle
                 .ask_operator(
                     question.operation(crate::SHARED_PERMISSIONS_USE_OPERATION),
@@ -615,12 +622,12 @@ pub async fn handle_shared_permissions_use(
     .await
 }
 
-pub(super) async fn serve_use(
+pub(super) async fn serve_use<F: Future<Output = Result<(), OperatorConfirmError>>>(
     carrier: Option<&Arc<FleetCarrier>>,
     caller: Option<&Principal>,
     value: &Value,
     allow_widening: bool,
-    confirm: impl Future<Output = Result<(), OperatorConfirmError>>,
+    confirm: impl FnOnce(Question) -> F,
     cancelled: impl Future<Output = ()>,
 ) -> HandlerOutcome {
     let error = |code: &str, message: &str| HandlerOutcome::Error {
@@ -635,12 +642,25 @@ pub(super) async fn serve_use(
             "using shared permissions without the other computers requires a direct caller",
         );
     }
-    if value["params"] != json!({"use":true}) {
-        return error("fed_bad_request", "expected only use: true");
-    }
-    if !allow_widening {
-        return crate::settings::app_only_refusal();
-    }
+    let Some(params) = value["params"].as_object().filter(|params| {
+        params.get("use") == Some(&Value::Bool(true))
+            && params
+                .keys()
+                .all(|key| matches!(key.as_str(), "use" | "account"))
+    }) else {
+        return error(
+            "fed_bad_request",
+            "expected use: true and optionally an account id",
+        );
+    };
+    let account = if let Some(value) = params.get("account") {
+        let Some(account) = value.as_str().filter(|text| !text.trim().is_empty()) else {
+            return error("fed_bad_request", "expected an account id");
+        };
+        Some(account.to_owned())
+    } else {
+        None
+    };
     let unavailable = || {
         error(
             "fed_not_ready",
@@ -650,20 +670,72 @@ pub(super) async fn serve_use(
     let Some(carrier) = carrier else {
         return unavailable();
     };
-    let Ok(footing) = carrier.current_footing().await else {
+    let store = carrier.store.clone();
+    let requested = account.clone();
+    let Ok(Ok(move_asked)) = run_blocking("read shared permissions account", move || {
+        store.account_move(requested.as_deref())
+    })
+    .await
+    else {
         return unavailable();
     };
-    let Some(nonce) = waiting(&footing).map(str::to_owned) else {
-        return reply(false);
+    let (question, return_nonce) = if move_asked.is_some() {
+        (account_move_question(), None)
+    } else {
+        if account.is_some() {
+            return reply(false);
+        }
+        let Ok(footing) = carrier.current_footing().await else {
+            return unavailable();
+        };
+        let Some(nonce) = waiting(&footing).map(str::to_owned) else {
+            return reply(false);
+        };
+        (command_question(), Some(nonce))
     };
+    if !allow_widening {
+        return crate::settings::app_only_refusal();
+    }
     let answer = tokio::select! {
         biased;
         () = cancelled => Err(OperatorConfirmError::OperationInvalid),
-        result = confirm => result,
+        result = confirm(question) => result,
     };
     if let Err(refusal) = answer {
         return crate::trust_confirmation::refused(&refusal, crate::trust_confirmation::NO_CHANGE);
     }
+    if let Some(asked) = move_asked {
+        let store = carrier.store.clone();
+        let runtime = carrier.runtime.clone();
+        let result = run_blocking("confirm a move to another account", move || {
+            match store.accept_account_move(&asked)? {
+                AccountMoveResult::Stale => Ok::<_, cortexkit_store::StoreError>(None),
+                AccountMoveResult::AllowedBeforeJoin => Ok(Some(Vec::new())),
+                AccountMoveResult::Moved(former) => {
+                    if let Some(runtime) = runtime {
+                        runtime.publish_standing(&former.standing);
+                    }
+                    Ok(Some(former.names))
+                }
+            }
+        })
+        .await;
+        return match result {
+            Ok(Ok(Some(names))) => HandlerOutcome::Response(
+                json!({"changed":true,"pair_again":names})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            Ok(Ok(None)) => error(
+                crate::trust_confirmation::STALE,
+                "The sign-in changed. Try again.",
+            ),
+            _ => unavailable(),
+        };
+    }
+    let Some(nonce) = return_nonce else {
+        return reply(false);
+    };
     match carrier.use_shared_permissions(nonce).await {
         Ok(changed) => reply(changed),
         Err(_) => unavailable(),

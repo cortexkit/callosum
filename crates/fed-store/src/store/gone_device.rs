@@ -11,8 +11,8 @@
 //! stays: if the account lists the device again under the same enrollment, the device is trusted
 //! again. If the list says that it joined anew, it has to be paired again, as after any removal.
 //!
-//! A device that no account has named is never judged here, and neither is one that another
-//! account named last.
+//! Ordinary list updates only judge devices that the list's account named last. Confirming a
+//! move to another account also takes access away from devices last named by other accounts.
 use super::*;
 
 /// Judge every paired device that this list's account named last. Call it in the transaction that
@@ -40,12 +40,56 @@ pub(super) fn judge_list_tx(
     for peer_hex in judged {
         let peer = PublicKey::from_hex(&peer_hex)
             .map_err(|error| domain_error(StoreDomain::Roster, &error.to_string()))?;
-        if let Some(entry) = set_gone_tx(tx, &peer_hex, !named.contains(&peer))? {
-            if entry.gone_from_account {
-                queue_removal_event_tx(tx, peer, &peer_hex)?;
-            }
+        if let Some(entry) = set_from_snapshot_tx(tx, peer, &peer_hex, !named.contains(&peer))? {
             changed.push((peer, entry));
         }
+    }
+    Ok(changed)
+}
+
+/// Treat a former account's devices as absent from the list. An unowned pairing is not evidence
+/// that another account named the device.
+pub(super) fn remove_former_devices_tx(
+    tx: &rusqlite::Transaction<'_>,
+    binding: Option<&str>,
+) -> rusqlite::Result<super::shared_permissions::FormerDevices> {
+    let rows = tx
+        .prepare(
+            "SELECT r.peer_pubkey_hex, d.name FROM roster r
+             JOIN rdv_peer_accounts a USING (peer_pubkey_hex)
+             LEFT JOIN paired_devices d ON d.public_key_hex = r.peer_pubkey_hex
+             WHERE a.binding IS NOT ?1 AND r.gone_from_account = 0",
+        )?
+        .query_map([binding], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut former = super::shared_permissions::FormerDevices::default();
+    for (peer_hex, name) in rows {
+        let peer = PublicKey::from_hex(&peer_hex)
+            .map_err(|error| domain_error(StoreDomain::Roster, &error.to_string()))?;
+        if let Some(entry) = set_from_snapshot_tx(tx, peer, &peer_hex, true)? {
+            former.standing.push((peer, entry));
+            let name = name.map(|name| fed_core::pairing::display_safe(&name));
+            former.names.push(
+                name.filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| "Unnamed device".into()),
+            );
+        }
+    }
+    former.names.sort();
+    Ok(former)
+}
+
+fn set_from_snapshot_tx(
+    tx: &rusqlite::Transaction<'_>,
+    peer: PublicKey,
+    peer_hex: &str,
+    gone: bool,
+) -> rusqlite::Result<Option<RosterEntry>> {
+    let changed = set_gone_tx(tx, peer_hex, gone)?;
+    if gone && changed.is_some() {
+        queue_removal_event_tx(tx, peer, peer_hex)?;
     }
     Ok(changed)
 }

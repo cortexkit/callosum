@@ -797,6 +797,11 @@
       "about": "The four words that were typed don't match the ones on the phone. Nothing was paired."
     },
     {
+      "code": "work_not_confirmed",
+      "group": "permission",
+      "about": "This computer is in another account than before. Its Fonsos can't use saved keys and permissions until you allow it."
+    },
+    {
       "code": "wrong_kind_of_device",
       "group": "input",
       "about": "The device isn't of the kind that was chosen, for example a computer and not a phone."

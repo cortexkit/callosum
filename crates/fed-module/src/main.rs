@@ -464,6 +464,7 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
     if removal_enabled {
         provided_capabilities.push(removal_other_surface::CAPABILITY.into());
     }
+    provided_capabilities.push("account-move-asked/v1".into());
     let mut manifest = ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
         .ready(false)
         .display_name(Some("Connected Devices".to_owned()))
@@ -1615,7 +1616,6 @@ async fn run_module(
     let _own_key_record_refresh =
         fed_module::runtime::spawn_own_key_record_refresh(Arc::clone(&shared));
     let hub_pin_refresh = fed_module::runtime::spawn_hub_pin_refresh(Arc::clone(&shared));
-    let hub_move_recovery = hub_move::spawn_hub_move_recovery(Arc::clone(&shared));
 
     let audit_retention_task = spawn_audit_retention_task(Arc::clone(&shared));
 
@@ -1649,6 +1649,7 @@ async fn run_module(
         &shared.health,
     )
     .await?;
+    let hub_move_recovery = hub_move::spawn_hub_move_recovery(Arc::clone(&rendezvous_runtime));
     // Only now, with every pairing loaded: until then the local lists of devices
     // and the key book for guards answer that this module isn't ready. Earlier
     // they would name no device as paired, and a reader would take that for the
@@ -2348,12 +2349,9 @@ impl FedModuleHandler {
             // the status stays as it is, and a fault keeps the summary. Any other note, such as a
             // moved port, gives way to this one; the causes still name both.
             if summary.is_none() || status == subc_protocol::session::HealthStatus::Ok {
-                if let Some(waiting) = carrier.waits_for_other_computers().await {
-                    summary = Some(waiting.into());
-                    causes = settings_health::prepend(
-                        Some(fed_core::causes::permissions_paused()),
-                        causes,
-                    );
+                if let Some((note, cause)) = carrier.shared_permissions_health().await {
+                    summary = Some(note);
+                    causes = settings_health::prepend(cause, causes);
                 }
             }
         }
@@ -4819,6 +4817,7 @@ mod tests {
         }
         expected.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY);
         expected.push(removal_other_surface::CAPABILITY);
+        expected.push("account-move-asked/v1");
         let provides = &wire["capabilities"]["provides"];
         assert_eq!(provides, &json!(expected));
         assert!(!provides

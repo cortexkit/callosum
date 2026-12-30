@@ -166,7 +166,7 @@ fn recovery_hold_membership_follows_only_the_current_active_set() {
         assert_eq!(book(Some(A)), after);
     }
 
-    store.vault_answered_group(Some(B)).unwrap();
+    store.vault_answered_group(Some(B), None).unwrap();
     store.record_removed_computer(HOME, 1).unwrap();
     let outside = book(Some(B));
     assert_eq!(

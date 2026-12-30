@@ -355,3 +355,67 @@ fn a_computer_that_vanished_from_the_list_is_told_to_the_modules_once_and_withou
     list_devices(&store, &binding, &[], &[]);
     assert!(store.device_removed_outbox().unwrap().is_empty());
 }
+
+#[test]
+fn both_account_move_paths_take_access_and_queue_the_computer_removal() {
+    use super::shared_permissions::AccountMoveResult;
+
+    for advance in [false, true] {
+        let dir = temp_dir("gone-device-account-move");
+        let [computer, phone, unnamed, stays] = devices();
+        let store = store_with(
+            &dir,
+            &[
+                (computer, "computer"),
+                (phone, "phone"),
+                (unnamed, "computer"),
+                (stays, "computer"),
+            ],
+        );
+        store.vault_answered_group(Some("fleet"), None).unwrap();
+        let home = sign_in_to(&store, HOME);
+        list_devices(&store, &home, &[computer, phone, stays], &[]);
+        store.record_removed_computer(HOME, 1).unwrap();
+        if advance {
+            let asked = store.account_move(Some("other")).unwrap().unwrap();
+            assert!(matches!(
+                store.accept_account_move(&asked).unwrap(),
+                AccountMoveResult::AllowedBeforeJoin
+            ));
+            assert!(store.device_removed_outbox().unwrap().is_empty());
+        }
+        let other = sign_in_to(&store, "other");
+        if !advance {
+            list_devices(&store, &other, &[stays], &[]);
+            for peer in [computer, phone, unnamed, stays] {
+                assert!(is_trusted(&store, peer));
+            }
+            let asked = store.account_move(None).unwrap().unwrap();
+            let AccountMoveResult::Moved(former) = store.accept_account_move(&asked).unwrap()
+            else {
+                panic!("expected a move");
+            };
+            assert_eq!(former.names, ["Unnamed device", "Unnamed device"]);
+            assert_eq!(former.standing.len(), 2);
+            assert!(is_trusted(&store, stays), "the new account named it last");
+        }
+        assert!(!is_trusted(&store, computer));
+        assert!(!is_trusted(&store, phone));
+        assert!(is_trusted(&store, unnamed), "no account named it");
+        let told = store.device_removed_outbox().unwrap();
+        assert!(told
+            .iter()
+            .any(|entry| entry.fingerprint == computer.fingerprint()
+                && entry.removal_id == "absent:enrollment"));
+        assert!(!told
+            .iter()
+            .any(|entry| entry.fingerprint == phone.fingerprint()));
+        assert_eq!(told.len(), if advance { 2 } else { 1 });
+        drop(store);
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        assert!(!is_trusted(&store, computer));
+        assert_eq!(store.device_removed_outbox().unwrap().len(), told.len());
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+}

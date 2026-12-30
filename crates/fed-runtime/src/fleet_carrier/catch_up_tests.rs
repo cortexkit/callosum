@@ -840,7 +840,7 @@ async fn returned_computer_card_command_requires_a_direct_checked_request_and_wi
             who,
             &body,
             true,
-            async { panic!("a non-direct caller reached confirmation") },
+            |_| async { panic!("a non-direct caller reached confirmation") },
             std::future::pending(),
         )
         .await;
@@ -854,7 +854,7 @@ async fn returned_computer_card_command_requires_a_direct_checked_request_and_wi
         direct,
         &body,
         true,
-        async { Err(OperatorConfirmError::OperationInvalid) },
+        |_| async { Err(OperatorConfirmError::OperationInvalid) },
         std::future::pending(),
     )
     .await;
@@ -870,7 +870,7 @@ async fn returned_computer_card_command_requires_a_direct_checked_request_and_wi
         direct,
         &body,
         true,
-        async { Ok(()) },
+        |_| async { Ok(()) },
         std::future::pending(),
     )
     .await;
@@ -887,7 +887,7 @@ async fn returned_computer_card_command_requires_a_direct_checked_request_and_wi
         direct,
         &body,
         true,
-        async { panic!("nothing is waiting for confirmation") },
+        |_| async { panic!("nothing is waiting for confirmation") },
         std::future::pending(),
     )
     .await;
@@ -906,7 +906,7 @@ async fn returned_computer_card_command_requires_a_direct_checked_request_and_wi
         direct,
         &body,
         true,
-        async { Ok(()) },
+        |_| async { Ok(()) },
         std::future::pending(),
     )
     .await;

@@ -572,6 +572,52 @@ impl FleetCarrier {
         .map_err(|error| error.to_string())?
     }
 
+    async fn work_not_confirmed(&self) -> bool {
+        let store = self.store.clone();
+        matches!(
+            run_blocking("read shared permissions confirmation", move || store
+                .work_not_confirmed())
+            .await,
+            Ok(Ok(true))
+        )
+    }
+
+    pub async fn shared_permissions_health(
+        self: &Arc<Self>,
+    ) -> Option<(String, Option<fed_core::causes::Cause>)> {
+        use crate::store::AccountHubMoveIssue;
+        use fed_core::causes::{self, WORK_NOT_CONFIRMED_COMMAND, WORK_NOT_CONFIRMED_TEXT};
+        if self.work_not_confirmed().await {
+            return Some((
+                format!("{WORK_NOT_CONFIRMED_TEXT} Run {WORK_NOT_CONFIRMED_COMMAND}."),
+                Some(causes::work_not_confirmed()),
+            ));
+        }
+        let store = self.store.clone();
+        if let Ok(Ok(Some(pending))) =
+            run_blocking("read pending main computer change", move || {
+                store.account_hub_move()
+            })
+            .await
+        {
+            if let Some(issue) = pending.issue {
+                let why = match issue {
+                    AccountHubMoveIssue::AgentMoveOpen => "A Fonso is moving to another computer.",
+                    AccountHubMoveIssue::BackfillIncomplete => {
+                        "This computer hasn't received everything from the main computer yet."
+                    }
+                    AccountHubMoveIssue::Unavailable => {
+                        "Agents and Projects couldn't confirm the change."
+                    }
+                };
+                return Some((format!("The main computer has not changed. {why} To try again, run ck callosum hub set self."), None));
+            }
+        }
+        self.waits_for_other_computers()
+            .await
+            .map(|waiting| (waiting.into(), Some(causes::permissions_paused())))
+    }
+
     /// One line for people if this computer has waited for its other computers for a while. That
     /// isn't a fault: the person took it out of the account and brought it back.
     pub async fn waits_for_other_computers(self: &Arc<Self>) -> Option<&'static str> {

@@ -191,10 +191,11 @@ pub fn spawn_control_client(
     mut candidate_updates: watch::Receiver<CandidateSet>,
     renewal: Arc<Renewal>,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let config = shared.profile.rendezvous.clone()?;
     if let Ok(secrets) = shared.secrets() {
         secrets.track_removal_other_snapshots(&shared.roster);
+        secrets.track_account_moves(&runtime);
     }
+    let config = shared.profile.rendezvous.clone()?;
     let shutdown = shared.shutdown.clone();
     Some(spawn_needed_until_shutdown(shutdown, async move {
         let host = CallosumControl {
