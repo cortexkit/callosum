@@ -33,6 +33,7 @@ type Scripted = Result<Value, ProviderError>;
 
 struct Services {
     moves: Arc<Holds>,
+    catalog: watch::Receiver<crate::runtime::CatalogWatchValue>,
     calls: StdMutex<Vec<Value>>,
     scripts: StdMutex<VecDeque<(&'static str, Scripted)>>,
     requirements: StdMutex<Option<(ProviderRequirement, ProviderError)>>,
@@ -48,6 +49,7 @@ impl Services {
     fn new(rig: &Rig) -> Arc<Self> {
         Arc::new(Self {
             moves: rig.holds.clone(),
+            catalog: rig.f.shared.catalog_tx.subscribe(),
             calls: Default::default(),
             scripts: Default::default(),
             requirements: Default::default(),
@@ -113,12 +115,25 @@ impl MoveHolds for Services {
             return Err(next.take().unwrap().1);
         }
         drop(next);
-        Ok(Box::new((self, requirement)))
+        let pin = (requirement == ProviderRequirement::OwnHubRead)
+            .then(|| crate::runtime::hub::ckbus_target_pin(&self.catalog.borrow()))
+            .flatten();
+        Ok(Box::new((self, requirement, pin)))
     }
 }
 
 #[async_trait::async_trait]
-impl PinnedHolds for (Arc<Services>, ProviderRequirement) {
+impl PinnedHolds
+    for (
+        Arc<Services>,
+        ProviderRequirement,
+        Option<subc_control::RouteTargetPin>,
+    )
+{
+    fn pin(&self) -> Option<&subc_control::RouteTargetPin> {
+        self.2.as_ref()
+    }
+
     async fn call(&self, request: HubRequest<'_>) -> Result<HubReply, ProviderError> {
         let services = &self.0;
         let value: Value = serde_json::from_slice(&request.encode()?).unwrap();
@@ -269,9 +284,286 @@ fn assert_success(outcome: HandlerOutcome) {
     assert!(matches!(outcome, HandlerOutcome::Response(bytes) if bytes == b"{}"));
 }
 
+fn bus_principal() -> Principal {
+    Principal::Reserved {
+        module_id: "ckbus".into(),
+    }
+}
+
+fn publish_bus(rig: &Rig, spawn: Option<u64>) {
+    rig.f.shared.catalog_tx.send_modify(|current| {
+        let previous = crate::runtime::hub::ckbus_target_pin(current);
+        let current = current.get_or_insert_with(|| {
+            Ok(Arc::new(crate::subc::LocalCatalog {
+                generation: 1,
+                outbound_projection_revision: None,
+                modules: Vec::new(),
+                sharing: Default::default(),
+                phone_declarations: Default::default(),
+                operation_metadata: Default::default(),
+                drain_offers: None,
+            }))
+        });
+        let catalog = Arc::make_mut(current.as_mut().unwrap());
+        let entries = Arc::make_mut(&mut catalog.phone_declarations);
+        if let Some(spawn) = spawn {
+            entries.insert(
+                "ckbus".into(),
+                crate::subc::ModulePhoneDeclaration {
+                    management_descriptions: Default::default(),
+                    unread: false,
+                    operations: Default::default(),
+                    module_name: "ckbus".into(),
+                    incarnation: Some("daemon".into()),
+                    spawn: Some(spawn),
+                    effective_digest: None,
+                },
+            );
+        } else {
+            entries.remove("ckbus");
+        }
+        rig.f
+            .shared
+            .health
+            .hub_bus_readiness
+            .registration_changed(previous.as_ref(), catalog.target_pin("ckbus").as_ref());
+    });
+}
+
+fn bus_params(resume: bool) -> Value {
+    if resume {
+        json!({"params":{"resume_hub":true}})
+    } else {
+        json!({"params":{}})
+    }
+}
+
+async fn bus_read(rig: &Rig, resume: bool) -> HandlerOutcome {
+    crate::hub::read(
+        Some(rig.f.runtime.clone()),
+        Some(&bus_principal()),
+        &bus_params(resume),
+    )
+    .await
+}
+
+fn read_value(outcome: HandlerOutcome) -> Value {
+    let HandlerOutcome::Response(bytes) = outcome else {
+        panic!("expected a hub row")
+    };
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+struct BusWatch {
+    job: tokio::task::JoinHandle<HandlerOutcome>,
+    rows: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    ended: tokio_util::sync::CancellationToken,
+}
+
+impl BusWatch {
+    fn open(rig: &Rig, resume: bool) -> Self {
+        let runtime = rig.f.runtime.clone();
+        let (send, rows) = tokio::sync::mpsc::unbounded_channel();
+        let ended = tokio_util::sync::CancellationToken::new();
+        let cancelled = ended.clone().cancelled_owned();
+        let job = tokio::spawn(async move {
+            crate::hub::serve(
+                Some(runtime),
+                Some(&bus_principal()),
+                &bus_params(resume),
+                move |bytes| {
+                    let accepted = send.send(serde_json::from_slice(&bytes).unwrap()).is_ok();
+                    async move { accepted }
+                },
+                cancelled,
+                Duration::from_secs(3600),
+            )
+            .await
+        });
+        Self { job, rows, ended }
+    }
+
+    async fn row(&mut self) -> Value {
+        tokio::time::timeout(SOON, self.rows.recv())
+            .await
+            .unwrap()
+            .expect("hub watch row")
+    }
+
+    async fn no_row(&mut self) {
+        assert!(
+            tokio::time::timeout(
+                crate::devices_watch::NOTICE_INTERVAL + Duration::from_millis(150),
+                self.rows.recv()
+            )
+            .await
+            .is_err(),
+            "quiet watch sent a row or closed"
+        );
+    }
+
+    async fn expect_error(self, code: &str) {
+        assert_eq!(
+            error(tokio::time::timeout(SOON, self.job).await.unwrap().unwrap()).0,
+            code
+        );
+        assert!(self.rows.is_empty(), "refused watch sent a row");
+    }
+
+    async fn close(self) {
+        self.ended.cancel();
+        assert!(matches!(
+            tokio::time::timeout(SOON, self.job).await.unwrap().unwrap(),
+            HandlerOutcome::Streamed
+        ));
+    }
+}
+
+fn pending_row(rig: &Rig) -> Value {
+    json!({"hub":{"source":"self","fingerprint":rig.own(),"generation":"007","candidates":[],"resume_hub_id":OWN}})
+}
+
+#[tokio::test(start_paused = true)]
+async fn hub_leave_bus_watches_wait_for_exact_pinned_proof() {
+    let rig = joined("leave-watch-readiness");
+    let services = Services::new(&rig);
+    let mut opt_in = BusWatch::open(&rig, true);
+    let mut legacy = BusWatch::open(&rig, false);
+    let before = opt_in.row().await;
+    assert_eq!(before["hub"]["source"], "peer");
+    assert_eq!(legacy.row().await, before);
+
+    // Let the leave commit before this process can see the bus registration.
+    let wrong = json!({"own_hub":{"hub_id":REMOTE,"generation":"007"}});
+    script_finalize_bus(&services, wrong.clone(), None);
+    assert_eq!(
+        error(leave_for_real(&rig, &services).await).0,
+        "hub_leave_pending"
+    );
+    legacy.expect_error("lagged").await;
+    assert_eq!(error(bus_read(&rig, true).await).0, "fed_not_ready");
+    assert_eq!(error(bus_read(&rig, false).await).0, "fed_not_ready");
+    BusWatch::open(&rig, false)
+        .expect_error("fed_not_ready")
+        .await;
+    opt_in.no_row().await;
+
+    publish_bus(&rig, Some(1));
+    services.script("ckbus.own_hub_read", Ok(wrong));
+    assert_eq!(
+        error(ask(&rig, &services, no_question).await).0,
+        "hub_leave_pending"
+    );
+    assert_eq!(error(bus_read(&rig, true).await).0, "fed_not_ready");
+    opt_in.no_row().await;
+
+    services.script("ckbus.hub_status", Ok(own_linked()));
+    services.script(
+        "hub.leave_finalize",
+        Err(provider_refusal("caller_forbidden")),
+    );
+    assert_eq!(
+        error(ask(&rig, &services, no_question).await).0,
+        "hub_leave_pending"
+    );
+    let pending = pending_row(&rig);
+    assert_eq!(opt_in.row().await, pending);
+    assert_eq!(read_value(bus_read(&rig, true).await), pending);
+    assert_eq!(error(bus_read(&rig, false).await).0, "fed_not_ready");
+    BusWatch::open(&rig, false)
+        .expect_error("fed_not_ready")
+        .await;
+    assert!(rig.f.runtime.hub_read().unwrap()["hub"]
+        .get("resume_hub_id")
+        .is_none());
+
+    let pin = fed_core::frame::HubPin {
+        spki_sha256: OWN.into(),
+        leaf_port: 4231,
+    };
+    rig.store()
+        .hub_update_local_pin(&rig.own(), Some(pin.clone()))
+        .unwrap();
+    let mut pinned = pending;
+    pinned["hub"]["spki_sha256"] = json!(pin.spki_sha256);
+    assert_eq!(opt_in.row().await, pinned);
+
+    publish_bus(&rig, None);
+    opt_in.expect_error("lagged").await;
+    publish_bus(&rig, Some(2));
+    let mut replacement = BusWatch::open(&rig, true);
+    assert_eq!(error(bus_read(&rig, true).await).0, "fed_not_ready");
+    replacement.no_row().await;
+
+    services.script("ckbus.hub_status", Ok(own_linked()));
+    services.script(
+        "hub.leave_finalize",
+        Err(provider_refusal("caller_forbidden")),
+    );
+    assert_eq!(
+        error(ask(&rig, &services, no_question).await).0,
+        "hub_leave_pending"
+    );
+    assert_eq!(replacement.row().await, pinned);
+
+    services.script("ckbus.hub_status", Ok(own_linked()));
+    assert_success(ask(&rig, &services, no_question).await);
+    pinned["hub"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resume_hub_id");
+    assert_eq!(replacement.row().await, pinned);
+    assert_eq!(read_value(bus_read(&rig, false).await), pinned);
+    assert_eq!(read_value(bus_read(&rig, true).await), pinned);
+    replacement.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn hub_leave_legacy_bus_watch_lags_even_if_it_misses_the_pending_state() {
+    let rig = joined("leave-watch-coalesced");
+    let services = Services::new(&rig);
+    let runtime = rig.f.runtime.clone();
+    let (observed, first_row) = oneshot::channel();
+    let (continue_watch, resume_watch) = oneshot::channel();
+    let job = tokio::spawn(async move {
+        let mut first = Some((observed, resume_watch));
+        crate::hub::serve(
+            Some(runtime),
+            Some(&bus_principal()),
+            &bus_params(false),
+            move |bytes| {
+                let (observed, release) = first
+                    .take()
+                    .expect("legacy watch must not send a second row");
+                observed
+                    .send(serde_json::from_slice::<Value>(&bytes).unwrap())
+                    .unwrap();
+                async move { release.await.is_ok() }
+            },
+            std::future::pending(),
+            Duration::from_secs(3600),
+        )
+        .await
+    });
+    let first = tokio::time::timeout(SOON, first_row)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first["hub"]["source"], "peer");
+    publish_bus(&rig, Some(1));
+    script_finalize_bus(&services, own_hub(json!("007")), Some(own_linked()));
+    assert_success(leave_for_real(&rig, &services).await);
+    continue_watch.send(()).unwrap();
+    assert_eq!(
+        error(tokio::time::timeout(SOON, job).await.unwrap().unwrap()).0,
+        "lagged"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn hub_leave_commits_atomically_and_waits_for_the_own_link() {
     let rig = joined("leave-own-link");
+    publish_bus(&rig, Some(1));
     let services = Services::new(&rig);
     let sent = seed_binding(&rig);
     let store = rig.store();
@@ -293,10 +585,22 @@ async fn hub_leave_commits_atomically_and_waits_for_the_own_link() {
         "hub.leave_finalize",
         Err(provider_refusal("caller_forbidden")),
     );
-    assert_eq!(
-        error(leave_for_real(&rig, &services).await).0,
-        "hub_leave_pending"
-    );
+    let runtime = rig.f.runtime.clone();
+    let expected = pending_row(&rig);
+    let commit = Arc::new(CommitFn(
+        move |store: &FedStore, prepared: &PreparedLeave, generation: &str| {
+            let outcome = leave::StoreCommit.commit(
+                store,
+                &runtime.own_fingerprint(),
+                prepared,
+                generation,
+            )?;
+            assert_eq!(runtime.hub_bus_read(true)?.body, Some(expected.clone()));
+            Ok(outcome)
+        },
+    ));
+    let outcome = ask_with_commit(&rig, &services, |_| async { Ok(()) }, Some(commit)).await;
+    assert_eq!(error(outcome).0, "hub_leave_pending");
     let calls = services.take_calls(
         &[
             VERIFY_PREPARED,
@@ -434,6 +738,7 @@ async fn hub_leave_permanent_failure_waits_for_a_new_registration() {
 #[tokio::test(start_paused = true)]
 async fn hub_leave_finalization_retries_the_saved_reservation_until_the_save_lands() {
     let rig = joined("leave-save-finalization");
+    publish_bus(&rig, Some(1));
     let services = Services::new(&rig);
     seed_binding(&rig);
     rig.sql(
@@ -500,6 +805,22 @@ async fn hub_leave_finalization_retries_the_saved_reservation_until_the_save_lan
     };
     assert_eq!(detached.generation, services.generation.to_string());
 
+    rig.store()
+        .rdv_append_tombstone(&fed_core::rdv::LocalTombstoneRecord {
+            x25519_pubkey_hex: rig.account.local.public().to_hex(),
+            enrollment_id: "old".into(),
+            generation: 1u64.into(),
+            supersession_generation: None,
+            issued_at_ms: 1u64.into(),
+        })
+        .unwrap();
+    let mut watch = BusWatch::open(&rig, true);
+    let mut pending = pending_row(&rig);
+    pending["hub"]["generation"] = json!(services.generation.to_string());
+    assert_eq!(watch.row().await, pending);
+    assert_eq!(read_value(bus_read(&rig, true).await), pending);
+    assert_eq!(error(bus_read(&rig, false).await).0, "fed_not_ready");
+
     rig.sql("DROP TRIGGER refuse_finalize");
     services.script("ckbus.hub_status", Ok(own_linked()));
     let holds: Arc<dyn MoveHolds> = services.clone();
@@ -516,6 +837,10 @@ async fn hub_leave_finalization_retries_the_saved_reservation_until_the_save_lan
         rig.store().hub_leave_status().unwrap(),
         HubLeaveStatus::Finalized { .. }
     ));
+    assert_eq!(watch.row().await, json!({"hub":null}));
+    assert_eq!(read_value(bus_read(&rig, true).await), json!({"hub":null}));
+    assert_eq!(read_value(bus_read(&rig, false).await), json!({"hub":null}));
+    watch.close().await;
 }
 
 #[tokio::test]

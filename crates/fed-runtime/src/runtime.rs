@@ -493,6 +493,7 @@ pub struct HealthState {
     hub_sessions: hub_sessions::HubSessions,
     hub_move_notification_failures: StdMutex<hub_move::NotificationFailures>,
     hub_leave_retries: hub_leave::FinalizeRetries,
+    hub_bus_readiness: hub::BusReadiness,
     /// Bumped whenever a paired computer's re-exported providers or its away
     /// state change, which wakes `callosum.remote_providers_watch`. It lives
     /// here because every peer's admission already holds this value.
@@ -2924,6 +2925,7 @@ mod health;
 use health::*;
 
 mod hub;
+pub(crate) use hub::BusHubRead;
 mod hub_leave;
 pub mod hub_move;
 mod hub_notice;

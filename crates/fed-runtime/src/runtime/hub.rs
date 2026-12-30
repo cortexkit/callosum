@@ -1,8 +1,9 @@
 use super::*;
 use crate::hub::UnconfirmedSelfChoice;
-use crate::store::{EffectiveHubChoice, EffectiveHubRole};
+use crate::store::{EffectiveHubChoice, EffectiveHubRole, PendingHubLeave};
 use fed_core::frame::HubPin;
 use serde_json::{json, Value};
+use subc_control::RouteTargetPin;
 
 const HUB_PIN_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -309,6 +310,86 @@ pub(super) fn ckbus_target_pin(
     catalog.as_ref()?.as_ref().ok()?.target_pin("ckbus")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReadyBus {
+    registration: RouteTargetPin,
+    role_revision: u64,
+    leave: PendingHubLeave,
+}
+
+#[derive(Default)]
+pub(super) struct BusReadiness(watch::Sender<Option<ReadyBus>>);
+
+impl BusReadiness {
+    pub(super) fn registration_changed(
+        &self,
+        previous: Option<&RouteTargetPin>,
+        next: Option<&RouteTargetPin>,
+    ) {
+        if previous == next {
+            return;
+        }
+        // A pinned proof may already have arrived from the next registration
+        // by the time the catalog watch catches up with it.
+        self.0.send_modify(|ready| {
+            if ready
+                .as_ref()
+                .is_some_and(|proof| Some(&proof.registration) == previous)
+            {
+                *ready = None;
+            }
+        });
+    }
+
+    pub(super) fn record(
+        shared: &Shared,
+        registration: Option<&RouteTargetPin>,
+        role_revision: u64,
+        leave: &PendingHubLeave,
+        own_hub_id: Option<&str>,
+    ) {
+        let Some(registration) = registration else {
+            return;
+        };
+        let catalog = shared.catalog_tx.borrow();
+        let current_registration = ckbus_target_pin(&catalog);
+        shared.health.hub_bus_readiness.0.send_if_modified(|ready| {
+            if own_hub_id != Some(leave.own_hub_id.as_str()) {
+                if ready.as_ref().is_some_and(|proof| {
+                    proof.role_revision == role_revision
+                        && proof.leave == *leave
+                        && &proof.registration == registration
+                }) {
+                    *ready = None;
+                    return true;
+                }
+                return false;
+            }
+            let proof = ReadyBus {
+                registration: registration.clone(),
+                role_revision,
+                leave: leave.clone(),
+            };
+            if ready.as_ref().is_some_and(|current| {
+                current.role_revision > role_revision
+                    || current == &proof
+                    || (current.role_revision == role_revision
+                        && current.leave == *leave
+                        && Some(&current.registration) == current_registration.as_ref())
+            }) {
+                return false;
+            }
+            *ready = Some(proof);
+            true
+        });
+    }
+}
+
+pub(crate) struct BusHubRead {
+    pub(crate) role_revision: u64,
+    pub(crate) body: Option<Value>,
+}
+
 fn ckbus_registration(catalog: &CatalogWatchValue) -> Option<crate::subc::ModulePhoneDeclaration> {
     // The observation includes registration identity for every module, even
     // modules that declare no phone operations, so restarts wake the read too.
@@ -335,20 +416,58 @@ impl RendezvousRuntime {
             .hub_effective_role(&self.own_fingerprint())
     }
 
-    pub(crate) fn hub_legacy_bus_read(&self) -> Result<Option<Value>, StoreError> {
+    pub(crate) fn hub_bus_read(&self, resume: bool) -> Result<BusHubRead, StoreError> {
         #[cfg(test)]
         self.count_inventory_read();
         let role = self.hub_role()?;
+        let row = |body| {
+            Ok(BusHubRead {
+                role_revision: role.role_revision,
+                body,
+            })
+        };
         if let EffectiveHubChoice::Detached(hub) = &role.choice {
-            // A legacy bus cannot safely resume a pending detachment.
-            if hub.pending_leave.is_some() {
-                return Ok(None);
+            if let Some(leave) = &hub.pending_leave {
+                let catalog = self.shared.catalog_tx.borrow();
+                let ready = self.shared.health.hub_bus_readiness.0.borrow();
+                if !resume
+                    || !ready.as_ref().is_some_and(|proof| {
+                        proof.role_revision == role.role_revision
+                            && &proof.leave == leave
+                            && ckbus_target_pin(&catalog).as_ref() == Some(&proof.registration)
+                    })
+                {
+                    return row(None);
+                }
+                // The bus must be able to return to its own hub even if this
+                // computer is no longer in the account.
+                let mut body = self.hub_projection(&role, false)?;
+                body["hub"]["resume_hub_id"] = json!(leave.own_hub_id);
+                return row(Some(body));
             }
             if !self.can_project_own_hub()? {
-                return Ok(Some(json!({"hub": null})));
+                return row(Some(json!({"hub": null})));
             }
         }
-        self.hub_projection(&role, false).map(Some)
+        row(Some(self.hub_projection(&role, false)?))
+    }
+
+    pub(crate) fn bus_ready_changes(&self) -> watch::Receiver<impl Clone + Send + Sync> {
+        self.shared.health.hub_bus_readiness.0.subscribe()
+    }
+
+    pub(crate) async fn bus_registration_lost(&self) {
+        let mut catalog = self.shared.catalog_tx.subscribe();
+        let registration = catalog
+            .wait_for(|value| ckbus_target_pin(value).is_some())
+            .await
+            .ok()
+            .and_then(|value| ckbus_target_pin(&value));
+        if let Some(registration) = registration {
+            let _ = catalog
+                .wait_for(|value| ckbus_target_pin(value).as_ref() != Some(&registration))
+                .await;
+        }
     }
 
     fn can_project_own_hub(&self) -> Result<bool, StoreError> {

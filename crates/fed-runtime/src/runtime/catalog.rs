@@ -128,6 +128,7 @@ pub(super) async fn publish_catalog_if_changed(
     let sharing = shared.sharing.clone();
     let store = Arc::clone(&shared.store);
     let catalog_tx = shared.catalog_tx.clone();
+    let health = Arc::clone(&shared.health);
     crate::blocking::run_blocking("sharing catalog publication", move || {
         // Even checking for pending retries can wait behind a device's store
         // transaction, so do not take the sharing lock on the catalog worker.
@@ -142,7 +143,14 @@ pub(super) async fn publish_catalog_if_changed(
         }
         sharing.retry_pending_access(&store);
         if changed {
-            catalog_tx.send_replace(Some(Ok(Arc::new(local))));
+            let registration = local.target_pin("ckbus");
+            catalog_tx.send_modify(|current| {
+                health.hub_bus_readiness.registration_changed(
+                    super::hub::ckbus_target_pin(current).as_ref(),
+                    registration.as_ref(),
+                );
+                *current = Some(Ok(Arc::new(local)));
+            });
         }
     })
     .await
@@ -410,7 +418,12 @@ pub(super) async fn run_catalog_hub_loop(
                     Err(CatalogClientError::IncompatibleDaemon(message)) => {
                         log_incompatible_daemon(&message);
                         shared.store.management_signals.set_automatic_shares(Vec::new());
-                        shared.catalog_tx.send_replace(Some(Err(IncompatibleTerminal { message })));
+                        shared.catalog_tx.send_modify(|current| {
+                            shared.health.hub_bus_readiness.registration_changed(
+                                super::hub::ckbus_target_pin(current).as_ref(), None,
+                            );
+                            *current = Some(Err(IncompatibleTerminal { message }));
+                        });
                         if let Some(hook) = before_incompatible_cancel.take() {
                             let _ = hook.published.send(());
                             let _ = hook.release.await;

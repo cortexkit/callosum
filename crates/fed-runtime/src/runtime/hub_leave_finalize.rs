@@ -1,6 +1,6 @@
 use super::{on_store_named, pending, pending_with_detail, success, HubReply, HubRequest, Program};
 use super::{HubLeaveStatus, MoveHolds, PendingHubLeave, ProviderError, ProviderRequirement};
-use crate::runtime::hub::{ckbus_target_pin, HUB_PIN_FAST_RETRIES};
+use crate::runtime::hub::{ckbus_target_pin, BusReadiness, HUB_PIN_FAST_RETRIES};
 use crate::runtime::hub_move::RECOVERY_INTERVAL;
 use crate::runtime::Shared;
 use crate::store::FedStore;
@@ -306,7 +306,7 @@ impl Finalize {
         if let Err(state) = self.still_pending(shared).await {
             return state;
         }
-        let status = match self.prove_local_hub(holds).await {
+        let status = match self.prove_local_hub(shared, holds).await {
             Ok(status) => status,
             Err(failure) => return Attempt::Pending(failure),
         };
@@ -385,6 +385,7 @@ impl Finalize {
 
     async fn prove_local_hub(
         &self,
+        shared: &Shared,
         holds: &Arc<dyn MoveHolds>,
     ) -> Result<super::HubStatus, Failure> {
         let bus_failure = |why| Failure::provider(Program::Bus, why);
@@ -392,15 +393,28 @@ impl Finalize {
             .connect(ProviderRequirement::OwnHubRead)
             .await
             .map_err(bus_failure)?;
-        match bus
+        let own = match bus
             .call(HubRequest::OwnHubRead)
             .await
             .map_err(bus_failure)?
         {
-            HubReply::OwnHub(Some(own)) if own.hub_id == self.leave.own_hub_id => {}
-            HubReply::OwnHub(Some(_)) => return Err(Failure::missing_own(Reason::OwnHubChanged)),
-            HubReply::OwnHub(None) => return Err(Failure::missing_own(Reason::OwnHubMissing)),
+            HubReply::OwnHub(own) => own,
             _ => return Err(bus_failure(ProviderError::MalformedReply)),
+        };
+        // The bus may need the projection before it can report a link. Wake
+        // the watch after the own-record read, not after the link or the
+        // finalization acknowledgment from Agents and Projects.
+        BusReadiness::record(
+            shared,
+            bus.pin(),
+            self.role_revision,
+            &self.leave,
+            own.as_ref().map(|own| own.hub_id.as_str()),
+        );
+        match own {
+            Some(own) if own.hub_id == self.leave.own_hub_id => {}
+            Some(_) => return Err(Failure::missing_own(Reason::OwnHubChanged)),
+            None => return Err(Failure::missing_own(Reason::OwnHubMissing)),
         }
         match bus.call(HubRequest::HubStatus).await.map_err(bus_failure)? {
             HubReply::HubStatus(status) => Ok(status),
