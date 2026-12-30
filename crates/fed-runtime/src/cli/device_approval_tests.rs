@@ -5899,6 +5899,32 @@ mod join_flow {
                 assert_eq!(server.finish(), 1);
             }
 
+            // An account that is deleted, or waits for it, is refused at either request.
+            for (status_code, refusal, tells) in [
+                (409, "account_deletion_pending", "cancel the deletion"),
+                (403, "account_deleted", "was deleted"),
+            ] {
+                for requests in [1, 2] {
+                    let mut steps = enroll_answer(json!({}));
+                    steps.truncate(requests);
+                    let last = steps.pop().unwrap().refusal(status_code, refusal);
+                    steps.push(last);
+                    let server = Server::new(steps);
+                    let h = computer(&server.url);
+                    let (code, error) = call(&h, ENROLL, enroll_params()).await.unwrap_err();
+                    assert_eq!(code, REFUSED);
+                    assert_eq!(
+                        error["detail"],
+                        json!({"reason": "ended", "cloud_code": refusal, "http_status": status_code})
+                    );
+                    assert!(
+                        error["message"].as_str().unwrap().contains(tells),
+                        "{error}"
+                    );
+                    assert_eq!(server.finish(), requests);
+                }
+            }
+
             // This computer refuses what the service hands out, and nothing is installed.
             let reset = AccountSigningKeyPair::from_seed("reset-key", [8; 32]);
             let other = token(&device, "01ARZ3NDEKTSV4RRFFQ69G5FB1", TOKEN_ID);

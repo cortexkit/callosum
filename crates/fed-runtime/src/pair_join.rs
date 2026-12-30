@@ -388,11 +388,17 @@ pub(crate) async fn handle(
 fn outcome(operation: &'static str, result: Result<Value, JoinError>) -> HandlerOutcome {
     match result {
         Ok(value) => HandlerOutcome::Response(serde_json::to_vec(&value).expect("join reply")),
-        Err(JoinError::Refused(reason, message, detail)) => HandlerOutcome::ErrorWithDetail {
-            code: REFUSED.into(),
-            message,
-            detail: refusal_detail(reason, detail),
-        },
+        Err(JoinError::Refused(reason, message, detail)) => {
+            let detail = refusal_detail(reason, detail);
+            tracing::info!(target: "secret-source", operation_code = operation,
+                reason_code = detail["reason"].as_str(), cloud_code = detail["cloud_code"].as_str(),
+                "Join operation refused");
+            HandlerOutcome::ErrorWithDetail {
+                code: REFUSED.into(),
+                message,
+                detail,
+            }
+        }
         Err(JoinError::Unavailable(step, message)) => {
             tracing::warn!(target: "secret-source", operation_code = operation, step_code = step.label(),
                 "Join operation unavailable");
@@ -1061,9 +1067,37 @@ async fn enroll(context: &Arc<Context>, params: JoinEnrollParams) -> Result<Valu
     }
 }
 
+/// The refusal if the account is deleted, or waits for it. Depending on the request, the client
+/// passes the service's code on or names the reason itself.
+fn account_ends(error: &EnrollmentError) -> Option<JoinError> {
+    let code = match error {
+        EnrollmentError::StartRefusal { code, .. } => code.as_deref(),
+        EnrollmentError::Terminal { reason, .. } => match reason {
+            TerminalReason::AccountDeleted => Some("account_deleted"),
+            TerminalReason::AccountDeletionPending => Some("account_deletion_pending"),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (status, message) = match code? {
+        "account_deleted" => (403, "this account was deleted (account_deleted)"),
+        "account_deletion_pending" => (
+            409,
+            "your account is waiting to be deleted, so no device can join it. To keep the \
+             account, cancel the deletion, then sign in again (account_deletion_pending)",
+        ),
+        _ => return None,
+    };
+    let detail = json!({"cloud_code": code, "http_status": status});
+    Some(JoinError::Refused(Ended, message.into(), Some(detail)))
+}
+
 /// What the caller hears if the service or this computer refused the request. The client's errors
 /// name codes and never repeat what was sent.
 async fn start_refused(context: &Arc<Context>, error: EnrollmentError, account: &str) -> JoinError {
+    if let Some(refusal) = account_ends(&error) {
+        return refusal;
+    }
     match error {
         // The service asks to wait, or has a fault that passes.
         EnrollmentError::StartRefusal {
