@@ -89,10 +89,19 @@ pub(super) fn row_to_tombstone_summary(
 ///
 /// A notice whose acknowledgement still waits for the service is answered, so it
 /// is left out although `acked_at_ms` is set only when the service confirms it.
+///
+/// A join from before this computer was in the present account was reported by a former
+/// account, so it's left out, too, unless the present account lists the device.
 pub fn rdv_cli_unanswered_join_notices(
     path: &Path,
 ) -> Result<Vec<DeviceJoinedNoticeRow>, StoreError> {
-    let conn = open_read_only_store(path)?;
+    let mut conn = open_read_only_store(path)?;
+    let conn = conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(|error| StoreError::Backend(format!("begin fed join notices: {error}")))?;
+    let joined_ms = pairing::joined_present_account_ms(&conn).map_err(|error| {
+        StoreError::Backend(format!("read the account of join notices: {error}"))
+    })?;
     let mut statement = conn
         .prepare(
             "SELECT join_event_id, device_pubkey, device_name, platform,
@@ -100,11 +109,13 @@ pub fn rdv_cli_unanswered_join_notices(
              FROM rdv_join_notices n
              WHERE acked_at_ms IS NULL
                AND NOT EXISTS (SELECT 1 FROM rdv_ack_outbox o WHERE o.join_event_id = n.join_event_id)
+               AND (?1 IS NULL OR CAST(issued_at_ms AS INTEGER) >= ?1
+                    OR EXISTS (SELECT 1 FROM qr_account_devices d WHERE d.peer_pubkey_hex = n.device_pubkey))
              ORDER BY length(issued_at_ms) ASC, issued_at_ms ASC, join_event_id ASC",
         )
         .map_err(|error| StoreError::Backend(format!("read fed join notices: {error}")))?;
     let rows = statement
-        .query_map([], |row| {
+        .query_map([joined_ms.map(|ms| ms as i64)], |row| {
             Ok(DeviceJoinedNoticeRow {
                 join_event_id: row.get(0)?,
                 device_pubkey: row.get(1)?,
