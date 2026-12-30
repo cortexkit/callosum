@@ -48,6 +48,9 @@ const HOLD_CAPABILITY: &str = "hub-move-callosum/v1";
 const UNAVAILABLE: &str = "hub_move_unavailable";
 const HOLD_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
+/// What held up the main computer change after an account move, for example a Fonso on its way to
+/// another computer, usually ends without a new registration of Agents and Projects.
+const ACCOUNT_MOVE_RETRY: Duration = Duration::from_secs(10 * 60);
 
 /// Agents and Projects on this computer, which keeps Fonsos from moving between
 /// computers while the main computer changes.
@@ -1486,6 +1489,9 @@ async fn recover_moves(
             _ = hub_updates.changed(), if move_settled => {}
             // A new registration may have the required capability again.
             _ = registration.changed() => { attempted_account_move = None; }
+            () = tokio::time::sleep(ACCOUNT_MOVE_RETRY), if attempted_account_move.is_some() => {
+                attempted_account_move = None;
+            }
             _ = catalog.wait_for(|value| super::hub::ckbus_target_pin(value) != bus_registration) => {}
             () = tokio::time::sleep(RECOVERY_INTERVAL), if retry => {}
             () = tokio::time::sleep_until(retry_finalize.unwrap_or_else(tokio::time::Instant::now)), if retry_finalize.is_some() => {}
@@ -1493,8 +1499,9 @@ async fn recover_moves(
     }
 }
 
-/// Try the saved account decision once per registration. The ordinary move journal still
-/// owns the hold and the notification, including when a provider disappears mid-move.
+/// Try the saved account decision once per registration and then every ten minutes. The
+/// ordinary move journal still owns the hold and the notification, including when a provider
+/// disappears mid-move.
 async fn recover_account_move(
     runtime: &Arc<RendezvousRuntime>,
     holds: &Arc<dyn MoveHolds>,
@@ -1502,6 +1509,7 @@ async fn recover_account_move(
 ) {
     let store = &runtime.shared.store;
     let Some(Some(saved)) = on_store(store, FedStore::account_hub_move).await else {
+        *attempted = None;
         return;
     };
     if attempted.as_ref() == Some(&saved.id) {
