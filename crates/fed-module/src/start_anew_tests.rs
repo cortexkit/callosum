@@ -11,6 +11,14 @@ use fed_module::{
     store::FedStore,
 };
 use std::collections::BTreeMap;
+use subc_client_rs::{
+    test_support::{ModuleHarness, OperatorAnswer, OperatorRefusal},
+    RouteBindRequest, RouteHandle,
+};
+use subc_protocol::{BindIdentity, Frame, FrameType, Principal, RouteTarget};
+use tokio::time::timeout;
+
+const HANG_GUARD: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct FakeVault(Mutex<VaultState>);
@@ -20,8 +28,10 @@ struct VaultState {
     items: BTreeMap<String, (Vec<u8>, u64, bool)>,
     version: u64,
     questions: Vec<Option<u64>>,
+    capability_checks: usize,
     old: bool,
     inaccessible: bool,
+    list_unavailable: bool,
     corrupt: bool,
     confirms_corruption: bool,
     refusal: Option<SetAsideError>,
@@ -30,7 +40,11 @@ struct VaultState {
 
 impl Vault for FakeVault {
     fn list(&self) -> Result<Vec<String>, VaultError> {
-        Ok(self.0.lock().unwrap().items.keys().cloned().collect())
+        let state = self.0.lock().unwrap();
+        if state.list_unavailable {
+            return Err(VaultError::Unavailable);
+        }
+        Ok(state.items.keys().cloned().collect())
     }
 
     fn get(&self, name: &str) -> Result<Item, VaultError> {
@@ -99,15 +113,17 @@ impl Vault for FakeVault {
     }
 
     fn supports_set_aside(&self) -> Result<bool, VaultError> {
-        Ok(!self.0.lock().unwrap().old)
+        let mut state = self.0.lock().unwrap();
+        state.capability_checks += 1;
+        Ok(!state.old)
     }
 
     fn set_aside_identity(&self, expected: Option<u64>) -> Result<(), SetAsideError> {
         let mut state = self.0.lock().unwrap();
+        state.questions.push(expected);
         if state.items.get(IDENTITY).map(|row| row.1) != expected {
             return Err(SetAsideError::Conflict);
         }
-        state.questions.push(expected);
         if let Some(refusal) = state.refusal {
             return Err(refusal);
         }
@@ -189,7 +205,7 @@ impl Fixture {
     }
 
     fn prepare_marker(&self) -> PathBuf {
-        self.target(self.plant_old_store()).approve().unwrap()
+        approve(&self.target(self.plant_old_store())).unwrap()
     }
 
     fn restart(&self, after_step: impl FnMut() -> io::Result<()>) -> io::Result<Resume> {
@@ -214,10 +230,27 @@ impl Fixture {
             .unwrap();
     }
 
+    fn put_foreign_identity(&self) -> u64 {
+        let key = DeviceKeypair::generate().unwrap().secret_bytes().unwrap();
+        self.vault.put(IDENTITY, &key, None, true).unwrap()
+    }
+
+    fn assert_not_started(&self) {
+        assert!(Marker::read(&self.dir).unwrap().is_none());
+        assert!(self.db().exists());
+        assert!(self.dir.join("profile-backups/old.json").exists());
+        assert!(self.vault.get(DEVICE_TOKEN).is_ok());
+    }
+
     fn start(&self) -> Arc<FedStore> {
         assert!(Marker::read(&self.dir).unwrap().is_none());
         Arc::new(FedStore::open_for_serving(&self.descriptor()).unwrap())
     }
+}
+
+// For tests of what happens after an already approved question, including resume.
+fn approve(target: &Target) -> Result<PathBuf, Failure> {
+    target.approve(target.prepare()?)
 }
 
 impl Drop for Fixture {
@@ -271,8 +304,9 @@ fn start_anew_saves_both_waiting_states_and_boots_an_ordinary_empty_store() {
             cortexkit_store::acquire_store_lease(&f.descriptor()),
             Err(cortexkit_store::StoreError::Lease(_))
         ));
-        let taken = f.target(store).approve().unwrap();
-        assert_eq!(f.vault.0.lock().unwrap().questions, [other_version]);
+        let taken = approve(&f.target(store)).unwrap();
+        let questions = other_version.map(Some).into_iter().collect::<Vec<_>>();
+        assert_eq!(f.vault.0.lock().unwrap().questions, questions);
         assert!(!taken.exists());
         assert!(f.db().exists());
         #[cfg(unix)]
@@ -442,13 +476,36 @@ fn start_anew_leaves_a_bad_marker_or_duplicate_files_untouched() {
 }
 
 #[test]
+fn start_anew_health_hides_the_absolute_recovery_path() {
+    let f = Fixture::new();
+    let kept = f.prepare_marker();
+    let marker = Marker::read(&f.dir).unwrap().unwrap();
+    let gate = Gate::default();
+    gate.stop(&f.dir, Some(&marker), &io::Error::other("can't save"));
+    let health = gate.blocked().unwrap();
+    assert!(!health.contains(&*f.dir.to_string_lossy()), "{health}");
+    assert!(health.contains(MARKER));
+    assert!(health.contains(kept.file_name().unwrap().to_str().unwrap()));
+    #[cfg(not(windows))]
+    if let Some(home) = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        let dir = home.join(".local/share/cortexkit/callosum");
+        let health = recovery_health(&dir, Some(&marker));
+        assert!(health.contains("~/.local/share/cortexkit/callosum/start-anew.json"));
+    }
+}
+
+#[test]
 fn start_anew_checks_capability_approval_and_version_before_writing_a_marker() {
     let f = Fixture::new();
     let store = f.plant_old_store();
     let target = f.target(store);
+    let version = f.put_foreign_identity();
     f.vault.0.lock().unwrap().old = true;
     assert!(matches!(
-        target.approve(),
+        approve(&target),
         Err(Failure::Vault(SetAsideError::TooOld))
     ));
     assert!(f.vault.0.lock().unwrap().questions.is_empty());
@@ -459,34 +516,32 @@ fn start_anew_checks_capability_approval_and_version_before_writing_a_marker() {
         state.refusal = Some(SetAsideError::ApprovalDeclined);
     }
     assert!(matches!(
-        target.approve(),
+        approve(&target),
         Err(Failure::Vault(SetAsideError::ApprovalDeclined))
     ));
-    assert_eq!(f.vault.0.lock().unwrap().questions, [None]);
+    assert_eq!(f.vault.0.lock().unwrap().questions, [Some(version)]);
     assert!(!f.dir.join(MARKER).exists());
-    let foreign = DeviceKeypair::generate().unwrap().secret_bytes().unwrap();
-    let version = f.vault.put(IDENTITY, &foreign, None, true).unwrap();
     {
         let mut state = f.vault.0.lock().unwrap();
         state.refusal = None;
         state.restore_on_question = Some(f.old_key.secret_bytes().unwrap().to_vec());
     }
     assert!(matches!(
-        target.approve(),
+        approve(&target),
         Err(Failure::Vault(SetAsideError::Conflict))
     ));
-    assert_eq!(f.vault.0.lock().unwrap().questions, [None, Some(version)]);
+    assert_eq!(f.vault.0.lock().unwrap().questions, [Some(version); 2]);
     assert!(!f.dir.join(MARKER).exists());
     assert!(f.db().exists());
     assert_eq!(
         f.vault.get(IDENTITY).unwrap().bytes,
         f.old_key.secret_bytes().unwrap().to_vec()
     );
-    assert!(matches!(target.approve(), Err(Failure::NotNeeded)));
-    assert_eq!(f.vault.0.lock().unwrap().questions, [None, Some(version)]);
+    assert!(matches!(approve(&target), Err(Failure::NotNeeded)));
+    assert_eq!(f.vault.0.lock().unwrap().questions, [Some(version); 2]);
     let version = f.vault.get(IDENTITY).unwrap().version;
     f.vault.delete(IDENTITY, version).unwrap();
-    assert!(target.approve().is_ok());
+    assert!(approve(&target).is_ok());
     assert!(f.dir.join(MARKER).exists());
 }
 
@@ -502,7 +557,7 @@ fn start_anew_requires_listing_evidence_for_a_corrupt_item() {
         let target = f.target(store.clone());
         f.vault.0.lock().unwrap().inaccessible = true;
         assert!(matches!(
-            target.approve(),
+            approve(&target),
             Err(Failure::Vault(SetAsideError::Unavailable))
         ));
         f.vault.0.lock().unwrap().inaccessible = false;
@@ -513,7 +568,7 @@ fn start_anew_requires_listing_evidence_for_a_corrupt_item() {
                 Err(StartupError::Unavailable)
             ));
             assert!(matches!(
-                target.approve(),
+                approve(&target),
                 Err(Failure::Vault(SetAsideError::Unavailable))
             ));
             f.vault.0.lock().unwrap().confirms_corruption = true;
@@ -524,7 +579,7 @@ fn start_anew_requires_listing_evidence_for_a_corrupt_item() {
             SecretSource::load_vault(store, f.vault.clone()),
             Err(StartupError::IdentityMissing)
         ));
-        assert!(target.approve().is_ok());
+        assert!(approve(&target).is_ok());
         assert_eq!(f.vault.0.lock().unwrap().questions, [Some(version)]);
     }
 }
@@ -533,8 +588,7 @@ fn start_anew_requires_listing_evidence_for_a_corrupt_item() {
 fn start_anew_reuses_the_marker_on_repeat_and_does_not_use_a_different_key() {
     let f = Fixture::new();
     let store = f.plant_old_store();
-    f.vault.set_aside_identity(None).unwrap(); // Stopped after approval, before writing the marker.
-    let dest = f.target(store).approve().unwrap();
+    let dest = approve(&f.target(store)).unwrap();
     let original_marker = fs::read(f.dir.join(MARKER)).unwrap();
     let other = DeviceKeypair::generate().unwrap().secret_bytes().unwrap();
     let version = f.vault.put(IDENTITY, &other, None, true).unwrap();
@@ -547,11 +601,8 @@ fn start_anew_reuses_the_marker_on_repeat_and_does_not_use_a_different_key() {
         vault: f.vault.clone(),
         previous: Previous::Marker(Marker::read(&f.dir).unwrap().unwrap(), lease),
     };
-    assert_eq!(target.approve().unwrap(), dest);
-    assert_eq!(
-        f.vault.0.lock().unwrap().questions,
-        [None, None, Some(version)]
-    );
+    assert_eq!(approve(&target).unwrap(), dest);
+    assert_eq!(f.vault.0.lock().unwrap().questions, [Some(version)]);
     drop(target);
     assert_eq!(fs::read(f.dir.join(MARKER)).unwrap(), original_marker);
     assert_eq!(f.restart(|| Ok(())).unwrap(), Resume::Ready);
@@ -560,25 +611,62 @@ fn start_anew_reuses_the_marker_on_repeat_and_does_not_use_a_different_key() {
     assert_ne!(&*source.keypair().secret_bytes().unwrap(), &*other);
 }
 
+async fn start_harness(
+    handler: crate::FedModuleHandler,
+    answers: impl IntoIterator<Item = OperatorAnswer>,
+) -> ModuleHarness {
+    let state = handler.state.clone();
+    ModuleHarness::start(
+        |handle| {
+            assert!(state.module_handle.set(handle).is_ok());
+            handler
+        },
+        answers,
+    )
+    .await
+}
+
+fn bind(channel: u16, principal: Principal) -> RouteBindRequest {
+    RouteBindRequest::new(
+        RouteHandle::detached(channel, 3),
+        RouteTarget::ManagementSurface {
+            module_id: "callosum".into(),
+        },
+        BindIdentity::new("test", "test"),
+    )
+    .with_principal(principal)
+}
+
+fn request_body(method: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({"method":method,"params":{}})).unwrap()
+}
+
+async fn read_reply(module: &mut ModuleHarness, route: RouteHandle, corr: u64) -> Frame {
+    timeout(HANG_GUARD, module.read_reply(route, corr))
+        .await
+        .expect("management reply within hang guard")
+}
+
+async fn call(
+    module: &mut ModuleHarness,
+    route: RouteHandle,
+    method: &str,
+) -> (FrameType, serde_json::Value) {
+    let corr = module.send_request(route, request_body(method)).await;
+    let reply = read_reply(module, route, corr).await;
+    (
+        reply.header.ty,
+        serde_json::from_slice(&reply.body).unwrap(),
+    )
+}
+
 #[tokio::test]
 async fn start_anew_dispatch_checks_direct_and_blocks_all_other_operations() {
-    use subc_client_rs::{test_support::ModuleHarness, RouteBindRequest, RouteHandle};
-    use subc_protocol::{BindIdentity, FrameType, Principal, RouteTarget};
     let f = Fixture::new();
     let handler = crate::tests::test_handler();
     let state = handler.state.clone();
     let gate = handler.state.start_anew.clone();
-    let mut module = ModuleHarness::start(|_| handler, Vec::new()).await;
-    let bind = |channel, principal| {
-        RouteBindRequest::new(
-            RouteHandle::detached(channel, 3),
-            RouteTarget::ManagementSurface {
-                module_id: "callosum".into(),
-            },
-            BindIdentity::new("test", "test"),
-        )
-        .with_principal(principal)
-    };
+    let mut module = start_harness(handler, [OperatorAnswer::Confirmed]).await;
     let direct = module.bind_route(bind(8, Principal::Direct)).await;
     let other = module
         .bind_route(bind(
@@ -588,26 +676,22 @@ async fn start_anew_dispatch_checks_direct_and_blocks_all_other_operations() {
             },
         ))
         .await;
-    async fn call(
-        module: &mut ModuleHarness,
-        route: RouteHandle,
-        method: &str,
-    ) -> (FrameType, serde_json::Value) {
-        let body = serde_json::to_vec(&serde_json::json!({"method":method,"params":{}})).unwrap();
-        let corr = module.send_request(route, body).await;
-        let reply = module.read_reply(route, corr).await;
-        (
-            reply.header.ty,
-            serde_json::from_slice(&reply.body).unwrap(),
-        )
-    }
     let op = fed_module::START_ANEW_OPERATION;
     assert_eq!(
         call(&mut module, direct, op).await.1["code"],
         "fed_start_anew_not_needed"
     );
     *gate.target.lock().unwrap() = Some(Arc::new(f.target(f.plant_old_store())));
+    f.vault.0.lock().unwrap().old = true;
     let manifest = crate::local_manifest("callosum");
+    assert!(manifest
+        .confirm_operations
+        .unwrap()
+        .iter()
+        .any(|name| name == op));
+    assert!(manifest
+        .routine_operations
+        .is_none_or(|ops| ops.iter().all(|name| name != op)));
     for role in manifest.provides {
         if let subc_protocol::manifest::ProviderRole::ManagementSurface { operations, .. } = role {
             for operation in operations {
@@ -631,7 +715,160 @@ async fn start_anew_dispatch_checks_direct_and_blocks_all_other_operations() {
     assert_eq!(kind, FrameType::Response);
     assert_eq!(reply["state"], "starting_anew");
     assert_eq!(reply["restart_needed"], true);
-    assert_eq!(f.vault.0.lock().unwrap().questions, [None]);
+    {
+        let mut asked = module.confirm_requests();
+        let (_, question) = asked.next().expect("ask the caller");
+        assert_eq!(
+            (question.route_channel, question.route_epoch),
+            (direct.channel, direct.epoch)
+        );
+        assert_eq!(question.operation.as_deref(), Some(op));
+        assert_eq!(
+            question.summary,
+            "Give this computer a new identity in Connected Devices? Every pairing on it ends."
+        );
+        assert!(asked.next().is_none());
+    }
+    assert!(Marker::read(&f.dir).unwrap().is_some());
+    {
+        let vault = f.vault.0.lock().unwrap();
+        assert!(vault.questions.is_empty());
+        assert_eq!(vault.capability_checks, 0);
+    }
+    state.registration_teardown.finished.cancel();
+    module.shutdown().await;
+}
+
+#[tokio::test]
+async fn start_anew_rechecks_absence_and_listing_before_writing_a_marker() {
+    let f = Fixture::new();
+    let gate = Arc::new(Gate::default());
+    *gate.target.lock().unwrap() = Some(Arc::new(f.target(f.plant_old_store())));
+    let params = serde_json::json!({"params": {}});
+    f.vault.0.lock().unwrap().list_unavailable = true;
+    let refused = gate
+        .serve_request(
+            Some(&Principal::Direct),
+            &params,
+            None,
+            std::future::pending(),
+            || async { panic!("a vault that won't list its items must not lead to a question") },
+        )
+        .await;
+    assert!(
+        matches!(refused, HandlerOutcome::Error { code, .. } if code == "fed_start_anew_vault_unavailable")
+    );
+    f.assert_not_started();
+    f.vault.0.lock().unwrap().list_unavailable = false;
+
+    let put_foreign: fn(&Fixture) = |f| {
+        f.put_foreign_identity();
+    };
+    for (while_asked, code) in [
+        (put_foreign, "module_secret_version_conflict"),
+        (Fixture::restore_old_key, "fed_start_anew_not_needed"),
+        (
+            |f: &Fixture| f.vault.0.lock().unwrap().list_unavailable = true,
+            "fed_start_anew_vault_unavailable",
+        ),
+    ] {
+        let refused = gate
+            .serve_request(
+                Some(&Principal::Direct),
+                &params,
+                None,
+                std::future::pending(),
+                || async {
+                    while_asked(&f);
+                    Ok(())
+                },
+            )
+            .await;
+        assert!(
+            matches!(refused, HandlerOutcome::Error { code: actual, .. } if actual == code),
+            "expected {code}"
+        );
+        f.assert_not_started();
+        f.vault.0.lock().unwrap().list_unavailable = false;
+        if let Ok(item) = f.vault.get(IDENTITY) {
+            f.vault.delete(IDENTITY, item.version).unwrap();
+        }
+    }
+    let approved = gate
+        .serve_request(
+            Some(&Principal::Direct),
+            &params,
+            None,
+            std::future::pending(),
+            || std::future::ready(Ok(())),
+        )
+        .await;
+    assert!(matches!(approved, HandlerOutcome::Response(_)));
+    assert!(Marker::read(&f.dir).unwrap().is_some());
+    assert!(f.vault.0.lock().unwrap().questions.is_empty());
+}
+
+#[tokio::test]
+async fn start_anew_cancel_during_question_withdraws_it_and_allows_a_retry() {
+    let f = Fixture::new();
+    let handler = crate::tests::test_handler();
+    let state = handler.state.clone();
+    let gate = handler.state.start_anew.clone();
+    *gate.target.lock().unwrap() = Some(Arc::new(f.target(f.plant_old_store())));
+    let mut module = start_harness(
+        handler,
+        [OperatorAnswer::NoAnswer, OperatorAnswer::Confirmed],
+    )
+    .await;
+    let first = module.bind_route(bind(8, Principal::Direct)).await;
+    let second = module.bind_route(bind(9, Principal::Direct)).await;
+    let op = fed_module::START_ANEW_OPERATION;
+    let corr = module.send_request(first, request_body(op)).await;
+    let question_corr = timeout(HANG_GUARD, async {
+        loop {
+            module.next_frame().await.expect("module still serving");
+            if let Some((corr, _)) = module.confirm_requests().next() {
+                break corr;
+            }
+        }
+    })
+    .await
+    .expect("question reached the caller");
+    assert_eq!(
+        call(&mut module, second, op).await.1["code"],
+        "fed_start_anew_busy"
+    );
+    f.assert_not_started();
+    module.cancel_request(first, corr).await;
+    timeout(HANG_GUARD, async {
+        loop {
+            let frame = module.next_frame().await.expect("module still serving");
+            if frame.header.ty == FrameType::Cancel
+                && frame.header.channel == 0
+                && frame.header.corr == question_corr
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("question was withdrawn");
+    drop(
+        timeout(HANG_GUARD, gate.command.lock())
+            .await
+            .expect("the gate reopened"),
+    );
+    f.assert_not_started();
+    let (kind, reply) = call(&mut module, second, op).await;
+    assert_eq!(kind, FrameType::Response);
+    assert_eq!(reply["state"], "starting_anew");
+    let channels: Vec<_> = module
+        .confirm_requests()
+        .map(|(_, question)| question.route_channel)
+        .collect();
+    assert_eq!(channels, [first.channel, second.channel]);
+    assert!(Marker::read(&f.dir).unwrap().is_some());
+    assert!(f.vault.0.lock().unwrap().questions.is_empty());
     state.registration_teardown.finished.cancel();
     module.shutdown().await;
 }
@@ -640,19 +877,16 @@ async fn start_anew_dispatch_checks_direct_and_blocks_all_other_operations() {
 /// of that moment, because a reader offers the step only in two health states.
 #[tokio::test]
 async fn start_anew_samples_match_production() {
-    use subc_client_rs::{test_support::ModuleHarness, RouteBindRequest, RouteHandle};
-    use subc_protocol::{BindIdentity, FrameType, Principal, RouteTarget};
-
     type Prepare = fn(&Fixture);
     let nothing: Prepare = |_| {};
-    let refuse = |refusal| move |f: &Fixture| f.vault.0.lock().unwrap().refusal = Some(refusal);
     let mut cases = Vec::new();
     let mut record = async |id: &str,
                             waiting: bool,
                             principal: Principal,
                             params: serde_json::Value,
                             prepare: &dyn Fn(&Fixture),
-                            busy: bool| {
+                            busy: bool,
+                            answer: Option<OperatorAnswer>| {
         let f = Fixture::new();
         let store = f.plant_old_store();
         prepare(&f);
@@ -670,25 +904,46 @@ async fn start_anew_samples_match_production() {
         let health = subc_client_rs::ModuleHandler::health_answer(&handler).await;
         let health = serde_json::to_value(&health).unwrap();
         let _busy = busy.then(|| state.start_anew.command.clone().try_lock_owned().unwrap());
-        let mut module = ModuleHarness::start(|_| handler, Vec::new()).await;
+        let expected_questions = usize::from(answer.is_some());
+        let mut module = start_harness(handler, answer).await;
         let caller = serde_json::to_value(&principal).unwrap();
-        let target = RouteTarget::ManagementSurface {
-            module_id: "callosum".into(),
-        };
-        let request = RouteBindRequest::new(
-            RouteHandle::detached(8, 3),
-            target,
-            BindIdentity::new("test", "test"),
-        )
-        .with_principal(principal);
-        let route = module.bind_route(request).await;
+        let route = module.bind_route(bind(8, principal)).await;
         let request =
             serde_json::json!({"method": fed_module::START_ANEW_OPERATION, "params": params});
         let corr = module
             .send_request(route, serde_json::to_vec(&request).unwrap())
             .await;
-        let answer = module.read_reply(route, corr).await;
+        let answer = read_reply(&mut module, route, corr).await;
+        assert_eq!(
+            module.confirm_requests().count(),
+            expected_questions,
+            "{id}"
+        );
+        if expected_questions > 0 {
+            let vault = f.vault.0.lock().unwrap();
+            assert!(vault.questions.is_empty(), "{id}");
+            assert_eq!(vault.capability_checks, 0, "{id}");
+        }
         let mut body: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+        if id == "could_not_ask" {
+            let version = f.vault.get(IDENTITY).unwrap().version;
+            assert_eq!(
+                body["detail"],
+                serde_json::json!({"expected_version": version})
+            );
+            f.assert_not_started();
+        }
+        if let Some((code, message)) = match id {
+            "operator_declined" => Some(("approval_declined", "You declined. No change was made.")),
+            "operator_could_not_ask" => Some(("approval_unavailable", "This computer can't ask whether it's you yet. Run ck setup operator-prompt, then try again. No change was made.")),
+            _ => None,
+        } {
+            assert_eq!(answer.header.ty, FrameType::Error, "{id}");
+            assert_eq!(body["code"], code, "{id}");
+            assert_eq!(body["message"], message, "{id}");
+            assert!(body.get("detail").is_none(), "{id}");
+            f.assert_not_started();
+        }
         // The real folder is a temporary one of this test, and its name holds the date.
         if let Some(kept_in) = body.get_mut("kept_in") {
             let folder = PathBuf::from(kept_in.as_str().unwrap());
@@ -722,8 +977,7 @@ async fn start_anew_samples_match_production() {
     let direct = || Principal::Direct;
     let none = || serde_json::json!({});
     let foreign = |f: &Fixture| {
-        let key = DeviceKeypair::generate().unwrap().secret_bytes().unwrap();
-        f.vault.put(IDENTITY, &key, None, true).unwrap();
+        f.put_foreign_identity();
     };
     record(
         "starting_anew_restart_by_hand",
@@ -732,6 +986,7 @@ async fn start_anew_samples_match_production() {
         none(),
         &nothing,
         false,
+        Some(OperatorAnswer::Confirmed),
     )
     .await;
     record(
@@ -741,9 +996,10 @@ async fn start_anew_samples_match_production() {
         none(),
         &foreign,
         false,
+        None,
     )
     .await;
-    record("not_needed", false, direct(), none(), &nothing, false).await;
+    record("not_needed", false, direct(), none(), &nothing, false, None).await;
     record(
         "identity_came_back",
         true,
@@ -751,9 +1007,10 @@ async fn start_anew_samples_match_production() {
         none(),
         &Fixture::restore_old_key,
         false,
+        None,
     )
     .await;
-    record("busy", true, direct(), none(), &nothing, true).await;
+    record("busy", true, direct(), none(), &nothing, true, None).await;
     for (id, refusal) in [
         ("declined", SetAsideError::ApprovalDeclined),
         ("could_not_ask", SetAsideError::ApprovalUnavailable),
@@ -762,18 +1019,77 @@ async fn start_anew_samples_match_production() {
         ("vault_protected", SetAsideError::Protected),
         ("vault_unavailable", SetAsideError::Unavailable),
     ] {
-        record(id, true, direct(), none(), &refuse(refusal), false).await;
+        let refuse = |f: &Fixture| {
+            foreign(f);
+            f.vault.0.lock().unwrap().refusal = Some(refusal);
+        };
+        record(id, true, direct(), none(), &refuse, false, None).await;
     }
     let old = |f: &Fixture| f.vault.0.lock().unwrap().old = true;
-    record("vault_too_old", true, direct(), none(), &old, false).await;
+    let old_with_item = |f: &Fixture| {
+        foreign(f);
+        old(f);
+    };
+    record(
+        "vault_too_old",
+        true,
+        direct(),
+        none(),
+        &old_with_item,
+        false,
+        None,
+    )
+    .await;
     let blocked = |f: &Fixture| fs::write(f.dir.join(MARKER), "left over").unwrap();
-    record("save_failed", true, direct(), none(), &blocked, false).await;
+    record(
+        "save_failed",
+        true,
+        direct(),
+        none(),
+        &blocked,
+        false,
+        Some(OperatorAnswer::Confirmed),
+    )
+    .await;
     let params = serde_json::json!({"force": true});
-    record("bad_request", true, direct(), params, &nothing, false).await;
+    record("bad_request", true, direct(), params, &nothing, false, None).await;
     let module = Principal::Reserved {
         module_id: "prefrontal".into(),
     };
-    record("not_authorized", true, module, none(), &nothing, false).await;
+    record(
+        "not_authorized",
+        true,
+        module,
+        none(),
+        &nothing,
+        false,
+        None,
+    )
+    .await;
+    for (id, refusal, reason) in [
+        ("operator_declined", OperatorRefusal::Declined, "declined"),
+        (
+            "operator_could_not_ask",
+            OperatorRefusal::PresenceUnavailable,
+            "operator_prompt_setup_required",
+        ),
+    ] {
+        let answer = OperatorAnswer::Refused {
+            refusal,
+            reason: reason.into(),
+        };
+        record(id, true, direct(), none(), &nothing, false, Some(answer)).await;
+    }
+    record(
+        "starting_anew_absent_with_old_vault",
+        true,
+        direct(),
+        none(),
+        &old,
+        false,
+        Some(OperatorAnswer::Confirmed),
+    )
+    .await;
     drop(record);
     // No service runs in this test that could restart the module. With one, the
     // reply is the same without the request to restart it by hand.
@@ -783,21 +1099,21 @@ async fn start_anew_samples_match_production() {
     restarted["reply"] = reply(&kept_in, true);
     cases.insert(0, restarted);
 
-    let samples = serde_json::json!({"version": "start-anew-v1", "cases": cases});
+    let samples = serde_json::json!({"version": "start-anew-v2", "cases": cases});
     let bytes = format!("{}\n", serde_json::to_string_pretty(&samples).unwrap());
     let sums = format!(
         "{:x}  cases.json\n",
         <sha2::Sha256 as sha2::Digest>::digest(bytes.as_bytes())
     );
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    if let Some(output) = std::env::var_os("START_ANEW_V1_VECTOR_OUTPUT") {
+    if let Some(output) = std::env::var_os("START_ANEW_V2_VECTOR_OUTPUT") {
         let directory = repository.join(output);
         fs::create_dir_all(&directory).unwrap();
         fs::write(directory.join("cases.json"), &bytes).unwrap();
         fs::write(directory.join("SHA256SUMS"), &sums).unwrap();
         return;
     }
-    let published = repository.join("test-vectors/start-anew-v1");
+    let published = repository.join("test-vectors/start-anew-v2");
     let read = |name: &str| fs::read_to_string(published.join(name)).unwrap();
     assert_eq!(read("cases.json"), bytes);
     assert_eq!(read("SHA256SUMS"), sums);

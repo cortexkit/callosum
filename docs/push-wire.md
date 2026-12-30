@@ -2867,8 +2867,15 @@ federated. It can run only while startup is waiting with `identity_missing` or
 In that waiting state only this operation is served on the management surface.
 Other operations return `fed_not_ready`.
 
-The vault must provide `module-secret-set-aside/v1`. The vault verifies the
-person and checks the item's version. A refusal leaves the store in place.
+If the vault has no identity item, Connected Devices asks on the caller's route
+for `callosum.start_anew` using `start_as_new_computer` with no values. Leaving
+while that question is open cancels the request. After a yes, it verifies that
+the vault still has no identity item before writing the marker; the vault must
+list its items successfully before and after the question. This path does not
+require `module-secret-set-aside/v1`. If the item is present and does not match
+the store's identity (or cannot be decoded), the vault must provide that
+capability, verifies the person itself, and checks the item's version. The vault
+approval continues if the caller leaves. A refusal leaves the store in place.
 On success the reply is `{"state":"starting_anew","kept_in":"<folder>"}`, with
 the full path of the folder that will hold the old files. If
 the service does not schedule an automatic restart, the reply also has
@@ -2876,18 +2883,30 @@ the service does not schedule an automatic restart, the reply also has
 the old files before opening the new store. If the correct identity comes
 back before the saved files are committed, the restart puts the old files back.
 Every answer is recorded in
-[`start-anew-v1`](../test-vectors/start-anew-v1/README.md).
+[`start-anew-v2`](../test-vectors/start-anew-v2/README.md).
 
 | Error | When |
 | --- | --- |
 | `fed_not_authorized` | Any caller other than the direct one. |
 | `fed_bad_request` | `params` isn't `{}`. |
 | `fed_start_anew_not_needed` | This computer still has its identity, or it's back. |
-| `fed_start_anew_busy` | Another call is still running, for example while the vault asks the person. |
-| `fed_start_anew_vault_upgrade_required` | The vault doesn't have the capability. |
+| `fed_start_anew_busy` | Another call is still running, for example while the person is asked. |
+| `fed_start_anew_vault_upgrade_required` | The item is present but the vault doesn't have the capability. |
 | `fed_start_anew_vault_unavailable` | The vault didn't answer, or it couldn't read the item now. |
 | `fed_start_anew_save_failed` | Connected Devices couldn't write what it needs for the restart. The vault may have put the old item aside already; calling again is safe. |
-| `module_secret_version_conflict`, `module_secret_limit`, `module_secret_protected`, `approval_declined`, `approval_unavailable` | The vault's own refusals, passed on with a message of Connected Devices. |
+| `module_secret_version_conflict` | The identity item changed or another identity appeared while the person was asked. |
+| `module_secret_limit`, `module_secret_protected` | The vault couldn't put the item aside. |
+| `approval_declined`, `approval_unavailable` | The person declined (including a recent decline), or the question couldn't be asked or answered. |
+| `fed_operator_app_only` | The safety level allows this change only from the Alfonso app. |
+
+If the vault could not ask about setting aside a present item,
+`approval_unavailable` carries `detail: {"expected_version": <n>}`. This is the
+version the vault was asked to set aside, not an approval. A terminal caller can
+ask the vault directly with `ck auth module-secret set-aside --module callosum
+--name identity --expected-version <n> --json` (Credential Vault 0.12.0 or later).
+If that succeeds, the caller sends `callosum.start_anew` again; a missing item
+still requires Connected Devices to ask its own question. Refusals of that
+question do not carry `expected_version`.
 
 ## Local access change setting
 
@@ -7324,6 +7343,7 @@ the test-vector set that publishes them.
 | `computer-pairing-ops-v13` | A computer isn't paired with its own copy any more: `callosum.pairing_computer_watch` ends as `failed` with `machine_already_paired` and the new member `this_computer: true`. Before, the two were paired and one was missing from the list of computers. Readers ignore members that they don't know. |
 | `computer-pairing-ops-v16` | `callosum.pairing_computer_watch` can include `peer_still_paired: true` while the window waits. Readers that do not know the member ignore it as before. |
 | `start-anew-v1` | `callosum.start_anew` is new. |
+| `start-anew-v2` | `callosum.start_anew` asks on the caller's route when the vault has no identity item. |
 | `device-approval-ops-v1.8` | One request that callosum can't read no longer makes the whole list fail. `callosum.device_approvals_read` and `callosum.device_approvals_watch` have the optional member `unreadable`, the number of such requests, and an answer to one is refused with the new `detail.reason` `unreadable`. Readers ignore members that they don't know, so they show the requests that can be read. |
 | `presence-marks-v1` | Added the optional member `marks` of `callosum.presence_watch`, announced by the hello feature `presence-marks-v1`: `{"replayed":true}` after the last replayed request, and `remaining_ms` in every request notice. A watch without the member keeps its bytes. |
 | `presence-words-v1` | Adds the optional member `words` of `callosum.presence_watch` for display phrases alongside `summary`. Announced from 0.1.8 on. |

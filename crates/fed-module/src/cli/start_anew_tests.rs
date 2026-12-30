@@ -8,21 +8,25 @@ struct Fake {
 }
 
 impl StartOps for Fake {
-    async fn request(&self) -> Result<serde_json::Value, CliError> {
+    async fn request(&self) -> Result<serde_json::Value, ErrorBody> {
         self.calls.set(self.calls.get() + 1);
         self.request
             .clone()
-            .ok_or_else(|| CliError::new(EXIT_FAILURE, "You didn't approve starting over."))
+            .ok_or_else(|| ErrorBody::new("approval_declined", "You didn't approve starting over."))
     }
 
     async fn healthy(&self) -> bool {
         self.probes.set(self.probes.get() + 1);
         self.probes.get() == 3
     }
+
+    fn terminal_ck(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn start_anew_prints_before_call_and_waits_only_for_an_automatic_restart() {
+async fn start_anew_prints_only_after_approval_and_waits_only_for_an_automatic_restart() {
     for manual in [None, Some(true), Some(false)] {
         let ops = Fake {
             request: manual.map(|manual| serde_json::json!({"state":"starting_anew", "kept_in":"before-2026-12-30", "restart_needed":manual})),
@@ -30,10 +34,7 @@ async fn start_anew_prints_before_call_and_waits_only_for_an_automatic_restart()
         };
         let mut output = Vec::new();
         let result = run_command(&ops, |line| {
-            if output.is_empty() {
-                assert_eq!(ops.calls.get(), 0);
-                assert_eq!(line, WARNING);
-            }
+            assert_eq!(ops.calls.get(), 1);
             output.push(line.to_owned());
             Ok(())
         })
@@ -46,7 +47,7 @@ async fn start_anew_prints_before_call_and_waits_only_for_an_automatic_restart()
                     result.unwrap_err().message,
                     "You didn't approve starting over."
                 );
-                assert_eq!(output, WARNING);
+                assert!(output.is_empty());
                 assert_eq!(ops.probes.get(), 0);
             }
             Some(true) => {
@@ -69,6 +70,150 @@ async fn start_anew_prints_before_call_and_waits_only_for_an_automatic_restart()
                 }
                 assert_eq!(ops.probes.get(), 3);
             }
+        }
+    }
+}
+
+// The fake executable uses a Unix shell script, like the installed-program fixtures.
+#[cfg(unix)]
+#[tokio::test]
+async fn start_anew_uses_the_terminal_vault_once_only_for_a_versioned_refusal() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    const UNAVAILABLE: &str = "Couldn't verify it's you. Try again.";
+    struct FakeTerminal {
+        calls: Cell<usize>,
+        ck: Option<PathBuf>,
+        version: Option<u64>,
+        retry_refused: bool,
+    }
+    impl StartOps for FakeTerminal {
+        async fn request(&self) -> Result<Value, ErrorBody> {
+            let calls = self.calls.get() + 1;
+            self.calls.set(calls);
+            if calls == 2 && !self.retry_refused {
+                return Ok(
+                    serde_json::json!({"state":"starting_anew", "kept_in":"before-2026-12-30", "restart_needed":true}),
+                );
+            }
+            let error = ErrorBody::new("approval_unavailable", UNAVAILABLE);
+            Err(match self.version {
+                Some(version) => {
+                    error.with_detail(serde_json::json!({"expected_version": version}))
+                }
+                None => error,
+            })
+        }
+
+        async fn healthy(&self) -> bool {
+            panic!("the reply asks for a manual restart")
+        }
+
+        fn terminal_ck(&self) -> Option<PathBuf> {
+            self.ck.clone()
+        }
+    }
+
+    let dir = crate::store::TestDir::new("start-anew-ck");
+    let ck = dir.join("ck");
+    let invoked = dir.join("invoked");
+    let yes = r#"{"set_aside":"identity.before-1"}"#;
+    for (terminal, version, status, stdout, retry_refused, expected_error) in [
+        (true, Some(21), 0, yes, false, None),
+        (true, Some(21), 0, yes, true, Some(UNAVAILABLE)),
+        (false, Some(21), 0, yes, false, Some(UNAVAILABLE)),
+        (true, None, 0, yes, false, Some(UNAVAILABLE)),
+        (
+            true,
+            Some(21),
+            7,
+            r#"{"error":{"code":"approval_declined","class":"permanent"}}"#,
+            false,
+            Some("You didn't approve starting over."),
+        ),
+        (
+            true,
+            Some(21),
+            8,
+            r#"{"error":{"code":"approval_unavailable","class":"transient"}}"#,
+            false,
+            Some(UNAVAILABLE),
+        ),
+        (
+            true,
+            Some(21),
+            1,
+            r#"{"error":{"code":"module_secret_version_conflict","class":"permanent"}}"#,
+            false,
+            Some("This computer's identity changed. Try again."),
+        ),
+        (
+            true,
+            Some(21),
+            1,
+            r#"{"error":{"code":"module_secret_protected","class":"permanent"}}"#,
+            false,
+            Some("The Credential Vault couldn't set this computer's identity aside."),
+        ),
+        (
+            true,
+            Some(21),
+            2,
+            "",
+            false,
+            Some(
+                "Couldn't verify it's you. Try again. Update the Credential Vault, then try again.",
+            ),
+        ),
+        (
+            true,
+            Some(21),
+            0,
+            r#"{"set_aside":"identity"}"#,
+            false,
+            Some(UNAVAILABLE),
+        ),
+    ] {
+        let _ = fs::remove_file(&invoked);
+        fs::write(&ck, format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$(dirname \"$0\")/invoked\"\nprintf '%s\\n' '{stdout}'\nexit {status}\n"
+        )).unwrap();
+        fs::set_permissions(&ck, fs::Permissions::from_mode(0o700)).unwrap();
+        let ops = FakeTerminal {
+            calls: Cell::new(0),
+            ck: terminal.then(|| ck.clone()),
+            version,
+            retry_refused,
+        };
+        let mut lines = Vec::new();
+        let result = run_command(&ops, |line| {
+            if lines.is_empty() {
+                assert_eq!(ops.calls.get(), 1, "announce before asking again");
+            }
+            lines.push(line.to_owned());
+            Ok(())
+        })
+        .await;
+        assert_eq!(
+            result.err().as_ref().map(|error| error.message.as_str()),
+            expected_error,
+            "{status}: {stdout}"
+        );
+        let used_child = terminal && version.is_some();
+        if used_child {
+            assert_eq!(fs::read_to_string(&invoked).unwrap(), "auth\nmodule-secret\nset-aside\n--module\ncallosum\n--name\nidentity\n--expected-version\n21\n--json\n");
+        } else {
+            assert!(!invoked.exists());
+        }
+        let retried = used_child && status == 0 && stdout == yes;
+        assert_eq!(ops.calls.get(), if retried { 2 } else { 1 });
+        if retried {
+            assert_eq!(
+                lines[0],
+                "The identity was put aside. One more confirmation follows."
+            );
+        } else {
+            assert!(lines.is_empty());
         }
     }
 }

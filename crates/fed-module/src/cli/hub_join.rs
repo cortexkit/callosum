@@ -26,7 +26,7 @@ const STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// The service's `ck`, where its own menu looks for it. Never the one in
 /// `PATH`, which can belong to another installation.
-fn installed_ck(data: &Path) -> Option<PathBuf> {
+pub(super) fn installed_ck(data: &Path) -> Option<PathBuf> {
     let name = format!("ck{}", std::env::consts::EXE_SUFFIX);
     ["cmd", "bin"]
         .into_iter()
