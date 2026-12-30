@@ -90,6 +90,7 @@ fn help_at_every_command_level_without_a_store() {
                 "vault-hold",
                 "use-shared-permissions",
                 "keep-as-new",
+                "start-anew",
                 "withdraw",
                 "links your computers, your phones and Alfonso",
                 "ck account login --pair",
@@ -105,6 +106,14 @@ fn help_at_every_command_level_without_a_store() {
         (
             "keep-as-new",
             &["Keep this computer as a new one", "verify it's you"],
+        ),
+        (
+            "start-anew",
+            &[
+                "identity is missing",
+                "asks whether it's you",
+                "old files are kept",
+            ],
         ),
         (
             "devices",
@@ -565,6 +574,7 @@ fn argument_errors_name_the_problem_and_point_to_level_help() {
         (&["unpair"], "<device>", " unpair"),
         (&["unpair", "Box", "--bogus"], "--bogus", " unpair"),
         (&["keep-as-new", "--bogus"], "--bogus", " keep-as-new"),
+        (&["start-anew", "--bogus"], "--bogus", " start-anew"),
         (&["trust", "export", "--bogus"], "--bogus", " trust export"),
         (
             &["trust", "import", "trust.json"],

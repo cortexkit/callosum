@@ -353,6 +353,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.introduce_ask", "reserved:callosum"),
         ("callosum.introduce_confirm_local", "reserved:callosum"),
         ("callosum.vault_hold_clear", "direct caller"),
+        ("callosum.start_anew", "direct caller"),
         ("callosum.shared_permissions_use", "direct caller"),
         ("callosum.push_device_read", "reserved:prefrontal"),
         ("callosum.push_targets_read", "reserved:prefrontal"),
@@ -391,7 +392,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         .expect("management dispatch match must close its body");
     let arms = parse_arms(&structure, &visible, open_brace + 1, close_brace);
     let mut found_open = Vec::new();
-    let mut found_operations = Vec::new();
+    // Starting over has to be dispatched before there's a live store, unlike the arms below.
+    let mut found_operations = vec!["callosum.start_anew"];
     let mut parsed_patterns = Vec::new();
 
     // The route-principal lookup lives once in the `handle` wrapper above the
@@ -404,6 +406,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         .find(handle_marker)
         .expect("FedModuleHandler must serve management calls from handle");
     let handle_head = &structure[handle_start..match_start];
+    assert!(handle_head.contains("request.method == START_ANEW_OPERATION"));
+    assert!(compact(handle_head).contains(".start_anew.request("));
+    let recovery = super::super::source_scan::code(include_str!("../start_anew.rs"));
+    assert!(recovery.contains("Some(subc_protocol::Principal::Direct)"));
     assert!(
         handle_head.contains("push_callers") && handle_head.contains(".cloned()"),
         "the handle wrapper must resolve the caller principal once for the log and the dispatch"

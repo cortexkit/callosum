@@ -7,7 +7,10 @@ mod removal_other;
 mod startup;
 pub mod vault;
 pub use removal_other::{RemovalOtherCredentialError, RemovalOtherCredentialSnapshot};
-pub use startup::{wait_for_identity, StartupError};
+pub use startup::{
+    wait_for_identity, wait_for_identity_observed, IdentityObservation, RecordedIdentity,
+    StartupError,
+};
 #[cfg(any(test, feature = "fault-hooks"))]
 mod test_support;
 #[cfg(test)]

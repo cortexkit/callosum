@@ -2832,17 +2832,33 @@ The nullable `identity_error` metric carries only four fixed safe strings:
 - `identity_of_another_computer`: the vault has an identity, but not this computer's.
   Either of its two keys can differ. Health is Failing.
 
-In the last two states callosum stays registered, creates nothing and serves only
-health. It looks again every five seconds and goes on by itself once the vault has this
-computer's identity again. A reader that doesn't know the two strings can treat them as
-any other value that isn't `null`.
+In the last two states callosum stays registered and waits. It looks again every
+five seconds and goes on by itself once the vault has this computer's identity
+again. A reader that doesn't know the two strings can treat them as any other
+value that isn't `null`.
 
 The metric is `null` after vault-backed identity startup succeeds. It never
 contains a path, key, token, vault error text or version taken from a response.
 Consumers must not use it for authorization; older builds omit it. Missing items
 are not evidence that the vault is old: a successful module-secret list is
-required before any put, and a recorded public identity with no vault identity
-is never replaced.
+required before any put, and ordinary startup never replaces a recorded public
+identity with no corresponding vault identity.
+
+### Start as a new computer: `callosum.start_anew`
+
+This local mutation takes `{}` and accepts only a Direct caller. It is never
+federated. It can run only while startup is waiting with `identity_missing` or
+`identity_of_another_computer`; otherwise it returns `fed_start_anew_not_needed`.
+In that waiting state only this operation is served on the management surface.
+Other operations return `fed_not_ready`.
+
+The vault must provide `module-secret-set-aside/v1`. The vault verifies the
+person and checks the item's version. A refusal leaves the store in place.
+On success the reply is `{"state":"starting_anew","kept_in":"<folder>"}`. If
+the service does not schedule an automatic restart, the reply also has
+`"restart_needed":true`; run `ck module restart callosum`. The restart saves
+the old files before opening the new store. If the correct identity comes
+back before the saved files are committed, the restart puts the old files back.
 
 ## Local access change setting
 
@@ -4780,6 +4796,7 @@ it.
 | `callosum.pairing_candidates_read` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.pairing_candidates_watch` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.unpair` | Direct caller (`ck` terminal app, desktop app) | Never federated |
+| `callosum.start_anew` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.pairing_computer_open` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.pairing_computer_watch` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.pairing_computer_confirm` | Direct caller (`ck` terminal app, desktop app, `ck` commands); `app` only on a stamped trusted-app route | Never federated |

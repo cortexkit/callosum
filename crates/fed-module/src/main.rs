@@ -62,7 +62,8 @@ use fed_module::{
     PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION,
     REMOTE_PROVIDERS_READ_OPERATION, REMOTE_PROVIDERS_WATCH_OPERATION, RENAME_OPERATION,
     REPLACEMENT_KEEP_OPERATION, REPLACEMENT_READ_OPERATION, REPLACEMENT_WATCH_OPERATION,
-    SHARED_PERMISSIONS_USE_OPERATION, SHARING_SET_OPERATION, UNPAIR_OPERATION,
+    SHARED_PERMISSIONS_USE_OPERATION, SHARING_SET_OPERATION, START_ANEW_OPERATION,
+    UNPAIR_OPERATION,
 };
 use fed_module::{device_approvals, devices_read, replacement, trust_management};
 use fed_module::{
@@ -80,6 +81,7 @@ mod push_targets;
 mod recovery_guard_routes;
 mod removal_other_surface;
 mod settings_health;
+mod start_anew;
 use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
 use subc_client_rs::{
@@ -789,6 +791,11 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
+                    name: START_ANEW_OPERATION.to_string(),
+                    description: Some("Starts this computer over if its identity is missing, after verifying it's you; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: REPLACEMENT_READ_OPERATION.to_string(),
                     description: Some("Reads whether this computer was replaced by another computer of its account; any local caller, local only.".into()),
                     kind: ManagementOperationKind::Query,
@@ -979,6 +986,7 @@ enum BootStoreError {
 fn open_boot_store(
     descriptor: &cortexkit_store_types::StorageDescriptor,
     machine_id: Option<&MachineId>,
+    lease: Option<cortexkit_store::StoreLease>,
 ) -> Result<FedStore, BootStoreError> {
     #[cfg(test)]
     if let Some(hook) = BOOT_STORE_OPEN_HOOK
@@ -988,7 +996,7 @@ fn open_boot_store(
     {
         hook();
     }
-    let store = FedStore::open_for_serving(descriptor).map_err(|error| {
+    let store = FedStore::open_for_serving_with_lease(descriptor, lease).map_err(|error| {
         let message = format!("store open: {error}");
         if error.is_damaged() {
             BootStoreError::Damaged(message)
@@ -1031,9 +1039,10 @@ fn open_boot_store(
 async fn open_boot_store_off_worker(
     descriptor: cortexkit_store_types::StorageDescriptor,
     machine_id: Option<MachineId>,
+    lease: Option<cortexkit_store::StoreLease>,
 ) -> Result<Arc<FedStore>, BootStoreError> {
     run_blocking("boot store setup", move || {
-        open_boot_store(&descriptor, machine_id.as_ref())
+        open_boot_store(&descriptor, machine_id.as_ref(), lease)
     })
     .await
     .map_err(|error| BootStoreError::Other(format!("store open task failed: {error}")))?
@@ -1081,6 +1090,7 @@ async fn run_module(
     let (storage_tx, storage_rx) = tokio::sync::oneshot::channel();
     let handler_state = Arc::new(FedModuleHandlerState {
         settings: Some(Arc::clone(&managed_settings)),
+        start_anew: Default::default(),
         startup_stage: std::sync::Mutex::new(Some((
             "settings",
             "Waiting for Connected Devices settings",
@@ -1140,25 +1150,84 @@ async fn run_module(
     let descriptor: cortexkit_store_types::StorageDescriptor =
         serde_json::from_value(storage_value)
             .map_err(|e| format!("undecodable storage descriptor: {e}"))?;
+    let lease_descriptor = descriptor.clone();
+    let (lease, db, marker) =
+        run_blocking("take store lease before checking for recovery", move || {
+            let lease = cortexkit_store::acquire_store_lease(&lease_descriptor)
+                .map_err(|error| format!("store open: {error}"))?;
+            let cortexkit_store_types::StorageBackend::Sqlite { path } = &lease_descriptor.backend
+            else {
+                return Err("SQLite storage required".to_owned());
+            };
+            let db = std::path::Path::new(path);
+            let dir = db
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let dir = dir
+                .canonicalize()
+                .map_err(|error| format!("resolve store folder: {error}"))?;
+            let db = dir.join(db.file_name().ok_or("the store has no file name")?);
+            let marker = start_anew::Marker::read(&dir);
+            Ok::<_, String>((lease, db, marker))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+    let mut dispatch = None;
+    let lease = match marker {
+        Err(error) => {
+            handler_state.start_anew.stop(
+                db.parent().expect("store path has a folder"),
+                None,
+                &error,
+            );
+            return Ok(Stop::Closed(
+                connection_end.await.unwrap_or(ConnectionEnd::Closed),
+            ));
+        }
+        Ok(Some(marker)) => {
+            handler_state.set_startup_stage(Some(("start_anew", "Starting as a new computer")));
+            let consumer = ConsumerDispatchShared::connect(&connection_file)
+                .await
+                .map_err(|error| format!("consumer connect: {error}"))?;
+            let vault = consumer
+                .secret_vault()
+                .ok_or("module consumer unavailable")?;
+            let lease = Arc::new(lease);
+            tokio::select! {
+                result = start_anew::finish_marked(db.clone(), marker, Arc::clone(&lease), vault, &handler_state.start_anew, &health, &handle) => result?,
+                end = &mut connection_end => return Ok(Stop::Closed(end.unwrap_or(ConnectionEnd::Closed))),
+            }
+            dispatch = Some(consumer);
+            Arc::try_unwrap(lease).map_err(|_| "store recovery still holds the lease")?
+        }
+        Ok(None) => lease,
+    };
+    handler_state.set_startup_stage(Some(("store", "Opening the Connected Devices store")));
     // The store open runs every pending migration, and the two writes after
     // it touch the disk, so all three run on the blocking pool rather than
     // holding an async worker for their duration.
-    let store =
-        match open_boot_store_off_worker(descriptor.clone(), handle.machine_id().cloned()).await {
-            Ok(store) => store,
-            // Stay registered but never ready, so that setup and the other modules go on and the
-            // health answer says what to do. The file stays untouched. Any other failure ends the
-            // start: a store of a newer version or a failed migration must make an update go back.
-            Err(BootStoreError::Damaged(error)) => {
-                tracing::error!(target: "callosum", %error,
+    let store = match open_boot_store_off_worker(
+        descriptor.clone(),
+        handle.machine_id().cloned(),
+        Some(lease),
+    )
+    .await
+    {
+        Ok(store) => store,
+        // Stay registered but never ready, so that setup and the other modules go on and the
+        // health answer says what to do. The file stays untouched. Any other failure ends the
+        // start: a store of a newer version or a failed migration must make an update go back.
+        Err(BootStoreError::Damaged(error)) => {
+            tracing::error!(target: "callosum", %error,
                     "the store is damaged; waiting without serving any device");
-                handler_state.set_startup_stage(Some(STORE_DAMAGED));
-                return Ok(Stop::Closed(
-                    connection_end.await.unwrap_or(ConnectionEnd::Closed),
-                ));
-            }
-            Err(BootStoreError::Other(error)) => return Err(error),
-        };
+            handler_state.set_startup_stage(Some(STORE_DAMAGED));
+            return Ok(Stop::Closed(
+                connection_end.await.unwrap_or(ConnectionEnd::Closed),
+            ));
+        }
+        Err(BootStoreError::Other(error)) => return Err(error),
+    };
     store.install_safety_levels(Arc::new(fed_module::kept_yes::DaemonSafetyLevels {
         handle: handle.clone(),
         connection_file: connection_file.clone(),
@@ -1173,9 +1242,12 @@ async fn run_module(
     let device_key_path = store.data_dir().join("device-key.json");
     // Registration must precede consumer calls: the SDK authenticates them with
     // its registration claim. Only health is available while identity waits.
-    let dispatch = ConsumerDispatchShared::connect(&connection_file)
-        .await
-        .map_err(|e| format!("consumer connect: {e}"))?;
+    let dispatch = match dispatch {
+        Some(dispatch) => dispatch,
+        None => ConsumerDispatchShared::connect(&connection_file)
+            .await
+            .map_err(|e| format!("consumer connect: {e}"))?,
+    };
     let vault = dispatch
         .secret_vault()
         .ok_or("module consumer unavailable")?;
@@ -1183,8 +1255,17 @@ async fn run_module(
         "identity",
         "Waiting for the vault to load this computer's identity",
     )));
+    let gate = &handler_state.start_anew;
+    let target = Arc::new(start_anew::Target::from_store(
+        db,
+        Arc::clone(&store),
+        Arc::clone(&vault),
+    ));
     let secrets = tokio::select! {
-        result = fed_module::secret_source::wait_for_identity(device_key_path.clone(), store.clone(), Arc::clone(&vault), health.clone()) => result?,
+        result = fed_module::secret_source::wait_for_identity_observed(
+            device_key_path.clone(), store.clone(), Arc::clone(&vault), health.clone(),
+            &gate.turn, || gate.restart_pending(), |waiting| gate.publish(&handle, waiting.then(|| Arc::clone(&target))),
+        ) => result?,
         end = &mut connection_end => return Ok(Stop::Closed(end.unwrap_or(ConnectionEnd::Closed))),
     };
     handler_state.set_startup_stage(Some((
@@ -2061,6 +2142,7 @@ struct FedModuleHandler {
 
 struct FedModuleHandlerState {
     settings: Option<Arc<ModuleSettings>>,
+    start_anew: Arc<start_anew::Gate>,
     startup_stage: std::sync::Mutex<Option<(&'static str, &'static str)>>,
     consent_served: bool,
     config_consent: std::sync::OnceLock<Arc<fed_module::config_consent::ConsentHandler>>,
@@ -2309,6 +2391,13 @@ impl FedModuleHandler {
             latest.as_ref(),
             may_start,
         );
+        let summary = if let Some(message) = self.state.start_anew.blocked() {
+            status = subc_protocol::session::HealthStatus::Failing;
+            metrics["startup_stage"] = "start_anew".into();
+            Some(message)
+        } else {
+            summary
+        };
         metrics["listen_addr"] =
             serde_json::json!(self.state.held_listen_addr().map(|addr| addr.to_string()));
         // Read-summary rows the store could not commit, and how many reads a
@@ -2470,6 +2559,31 @@ impl ModuleHandler for FedModuleHandler {
                 return outcome_value;
             }};
         }
+        let request = LocalManagementRequest::decode(&body);
+        if let Ok(request) = &request {
+            if request.method == START_ANEW_OPERATION {
+                finish!(
+                    request.method,
+                    self.state
+                        .start_anew
+                        .request(
+                            caller.as_ref(),
+                            &request.value,
+                            self.state.module_handle.get()
+                        )
+                        .await
+                );
+            }
+        }
+        if self.state.start_anew.active() || self.state.start_anew.blocked().is_some() {
+            finish!(
+                request.as_ref().map_or("unknown", |r| r.method.as_str()),
+                HandlerOutcome::Error {
+                    code: "fed_not_ready".into(),
+                    message: "This computer isn't ready yet.".into(),
+                }
+            );
+        }
         let store = self
             .state
             .store
@@ -2487,7 +2601,7 @@ impl ModuleHandler for FedModuleHandler {
             // Account inventory can run without the pairing runtime. Both the
             // inventory and desktop removal check caller and params even while
             // the store or identity is opening.
-            let operation = match LocalManagementRequest::decode(&body) {
+            let operation = match request {
                 Ok(request) if request.method == fed_module::ACCOUNT_DEVICES_READ_OPERATION => {
                     finish!(
                         request.method,
@@ -2533,7 +2647,7 @@ impl ModuleHandler for FedModuleHandler {
                 }
             );
         };
-        let request = match LocalManagementRequest::decode(&body) {
+        let request = match request {
             Ok(request) => request,
             Err(message) => {
                 finish!(
@@ -4761,6 +4875,7 @@ mod tests {
             (PAIRING_CANDIDATES_READ_OPERATION, "query"),
             (PAIRING_CANDIDATES_WATCH_OPERATION, WATCH),
             (UNPAIR_OPERATION, "mutate"),
+            (START_ANEW_OPERATION, "mutate"),
             (REPLACEMENT_READ_OPERATION, "query"),
             (REPLACEMENT_WATCH_OPERATION, WATCH),
             (REPLACEMENT_KEEP_OPERATION, "mutate"),
@@ -5180,6 +5295,7 @@ mod tests {
         });
         let state = Arc::new(FedModuleHandlerState {
             settings: Some(Arc::clone(&settings)),
+            start_anew: Default::default(),
             startup_stage: std::sync::Mutex::new(None),
             consent_served: fed_module::config_consent::CONSENT_V1_SERVED,
             config_consent: std::sync::OnceLock::new(),
@@ -5583,6 +5699,7 @@ mod tests {
         FedModuleHandler {
             state: Arc::new(FedModuleHandlerState {
                 settings: None,
+                start_anew: Default::default(),
                 startup_stage: std::sync::Mutex::new(None),
                 consent_served,
                 config_consent: std::sync::OnceLock::new(),

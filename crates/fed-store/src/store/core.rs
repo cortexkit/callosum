@@ -54,11 +54,21 @@ impl FedStore {
     /// Open and migrate the store without starting a new serving lifetime.
     /// Offline operations must not replace the serving proof boundaries.
     pub fn open(descriptor: &StorageDescriptor) -> Result<Self, StoreError> {
+        Self::open_with_lease(descriptor, None)
+    }
+
+    fn open_with_lease(
+        descriptor: &StorageDescriptor,
+        lease: Option<cortexkit_store::StoreLease>,
+    ) -> Result<Self, StoreError> {
         #[cfg(any(test, feature = "fault-hooks"))]
         if super::migrated_copy::applies() {
             super::migrated_copy::place(descriptor);
         }
-        let store = open_sqlite(descriptor)?;
+        let store = match lease {
+            Some(lease) => lease.open_live(Default::default())?,
+            None => open_sqlite(descriptor)?,
+        };
         #[cfg(any(test, feature = "fault-hooks"))]
         if super::migrated_copy::applies() {
             super::migrated_copy::skip_flushes(&store)?;
@@ -254,7 +264,15 @@ impl FedStore {
     /// If an older copy was put in the store's place, its paired devices are held
     /// here, before anybody can connect (see `instance`).
     pub fn open_for_serving(descriptor: &StorageDescriptor) -> Result<Self, StoreError> {
-        let mut store = Self::open(descriptor)?;
+        Self::open_for_serving_with_lease(descriptor, None)
+    }
+
+    /// Keep a lease taken for startup maintenance through the live store open.
+    pub fn open_for_serving_with_lease(
+        descriptor: &StorageDescriptor,
+        lease: Option<cortexkit_store::StoreLease>,
+    ) -> Result<Self, StoreError> {
+        let mut store = Self::open_with_lease(descriptor, lease)?;
         // The hold is committed before the file beside the store names this copy.
         // A crash in between only repeats it.
         let opened = store.compare_with_last_used()?;

@@ -277,12 +277,12 @@
     {
       "code": "identity_missing",
       "group": "not_found",
-      "about": "The vault doesn't have this computer's key any more, so no paired device can connect. Put the vault's earlier data back."
+      "about": "The vault doesn't have this computer's identity any more, so no paired device can connect. Put the vault's earlier data back. If you don't have it, run ck callosum start-anew."
     },
     {
       "code": "identity_of_another_computer",
       "group": "settings",
-      "about": "The vault's data is from another computer, so no paired device can connect. Put this computer's own vault data back."
+      "about": "The vault's data is from another computer, so no paired device can connect. Put this computer's own vault data back. If you don't have it, run ck callosum start-anew."
     },
     {
       "code": "identity_waiting",

@@ -345,6 +345,26 @@ computer for your account and your devices: they push each other off your accoun
 turns, and your devices reach now one and now the other. If both have already run,
 run `ck setup --uninstall` on the old computer now.
 
+### Start over when this computer's identity is gone
+
+If Credential Vault no longer has this computer's identity, put the vault's old
+data back if you have it. Connected Devices then starts by itself. If you don't
+have it, choose **Start as a new computer** in Alfonso or run
+`ck callosum start-anew` on this computer. The vault asks whether it's you.
+This computer gets a new identity; you have to pair your devices again.
+
+The command names the `before-<date>` folder that keeps the old files. Once the
+computer starts, sign in with `ck account login --pair`. Pair your computers
+with `ck callosum pair --computer <name>` or your phone with
+`ck callosum pair --qr --class phone`. On another computer, find this computer's
+old entry with `ck account devices list` and remove it with
+`ck account devices remove <key ID>`.
+
+If you find the right identity later, stop Connected Devices and put the files
+from the saved folder back. Restore the old vault, or put back the right item
+with `ck auth module-secret put-back --module callosum --name identity.before-<n>`
+if the vault set it aside. You may need to sign in again.
+
 ### You find an old computer that was replaced
 
 You brought a computer's data back onto a new one, and now the old one turns up
@@ -1089,6 +1109,7 @@ You can also run each command as `ck-callosum <command>`, for example when
   for all your computers before it hears from the others (see "This computer was away
   from your account" below). The CortexKit service asks you to verify it's you.
 - `ck callosum keep-as-new` keeps a replaced computer as a separate computer.
+- `ck callosum start-anew` starts over when this computer's identity is missing.
   **Do not run it yet.** It can permanently delete Fonsos and chats here.
 - `ck callosum share <fingerprint> <module>/<share> on|off`: turns a sharing
   switch on or off for a paired computer.
@@ -1168,11 +1189,12 @@ them only if there is no other reason. The sentences are:
 - **This computer's identity isn't in the Credential Vault any more, so no device can
   connect** (failing). Your other devices know this computer by a key in Credential
   Vault, and that key is gone, for example because the vault's data was emptied. Put the
-  vault's data from before back. Connected Devices then starts by itself. It never makes
-  a new key in this state.
+  vault's data from before back. Connected Devices then starts by itself. If you
+  don't have that data, run `ck callosum start-anew`.
 - **The Credential Vault holds another computer's identity, so no device can connect**
   (failing). The vault's data comes from another computer. Put this computer's own
-  vault data back. Connected Devices then starts by itself.
+  vault data back. Connected Devices then starts by itself. If you don't have
+  that data, run `ck callosum start-anew`.
 - **No paired device can be reached** (failing). No device is connected, and at
   least one paired device is unavailable, which is explained below. A device
   that's only asleep, closed or switched off never causes this.

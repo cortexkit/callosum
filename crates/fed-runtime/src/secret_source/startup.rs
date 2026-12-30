@@ -1,6 +1,9 @@
 //! Load this computer's identity and sign-in from the vault, or create the
 //! identity on a first start.
-use super::vault::{Backend, Vault, VaultError, DEVICE_TOKEN, IDENTITY, PENDING, TRANSITION};
+use super::vault::{
+    corrupt_identity_version, Backend, Vault, VaultError, DEVICE_TOKEN, IDENTITY, PENDING,
+    TRANSITION,
+};
 use super::*;
 
 /// How long a start waits before it looks again whether this computer's identity is back.
@@ -31,6 +34,69 @@ impl From<&str> for StartupError {
         message.to_owned().into()
     }
 }
+
+/// Only public information is stored here. Older databases may record just one half.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct RecordedIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion: Option<String>,
+}
+
+impl RecordedIdentity {
+    pub fn from_store(store: &FedStore) -> Result<Self, cortexkit_store::StoreError> {
+        Ok(Self {
+            identity: store.recorded_public_identity()?,
+            companion: store.recorded_public_companion()?,
+        })
+    }
+
+    pub fn is_recorded(&self) -> bool {
+        self.identity.is_some() || self.companion.is_some()
+    }
+
+    pub fn matches(&self, keypair: &DeviceKeypair) -> bool {
+        self.identity
+            .as_ref()
+            .is_none_or(|recorded| *recorded == keypair.public().to_hex())
+            && self.companion.as_ref().is_none_or(|recorded| {
+                Some(recorded) == keypair.cloud_signing_public_hex().as_ref()
+            })
+    }
+
+    pub fn observe(&self, vault: &dyn Vault) -> Result<IdentityObservation, VaultError> {
+        match vault.get(IDENTITY) {
+            Ok(item) => Ok(match DeviceKeypair::from_secret_bytes(&item.bytes) {
+                Ok(keypair) if self.matches(&keypair) => IdentityObservation::Returned,
+                Ok(_) => IdentityObservation::Other(item.version),
+                Err(_) => {
+                    // The value was delivered. Use its listing version only if it
+                    // still names that same item; don't approve a newly replaced one.
+                    let summary = vault.item_summary(IDENTITY)?.ok_or(VaultError::Conflict)?;
+                    if summary.version != item.version {
+                        return Err(VaultError::Conflict);
+                    }
+                    IdentityObservation::Unreadable(summary.version)
+                }
+            }),
+            Err(VaultError::Absent) => Ok(IdentityObservation::Absent),
+            Err(VaultError::Corrupt) => {
+                corrupt_identity_version(vault).map(IdentityObservation::Unreadable)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IdentityObservation {
+    Absent,
+    Unreadable(u64),
+    Other(u64),
+    Returned,
+}
+
 impl SecretSource {
     pub fn load_vault(store: Arc<FedStore>, vault: Arc<dyn Vault>) -> Result<Self, StartupError> {
         // A missing get alone does not prove module ownership. List must succeed
@@ -39,36 +105,33 @@ impl SecretSource {
             VaultError::TooOld => StartupError::TooOld,
             _ => StartupError::Unavailable,
         })?;
-        Self::load_backend(store, Arc::new(Backend::new(vault)))
+        Self::load_backend(store, vault)
     }
 
-    fn load_backend(store: Arc<FedStore>, backend: Arc<Backend>) -> Result<Self, StartupError> {
-        let recorded_identity = store
-            .recorded_public_identity()
-            .map_err(|e| e.to_string())?;
-        let recorded_companion = store
-            .recorded_public_companion()
-            .map_err(|e| e.to_string())?;
-        let stored = backend
-            .read(IDENTITY)?
-            .as_deref()
-            .map(DeviceKeypair::from_secret_bytes)
-            .transpose()
-            .map_err(|_| "invalid identity vault payload")?;
-        let keypair = match stored {
-            Some(stored) => stored,
-            None if recorded_identity.is_some() || recorded_companion.is_some() => {
-                return Err(StartupError::IdentityMissing);
+    fn load_backend(store: Arc<FedStore>, vault: Arc<dyn Vault>) -> Result<Self, StartupError> {
+        let recorded = RecordedIdentity::from_store(&store).map_err(|e| e.to_string())?;
+        let backend = Arc::new(Backend::new(Arc::clone(&vault)));
+        let stored = match backend.read(IDENTITY) {
+            Err(error) if error == VaultError::Corrupt.to_string() => {
+                return if recorded.is_recorded() && corrupt_identity_version(vault.as_ref()).is_ok()
+                {
+                    Err(StartupError::IdentityMissing)
+                } else {
+                    Err(StartupError::Unavailable)
+                };
             }
+            result => result?,
+        };
+        let keypair = match stored {
+            Some(bytes) => match DeviceKeypair::from_secret_bytes(&bytes) {
+                Ok(keypair) => keypair,
+                Err(_) if recorded.is_recorded() => return Err(StartupError::IdentityMissing),
+                Err(_) => return Err("invalid identity vault payload".into()),
+            },
+            None if recorded.is_recorded() => return Err(StartupError::IdentityMissing),
             None => create_identity(&backend)?,
         };
-        if recorded_companion
-            .as_ref()
-            .is_some_and(|recorded| Some(recorded) != keypair.cloud_signing_public_hex().as_ref())
-        {
-            return Err(StartupError::OtherIdentity);
-        }
-        if recorded_identity.is_some_and(|recorded| recorded != keypair.public().to_hex()) {
+        if !recorded.matches(&keypair) {
             return Err(StartupError::OtherIdentity);
         }
 
@@ -150,10 +213,38 @@ pub async fn wait_for_identity(
     vault: Arc<dyn Vault>,
     health: Arc<crate::runtime::HealthState>,
 ) -> Result<Arc<SecretSource>, String> {
+    wait_for_identity_observed(
+        key,
+        store,
+        vault,
+        health,
+        &tokio::sync::Mutex::new(()),
+        || false,
+        |_| async { Ok(()) },
+    )
+    .await
+}
+
+/// Share a turn with an operator's recovery call. A key becoming available and
+/// a request to put it aside must not admit both startup paths.
+pub async fn wait_for_identity_observed<Fut: std::future::Future<Output = Result<(), String>>>(
+    key: PathBuf,
+    store: Arc<FedStore>,
+    vault: Arc<dyn Vault>,
+    health: Arc<crate::runtime::HealthState>,
+    turn: &tokio::sync::Mutex<()>,
+    restart_pending: impl Fn() -> bool,
+    recovery_route: impl Fn(bool) -> Fut,
+) -> Result<Arc<SecretSource>, String> {
     health.set_identity_waiting();
     // Which of the two the log has already said, because the check repeats for as long as it takes.
     let mut told_missing = None;
     loop {
+        let attempt = turn.lock().await;
+        if restart_pending() {
+            drop(attempt);
+            return std::future::pending().await;
+        }
         let (attempt_store, attempt_vault) = (store.clone(), vault.clone());
         let result = crate::blocking::run_blocking("vault identity startup", move || {
             SecretSource::load_vault(attempt_store, attempt_vault)
@@ -161,15 +252,23 @@ pub async fn wait_for_identity(
         .await
         .map_err(|_| "identity startup worker failed")?;
         let source = match result {
-            Ok(source) => source,
+            Ok(source) => {
+                recovery_route(false).await?;
+                drop(attempt);
+                source
+            }
             Err(StartupError::Unavailable) => {
                 health.set_identity_unavailable();
+                recovery_route(false).await?;
+                drop(attempt);
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 continue;
             }
             Err(StartupError::TooOld) => {
                 tracing::warn!(target: "secret-source", "Credential Vault does not support module secrets; Connected Devices waits until the vault is upgraded");
                 health.set_vault_upgrade_required();
+                recovery_route(false).await?;
+                drop(attempt);
                 // The module connection keeps serving health until restart.
                 return std::future::pending().await;
             }
@@ -180,6 +279,8 @@ pub async fn wait_for_identity(
                 } else {
                     health.set_identity_of_another_computer();
                 }
+                recovery_route(true).await?;
+                drop(attempt);
                 if told_missing != Some(missing) {
                     told_missing = Some(missing);
                     if missing {

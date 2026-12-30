@@ -518,11 +518,20 @@ fn identity_vault_bootstrap_follows_registration_and_precedes_runtime() {
         .unwrap();
     let registered = body.find("serve_with_handle(").unwrap();
     let settings = body.find(".ready_at_start(").unwrap();
+    let lease = body.find("cortexkit_store::acquire_store_lease(").unwrap();
+    let marker = body.find("start_anew::Marker::read(").unwrap();
+    let recovery = body.find("start_anew::finish_marked(").unwrap();
     let store = body.find("open_boot_store_off_worker(").unwrap();
-    let consumer = body.find("ConsumerDispatchShared::connect(").unwrap();
-    let identity = body.find("secret_source::wait_for_identity(").unwrap();
+    let consumer = store
+        + body[store..]
+            .find("ConsumerDispatchShared::connect(")
+            .unwrap();
+    let identity = body
+        .find("secret_source::wait_for_identity_observed(")
+        .unwrap();
     let runtime = body.find("Arc::new(Shared {").unwrap();
-    assert!(registered < settings && settings < store && store < consumer);
+    assert!(registered < settings && settings < lease && lease < marker);
+    assert!(marker < recovery && recovery < store && store < consumer);
     assert!(consumer < identity && identity < runtime);
     // Without the `?`, a start that got no answer would go on or end as a wanted
     // stop, and the service wouldn't start the program again.

@@ -123,6 +123,16 @@ pub fn now_ms() -> u64 {
     milliseconds_since_epoch(SystemTime::now())
 }
 
+/// Today's UTC date for a local backup name.
+pub fn utc_date() -> String {
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    der::DateTime::from_unix_duration(since_epoch)
+        .map(|date| format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day()))
+        .unwrap_or_else(|_| "1970-01-01".into())
+}
+
 fn milliseconds_since_epoch(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map_or(0, milliseconds)
 }
