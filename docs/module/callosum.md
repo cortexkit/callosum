@@ -917,18 +917,6 @@ listening port using UPnP. With no paired device, the router isn't contacted.
 The public address is shared only after the cloud confirms it's reachable.
 Turn it off to leave the router alone. Applies without restarting.
 
-### Cloud
-
-### `/cloud/service_url`
-
-Default: `wss://rdv.cortexkit.io/v1/ws`. Coordinates device discovery and
-connections. Applies after restart.
-
-### `/cloud/relay_url`
-
-Default: `wss://rdv.cortexkit.io`. Relays connections when devices cannot
-reach each other directly. Applies after restart.
-
 ### Audit
 
 ### `/audit/keep_days`
@@ -936,56 +924,11 @@ reach each other directly. Applies after restart.
 Default: `30`; maximum: `3650`. How many days to keep records of device calls before pruning.
 Applies without restarting.
 
-### `/audit/max_records`
-
-Default: `500000`; range: `1000` to `100000000`. The number of call records at which old
-entries start being pruned. Applies without restarting.
-
 Pruning frees space inside the store file for new entries, but doesn't shrink the
 file. When at least half of the file, and at least 64 MB, is unused, Connected
 Devices shrinks it the next time it starts, if the disk has room for the copy.
 
 ### Devices
-
-The same limits apply to every device. Connection limits apply only to new
-connections. Change-record retention and capacity apply without restarting.
-### `/devices/calls_at_once`
-
-Default: `64`. The maximum number of simultaneous calls per device connection.
-
-### `/devices/live_watches`
-
-Default: `16`. The maximum number of live watches per device connection.
-
-### `/devices/max_message_mb`
-
-Default: `16`. The maximum call or reply size in megabytes (1,048,576 bytes each).
-
-### `/devices/call_time_limit_minutes`
-
-Default: `5`. The time limit in minutes for a call without a shorter deadline.
-
-### `/devices/reconnect_grace_seconds`
-
-Default: `90`. Seconds a device has to resume its connection before waiting
-calls fail.
-
-### `/devices/change_records_keep_hours`
-
-Default: `24`; maximum: `8760`. Hours to keep records of finished changes after the device
-confirms their results. These records prevent retries from running a change
-twice.
-
-### `/devices/change_records_max`
-
-Default: `4096`; maximum: `1000000`. Caps change records retained per device. At
-this limit or the next one, the oldest records of changes whose results the
-device has confirmed are deleted early.
-
-### `/devices/change_records_max_mb`
-
-Default: `256`; maximum: `65536`. Caps change-record storage per device, in
-megabytes (1,048,576 bytes each).
 
 ### `/devices/quantum_safe_link`
 
@@ -1038,6 +981,67 @@ on routes that are already open. Turn it back on to see the tools again. This
 setting can be set only in your own settings and applies without restarting.
 It does not change what you share with other devices or how paired computers
 stay in sync.
+
+### Settings only in the file
+
+Alfonso doesn't show the following settings. They are the addresses of the cloud
+service and technical limits that help to look for a fault, and the defaults are
+right for everybody else. A value in the settings file still counts. The same limits
+apply to every device. Connection limits apply only to new connections, and the limits
+for change records without restarting.
+
+### `/cloud/service_url`
+
+Default: `wss://rdv.cortexkit.io/v1/ws`. Coordinates device discovery and
+connections. Applies after restart.
+
+### `/cloud/relay_url`
+
+Default: `wss://rdv.cortexkit.io`. Relays connections when devices cannot
+reach each other directly. Applies after restart.
+
+### `/audit/max_records`
+
+Default: `500000`; range: `1000` to `100000000`. The number of call records at which old
+entries start being pruned. Applies without restarting.
+
+### `/devices/calls_at_once`
+
+Default: `64`. The maximum number of simultaneous calls per device connection.
+
+### `/devices/live_watches`
+
+Default: `16`. The maximum number of live watches per device connection.
+
+### `/devices/max_message_mb`
+
+Default: `16`. The maximum call or reply size in megabytes (1,048,576 bytes each).
+
+### `/devices/call_time_limit_minutes`
+
+Default: `5`. The time limit in minutes for a call without a shorter deadline.
+
+### `/devices/reconnect_grace_seconds`
+
+Default: `90`. Seconds a device has to resume its connection before waiting
+calls fail.
+
+### `/devices/change_records_keep_hours`
+
+Default: `24`; maximum: `8760`. Hours to keep records of finished changes after the device
+confirms their results. These records prevent retries from running a change
+twice.
+
+### `/devices/change_records_max`
+
+Default: `4096`; maximum: `1000000`. Caps change records retained per device. At
+this limit or the next one, the oldest records of changes whose results the
+device has confirmed are deleted early.
+
+### `/devices/change_records_max_mb`
+
+Default: `256`; maximum: `65536`. Caps change-record storage per device, in
+megabytes (1,048,576 bytes each).
 
 ## Commands
 
