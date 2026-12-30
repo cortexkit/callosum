@@ -145,6 +145,8 @@ pub static PHRASES: &[Phrase] = &[
     Phrase::new("keep_replaced_computer", "sentence",
         "Asked on a computer that another computer took over. Yes keeps this one as a new computer, without bringing its Fonsos or sign-ins back. Identity says whether target, the name of the other computer, is available.")
         .with_values(&[Spec::choice("identity", &["named", "unnamed"]), Spec::new("target", ValueType::Name).optional()]),
+    Phrase::new("keep_work_in_new_account", "sentence",
+        "Asked when a computer moves to a different account. Yes keeps its work and permissions for the new account."),
     Phrase::new("pair_computer", "sentence",
         "Asked before two computers pair. Yes pairs with the named target computer and short fingerprint key, only if the digits shown match. Access says what else the pairing allows, including whether the target may add computers with the same sharing; answers says whether Alfonso can answer confirmations on the target. Introduces says whether the question includes the target pairing with the person's other computers; others is their count.")
         .with_values(&[
