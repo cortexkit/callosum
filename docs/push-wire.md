@@ -4397,9 +4397,10 @@ receives `fed_operator_app_only`.
   computer's static public key. Use them as `local_key_fingerprint` and
   `computer` when signing a local settings answer. A reply without `computer`
   comes from an older version, which can't be signed for. No prompt runs.
-  From 0.1.13 a registered key also has `approving`, with the values and rules
-  of `callosum.consent_key_status` (fed-wire.md §8.3); samples are in
-  `test-vectors/approval-key-standing-v1/`.
+- `callosum.local_approval_key_standing {}` reads whether the service counts
+  this desktop's approval key. It uses the reply and app rules of the paired
+  `callosum.approval_key_standing` query (fed-wire.md §8.3). It never prompts and
+  has the same refusals as the local approval-key status read.
 - `callosum.local_approval_key_remove {}` returns `{"removed":true}` if it deleted
   the key and recorded its removal, or `{"removed":false}` if it was absent.
   No prompt runs.
@@ -4804,6 +4805,7 @@ it.
 | `callosum.local_tap_key_register` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.local_tap_key_status` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.local_approval_key_status` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
+| `callosum.local_approval_key_standing` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.local_approval_key_remove` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.vault_hold_clear` | Direct caller | Never federated |
 | `callosum.shared_permissions_use` | Direct caller, with the CortexKit service's confirmation | Never federated |
@@ -4892,6 +4894,7 @@ caller. A local call answers `fed_bad_request`, as an unknown method does.
 | `callosum.consent_key_remove` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over the device's own session; never forwarded or re-exported |
 | `callosum.tap_key_register` | None | Peers only: the same caller rule as `callosum.consent_key_status`. An Android phone also sends the key's certificates in `chain`; no other device may ([A second key that signs without asking](#a-second-key-that-signs-without-asking)) |
 | `callosum.tap_key_status` | None | Peers only: the same caller rule as `callosum.consent_key_status` |
+| `callosum.approval_key_standing` | None | Peers only: the same caller rule as `callosum.tap_key_status` |
 | `callosum.presence_watch` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over `subscribe` |
 | `callosum.presence_answer` | None | Peers only: the same caller rule as `callosum.consent_key_status`; advertised as a query |
 | `callosum.presence_request_status` | None | Peers only: offered alongside `callosum.presence_answer`; a query served on that device's own session, never forwarded or re-exported |

@@ -212,17 +212,30 @@ pub(crate) fn published_with_todays_questions(set: &str) -> String {
         )
 }
 
-/// An app on this computer reads the same about its own key.
 #[tokio::test]
-async fn the_local_status_says_whether_the_service_counts_the_key() {
+async fn local_approval_key_standing_vectors_match_production() {
     let recorded = crate::consent_key::tests::standing_samples();
     let fixture = Fixture::new();
     let offers = RecordingOffers::default();
-    fixture
-        .store
-        .local_approval_key_register(None, ApprovalKey::parse(&p256()).unwrap(), || 100, || true)
-        .unwrap();
-    for (name, standing) in [("waits", Some("waits")), ("not_known", None)] {
+    for (name, standing, with_approvers) in [
+        ("no_key", Some("counts"), true),
+        ("counts", Some("counts"), true),
+        ("waits", Some("waits"), true),
+        ("not_listed", Some("not_listed"), true),
+        ("not_known", None, true),
+        ("not_known", None, false),
+    ] {
+        if name == "counts" {
+            fixture
+                .store
+                .local_approval_key_register(
+                    None,
+                    ApprovalKey::parse(&p256()).unwrap(),
+                    || 100,
+                    || true,
+                )
+                .unwrap();
+        }
         *offers.1.lock().unwrap() = standing;
         let reply = serve(
             Arc::clone(&fixture.store),
@@ -230,10 +243,10 @@ async fn the_local_status_says_whether_the_service_counts_the_key() {
             Some(CancellationToken::new()),
             (7, 3),
             CancellationToken::new(),
-            &request(STATUS, json!({})),
-            |_| -> std::future::Ready<_> { panic!("reading the status never prompts") },
+            &request(STANDING, json!({})),
+            |_| -> std::future::Ready<_> { panic!("reading standing never prompts") },
             || 200,
-            Some(&offers),
+            with_approvers.then_some(&offers as &dyn LiveApproverOffers),
         )
         .await;
         let HandlerOutcome::Response(bytes) = reply else {
@@ -242,7 +255,10 @@ async fn the_local_status_says_whether_the_service_counts_the_key() {
         let reply: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(reply, recorded["local"][name], "{name}");
         let asked = offers.2.lock().unwrap().take();
-        assert_eq!(asked, Some((key_fingerprint(&p256()), None)));
+        assert_eq!(
+            asked,
+            (name != "no_key" && with_approvers).then(|| (key_fingerprint(&p256()), None))
+        );
     }
 }
 
@@ -250,6 +266,8 @@ async fn the_local_status_says_whether_the_service_counts_the_key() {
 #[tokio::test]
 async fn local_approval_key_status_vectors_match_production() {
     let fixture = Fixture::new();
+    let offers = RecordingOffers::default();
+    *offers.1.lock().unwrap() = Some("counts");
     let computer = fixture.local.public();
     let read = request(STATUS, json!({}));
     let mut cases = Vec::new();
@@ -285,12 +303,13 @@ async fn local_approval_key_status_vectors_match_production() {
             &read,
             |_| -> std::future::Ready<_> { panic!("reading the status never prompts") },
             || 200,
-            None,
+            Some(&offers),
         )
         .await;
         let HandlerOutcome::Response(bytes) = reply else {
             panic!("{name}: {reply:?}")
         };
+        assert_eq!(bytes, serde_json::to_vec(&expected).unwrap(), "{name}");
         let reply = serde_json::from_slice::<Value>(&bytes).unwrap();
         assert_eq!(reply, expected, "{name}");
         cases.push(
@@ -318,6 +337,7 @@ async fn local_approval_key_gates_every_operation_and_rejects_bad_keys() {
     for request in [
         registration(&p256()),
         request(STATUS, json!({})),
+        request(STANDING, json!({})),
         request(REMOVE, json!({})),
     ] {
         for app in [None, Some(ended.clone())] {
@@ -332,6 +352,7 @@ async fn local_approval_key_gates_every_operation_and_rejects_bad_keys() {
         registration(&[0; RSA_SPKI_LEN]),
         request(REGISTER, json!({"public_key_b64url":"a="})),
         request(STATUS, json!({"extra":true})),
+        request(STANDING, json!({"extra":true})),
         request(REMOVE, Value::Null),
     ] {
         assert_error(

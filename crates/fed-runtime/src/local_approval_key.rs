@@ -22,6 +22,7 @@ use crate::{
 pub const REGISTER: &str = "callosum.local_approval_key_register";
 pub const STATUS: &str = "callosum.local_approval_key_status";
 pub const REMOVE: &str = "callosum.local_approval_key_remove";
+pub const STANDING: &str = "callosum.local_approval_key_standing";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,22 +118,29 @@ where
     let empty = params.as_object().is_some_and(|params| params.is_empty());
     match value["method"].as_str() {
         Some(REGISTER) => register(store, &route, params, prompt, now_ms, approvers).await,
-        Some(STATUS) if empty => {
+        Some(method @ (STATUS | STANDING)) if empty => {
             match run_blocking("local approval key status", move || {
                 store.local_approval_key()
             })
             .await
             {
+                Ok(Ok(row)) if method == STANDING && route.is_live() => {
+                    let reply = crate::consent_key::standing_reply(
+                        row.as_ref().map(|row| &row.key),
+                        approvers,
+                        None,
+                    )
+                    .await;
+                    if route.is_live() {
+                        response(reply)
+                    } else {
+                        cancelled()
+                    }
+                }
                 Ok(Ok(row)) if route.is_live() => {
                     let mut reply = status(row.as_ref());
                     if let Some(computer) = computer {
                         reply["computer"] = json!(computer.to_hex());
-                    }
-                    if let (Some(row), Some(approvers)) = (&row, approvers) {
-                        let standing = approvers.standing(&row.key.fingerprint(), None).await;
-                        if let Some(standing) = standing {
-                            reply["approving"] = json!(standing);
-                        }
                     }
                     response(reply)
                 }

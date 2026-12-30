@@ -657,6 +657,7 @@ async fn consumed_operations_recheck_current_class_at_final_start_and_share_disp
                     serde_json::json!([
                         {"name": crate::consent_key::STATUS_OPERATION, "kind": "query"},
                         {"name": crate::consent_key::REMOVE_OPERATION, "kind": "mutate"},
+                        {"name": crate::consent_key::STANDING_OPERATION, "kind": "query"},
                         {"name": crate::tap_key::REGISTER, "kind": "mutate"},
                         {"name": crate::tap_key::STATUS, "kind": "query"},
                     ])

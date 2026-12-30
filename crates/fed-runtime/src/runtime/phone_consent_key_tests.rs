@@ -276,6 +276,10 @@ fn status() -> serde_json::Value {
     serde_json::json!({"method": STATUS_OPERATION, "params": {}})
 }
 
+fn standing() -> serde_json::Value {
+    serde_json::json!({"method": crate::consent_key::STANDING_OPERATION, "params": {}})
+}
+
 fn remove() -> serde_json::Value {
     serde_json::json!({"method": REMOVE_OPERATION, "params": {}})
 }
@@ -589,11 +593,15 @@ async fn desktop_approver_presence_query_vectors_match_production() {
     let mut cases = record_desktop_peer_exchanges(true).await;
     cases["tag"] = json!("desktop-approver-v2.7");
     let catalog = snapshot_for(Some(DeviceClass::App), false, true).await;
-    let operations = callosum_operations(&catalog).unwrap();
-    assert!(operations
-        .as_array()
-        .unwrap()
-        .contains(&json!({"name": presence::ANSWER, "kind": "query"})));
+    let mut operations = callosum_operations(&catalog).unwrap();
+    let operations_list = operations.as_array_mut().unwrap();
+    assert!(operations_list.contains(&json!({"name": presence::ANSWER, "kind": "query"})));
+    // The released catalog predates the standing query; the current catalog is checked separately.
+    let len = operations_list.len();
+    operations_list.retain(|operation| {
+        operation != &json!({"name": crate::consent_key::STANDING_OPERATION, "kind": "query"})
+    });
+    assert_eq!(operations_list.len() + 1, len);
     cases["catalog"] = json!({"module_id": "callosum", "management": {"operations": operations}});
 
     let mut generated = serde_json::to_vec_pretty(&cases).unwrap();
@@ -1455,6 +1463,10 @@ async fn consent_key_calls_cannot_cross_the_sessions_pairing_boundary() {
     let mut peer = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
     let before = body(&peer.call(1, status()).await);
     assert_eq!(before["state"], "none");
+    assert_eq!(
+        body(&peer.call(2, standing()).await),
+        serde_json::json!({"approving": "no_key"})
+    );
     // A new pairing changes the stored `ceremony_counter` before the old
     // session is fenced in memory.
     {
@@ -1465,12 +1477,16 @@ async fn consent_key_calls_cannot_cross_the_sessions_pairing_boundary() {
         ).unwrap(), 1);
     }
     assert_eq!(
-        body(&peer.call(2, register()).await)["code"],
+        body(&peer.call(3, register()).await)["code"],
         "consent_key_unavailable"
     );
     assert_eq!(
-        body(&peer.call(3, status()).await)["code"],
+        body(&peer.call(4, status()).await)["code"],
         "consent_key_unavailable"
+    );
+    assert_eq!(
+        body(&peer.call(5, standing()).await)["code"],
+        "tap_key_unavailable"
     );
     assert!(peer.harness.store.consent_key_owners().unwrap().is_empty());
     let key = p256::ecdsa::SigningKey::from_slice(&[0x5a; 32]).unwrap();
@@ -1489,7 +1505,7 @@ async fn consent_key_calls_cannot_cross_the_sessions_pairing_boundary() {
         .unwrap()
         .is_some());
     assert_eq!(
-        body(&peer.call(4, remove()).await)["code"],
+        body(&peer.call(6, remove()).await)["code"],
         "consent_key_unavailable"
     );
     assert_eq!(
@@ -1505,6 +1521,12 @@ async fn consent_key_calls_cannot_cross_the_sessions_pairing_boundary() {
 
 #[tokio::test]
 async fn sims_computers_unknown_classes_and_unattested_phones_are_refused() {
+    let mut admitted = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
+    assert_eq!(
+        body(&admitted.call(1, standing()).await),
+        serde_json::json!({"approving": "no_key"})
+    );
+    admitted.cleanup();
     for (class, release_build) in [
         // A phone session whose App Attest assertion did not verify, like a
         // test simulator paired with class phone.
@@ -1514,7 +1536,10 @@ async fn sims_computers_unknown_classes_and_unattested_phones_are_refused() {
         (None, true),
     ] {
         let mut peer = ConsentPeer::new(class, release_build).await;
-        for (seq, call) in [register(), status(), remove()].into_iter().enumerate() {
+        for (seq, call) in [register(), status(), remove(), standing()]
+            .into_iter()
+            .enumerate()
+        {
             let frame = peer.call(seq as u64 + 1, call).await;
             assert_eq!(
                 body(&frame)["code"],
@@ -1537,6 +1562,10 @@ async fn desktop_approval_app_can_read_key_status_but_cannot_register() {
             "fed_not_exposed"
         );
         assert_eq!(body(&peer.call(2, status()).await)["state"], "none");
+        assert_eq!(
+            body(&peer.call(3, standing()).await),
+            serde_json::json!({"approving": "no_key"})
+        );
         assert!(peer.harness.store.consent_key_owners().unwrap().is_empty());
         assert_eq!(peer.dispatch.dispatched_calls(), 0);
         peer.cleanup();
@@ -1634,6 +1663,7 @@ async fn consent_key_catalog_keeps_phone_proof_and_omits_registration_for_apps()
             {"name": REGISTER_OPERATION, "kind": "mutate"},
             {"name": STATUS_OPERATION, "kind": "query"},
             {"name": REMOVE_OPERATION, "kind": "mutate"},
+            {"name": crate::consent_key::STANDING_OPERATION, "kind": "query"},
             {"name": crate::tap_key::REGISTER, "kind": "mutate"},
             {"name": crate::tap_key::STATUS, "kind": "query"},
             {"name": presence::ANSWER, "kind": "query"},
@@ -1648,6 +1678,7 @@ async fn consent_key_catalog_keeps_phone_proof_and_omits_registration_for_apps()
         Some(serde_json::json!([
             {"name": STATUS_OPERATION, "kind": "query"},
             {"name": REMOVE_OPERATION, "kind": "mutate"},
+            {"name": crate::consent_key::STANDING_OPERATION, "kind": "query"},
             {"name": crate::tap_key::REGISTER, "kind": "mutate"},
             {"name": crate::tap_key::STATUS, "kind": "query"},
             {"name": presence::ANSWER, "kind": "query"},

@@ -316,8 +316,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.vault_approval_key_remove", "reserved:claustrum"),
         ("callosum.local_tap_key_register", "trusted desktop route"),
         ("callosum.local_tap_key_status", "trusted desktop route"),
+        ("callosum.local_approval_key_standing", "trusted desktop route"),
         ("callosum.tap_key_register", "none"),
         ("callosum.tap_key_status", "none"),
+        ("callosum.approval_key_standing", "none"),
         (
             "callosum.remote_pairing_batch_open",
             "direct caller or stamped trusted app",
@@ -573,6 +575,9 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                     "callosum.local_approval_key_register"
                 }
                 "fed_module::local_approval_key::STATUS" => "callosum.local_approval_key_status",
+                "fed_module::local_approval_key::STANDING" => {
+                    "callosum.local_approval_key_standing"
+                }
                 "fed_module::local_approval_key::REMOVE" => "callosum.local_approval_key_remove",
                 "fed_module::vault_approval_key::REGISTER" => {
                     "callosum.vault_approval_key_register"

@@ -1240,8 +1240,8 @@ async fn device_access_folder_browse_session_vectors() {
     );
     cases.push(json!({"case":"call_refused_while_off","request":request,"kind":kind,"body":body}));
     assert_eq!(dispatch.dispatched_calls(), 0);
-    // The published samples were recorded with 0.1.0, and a new version of this
-    // program must not change them.
+    // Keep the published catalog's module version and operation inventory when
+    // comparing bytes. Check the standing query before projecting to that inventory.
     for case in &mut cases {
         let modules = case
             .pointer_mut("/body/modules")
@@ -1250,6 +1250,12 @@ async fn device_access_folder_browse_session_vectors() {
             if module["module_id"] == "callosum" {
                 assert_eq!(module["module_version"], env!("CARGO_PKG_VERSION"));
                 module["module_version"] = json!("0.1.0");
+                let operations = module["management"]["operations"].as_array_mut().unwrap();
+                let len = operations.len();
+                let standing =
+                    json!({"name": crate::consent_key::STANDING_OPERATION, "kind": "query"});
+                operations.retain(|operation| operation != &standing);
+                assert_eq!(operations.len() + 1, len);
             }
         }
     }

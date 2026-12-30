@@ -1686,6 +1686,7 @@ fn assert_management_schema(body: &serde_json::Value, class: Option<DeviceClass>
         Some(DeviceClass::App) => Some(serde_json::json!([
             {"name": crate::consent_key::STATUS_OPERATION, "kind": "query"},
             {"name": crate::consent_key::REMOVE_OPERATION, "kind": "mutate"},
+            {"name": crate::consent_key::STANDING_OPERATION, "kind": "query"},
             {"name": crate::tap_key::REGISTER, "kind": "mutate"},
             {"name": crate::tap_key::STATUS, "kind": "query"}
         ])),

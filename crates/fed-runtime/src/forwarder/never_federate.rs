@@ -86,6 +86,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::APPROVAL_KEY_CONFIRM_OPERATION,
     crate::local_approval_key::REGISTER,
     crate::local_approval_key::STATUS,
+    crate::local_approval_key::STANDING,
     crate::local_approval_key::REMOVE,
     crate::vault_approval_key::REGISTER,
     crate::vault_approval_key::REMOVE,
