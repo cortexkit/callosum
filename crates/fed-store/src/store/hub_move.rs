@@ -457,10 +457,13 @@ impl FedStore {
             }
             let recovery = move_recovery(&tx)?;
             if recovery.notification.is_some()
-                || (recovery.null_binding && !plan.targeted)
+                || (recovery.null_binding && (!plan.targeted || plan.wanted == HubMoveTarget::Clear))
                 || (recovery.pending.is_some() && plan.targeted)
             {
                 return Ok(HubMoveWrite::HoldOutstanding);
+            }
+            if plan.wanted == HubMoveTarget::Clear && plan.target_machine_id().is_none() {
+                return Ok(HubMoveWrite::MachineChanged);
             }
             tx.execute(
                 "INSERT INTO hub_move_pending (singleton, request_key, target_admission, target_machine_id)

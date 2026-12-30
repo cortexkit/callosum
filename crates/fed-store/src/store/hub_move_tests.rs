@@ -68,13 +68,27 @@ fn hub_move_key_is_single_and_ends_with_its_choice() {
 
 #[test]
 fn hub_move_timed_hold_expires_during_revalidation() {
+    for wanted in [HubMoveTarget::Own, HubMoveTarget::Clear] {
+        check_expiry_during_revalidation(wanted);
+    }
+}
+
+fn check_expiry_during_revalidation(wanted: HubMoveTarget) {
     use std::{
         sync::atomic::{AtomicU64, Ordering},
         time::Duration,
     };
 
     let f = Fixture::new();
-    let plan = f.store.hub_move_plan(f.local.public(), None).unwrap();
+    let own = f.local.public();
+    let plan = if wanted == HubMoveTarget::Clear {
+        f.store
+            .record_machine_id(&MachineId::parse(&"ce".repeat(16)).unwrap())
+            .unwrap();
+        f.store.hub_targeted_move_plan(own, wanted).unwrap()
+    } else {
+        f.store.hub_move_plan(own, None).unwrap()
+    };
     assert_eq!(
         f.store.hub_move_begin(&plan, KEY).unwrap(),
         HubMoveWrite::Done
@@ -110,6 +124,11 @@ fn hub_move_timed_hold_expires_during_revalidation() {
     assert_eq!(
         f.store.hub_move_commit(&plan, KEY, LIVE).unwrap(),
         HubMoveWrite::Done
+    );
+    let choice = f.store.hub_read().unwrap().unwrap().choice;
+    assert_eq!(
+        choice.fingerprint,
+        (wanted == HubMoveTarget::Own).then(|| own.fingerprint())
     );
     assert!(f.store.hub_move_recovery().unwrap().notification.is_none());
 }
@@ -207,6 +226,15 @@ fn hub_move_persistent_commit_and_acknowledgment_are_conditional() {
     let recovery = f.store.hub_move_recovery().unwrap();
     assert_eq!(recovery.notification, None);
     assert!(recovery.null_binding);
+    let clear = f
+        .store
+        .hub_targeted_move_plan(own, HubMoveTarget::Clear)
+        .unwrap();
+    assert_eq!(
+        f.store.hub_move_begin(&clear, other).unwrap(),
+        HubMoveWrite::HoldOutstanding
+    );
+    assert_eq!(f.store.hub_move_recovery().unwrap(), recovery);
     let pin = HubPin {
         spki_sha256: "dd".repeat(32),
         leaf_port: 7422,
