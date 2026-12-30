@@ -1,6 +1,6 @@
 use super::{on_store_named, pending, pending_with_detail, success, HubReply, HubRequest, Program};
 use super::{HubLeaveStatus, MoveHolds, PendingHubLeave, ProviderError, ProviderRequirement};
-use crate::runtime::hub::{ckbus_target_pin, HUB_PIN_FAST_RETRIES};
+use crate::runtime::hub::{ckbus_target_pin, BusReadiness, HUB_PIN_FAST_RETRIES};
 use crate::runtime::hub_move::RECOVERY_INTERVAL;
 use crate::runtime::Shared;
 use crate::store::FedStore;
@@ -44,7 +44,7 @@ pub(in crate::runtime) struct FinalizeRetries(Mutex<RetryState>);
 #[derive(Default)]
 struct RetryState {
     role_revision: Option<u64>,
-    logged: BTreeSet<String>,
+    logged: BTreeSet<(&'static str, String)>,
     schedule: Option<Schedule>,
 }
 
@@ -57,7 +57,6 @@ enum Schedule {
     },
 }
 
-#[derive(Debug)]
 enum Reason {
     Provider(ProviderError),
     OwnHubMissing,
@@ -113,17 +112,34 @@ impl Failure {
         }
     }
 
-    fn reason_key(&self) -> String {
-        // Details such as a new hold deadline are not new reasons to warn.
+    /// One lowercase word, as a log line may carry it in public. Details such as
+    /// a new hold deadline are left out: they are no new reason to warn.
+    fn reason_word(&self) -> &str {
         match &self.reason {
             Reason::Provider(
                 ProviderError::Refused { code, .. }
                 | ProviderError::NotSent(Some(code))
                 | ProviderError::Unclear(Some(code)),
-            ) => {
-                format!("{:?}: {code:?}", self.program)
-            }
-            reason => format!("{:?}: {reason:?}", self.program),
+            ) => code,
+            Reason::Provider(ProviderError::Unavailable) => "unavailable",
+            Reason::Provider(ProviderError::Unsupported) => "unsupported",
+            Reason::Provider(ProviderError::InvalidRequest) => "invalid_request",
+            Reason::Provider(ProviderError::MalformedReply) => "malformed_reply",
+            Reason::Provider(ProviderError::NotSent(None)) => "not_sent",
+            Reason::Provider(ProviderError::Unclear(None)) => "unclear",
+            Reason::OwnHubMissing => "own_hub_missing",
+            Reason::OwnHubChanged => "own_hub_changed",
+            Reason::OwnHubNotLinked => "own_hub_not_linked",
+            Reason::SaveUnconfirmed => "save_unconfirmed",
+            Reason::ReadUnavailable => "read_unavailable",
+        }
+    }
+
+    fn module_name(&self) -> &'static str {
+        match self.program {
+            Some(Program::Bus) => "ckbus",
+            Some(Program::Ento) => "entorhinal",
+            None => "callosum",
         }
     }
 }
@@ -256,9 +272,10 @@ impl Finalize {
             return None;
         }
         if let Attempt::Pending(failure) = answer {
-            let reason = failure.reason_key();
-            if failure.permanent && state.logged.insert(reason.clone()) {
-                tracing::warn!(target: "runtime", %reason, "main computer leave remains pending");
+            let (module_name, reason) = (failure.module_name(), failure.reason_word());
+            if failure.permanent && state.logged.insert((module_name, reason.to_owned())) {
+                tracing::warn!(target: "runtime", module_name, reason,
+                    "leaving the unfinished join with a main computer can't be completed yet");
             }
         }
         if !self.is_latest(&state) {
@@ -289,7 +306,7 @@ impl Finalize {
         if let Err(state) = self.still_pending(shared).await {
             return state;
         }
-        let status = match self.prove_local_hub(holds).await {
+        let status = match self.prove_local_hub(shared, holds).await {
             Ok(status) => status,
             Err(failure) => return Attempt::Pending(failure),
         };
@@ -368,6 +385,7 @@ impl Finalize {
 
     async fn prove_local_hub(
         &self,
+        shared: &Shared,
         holds: &Arc<dyn MoveHolds>,
     ) -> Result<super::HubStatus, Failure> {
         let bus_failure = |why| Failure::provider(Program::Bus, why);
@@ -375,15 +393,28 @@ impl Finalize {
             .connect(ProviderRequirement::OwnHubRead)
             .await
             .map_err(bus_failure)?;
-        match bus
+        let own = match bus
             .call(HubRequest::OwnHubRead)
             .await
             .map_err(bus_failure)?
         {
-            HubReply::OwnHub(Some(own)) if own.hub_id == self.leave.own_hub_id => {}
-            HubReply::OwnHub(Some(_)) => return Err(Failure::missing_own(Reason::OwnHubChanged)),
-            HubReply::OwnHub(None) => return Err(Failure::missing_own(Reason::OwnHubMissing)),
+            HubReply::OwnHub(own) => own,
             _ => return Err(bus_failure(ProviderError::MalformedReply)),
+        };
+        // The bus may need the projection before it can report a link. Wake
+        // the watch after the own-record read, not after the link or the
+        // finalization acknowledgment from Agents and Projects.
+        BusReadiness::record(
+            shared,
+            bus.pin(),
+            self.role_revision,
+            &self.leave,
+            own.as_ref().map(|own| own.hub_id.as_str()),
+        );
+        match own {
+            Some(own) if own.hub_id == self.leave.own_hub_id => {}
+            Some(_) => return Err(Failure::missing_own(Reason::OwnHubChanged)),
+            None => return Err(Failure::missing_own(Reason::OwnHubMissing)),
         }
         match bus.call(HubRequest::HubStatus).await.map_err(bus_failure)? {
             HubReply::HubStatus(status) => Ok(status),

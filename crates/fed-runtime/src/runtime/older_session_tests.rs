@@ -237,11 +237,16 @@ async fn time_away_after_a_network_change(downloading: bool) -> (Duration, usize
 /// while the computer's write of a long answer stands still.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_app_is_back_at_its_first_attempt_after_its_network_changed() {
-    let mut runs = tokio::task::JoinSet::new();
-    for run in 0..12 {
-        runs.spawn(time_away_after_a_network_change(run % 3 == 0));
+    let mut results = Vec::new();
+    // Twelve at once carry so much data on a slow computer that a first attempt
+    // can reach its own time limit, which says nothing about who wins.
+    for _ in 0..4 {
+        let mut runs = tokio::task::JoinSet::new();
+        for downloading in [true, false, false] {
+            runs.spawn(time_away_after_a_network_change(downloading));
+        }
+        results.extend(runs.join_all().await);
     }
-    let mut results = runs.join_all().await;
     results.sort();
     // Most of the time is the long answer, which the app gets again on the new
     // connection. The computer would give the old one up after 45 seconds.

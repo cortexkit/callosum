@@ -2875,6 +2875,8 @@ the service does not schedule an automatic restart, the reply also has
 `"restart_needed":true`; run `ck module restart callosum`. The restart saves
 the old files before opening the new store. If the correct identity comes
 back before the saved files are committed, the restart puts the old files back.
+Every answer is recorded in
+[`start-anew-v1`](../test-vectors/start-anew-v1/README.md).
 
 | Error | When |
 | --- | --- |
@@ -7227,6 +7229,7 @@ the test-vector set that publishes them.
 | `computer-pairing-ops-v14` | `callosum.pairing_computer_confirm` takes `app` together with `allow_introductions: true`, and one question names both. The new member `app_may_allow_introductions: true` in the reply of `callosum.pairing_computer_open` says so before the request; without it the two are refused together, as before. |
 | `computer-pairing-ops-v13` | A computer isn't paired with its own copy any more: `callosum.pairing_computer_watch` ends as `failed` with `machine_already_paired` and the new member `this_computer: true`. Before, the two were paired and one was missing from the list of computers. Readers ignore members that they don't know. |
 | `computer-pairing-ops-v16` | `callosum.pairing_computer_watch` can include `peer_still_paired: true` while the window waits. Readers that do not know the member ignore it as before. |
+| `start-anew-v1` | `callosum.start_anew` is new. |
 | `device-approval-ops-v1.8` | One request that callosum can't read no longer makes the whole list fail. `callosum.device_approvals_read` and `callosum.device_approvals_watch` have the optional member `unreadable`, the number of such requests, and an answer to one is refused with the new `detail.reason` `unreadable`. Readers ignore members that they don't know, so they show the requests that can be read. |
 | `presence-marks-v1` | Added the optional member `marks` of `callosum.presence_watch`, announced by the hello feature `presence-marks-v1`: `{"replayed":true}` after the last replayed request, and `remaining_ms` in every request notice. A watch without the member keeps its bytes. |
 | `presence-words-v1` | Adds the optional member `words` of `callosum.presence_watch` for display phrases alongside `summary`. Announced from 0.1.8 on. |

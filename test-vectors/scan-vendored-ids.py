@@ -3335,6 +3335,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (approval-key-standing-v1 samples, compared with production)",
         "source_path": "crates/fed-runtime/src/consent_key_tests.rs",
     },
+    "test-vectors/start-anew-v1/README.md": {
+        "sha256": "e5f710b1f5af3c7e69ba17faab5c2c350081cc93a3ddc7670de630e013c5674a",
+        "source_repo": "callosum (production-generated start-anew-v1 vectors)",
+        "source_path": "test-vectors/start-anew-v1/README.md",
+    },
+    "test-vectors/start-anew-v1/SHA256SUMS": {
+        "sha256": "55057d3de733dd45cb291aea67f29cbf7edbe7440512fdf31729a4ac6c7a6744",
+        "source_repo": "callosum (production-generated start-anew-v1 vectors)",
+        "source_path": "crates/fed-module/src/start_anew_tests.rs",
+    },
+    "test-vectors/start-anew-v1/cases.json": {
+        "sha256": "b97b1ed5c1b02ce9d86e3ee120b3b676fa4e604b24761719c346ffe822768349",
+        "source_repo": "callosum (production-generated start-anew-v1 vectors)",
+        "source_path": "crates/fed-module/src/start_anew_tests.rs",
+    },
     "test-vectors/join-waiting-date-v1/README.md": {
         "sha256": "e790e2786cffdcb0c4e17834693e1708dd75de67791394fbb9baae06fb68611c",
         "source_repo": "callosum (production-generated join-waiting-date-v1 vectors)",
@@ -3817,6 +3832,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     },
     "test-vectors/computer-pairing-ops-v15/cases.json": {
         "sha256": "c4e74a7726244e413c5f1545d197d955834c5f0079c2f8629fe6edaac3f35234",
+        "source_repo": "callosum (production-generated computer-pairing operation vectors)",
+        "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
+    },
+    "test-vectors/computer-pairing-ops-v16/cases.json": {
+        "sha256": "19f5051bf550dccea2e1670ef1ff53a0c734aacbd7ffc174c8bb5028a7e0a332",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
         "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },

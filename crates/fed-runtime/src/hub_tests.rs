@@ -949,10 +949,38 @@ async fn hub_new_ops_refuse_other_callers_before_params_or_state_access() {
         code(account_pin_read(None, Some(&caller), &json!({"params": {}})).await),
         "fed_not_ready"
     );
-    assert_eq!(
-        code(read(None, Some(&caller), &json!({"params": {"extra": true}})).await),
-        "fed_bad_request"
-    );
+    for request in [
+        json!({}),
+        json!({"params":null}),
+        json!({"params":[]}),
+        json!({"params":{"extra":true}}),
+        json!({"params":{"resume_hub":true,"extra":false}}),
+        json!({"params":{"resume_hub":false}}),
+        json!({"params":{"resume_hub":null}}),
+        json!({"params":{"resume_hub":"true"}}),
+        json!({"params":{"resume_hub":1}}),
+    ] {
+        assert_eq!(
+            code(read(None, Some(&caller), &request).await),
+            "fed_bad_request",
+            "{request}"
+        );
+        assert_eq!(
+            code(
+                serve(
+                    None,
+                    Some(&caller),
+                    &request,
+                    |_| async { panic!("must not emit") },
+                    std::future::pending(),
+                    crate::devices_watch::SIGNALLED_BACKSTOP
+                )
+                .await
+            ),
+            "fed_bad_request",
+            "{request}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1755,6 +1783,31 @@ async fn hub_watch_opens_with_the_read_body_and_emits_a_changed_pin() {
     let caller = Principal::Reserved {
         module_id: "ckbus".into(),
     };
+    let ordinary = f.runtime.hub_read().unwrap();
+    for params in [json!({}), json!({"resume_hub":true})] {
+        let value = json!({"params":params});
+        assert!(
+            matches!(read(Some(f.runtime.clone()), Some(&caller), &value).await,
+            HandlerOutcome::Response(body) if serde_json::from_slice::<Value>(&body).unwrap() == ordinary)
+        );
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            serve(
+                Some(f.runtime.clone()),
+                Some(&caller),
+                &value,
+                |bytes| {
+                    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), ordinary);
+                    async { false }
+                },
+                std::future::pending(),
+                crate::devices_watch::SIGNALLED_BACKSTOP,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, HandlerOutcome::Streamed));
+    }
     let mut notices = Vec::new();
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(30),

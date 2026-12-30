@@ -99,17 +99,36 @@ pub(crate) fn empty_params(value: &Value) -> Result<(), HandlerOutcome> {
     }
 }
 
-pub(crate) async fn read_reply(
-    runtime: Option<Arc<RendezvousRuntime>>,
-) -> Result<Value, HandlerOutcome> {
-    let runtime = runtime
-        .ok_or_else(|| crate::sharing::error("fed_not_ready", "hub inventory is not ready"))?;
-    match crate::blocking::run_blocking("hub read", move || runtime.hub_legacy_bus_read()).await {
-        Ok(Ok(Some(body))) => Ok(body),
-        Ok(Ok(None)) => Err(crate::sharing::error(
-            "fed_not_ready",
-            "hub inventory is not ready",
+fn bus_params(value: &Value) -> Result<bool, HandlerOutcome> {
+    match value["params"].as_object() {
+        Some(params) if params.is_empty() => Ok(false),
+        Some(params)
+            if params.len() == 1 && params.get("resume_hub") == Some(&Value::Bool(true)) =>
+        {
+            Ok(true)
+        }
+        _ => Err(crate::sharing::error(
+            "fed_bad_request",
+            "hub params must be {} or {\"resume_hub\":true}",
         )),
+    }
+}
+
+fn hub_not_ready() -> HandlerOutcome {
+    crate::sharing::error("fed_not_ready", "hub inventory is not ready")
+}
+
+fn hub_watch_lagged() -> HandlerOutcome {
+    crate::sharing::error("lagged", "hub watch must be reopened")
+}
+
+async fn bus_snapshot(
+    runtime: Option<Arc<RendezvousRuntime>>,
+    resume: bool,
+) -> Result<crate::runtime::BusHubRead, HandlerOutcome> {
+    let runtime = runtime.ok_or_else(hub_not_ready)?;
+    match crate::blocking::run_blocking("hub read", move || runtime.hub_bus_read(resume)).await {
+        Ok(Ok(snapshot)) => Ok(snapshot),
         _ => Err(crate::cause_reply::refused(
             "fed_target_unavailable",
             "could not read hub inventory",
@@ -123,10 +142,14 @@ pub async fn read(
     caller: Option<&Principal>,
     value: &Value,
 ) -> HandlerOutcome {
-    if let Err(refusal) = authorize(caller, false).and_then(|()| empty_params(value)) {
-        return refusal;
-    }
-    match read_reply(runtime).await {
+    let resume = match authorize(caller, false).and_then(|()| bus_params(value)) {
+        Ok(resume) => resume,
+        Err(refusal) => return refusal,
+    };
+    match bus_snapshot(runtime, resume)
+        .await
+        .and_then(|snapshot| snapshot.body.ok_or_else(hub_not_ready))
+    {
         Ok(body) => HandlerOutcome::Response(serde_json::to_vec(&body).expect("hub reply")),
         Err(refusal) => refusal,
     }
@@ -166,28 +189,57 @@ where
     E: FnMut(Vec<u8>) -> EF,
     EF: std::future::Future<Output = bool>,
 {
-    if let Err(refusal) = authorize(caller, false).and_then(|()| empty_params(value)) {
-        return refusal;
-    }
+    let resume = match authorize(caller, false).and_then(|()| bus_params(value)) {
+        Ok(resume) => resume,
+        Err(refusal) => return refusal,
+    };
     let signals = match &runtime {
         Some(runtime) => {
             let signals = runtime.management_signals();
             crate::devices_watch::ChangeSignals::default()
                 .with(signals.subscribe_hub())
                 .with(signals.subscribe_pairing())
+                .with(runtime.bus_ready_changes())
         }
         None => crate::devices_watch::ChangeSignals::default(),
     };
-    crate::devices_watch::run_on_signals(
-        || read_reply(runtime.clone()),
+    let first_revision = std::sync::OnceLock::new();
+    let stream = crate::devices_watch::run_on_signals(
+        || {
+            let runtime = runtime.clone();
+            let first_revision = &first_revision;
+            async move {
+                let snapshot = bus_snapshot(runtime, resume).await?;
+                if !resume {
+                    // Coalescing can skip the pending state entirely. A watch
+                    // without the resume opt-in must still stop at a leave or rejoin.
+                    if *first_revision.get_or_init(|| snapshot.role_revision)
+                        != snapshot.role_revision
+                    {
+                        return Err(hub_watch_lagged());
+                    }
+                    if snapshot.body.is_none() {
+                        return Err(hub_not_ready());
+                    }
+                }
+                Ok(snapshot.body)
+            }
+        },
         emit,
         ended,
         signals,
         crate::devices_watch::NOTICE_INTERVAL,
         backstop,
         Value::clone,
-    )
-    .await
+    );
+    let Some(runtime) = &runtime else {
+        return stream.await;
+    };
+    tokio::select! {
+        biased;
+        () = runtime.bus_registration_lost() => hub_watch_lagged(),
+        outcome = stream => outcome,
+    }
 }
 
 pub async fn account_pin_read(

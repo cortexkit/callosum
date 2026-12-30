@@ -24,7 +24,7 @@ struct VaultState {
     inaccessible: bool,
     corrupt: bool,
     confirms_corruption: bool,
-    decline: bool,
+    refusal: Option<SetAsideError>,
     restore_on_question: Option<Vec<u8>>,
 }
 
@@ -108,8 +108,8 @@ impl Vault for FakeVault {
             return Err(SetAsideError::Conflict);
         }
         state.questions.push(expected);
-        if state.decline {
-            return Err(SetAsideError::ApprovalDeclined);
+        if let Some(refusal) = state.refusal {
+            return Err(refusal);
         }
         if let Some(bytes) = state.restore_on_question.take() {
             state.version += 1;
@@ -456,7 +456,7 @@ fn start_anew_checks_capability_approval_and_version_before_writing_a_marker() {
     {
         let mut state = f.vault.0.lock().unwrap();
         state.old = false;
-        state.decline = true;
+        state.refusal = Some(SetAsideError::ApprovalDeclined);
     }
     assert!(matches!(
         target.approve(),
@@ -468,7 +468,7 @@ fn start_anew_checks_capability_approval_and_version_before_writing_a_marker() {
     let version = f.vault.put(IDENTITY, &foreign, None, true).unwrap();
     {
         let mut state = f.vault.0.lock().unwrap();
-        state.decline = false;
+        state.refusal = None;
         state.restore_on_question = Some(f.old_key.secret_bytes().unwrap().to_vec());
     }
     assert!(matches!(
@@ -634,4 +634,171 @@ async fn start_anew_dispatch_checks_direct_and_blocks_all_other_operations() {
     assert_eq!(f.vault.0.lock().unwrap().questions, [None]);
     state.registration_teardown.finished.cancel();
     module.shutdown().await;
+}
+
+/// Every answer as another program reads it from the wire, each with the health
+/// of that moment, because a reader offers the step only in two health states.
+#[tokio::test]
+async fn start_anew_samples_match_production() {
+    use subc_client_rs::{test_support::ModuleHarness, RouteBindRequest, RouteHandle};
+    use subc_protocol::{BindIdentity, FrameType, Principal, RouteTarget};
+
+    type Prepare = fn(&Fixture);
+    let nothing: Prepare = |_| {};
+    let refuse = |refusal| move |f: &Fixture| f.vault.0.lock().unwrap().refusal = Some(refusal);
+    let mut cases = Vec::new();
+    let mut record = async |id: &str,
+                            waiting: bool,
+                            principal: Principal,
+                            params: serde_json::Value,
+                            prepare: &dyn Fn(&Fixture),
+                            busy: bool| {
+        let f = Fixture::new();
+        let store = f.plant_old_store();
+        prepare(&f);
+        let handler = crate::tests::test_handler();
+        let state = handler.state.clone();
+        if waiting {
+            let other = f.vault.get(IDENTITY).is_ok();
+            if other {
+                state.health.set_identity_of_another_computer();
+            } else {
+                state.health.set_identity_missing();
+            }
+            *state.start_anew.target.lock().unwrap() = Some(Arc::new(f.target(store)));
+        }
+        let health = subc_client_rs::ModuleHandler::health_answer(&handler).await;
+        let health = serde_json::to_value(&health).unwrap();
+        let _busy = busy.then(|| state.start_anew.command.clone().try_lock_owned().unwrap());
+        let mut module = ModuleHarness::start(|_| handler, Vec::new()).await;
+        let caller = serde_json::to_value(&principal).unwrap();
+        let target = RouteTarget::ManagementSurface {
+            module_id: "callosum".into(),
+        };
+        let request = RouteBindRequest::new(
+            RouteHandle::detached(8, 3),
+            target,
+            BindIdentity::new("test", "test"),
+        )
+        .with_principal(principal);
+        let route = module.bind_route(request).await;
+        let request =
+            serde_json::json!({"method": fed_module::START_ANEW_OPERATION, "params": params});
+        let corr = module
+            .send_request(route, serde_json::to_vec(&request).unwrap())
+            .await;
+        let answer = module.read_reply(route, corr).await;
+        let mut body: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+        // The real folder is a temporary one of this test, and its name holds the date.
+        if let Some(kept_in) = body.get_mut("kept_in") {
+            let folder = PathBuf::from(kept_in.as_str().unwrap());
+            assert_eq!(folder.parent(), Some(f.dir.as_path()));
+            assert!(valid_folder_name(
+                folder.file_name().unwrap().to_str().unwrap()
+            ));
+            *kept_in = "/home/ada/.local/share/cortexkit/callosum/before-2027-01-04".into();
+        }
+        let kind = if answer.header.ty == FrameType::Response {
+            "reply"
+        } else {
+            "error"
+        };
+        let mut case = serde_json::json!({
+            "id": id,
+            "caller": caller,
+            "health": {
+                "status": health["status"],
+                "summary": health["summary"],
+                "identity_error": health["metrics"]["identity_error"],
+                "causes": health["causes"],
+            },
+            "request": request,
+        });
+        case[kind] = body;
+        cases.push(case);
+        state.registration_teardown.finished.cancel();
+        module.shutdown().await;
+    };
+    let direct = || Principal::Direct;
+    let none = || serde_json::json!({});
+    let foreign = |f: &Fixture| {
+        let key = DeviceKeypair::generate().unwrap().secret_bytes().unwrap();
+        f.vault.put(IDENTITY, &key, None, true).unwrap();
+    };
+    record(
+        "starting_anew_restart_by_hand",
+        true,
+        direct(),
+        none(),
+        &nothing,
+        false,
+    )
+    .await;
+    record(
+        "starting_anew_other_identity",
+        true,
+        direct(),
+        none(),
+        &foreign,
+        false,
+    )
+    .await;
+    record("not_needed", false, direct(), none(), &nothing, false).await;
+    record(
+        "identity_came_back",
+        true,
+        direct(),
+        none(),
+        &Fixture::restore_old_key,
+        false,
+    )
+    .await;
+    record("busy", true, direct(), none(), &nothing, true).await;
+    for (id, refusal) in [
+        ("declined", SetAsideError::ApprovalDeclined),
+        ("could_not_ask", SetAsideError::ApprovalUnavailable),
+        ("identity_changed", SetAsideError::Conflict),
+        ("vault_full", SetAsideError::Limit),
+        ("vault_protected", SetAsideError::Protected),
+        ("vault_unavailable", SetAsideError::Unavailable),
+    ] {
+        record(id, true, direct(), none(), &refuse(refusal), false).await;
+    }
+    let old = |f: &Fixture| f.vault.0.lock().unwrap().old = true;
+    record("vault_too_old", true, direct(), none(), &old, false).await;
+    let blocked = |f: &Fixture| fs::write(f.dir.join(MARKER), "left over").unwrap();
+    record("save_failed", true, direct(), none(), &blocked, false).await;
+    let params = serde_json::json!({"force": true});
+    record("bad_request", true, direct(), params, &nothing, false).await;
+    let module = Principal::Reserved {
+        module_id: "prefrontal".into(),
+    };
+    record("not_authorized", true, module, none(), &nothing, false).await;
+    drop(record);
+    // No service runs in this test that could restart the module. With one, the
+    // reply is the same without the request to restart it by hand.
+    let mut restarted = cases[0].clone();
+    let kept_in = PathBuf::from(restarted["reply"]["kept_in"].as_str().unwrap());
+    restarted["id"] = "starting_anew".into();
+    restarted["reply"] = reply(&kept_in, true);
+    cases.insert(0, restarted);
+
+    let samples = serde_json::json!({"version": "start-anew-v1", "cases": cases});
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&samples).unwrap());
+    let sums = format!(
+        "{:x}  cases.json\n",
+        <sha2::Sha256 as sha2::Digest>::digest(bytes.as_bytes())
+    );
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if let Some(output) = std::env::var_os("START_ANEW_V1_VECTOR_OUTPUT") {
+        let directory = repository.join(output);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("cases.json"), &bytes).unwrap();
+        fs::write(directory.join("SHA256SUMS"), &sums).unwrap();
+        return;
+    }
+    let published = repository.join("test-vectors/start-anew-v1");
+    let read = |name: &str| fs::read_to_string(published.join(name)).unwrap();
+    assert_eq!(read("cases.json"), bytes);
+    assert_eq!(read("SHA256SUMS"), sums);
 }

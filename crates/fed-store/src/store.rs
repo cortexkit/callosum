@@ -931,8 +931,9 @@ struct JournalRepairRecord<'a> {
 pub const ENGRAM_CATALOG: &str = "engram-catalog.json";
 
 /// Engram's backup catalog for this module: which files it backs up and how.
-/// The store is copied whole through SQLite's online backup API while the
-/// daemon runs. The retirement journal goes with it, because a restored store
+/// Engram reads the store's pages inside one read transaction while the
+/// daemon runs, and uploads only the pages that changed. That needs the
+/// write-ahead log, which every open sets. The retirement journal goes with it, because a restored store
 /// replays it on trust import, so it must never be older than the store:
 /// `capture: after_databases` makes engram copy it only after the store.
 /// The audit-breaks folder holds the evidence of audit chain breaks. It is
@@ -950,9 +951,9 @@ pub const ENGRAM_CATALOG_BYTES: &str = r#"{
   {
    "entry_id": "callosum/store",
    "class": "portable",
-   "mechanism": "whole-db",
+   "mechanism": "page-db",
    "path": "store.db",
-   "writer_interaction": "backup-api-live"
+   "writer_interaction": "read-transaction-live"
   },
   {
    "entry_id": "callosum/roster-retirements",

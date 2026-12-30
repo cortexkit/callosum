@@ -1178,3 +1178,45 @@ fn a_vault_that_went_back_after_a_lost_answer_takes_the_newer_value() {
     backend.write(DEVICE_TOKEN, b"newest", false).unwrap();
     assert_eq!(fake.get(DEVICE_TOKEN).unwrap().bytes, b"newest");
 }
+
+/// The vault recorded these exchanges with its real handler.
+#[test]
+fn the_vaults_recorded_set_aside_exchanges_fit() {
+    use super::vault::{read_set_aside_reply, set_aside_request, SetAsideError};
+    let cases: Vec<Value> = serde_json::from_slice(include_bytes!(
+        "../../tests/fixtures/claustrum-set-aside-v1/cases.json"
+    ))
+    .unwrap();
+    let mut read = BTreeMap::new();
+    for case in &cases {
+        for step in case["steps"].as_array().unwrap() {
+            let request = &step["request"];
+            if request["method"] != "module_secret.set_aside" {
+                continue;
+            }
+            let expected = request["params"]["expected_version"].as_u64();
+            // Only the identity can be set aside, so we never send another name.
+            if request["params"]["name"] == IDENTITY {
+                assert_eq!(&set_aside_request(expected), request, "{}", case["name"]);
+            }
+            let reply = serde_json::to_vec(&step["reply"]).unwrap();
+            read.insert(
+                case["name"].as_str().unwrap(),
+                read_set_aside_reply(&reply, expected),
+            );
+        }
+    }
+    assert_eq!(
+        read,
+        BTreeMap::from([
+            ("absent", Ok(())),
+            ("declined", Err(SetAsideError::ApprovalDeclined)),
+            ("other_name", Err(SetAsideError::Protected)),
+            ("present", Ok(())),
+            ("quarantined_identity", Ok(())),
+            ("second_archive", Ok(())),
+            ("unavailable", Err(SetAsideError::ApprovalUnavailable)),
+            ("version_conflict", Err(SetAsideError::Conflict)),
+        ])
+    );
+}

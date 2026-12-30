@@ -32,6 +32,8 @@ const ASKING: &[&str] = &[
     crate::VAULT_HOLD_CLEAR_OPERATION,
     crate::SHARED_PERMISSIONS_USE_OPERATION,
     crate::REPLACEMENT_KEEP_OPERATION,
+    // The vault asks this one.
+    crate::START_ANEW_OPERATION,
     crate::device_approvals::ANSWER,
     crate::secret_ops::REMOVAL_CANCEL,
     crate::pair_join::ACCEPT_NEW_KEY,
@@ -47,7 +49,7 @@ const ASKING: &[&str] = &[
 fn may_ask(args: &[OsString]) -> bool {
     let word = |i: usize| args.get(i).and_then(|arg| arg.to_str()).unwrap_or("");
     match (word(0), word(1)) {
-        ("pair" | "introduce" | "use-shared-permissions" | "keep-as-new", _)
+        ("pair" | "introduce" | "use-shared-permissions" | "keep-as-new" | "start-anew", _)
         | ("remote-pair", "add" | "add-all")
         | ("vault-hold", "clear")
         | ("hub", "set" | "clear")

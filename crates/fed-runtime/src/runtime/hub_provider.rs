@@ -69,10 +69,6 @@ impl HubProvider {
         Ok(Self { requirement, pin })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Bus readiness will compare registrations")
-    )]
     pub(crate) fn pin(&self) -> &RouteTargetPin {
         &self.pin
     }

@@ -1,0 +1,220 @@
+[
+  {
+    "name": "present",
+    "steps": [
+      {
+        "reply": {
+          "result": {
+            "set_aside": "identity.before-1"
+          }
+        },
+        "request": {
+          "method": "module_secret.set_aside",
+          "params": {
+            "expected_version": 1,
+            "name": "identity"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "absent",
+    "steps": [
+      {
+        "reply": {
+          "result": {
+            "set_aside": null
+          }
+        },
+        "request": {
+          "method": "module_secret.set_aside",
+          "params": {
+            "expected_version": null,
+            "name": "identity"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "version_conflict",
+    "steps": [
+      {
+        "reply": {
+          "result": {
+            "error": {
+              "class": "permanent",
+              "code": "module_secret_version_conflict"
+            }
+          }
+        },
+        "request": {
+          "method": "module_secret.set_aside",
+          "params": {
+            "expected_version": 2,
+            "name": "identity"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "second_archive",
+    "steps": [
+      {
+        "reply": {
+          "result": {
+            "set_aside": "identity.before-2"
+          }
+        },
+        "request": {
+          "method": "module_secret.set_aside",
+          "params": {
+            "expected_version": 1,
+            "name": "identity"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "declined",
+    "steps": [
+      {
+        "reply": {
+          "result": {
+            "error": {
+              "class": "permanent",
+              "code": "approval_declined"
+            }
+          }
+        },
+        "request": {
+          "method": "module_secret.set_aside",
+          "params": {
+            "expected_version": 1,
+            "name": "identity"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "unavailable",
+    "steps": [
+      {
+        "reply": {
+          "result": {
+            "error": {
+              "class": "transient",
+              "code": "approval_unavailable"
+            }
+          }
+        },
+        "request": {
+          "method": "module_secret.set_aside",
+          "params": {
+            "expected_version": 1,
+            "name": "identity"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "other_name",
+    "steps": [
+      {
+        "reply": {
+          "result": {
+            "error": {
+              "class": "permanent",
+              "code": "module_secret_protected"
+            }
+          }
+        },
+        "request": {
+          "method": "module_secret.set_aside",
+          "params": {
+            "expected_version": null,
+            "name": "another-item"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "quarantined_identity",
+    "steps": [
+      {
+        "reply": {
+          "result": {
+            "error": {
+              "class": "permanent",
+              "code": "corrupt"
+            }
+          }
+        },
+        "request": {
+          "method": "module_secret.get",
+          "params": {
+            "name": "identity"
+          }
+        }
+      },
+      {
+        "reply": {
+          "result": {
+            "items": [
+              {
+                "name": "identity",
+                "protected": true,
+                "state": "corrupt",
+                "updated_at_ms": 123,
+                "version": 1
+              }
+            ]
+          }
+        },
+        "request": {
+          "method": "module_secret.list",
+          "params": {}
+        }
+      },
+      {
+        "reply": {
+          "result": {
+            "set_aside": "identity.before-1"
+          }
+        },
+        "request": {
+          "method": "module_secret.set_aside",
+          "params": {
+            "expected_version": 1,
+            "name": "identity"
+          }
+        }
+      },
+      {
+        "reply": {
+          "result": {
+            "items": [
+              {
+                "name": "identity.before-1",
+                "protected": true,
+                "state": "corrupt",
+                "updated_at_ms": 456,
+                "version": 1
+              }
+            ]
+          }
+        },
+        "request": {
+          "method": "module_secret.list",
+          "params": {}
+        }
+      }
+    ]
+  }
+]
