@@ -33,8 +33,8 @@ const DAY: u64 = 24 * HOUR;
 
 /// The least technical Settings level that shows a setting. Simple holds the
 /// choices a person makes about privacy and safety, Advanced the network and
-/// retention choices of someone setting up connections, and Expert the service
-/// addresses and per-connection limits that only matter when debugging.
+/// retention choices of someone setting up connections, and Expert what only
+/// matters when something doesn't work.
 #[derive(Clone, Copy)]
 enum Level {
     Simple,
@@ -65,6 +65,13 @@ fn leaf(mut shape: Value, level: Level, title: &str, description: &str, apply: &
 /// can't let anything do more, reach more, spend more or send data somewhere else.
 fn guarded(mut shape: Value, guards: bool) -> Value {
     shape["x-ck-guards"] = json!(guards);
+    shape
+}
+
+/// Never shown by an app: our own service addresses, and limits that only help us look for a
+/// fault. The settings file still takes them, so a value that somebody has set keeps counting.
+fn hidden(mut shape: Value) -> Value {
+    shape["x-ck-hidden"] = json!(true);
     shape
 }
 
@@ -101,23 +108,23 @@ pub fn document() -> Value {
                 "router_port_mapping": guarded(leaf(json!({"type":"boolean", "default":true}), Advanced, "Router port mapping (UPnP)", "Ask the router through UPnP to forward the listen port to this computer, so devices outside this network can connect directly. Needs a listen address.", "live"), true),
             })),
             "cloud": group("Cloud", json!({
-                "service_url": guarded(leaf(json!({"type":"string", "default":SERVICE_URL}), Expert, "Service URL", "WebSocket URL of the cloud service that coordinates device connections.", "module_restart"), true),
-                "relay_url": guarded(leaf(json!({"type":"string", "default":RELAY_URL}), Expert, "Relay URL", "WebSocket base URL used when devices cannot connect directly.", "module_restart"), true),
+                "service_url": hidden(guarded(leaf(json!({"type":"string", "default":SERVICE_URL}), Expert, "Service URL", "WebSocket URL of the cloud service that coordinates device connections.", "module_restart"), true)),
+                "relay_url": hidden(guarded(leaf(json!({"type":"string", "default":RELAY_URL}), Expert, "Relay URL", "WebSocket base URL used when devices cannot connect directly.", "module_restart"), true)),
             })),
             // Both guarded: records that are pruned sooner no longer show what a device did.
             "audit": group("Audit", json!({
                 "keep_days": guarded(integer(Advanced, "Days to keep audit records", "How many days to keep audit records before pruning.", 30, 1, 3_650, "live"), true),
-                "max_records": guarded(integer(Expert, "Maximum audit records", "Number of audit records to keep before pruning the oldest records.", 500_000, 1_000, 100_000_000, "live"), true),
+                "max_records": hidden(guarded(integer(Expert, "Maximum audit records", "Number of audit records to keep before pruning the oldest records.", 500_000, 1_000, 100_000_000, "live"), true)),
             })),
             "devices": group("Devices", json!({
-                "calls_at_once": guarded(integer(Expert, "Concurrent calls", "Maximum simultaneous calls per device connection.", 64, 1, 4096, "new_sessions"), false),
-                "live_watches": guarded(integer(Expert, "Live watches", "Maximum live watches per device connection.", 16, 1, 64, "new_sessions"), false),
-                "max_message_mb": guarded(integer(Expert, "Maximum message size", "Maximum message size in megabytes (1,048,576 bytes each) per device connection.", 16, 1, u32::MAX as u64 / MB, "new_sessions"), false),
-                "call_time_limit_minutes": guarded(integer(Advanced, "Call time limit", "Time limit in minutes for a call without a shorter deadline.", 5, 1, 60, "new_sessions"), false),
-                "reconnect_grace_seconds": guarded(integer(Expert, "Reconnect grace period", "Seconds a device has to resume its connection.", 90, 1, 300, "new_sessions"), false),
-                "change_records_keep_hours": guarded(integer(Expert, "Hours to keep change records", "How many hours per device to keep settled change records before pruning.", 24, 0, 8_760, "live"), false),
-                "change_records_max": guarded(integer(Expert, "Maximum change records", "Maximum number of change records retained per device.", 4096, 1, 1_000_000, "live"), false),
-                "change_records_max_mb": guarded(integer(Expert, "Maximum change-record storage", "Maximum change-record storage per device in megabytes (1,048,576 bytes each).", 256, 1, 65_536, "live"), false),
+                "calls_at_once": hidden(guarded(integer(Expert, "Concurrent calls", "Maximum simultaneous calls per device connection.", 64, 1, 4096, "new_sessions"), false)),
+                "live_watches": hidden(guarded(integer(Expert, "Live watches", "Maximum live watches per device connection.", 16, 1, 64, "new_sessions"), false)),
+                "max_message_mb": hidden(guarded(integer(Expert, "Maximum message size", "Maximum message size in megabytes (1,048,576 bytes each) per device connection.", 16, 1, u32::MAX as u64 / MB, "new_sessions"), false)),
+                "call_time_limit_minutes": hidden(guarded(integer(Advanced, "Call time limit", "Time limit in minutes for a call without a shorter deadline.", 5, 1, 60, "new_sessions"), false)),
+                "reconnect_grace_seconds": hidden(guarded(integer(Expert, "Reconnect grace period", "Seconds a device has to resume its connection.", 90, 1, 300, "new_sessions"), false)),
+                "change_records_keep_hours": hidden(guarded(integer(Expert, "Hours to keep change records", "How many hours per device to keep settled change records before pruning.", 24, 0, 8_760, "live"), false)),
+                "change_records_max": hidden(guarded(integer(Expert, "Maximum change records", "Maximum number of change records retained per device.", 4096, 1, 1_000_000, "live"), false)),
+                "change_records_max_mb": hidden(guarded(integer(Expert, "Maximum change-record storage", "Maximum change-record storage per device in megabytes (1,048,576 bytes each).", 256, 1, 65_536, "live"), false)),
                 "quantum_safe_link": guarded(leaf(json!({"type":"boolean", "default":true}), Expert, "Quantum-safe connections", "Protect connections between your devices against recordings that a future quantum computer could open. Turn this off only if a device can't connect after an update.", "new_sessions"), true),
                 "confirm_sharing_on": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"raise_only", "x-ck-ordering":[false, true]}), Simple, "Verify it's you to turn on sharing", "Ask you to verify it's you on this computer before a sharing switch turns on.", "live"),
                 "confirm_hub_change": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"raise_only", "x-ck-ordering":[false, true]}), Advanced, "Verify it's you to change the message hub", "Ask you to verify it's you on this computer before the message hub is chosen or cleared.", "live"),
@@ -969,6 +976,43 @@ mod tests {
         assert_eq!(named("expert").len(), 11);
         assert_eq!(levels.len(), 20);
         Schema::new(declared).expect("daemon accepts the level annotations");
+    }
+
+    #[test]
+    fn service_addresses_and_technical_limits_are_hidden_but_still_count() {
+        let document = document();
+        let mut hidden = Vec::new();
+        for (group, node) in document["properties"].as_object().unwrap() {
+            assert!(node.get("x-ck-hidden").is_none());
+            for (key, leaf) in node["properties"].as_object().unwrap() {
+                if leaf["x-ck-hidden"] == true {
+                    hidden.push(format!("/{group}/{key}"));
+                }
+            }
+        }
+        assert_eq!(
+            hidden,
+            [
+                "/audit/max_records",
+                "/cloud/relay_url",
+                "/cloud/service_url",
+                "/devices/call_time_limit_minutes",
+                "/devices/calls_at_once",
+                "/devices/change_records_keep_hours",
+                "/devices/change_records_max",
+                "/devices/change_records_max_mb",
+                "/devices/live_watches",
+                "/devices/max_message_mb",
+                "/devices/reconnect_grace_seconds",
+            ]
+        );
+        let set = Settings::validate(
+            MODULE,
+            Some(json!({"devices":{"max_message_mb":32}})),
+            DeveloperFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(set.links.max_body_bytes as u64, 32 * MB);
     }
 
     #[test]

@@ -29,6 +29,8 @@ const TRY_AGAIN: Duration = Duration::from_secs(30);
 /// How many characters `notice.post` takes in a title. It refuses a longer one,
 /// and then the person hears nothing.
 const MAX_TITLE: usize = 120;
+/// The same for the body.
+const MAX_BODY: usize = 2_000;
 
 /// The parameters of `notice.post` for something the person should look at.
 /// `text` names devices, and the name of a rented server can be long. A text that
@@ -58,6 +60,9 @@ pub(crate) fn attention_with_body(text: &str, key: String, body: &str) -> Value 
     params
 }
 
+/// Name the devices whose approval keys the CortexKit service took over from this module's list
+/// with an update. They could approve before, so the notice says that nothing new was allowed.
+///
 /// The service keeps this receipt until we confirm an accepted post. A retry,
 /// even after a crash, must not ring again or revive a dismissed notice.
 pub async fn announce_approvers(
@@ -89,14 +94,20 @@ pub async fn announce_approvers(
         "approvers-{}",
         hex::encode(Sha256::digest(receipt.id.as_bytes()))
     );
+    let nothing_new = format!(
+        "{} could do this before, too. CortexKit now keeps its own list of these devices. \
+         If you don't know one, unpair it.",
+        if count == 1 { "It" } else { "They" }
+    );
     let mut params = json!({"severity":"attention", "client_id":id});
     if title.chars().count() <= MAX_TITLE {
         params["title"] = json!(title);
+        params["body"] = json!(nothing_new);
     } else {
         // Reserve one line per device, even when all 64 names are long.
         let mut lengths: Vec<_> = names.iter().map(|name| name.chars().count()).collect();
         let mut total = lengths.iter().sum::<usize>() + count - 1;
-        while total > 2_000 {
+        while total > MAX_BODY - nothing_new.chars().count() - 2 {
             let longest = lengths.iter_mut().max().expect("nonempty device list");
             *longest -= 1;
             total -= 1;
@@ -113,7 +124,7 @@ pub async fn announce_approvers(
             })
             .collect();
         params["title"] = json!("Devices that can approve settings on this computer");
-        params["body"] = json!(lines.join("\n"));
+        params["body"] = json!(format!("{}\n\n{nothing_new}", lines.join("\n")));
     }
     service
         .call("notice.post", params, POST_TIMEOUT)
@@ -295,11 +306,32 @@ mod tests {
             .unwrap()
             .starts_with("approvers-"));
         let body = posts[0]["body"].as_str().unwrap();
-        assert!(body.chars().count() <= 2_000);
-        assert_eq!(body.lines().count(), 64);
-        for (i, line) in body.lines().enumerate() {
+        assert!(body.chars().count() <= MAX_BODY);
+        let (names, nothing_new) = body.split_once("\n\n").unwrap();
+        assert!(nothing_new.starts_with("They could do this before, too."));
+        assert_eq!(names.lines().count(), 64);
+        for (i, line) in names.lines().enumerate() {
             assert!(line.starts_with(&format!("{i}: ")) && line.ends_with('…'));
         }
+    }
+
+    #[tokio::test]
+    async fn takeover_of_one_device_says_that_nothing_new_was_allowed() {
+        let module = Module::default();
+        module.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        let receipt =
+            subc_protocol::approver::TakenOverNotice::new("one".into(), vec!["Pocket".into()]);
+        assert!(announce_approvers(&module, &receipt).await);
+        let posts = module.taken.lock().unwrap();
+        assert_eq!(
+            posts[0]["title"],
+            "Pocket can approve settings on this computer."
+        );
+        assert_eq!(
+            posts[0]["body"],
+            "It could do this before, too. CortexKit now keeps its own list of these devices. \
+             If you don't know one, unpair it."
+        );
     }
 
     /// A phone registers a new approval key right after a start, before Agent Coordination is

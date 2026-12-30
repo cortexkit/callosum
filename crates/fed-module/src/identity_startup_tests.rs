@@ -133,9 +133,16 @@ fn provider_readiness_is_published_after_catalog_and_listener_setup() {
         .split_once("spawn_local_candidate_advertiser(Arc::clone(&shared), local_network, wakes.clone()).await")
         .expect("candidate setup runs after either binding or selecting dial-out only")
         .1;
-    assert!(
-        !startup[..startup.len() - after_both_listener_paths.len()].contains(".set_ready(true)")
-    );
+    // A damaged store ends the start: ready then means that every call is refused.
+    let (before_store, damaged) = startup[..startup.len() - after_both_listener_paths.len()]
+        .split_once("Err(BootStoreError::Damaged(error)) => {")
+        .unwrap();
+    let (damaged, after_store) = damaged
+        .split_once("Err(BootStoreError::Other(error))")
+        .unwrap();
+    assert!(damaged.contains("return Ok(Stop::Closed("));
+    assert!(!before_store.contains(".set_ready(true)"));
+    assert!(!after_store.contains(".set_ready(true)"));
     assert!(after_both_listener_paths.contains(".set_ready(true)"));
 }
 
