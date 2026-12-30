@@ -322,7 +322,8 @@ async fn commit_prepared(
     let store = &runtime.shared.store;
     let key = prepared.intent.request_key.clone();
     let own = runtime.own_fingerprint();
-    let Some(previous_generation) = prove_prepared(store, holds, &own, &prepared.intent).await
+    let Some((previous_generation, bus)) =
+        prove_prepared(store, holds, &own, &prepared.intent).await
     else {
         return Err(abort_or_refuse(store, holds, &key, report_changed()).await);
     };
@@ -335,6 +336,15 @@ async fn commit_prepared(
         reservation_id: prepared.reservation_id.clone(),
         own_hub_id: prepared.intent.own_hub_id.clone(),
     };
+    // This proof can release a projection only once the store has the exact
+    // detachment that this commit would save.
+    super::hub::BusReadiness::record(
+        &runtime.shared,
+        bus.pin(),
+        role_revision,
+        &expected,
+        Some(&expected.own_hub_id),
+    );
     let store_for_commit = Arc::clone(store);
     match crate::blocking::run_blocking("commit main computer leave", move || {
         commit.commit(&store_for_commit, &own, &prepared, &previous_generation)
@@ -374,7 +384,7 @@ async fn prove_prepared(
     holds: &Arc<dyn MoveHolds>,
     own_fingerprint: &str,
     intent: &HubLeaveIntent,
-) -> Option<String> {
+) -> Option<(String, Box<dyn PinnedHolds>)> {
     let bus = Arc::clone(holds)
         .connect(ProviderRequirement::OwnHubRead)
         .await
@@ -388,10 +398,11 @@ async fn prove_prepared(
         .await
         .ok()?;
     match target {
-        HubLeaveTargetRead::Remote(current) if current == intent.target => Some(
+        HubLeaveTargetRead::Remote(current) if current == intent.target => Some((
             own.generation
                 .unwrap_or_else(|| current.generation.to_string()),
-        ),
+            bus,
+        )),
         _ => None,
     }
 }

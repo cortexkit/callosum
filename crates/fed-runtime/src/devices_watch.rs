@@ -474,9 +474,10 @@ impl ChangeSignals {
 /// without any, and never sooner than `interval` after the previous read: a
 /// burst of signals inside that window is folded into one read. As in
 /// [`run_with_key`], a snapshot is sent only when its `change_key` differs
-/// from the last one sent, and a failed read ends the watch with its refusal.
+/// from the last one sent. A read may withhold a snapshot until a later signal;
+/// a failed read ends the watch with its refusal.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_on_signals<R, RF, E, EF>(
+pub(crate) async fn run_on_signals<R, RF, E, EF, Snapshot>(
     mut read: R,
     mut emit: E,
     ended: impl Future<Output = ()>,
@@ -487,7 +488,8 @@ pub(crate) async fn run_on_signals<R, RF, E, EF>(
 ) -> HandlerOutcome
 where
     R: FnMut() -> RF,
-    RF: Future<Output = Result<Value, HandlerOutcome>>,
+    RF: Future<Output = Result<Snapshot, HandlerOutcome>>,
+    Snapshot: Into<Option<Value>>,
     E: FnMut(Vec<u8>) -> EF,
     EF: Future<Output = bool>,
 {
@@ -512,7 +514,10 @@ where
         };
         last_read = Some(tokio::time::Instant::now());
         let snapshot = match snapshot {
-            Ok(snapshot) => snapshot,
+            Ok(snapshot) => match snapshot.into() {
+                Some(snapshot) => snapshot,
+                None => continue,
+            },
             Err(refusal) => return refusal,
         };
         let key = change_key(&snapshot);

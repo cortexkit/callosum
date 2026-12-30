@@ -64,6 +64,10 @@ pub(crate) trait MoveHolds: Send + Sync {
 
 #[async_trait::async_trait]
 pub(crate) trait PinnedHolds: Send + Sync {
+    fn pin(&self) -> Option<&subc_control::RouteTargetPin> {
+        None
+    }
+
     async fn call(&self, request: HubRequest<'_>) -> Result<HubReply, ProviderError>;
 }
 
@@ -105,6 +109,10 @@ struct LocalPinnedHolds {
 
 #[async_trait::async_trait]
 impl PinnedHolds for LocalPinnedHolds {
+    fn pin(&self) -> Option<&subc_control::RouteTargetPin> {
+        Some(self.provider.pin())
+    }
+
     async fn call(&self, request: HubRequest<'_>) -> Result<HubReply, ProviderError> {
         self.provider.call(&self.dispatch, request).await
     }
