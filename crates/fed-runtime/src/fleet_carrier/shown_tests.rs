@@ -355,7 +355,7 @@ async fn fleet_record_shown_vectors_match_production() {
         Some(dir) => (PathBuf::from(dir), true),
         None => (
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../test-vectors/fleet-record-shown-v1-pretag"),
+                .join("../../test-vectors/fleet-record-shown-v1"),
             false,
         ),
     };
