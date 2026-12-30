@@ -68,7 +68,9 @@ names the database with the migration that a program has to know to open it, fro
 `scripts/release/stores.json`. When that number rises, `ck upgrade` copies the database
 before the update, and `ck upgrade --undo` puts the copy back. A new migration needs its
 version there unless `HARMLESS` in `crates/fed-store/src/store/migrations.rs` names it; a
-test checks that. All six archives and their checksum files must be present and
+test checks that. With each release, raise `through` and the digest in
+`crates/fed-store/src/store/published-steps.json`, so that a test refuses any later change of a
+published step. All six archives and their checksum files must be present and
 verified before the workflow generates the manifest.
 The workflow publishes the draft only after downloading and comparing every uploaded asset and rechecking that the
 tag still points at the built commit.

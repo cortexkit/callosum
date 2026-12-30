@@ -439,6 +439,37 @@ fn store_schema_version_is_the_last_migration_version() {
     );
 }
 
+/// A store that ran a published step never runs it again, so a table that is added to
+/// one later is missing on every computer that already has the update. A change belongs
+/// into a new step. Raise `through` in the file with each release.
+#[test]
+fn published_steps_stay_as_they_are() {
+    use sha2::Digest;
+
+    let published: serde_json::Value =
+        serde_json::from_str(include_str!("published-steps.json")).unwrap();
+    let through = published["through"].as_u64().unwrap();
+    let mut steps = sha2::Sha256::new();
+    for step in MIGRATIONS
+        .iter()
+        .filter(|step| u64::from(step.version) <= through)
+    {
+        let harmless = HARMLESS.iter().any(|named| named.version == step.version);
+        // One step writes the number of the running program, and one comes from a file
+        // that Windows may check out with other line ends.
+        let statements = step
+            .statements
+            .replace("\r\n", "\n")
+            .replace(env!("CARGO_PKG_VERSION"), "<version>");
+        steps.update(format!("{} {harmless}\n{statements}\n", step.version));
+    }
+    assert_eq!(
+        hex::encode(steps.finalize()),
+        published["sha256"],
+        "a database step through {through} differs from the published one"
+    );
+}
+
 /// `ck upgrade` copies the store before an update, and its undo picks the
 /// program that can open the copy, only if the release names this number.
 #[test]
