@@ -204,3 +204,5 @@ set_local_approval_key = { $change ->
 set_local_approval_key_on_computers = Let Alfonso use a new approval key? What you allow with it can count on your other computers, too. You can switch that off on each of them, on the Computers page.
 use_shared_permissions_before_sync = Use the permissions for all your computers here again? What you took away on another computer meanwhile would be allowed here again until that computer is on.
 keep_work_in_new_account = This computer was in another CortexKit account. Keep its chats, projects, saved keys and permissions, and go on here?
+
+start_as_new_computer = Give this computer a new identity in Connected Devices? Every pairing on it ends.

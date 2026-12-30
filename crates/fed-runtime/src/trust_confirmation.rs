@@ -114,6 +114,14 @@ impl Question {
     }
 }
 
+pub fn start_anew_question() -> Question {
+    Question::new(
+        "start_as_new_computer",
+        "Give this computer a new identity in Connected Devices? Every pairing on it ends.",
+        [],
+    )
+}
+
 impl AsRef<str> for Question {
     fn as_ref(&self) -> &str {
         self.english()
@@ -235,6 +243,21 @@ pub(crate) fn refused_attempt(refusal: &OperatorConfirmError, after: &str) -> Ha
         message: format!("{sentence} {after}"),
         detail: json!({"reason": reason}),
     }
+}
+
+/// Starting over predates the shared confirmation codes. Keep its wire codes
+/// while explaining why the question was refused or couldn't be asked.
+pub fn start_anew_refused(refusal: &OperatorConfirmError) -> HandlerOutcome {
+    if matches!(refusal, OperatorConfirmError::PresenceAppOnly) {
+        return crate::sharing::app_only();
+    }
+    let (reason, sentence) = reason_and_sentence(refusal);
+    let code = if reason == "declined" {
+        "approval_declined"
+    } else {
+        "approval_unavailable"
+    };
+    error(code, &format!("{sentence} {NO_CHANGE}"))
 }
 
 /// The Locked safety level refused to ask a terminal about pairing a computer.
@@ -528,6 +551,7 @@ mod tests {
                     for outcome in [
                         refused(&refusal, NO_CHANGE),
                         refused_attempt(&refusal, NO_CHANGE),
+                        start_anew_refused(&refusal),
                     ] {
                         assert!(matches!(
                             outcome,
@@ -582,6 +606,16 @@ mod tests {
                 other => panic!("{refusal:?}: {other:?}"),
             };
             let detail = json!({ "reason": reason });
+            let start_anew_code = if reason == "declined" {
+                "approval_declined"
+            } else {
+                "approval_unavailable"
+            };
+            assert!(matches!(
+                start_anew_refused(&refusal),
+                HandlerOutcome::Error { code, message }
+                    if code == start_anew_code && message == format!("{sentence} No change was made.")
+            ));
             assert_eq!(
                 parts(refused_attempt(&refusal, "Nothing was sent.")),
                 expected("fed_operator_confirmation_refused", detail.clone()),

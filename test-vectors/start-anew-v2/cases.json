@@ -1,0 +1,484 @@
+{
+  "cases": [
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_missing",
+            "group": "not_found"
+          }
+        ],
+        "identity_error": "identity_missing",
+        "status": "failing",
+        "summary": "This computer's identity isn't in the Credential Vault any more, so no device can connect. Put the vault's data from before back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "starting_anew",
+      "reply": {
+        "kept_in": "/home/ada/.local/share/cortexkit/callosum/before-2027-01-04",
+        "state": "starting_anew"
+      },
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    },
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_missing",
+            "group": "not_found"
+          }
+        ],
+        "identity_error": "identity_missing",
+        "status": "failing",
+        "summary": "This computer's identity isn't in the Credential Vault any more, so no device can connect. Put the vault's data from before back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "starting_anew_restart_by_hand",
+      "reply": {
+        "kept_in": "/home/ada/.local/share/cortexkit/callosum/before-2027-01-04",
+        "restart_needed": true,
+        "state": "starting_anew"
+      },
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    },
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_of_another_computer",
+            "group": "settings"
+          }
+        ],
+        "identity_error": "identity_of_another_computer",
+        "status": "failing",
+        "summary": "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "starting_anew_other_identity",
+      "reply": {
+        "kept_in": "/home/ada/.local/share/cortexkit/callosum/before-2027-01-04",
+        "restart_needed": true,
+        "state": "starting_anew"
+      },
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    },
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "error": {
+        "code": "fed_start_anew_not_needed",
+        "message": "This computer still has its identity."
+      },
+      "health": {
+        "causes": null,
+        "identity_error": null,
+        "status": "ok",
+        "summary": null
+      },
+      "id": "not_needed",
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    },
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "error": {
+        "code": "fed_start_anew_not_needed",
+        "message": "This computer still has its identity."
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_of_another_computer",
+            "group": "settings"
+          }
+        ],
+        "identity_error": "identity_of_another_computer",
+        "status": "failing",
+        "summary": "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "identity_came_back",
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    },
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "error": {
+        "code": "fed_start_anew_busy",
+        "message": "This computer is already starting over."
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_missing",
+            "group": "not_found"
+          }
+        ],
+        "identity_error": "identity_missing",
+        "status": "failing",
+        "summary": "This computer's identity isn't in the Credential Vault any more, so no device can connect. Put the vault's data from before back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "busy",
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    },
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "error": {
+        "code": "approval_declined",
+        "message": "You didn't approve starting over."
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_of_another_computer",
+            "group": "settings"
+          }
+        ],
+        "identity_error": "identity_of_another_computer",
+        "status": "failing",
+        "summary": "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "declined",
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    },
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "error": {
+        "code": "approval_unavailable",
+        "detail": {
+          "expected_version": 5
+        },
+        "message": "Couldn't verify it's you. Try again."
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_of_another_computer",
+            "group": "settings"
+          }
+        ],
+        "identity_error": "identity_of_another_computer",
+        "status": "failing",
+        "summary": "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "could_not_ask",
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    },
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "error": {
+        "code": "module_secret_version_conflict",
+        "message": "This computer's identity changed. Try again."
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_of_another_computer",
+            "group": "settings"
+          }
+        ],
+        "identity_error": "identity_of_another_computer",
+        "status": "failing",
+        "summary": "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "identity_changed",
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    },
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "error": {
+        "code": "module_secret_limit",
+        "message": "The Credential Vault has no room to put another identity aside."
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_of_another_computer",
+            "group": "settings"
+          }
+        ],
+        "identity_error": "identity_of_another_computer",
+        "status": "failing",
+        "summary": "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "vault_full",
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    },
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "error": {
+        "code": "module_secret_protected",
+        "message": "The Credential Vault couldn't set this computer's identity aside."
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_of_another_computer",
+            "group": "settings"
+          }
+        ],
+        "identity_error": "identity_of_another_computer",
+        "status": "failing",
+        "summary": "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "vault_protected",
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    },
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "error": {
+        "code": "fed_start_anew_vault_unavailable",
+        "message": "The Credential Vault isn't available. Try again."
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_of_another_computer",
+            "group": "settings"
+          }
+        ],
+        "identity_error": "identity_of_another_computer",
+        "status": "failing",
+        "summary": "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "vault_unavailable",
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    },
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "error": {
+        "code": "fed_start_anew_vault_upgrade_required",
+        "message": "Update the Credential Vault first."
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_of_another_computer",
+            "group": "settings"
+          }
+        ],
+        "identity_error": "identity_of_another_computer",
+        "status": "failing",
+        "summary": "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "vault_too_old",
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    },
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "error": {
+        "code": "fed_start_anew_save_failed",
+        "message": "Couldn't prepare to start over. Try again."
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_missing",
+            "group": "not_found"
+          }
+        ],
+        "identity_error": "identity_missing",
+        "status": "failing",
+        "summary": "This computer's identity isn't in the Credential Vault any more, so no device can connect. Put the vault's data from before back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "save_failed",
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    },
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "error": {
+        "code": "fed_bad_request",
+        "message": "Starting over doesn't take any arguments."
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_missing",
+            "group": "not_found"
+          }
+        ],
+        "identity_error": "identity_missing",
+        "status": "failing",
+        "summary": "This computer's identity isn't in the Credential Vault any more, so no device can connect. Put the vault's data from before back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "bad_request",
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {
+          "force": true
+        }
+      }
+    },
+    {
+      "caller": {
+        "kind": "reserved",
+        "module_id": "prefrontal"
+      },
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "Start over on this computer, not from another one."
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_missing",
+            "group": "not_found"
+          }
+        ],
+        "identity_error": "identity_missing",
+        "status": "failing",
+        "summary": "This computer's identity isn't in the Credential Vault any more, so no device can connect. Put the vault's data from before back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "not_authorized",
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    },
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "error": {
+        "code": "approval_declined",
+        "message": "You declined. No change was made."
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_missing",
+            "group": "not_found"
+          }
+        ],
+        "identity_error": "identity_missing",
+        "status": "failing",
+        "summary": "This computer's identity isn't in the Credential Vault any more, so no device can connect. Put the vault's data from before back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "operator_declined",
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    },
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "error": {
+        "code": "approval_unavailable",
+        "message": "This computer can't ask whether it's you yet. Run ck setup operator-prompt, then try again. No change was made."
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_missing",
+            "group": "not_found"
+          }
+        ],
+        "identity_error": "identity_missing",
+        "status": "failing",
+        "summary": "This computer's identity isn't in the Credential Vault any more, so no device can connect. Put the vault's data from before back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "operator_could_not_ask",
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    },
+    {
+      "caller": {
+        "kind": "direct"
+      },
+      "health": {
+        "causes": [
+          {
+            "code": "identity_missing",
+            "group": "not_found"
+          }
+        ],
+        "identity_error": "identity_missing",
+        "status": "failing",
+        "summary": "This computer's identity isn't in the Credential Vault any more, so no device can connect. Put the vault's data from before back. If you don't have it, run ck callosum start-anew."
+      },
+      "id": "starting_anew_absent_with_old_vault",
+      "reply": {
+        "kept_in": "/home/ada/.local/share/cortexkit/callosum/before-2027-01-04",
+        "restart_needed": true,
+        "state": "starting_anew"
+      },
+      "request": {
+        "method": "callosum.start_anew",
+        "params": {}
+      }
+    }
+  ],
+  "version": "start-anew-v2"
+}

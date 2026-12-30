@@ -1612,6 +1612,11 @@
       "about": "Asked before Alfonso gains a new approval key on a computer that is paired with other computers. Yes also lets what the person allows with the key count on those computers that let this computer add apps."
     },
     {
+      "code": "start_as_new_computer",
+      "as": "sentence",
+      "about": "Asked when starting over and the vault no longer holds the computer's identity. Yes gives the computer a new identity and ends its pairings."
+    },
+    {
       "code": "stop_asking",
       "as": "sentence",
       "about": "What the yes means: Fonsos on this computer no longer ask about what the person allowed for all computers. A line below the button, without a full stop.",

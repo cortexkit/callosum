@@ -2,7 +2,9 @@
 use std::{
     collections::BTreeSet,
     ffi::OsString,
-    fs, io,
+    fs,
+    future::Future,
+    io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -12,12 +14,13 @@ use fed_core::atomic_file::{AtomicFile, FileMode};
 use fed_module::{
     blocking::run_blocking,
     secret_source::{
-        vault::{SetAsideError, Vault, VaultError, DEVICE_TOKEN, PENDING, TRANSITION},
+        vault::{SetAsideError, Vault, VaultError, DEVICE_TOKEN, IDENTITY, PENDING, TRANSITION},
         IdentityObservation, RecordedIdentity,
     },
 };
+use fed_runtime::trust_confirmation::{start_anew_question, start_anew_refused};
 use serde::{Deserialize, Serialize};
-use subc_client_rs::{HandlerOutcome, ModuleHandle};
+use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
 
 pub(super) const MARKER: &str = "start-anew.json";
 const MOVED: &[&str] = &[
@@ -323,6 +326,12 @@ pub(super) struct Target {
     previous: Previous,
 }
 
+struct PreparedApproval {
+    marker: Marker,
+    new_marker: bool,
+    version: Option<u64>,
+}
+
 impl Target {
     pub(super) fn from_store(
         db: PathBuf,
@@ -336,12 +345,7 @@ impl Target {
         }
     }
 
-    fn approve(&self) -> Result<PathBuf, Failure> {
-        match self.vault.supports_set_aside() {
-            Ok(true) => {}
-            Ok(false) => return Err(Failure::Vault(SetAsideError::TooOld)),
-            Err(_) => return Err(Failure::Vault(SetAsideError::Unavailable)),
-        }
+    fn prepare(&self) -> Result<PreparedApproval, Failure> {
         let dir = self.db.parent().ok_or(Failure::Save)?;
         let (marker, new_marker) = match &self.previous {
             Previous::Store(store) => {
@@ -354,22 +358,70 @@ impl Target {
             // Hold the maintenance lease through approval, including if the caller goes away.
             Previous::Marker(marker, _lease) => (marker.clone(), false),
         };
-        let expected = match marker.recorded.observe(self.vault.as_ref()) {
-            Ok(IdentityObservation::Returned) => return Err(Failure::NotNeeded),
+        Ok(PreparedApproval {
+            version: self.observed_version(&marker.recorded)?,
+            marker,
+            new_marker,
+        })
+    }
+
+    fn observed_version(&self, recorded: &RecordedIdentity) -> Result<Option<u64>, Failure> {
+        match recorded.observe(self.vault.as_ref()) {
+            Ok(IdentityObservation::Returned) => Err(Failure::NotNeeded),
             Ok(IdentityObservation::Other(version) | IdentityObservation::Unreadable(version)) => {
-                Some(version)
+                Ok(Some(version))
             }
-            Ok(IdentityObservation::Absent) => None,
-            Err(VaultError::Conflict) => return Err(Failure::Vault(SetAsideError::Conflict)),
-            Err(_) => return Err(Failure::Vault(SetAsideError::Unavailable)),
-        };
-        self.vault
-            .set_aside_identity(expected)
-            .map_err(Failure::Vault)?;
-        if new_marker {
-            marker.write(dir, true).map_err(|_| Failure::Save)?;
+            Ok(IdentityObservation::Absent) => {
+                // A missing item alone doesn't prove the vault recognized this module.
+                let names = self
+                    .vault
+                    .list()
+                    .map_err(|_| Failure::Vault(SetAsideError::Unavailable))?;
+                if names.iter().any(|name| name == IDENTITY) {
+                    // The item may have arrived between get and list. Read it again
+                    // so the caller learns if the right identity came back.
+                    return match recorded.observe(self.vault.as_ref()) {
+                        Ok(IdentityObservation::Returned) => Err(Failure::NotNeeded),
+                        Ok(_) | Err(VaultError::Conflict) => {
+                            Err(Failure::Vault(SetAsideError::Conflict))
+                        }
+                        Err(_) => Err(Failure::Vault(SetAsideError::Unavailable)),
+                    };
+                }
+                Ok(None)
+            }
+            Err(VaultError::Conflict) => Err(Failure::Vault(SetAsideError::Conflict)),
+            Err(_) => Err(Failure::Vault(SetAsideError::Unavailable)),
         }
-        Ok(dir.join(marker.kept_in))
+    }
+
+    fn approve(&self, prepared: PreparedApproval) -> Result<PathBuf, Failure> {
+        if let Some(version) = prepared.version {
+            match self.vault.supports_set_aside() {
+                Ok(true) => {}
+                Ok(false) => return Err(Failure::Vault(SetAsideError::TooOld)),
+                Err(_) => return Err(Failure::Vault(SetAsideError::Unavailable)),
+            }
+            self.vault
+                .set_aside_identity(Some(version))
+                .map_err(|error| {
+                    if matches!(error, SetAsideError::ApprovalUnavailable) {
+                        Failure::VaultCannotAsk(version)
+                    } else {
+                        Failure::Vault(error)
+                    }
+                })?;
+        } else if self.observed_version(&prepared.marker.recorded)?.is_some() {
+            return Err(Failure::Vault(SetAsideError::Conflict));
+        }
+        let dir = self.db.parent().ok_or(Failure::Save)?;
+        if prepared.new_marker {
+            prepared
+                .marker
+                .write(dir, true)
+                .map_err(|_| Failure::Save)?;
+        }
+        Ok(dir.join(prepared.marker.kept_in))
     }
 }
 
@@ -379,11 +431,13 @@ enum Failure {
     Busy,
     Save,
     Vault(SetAsideError),
+    VaultCannotAsk(u64),
 }
 
 impl Failure {
     fn outcome(self) -> HandlerOutcome {
         use SetAsideError::*;
+        const VAULT_CANNOT_ASK: &str = "Couldn't verify it's you. Try again.";
         let (code, message) = match self {
             Self::NotNeeded => (
                 "fed_start_anew_not_needed",
@@ -420,10 +474,14 @@ impl Failure {
             Self::Vault(ApprovalDeclined) => {
                 ("approval_declined", "You didn't approve starting over.")
             }
-            Self::Vault(ApprovalUnavailable) => (
-                "approval_unavailable",
-                "Couldn't verify it's you. Try again.",
-            ),
+            Self::Vault(ApprovalUnavailable) => ("approval_unavailable", VAULT_CANNOT_ASK),
+            Self::VaultCannotAsk(version) => {
+                return HandlerOutcome::ErrorWithDetail {
+                    code: "approval_unavailable".into(),
+                    message: VAULT_CANNOT_ASK.into(),
+                    detail: serde_json::json!({"expected_version": version}),
+                }
+            }
         };
         error(code, message)
     }
@@ -434,6 +492,42 @@ fn error(code: &str, message: &str) -> HandlerOutcome {
         code: code.into(),
         message: message.into(),
     }
+}
+
+fn recovery_health(dir: &Path, marker: Option<&Marker>) -> String {
+    #[cfg(windows)]
+    let (base, short) = (
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                Some(
+                    PathBuf::from(std::env::var_os("USERPROFILE")?)
+                        .join("AppData")
+                        .join("Local"),
+                )
+            }),
+        Path::new("%LOCALAPPDATA%"),
+    );
+    #[cfg(not(windows))]
+    let (base, short) = (std::env::var_os("HOME").map(PathBuf::from), Path::new("~"));
+    let relative = base
+        .as_deref()
+        .filter(|base| base.is_absolute())
+        .and_then(|base| dir.strip_prefix(base).ok());
+    let Some(relative) = relative else {
+        // A nonstandard storage path may contain personal names elsewhere too.
+        return match marker {
+            Some(marker) => format!("Couldn't start over. In the Connected Devices data folder, check {MARKER} and the files in {}.", marker.kept_in),
+            None => format!("Couldn't start over. Check {MARKER} and the files in the Connected Devices data folder."),
+        };
+    };
+    let dir = short.join(relative);
+    let kept = marker.map_or_else(|| dir.clone(), |marker| dir.join(&marker.kept_in));
+    format!(
+        "Couldn't start over. Check {} and the files in {}.",
+        dir.join(MARKER).display(),
+        kept.display()
+    )
 }
 
 #[derive(Default)]
@@ -471,11 +565,8 @@ impl Gate {
         let kept = marker.map_or_else(|| dir.to_owned(), |marker| dir.join(&marker.kept_in));
         tracing::error!(target: "callosum", %error, folder = %kept.display(),
             "could not continue starting as a new computer; the recovery marker and the saved data stay where they are");
-        *self.blocked.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
-            "Couldn't start over. Check {} and the files in {}.",
-            dir.join(MARKER).display(),
-            kept.display()
-        ));
+        *self.blocked.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(recovery_health(dir, marker));
     }
 
     pub(super) async fn publish(
@@ -507,6 +598,26 @@ impl Gate {
         caller: Option<&subc_protocol::Principal>,
         value: &serde_json::Value,
         handle: Option<&ModuleHandle>,
+        ctx: &RequestCtx,
+    ) -> HandlerOutcome {
+        self.serve_request(caller, value, handle, ctx.cancelled(), || async {
+            let handle = handle.ok_or(OperatorConfirmError::OperationInvalid)?;
+            let question = start_anew_question().operation(fed_module::START_ANEW_OPERATION);
+            handle
+                .ask_operator(question, &ctx.route_handle())
+                .await
+                .map(drop)
+        })
+        .await
+    }
+
+    async fn serve_request<F: Future<Output = Result<(), OperatorConfirmError>>>(
+        self: &Arc<Self>,
+        caller: Option<&subc_protocol::Principal>,
+        value: &serde_json::Value,
+        handle: Option<&ModuleHandle>,
+        cancelled: impl Future<Output = ()>,
+        confirm: impl FnOnce() -> F,
     ) -> HandlerOutcome {
         if !matches!(caller, Some(subc_protocol::Principal::Direct)) {
             return error(
@@ -539,31 +650,61 @@ impl Gate {
         let Some(target) = target else {
             return Failure::NotNeeded.outcome();
         };
-        let gate = Arc::clone(self);
-        let handle = handle.cloned();
-        // Once the vault may have asked the person, keep going even if the caller disconnects.
-        tokio::spawn(async move {
-            let _command = command;
-            let already_kept = gate
-                .kept_in
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            let kept = if let Some(kept) = already_kept {
-                drop(turn);
-                kept
-            } else {
-                match run_blocking("save old computer identity", move || {
-                    let _turn = turn;
-                    let kept = target.approve()?;
-                    *gate.kept_in.lock().unwrap_or_else(|p| p.into_inner()) = Some(kept.clone());
-                    Ok::<_, Failure>(kept)
-                })
-                .await
-                {
-                    Ok(Ok(kept)) => kept,
+        enum Work {
+            Restart(PathBuf),
+            Save(PreparedApproval),
+        }
+        let already_kept = self
+            .kept_in
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let work = if let Some(kept) = already_kept {
+            Work::Restart(kept)
+        } else {
+            let inspect = Arc::clone(&target);
+            let prepared =
+                match run_blocking("read old computer identity", move || inspect.prepare()).await {
+                    Ok(Ok(prepared)) => prepared,
                     Ok(Err(failure)) => return failure.outcome(),
                     Err(_) => return Failure::Save.outcome(),
+                };
+            if prepared.version.is_none() {
+                let answer = tokio::select! {
+                    biased;
+                    () = cancelled => Err(OperatorConfirmError::OperationInvalid),
+                    answer = confirm() => answer,
+                };
+                if let Err(refusal) = answer {
+                    return start_anew_refused(&refusal);
+                }
+            }
+            Work::Save(prepared)
+        };
+        let gate = Arc::clone(self);
+        let handle = handle.cloned();
+        // Keep going after our own yes or once the vault can ask its question.
+        tokio::spawn(async move {
+            let _command = command;
+            let kept = match work {
+                Work::Restart(kept) => {
+                    drop(turn);
+                    kept
+                }
+                Work::Save(prepared) => {
+                    match run_blocking("save old computer identity", move || {
+                        let _turn = turn;
+                        let kept = target.approve(prepared)?;
+                        *gate.kept_in.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(kept.clone());
+                        Ok::<_, Failure>(kept)
+                    })
+                    .await
+                    {
+                        Ok(Ok(kept)) => kept,
+                        Ok(Err(failure)) => return failure.outcome(),
+                        Err(_) => return Failure::Save.outcome(),
+                    }
                 }
             };
             let restarts = matches!(request_restart(handle.as_ref()).await, Some(true));

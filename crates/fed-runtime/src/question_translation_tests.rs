@@ -70,6 +70,7 @@ fn question_phrases_render_the_same_english() {
         "accept_new_account_key",
         "keep_work_in_new_account",
         "set_local_approval_key_on_computers",
+        "start_as_new_computer",
         "use_shared_permissions_before_sync",
     ];
     for code in codes {
@@ -121,6 +122,7 @@ fn question_samples(name: &str) -> Vec<Question> {
         crate::pair_join::accept_new_key_question(),
         crate::fleet_carrier::command_question(),
         crate::fleet_carrier::account_move_question(),
+        start_anew_question(),
         crate::local_approval_key::approval_key_question(false, false),
         crate::local_approval_key::approval_key_question(true, false),
         crate::local_approval_key::approval_key_question(false, true),

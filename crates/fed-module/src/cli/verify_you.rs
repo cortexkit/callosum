@@ -33,7 +33,7 @@ const ASKING: &[&str] = &[
     crate::VAULT_HOLD_CLEAR_OPERATION,
     crate::SHARED_PERMISSIONS_USE_OPERATION,
     crate::REPLACEMENT_KEEP_OPERATION,
-    // The vault asks this one.
+    // Connected Devices asks here if there is no identity item; otherwise the vault asks.
     crate::START_ANEW_OPERATION,
     crate::device_approvals::ANSWER,
     crate::secret_ops::REMOVAL_CANCEL,
