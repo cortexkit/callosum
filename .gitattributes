@@ -7,6 +7,9 @@ test-vectors/** -text
 # test-vectors/scan-vendored-ids.py, keep their committed bytes too.
 crates/fed-module/tests/fixtures/** -text
 
+# A test compares these samples byte for byte with what the program answers.
+crates/fed-module/tests/vectors/** -text
+
 # fed-core embeds these with include_str!/include_bytes!, and its tests compare
 # them byte for byte with the published samples, so they keep their LF bytes.
 crates/fed-core/data/** -text
