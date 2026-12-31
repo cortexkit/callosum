@@ -41,6 +41,7 @@ const ASKING: &[&str] = &[
     crate::secret_ops::REMOVAL_CANCEL,
     crate::pair_join::ACCEPT_NEW_KEY,
     crate::new_computer_join::START,
+    crate::pair_join::join_leave::LEAVE,
     crate::remote_pairing_batch::BATCH_OPEN,
     crate::trust_management::EXPOSE_EDIT,
     crate::trust_management::SET_CLASS,
@@ -65,7 +66,7 @@ fn may_ask(args: &[OsString]) -> bool {
         | ("roster", "set-class")
         | ("devices", "approve" | "removal-cancel")
         | ("computer-add", "confirm")
-        | ("join", "accept-new-key" | "new-start") => true,
+        | ("join", "accept-new-key" | "new-start" | "leave") => true,
         ("remote-pair", "allow") => word(3) != "--off",
         ("remote-pair", "set-profile") => args.iter().any(|arg| arg == "--profile"),
         ("devices", "remove") => args.iter().any(|arg| arg == "--removal"),

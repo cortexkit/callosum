@@ -45,6 +45,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         "new-approval" => (crate::new_computer_join::APPROVAL, true),
         "new-accept" => (crate::new_computer_join::ACCEPT, true),
         "new-stop" => (crate::new_computer_join::STOP, true),
+        "leave" => (crate::pair_join::join_leave::LEAVE, true),
         "status" => {
             return status_with(rest, request_management, &mut std::io::stdout().lock());
         }
@@ -56,7 +57,17 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         other => return Err(CliError::usage(format!("unknown join step '{other}'"))),
     };
     no_extra_arguments(rest.first())?;
-    let reply = request(method, reads_input);
+    let reply = request(method, reads_input).map_err(|mut body| {
+        use crate::pair_join::join_leave::{LEAVE, RETRY};
+        if method == LEAVE
+            && join_step_exit_for(&body.code) == EXIT_UNAVAILABLE
+            && !body.message.ends_with(RETRY)
+        {
+            body.message.push(' ');
+            body.message.push_str(RETRY);
+        }
+        body
+    });
     finish(reply, &mut std::io::stdout().lock())
 }
 

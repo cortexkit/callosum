@@ -120,6 +120,8 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
     let account = serde_json::json!("account");
     let local_attempt = serde_json::json!({"machine_key_id": "local-vault-id", "push_seal_pubkey_hex": "local-push-seal"});
     let local_result = serde_json::json!({"state": "active"});
+    let local_leave = serde_json::json!({"account": "account", "confirmed": {"at_ms": 1}});
+    let leave_sign_in = serde_json::json!("this-enrollment");
     let membership = serde_json::json!("ab".repeat(16));
     let listed_enrollment = serde_json::json!({"binding":"one-account","enrollment_id":"local-id"});
     let confirmed = serde_json::json!({"account":"former-account"});
@@ -136,6 +138,8 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
         .set_enrollment_fields(&[
             (crate::pair_join::ATTEMPT_FIELD, local_attempt.clone()),
             (crate::pair_join::RESULT_FIELD, local_result.clone()),
+            (crate::pair_join::LEAVE_FIELD, local_leave.clone()),
+            (crate::pair_join::LEAVE_SIGN_IN_FIELD, leave_sign_in.clone()),
             (REMOVED_FROM_ACCOUNT, serde_json::json!({"account_id": "a"})),
             (PAIRINGS_BEFORE_REJOIN, serde_json::json!({"key": "id"})),
             (OUTSIDE_SHARED_PERMISSIONS, outside.clone()),
@@ -178,6 +182,8 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
     for (name, value) in [
         (crate::pair_join::ATTEMPT_FIELD, local_attempt),
         (crate::pair_join::RESULT_FIELD, local_result),
+        (crate::pair_join::LEAVE_FIELD, local_leave),
+        (crate::pair_join::LEAVE_SIGN_IN_FIELD, leave_sign_in),
         (SHARED_MEMBERSHIP, membership.clone()),
         (OWN_LISTED_ENROLLMENT, listed_enrollment),
         (OUTSIDE_SHARED_PERMISSIONS, outside),
@@ -201,6 +207,8 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
         OUTSIDE_SHARED_PERMISSIONS,
         CONFIRMED_ACCOUNT,
         ALLOWED_ACCOUNT,
+        crate::pair_join::LEAVE_FIELD,
+        crate::pair_join::LEAVE_SIGN_IN_FIELD,
     ] {
         assert_eq!(
             restored.enrollment_field(name).unwrap(),

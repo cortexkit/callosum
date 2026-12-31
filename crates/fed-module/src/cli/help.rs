@@ -42,6 +42,7 @@ impl Help {
                 | "join new-approval"
                 | "join new-accept"
                 | "join new-stop"
+                | "join leave"
                 | "rename"
                 | "peer access"
                 | "unpair"
@@ -178,6 +179,7 @@ the join ended only here because nothing could tell how it stands in the cloud.
         ("join", "new-approval") => ("join new-approval", "\n\nRead the request and the decision as JSON from standard input. Save the approval\nbefore printing its receipt."),
         ("join", "new-accept") => ("join new-accept", "\n\nRead the request as JSON from standard input and accept its saved approval on this\ncomputer. This does not shorten a waiting period."),
         ("join", "new-stop") => ("join new-stop", "\n\nRead the request as JSON from standard input and stop its code. Set ended to true only\nwhen the account service says that the request has ended."),
+        ("join", "leave") => ("join leave", "\n\nRead {} as JSON from standard input. Verify it's you, then take this computer out of\nits account and end its pairings with the account's devices. If it's still waiting\nto join, stop its approval instead. Prints {\"left\": \"<account id>\"}.\nIf it exits 4, run the same command again to continue."),
         ("join", _) => ("join", " <command>
 
 Give ck account this computer's half when it adds this computer to an account in one step.
@@ -199,7 +201,8 @@ Commands:
   new-message    Take the first answer to the code.
   new-approval   Save the decision to add this computer.
   new-accept     Accept the decision here and let the devices connect when ready.
-  new-stop       End this computer's code."),
+  new-stop       End this computer's code.
+  leave          Take this computer out of its account or stop its pending approval."),
         ("pair", _) => ("pair", " --qr --class <phone|sim|app> [--group <group>]
        ck callosum pair --qr --attest <fingerprint>
        ck callosum pair --computer <name-or-fingerprint> [--allow | --no-allow]

@@ -106,7 +106,7 @@ pub struct Context {
     renewal: Arc<Renewal>,
     // Enrollment, login and withdrawal share staged state. Serialize local
     // operations so one invocation cannot publish or delete another's journal.
-    pub(crate) writer: tokio::sync::Mutex<()>,
+    pub(crate) writer: Arc<tokio::sync::Mutex<()>>,
 }
 
 type NewComputerConnection = Arc<dyn Fn(fed_core::identity::PublicKey) -> bool + Send + Sync>;

@@ -1386,6 +1386,33 @@
       "about": "Asked when a computer moves to a different account. Yes keeps its work and permissions for the new account."
     },
     {
+      "code": "leave_account_on_this_computer",
+      "as": "sentence",
+      "about": "Asked before taking this computer out of its account. Target is this computer's name. Warn when it is the main computer for others or the last device that can approve a new one.",
+      "values": [
+        {
+          "name": "last_approver",
+          "type": "choice",
+          "options": [
+            "yes",
+            "no"
+          ]
+        },
+        {
+          "name": "main",
+          "type": "choice",
+          "options": [
+            "yes",
+            "no"
+          ]
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
       "code": "pair_approved_computer",
       "as": "sentence",
       "about": "Asked when a phone allowed a computer that was declined or unpaired here before. Yes pairs with target, the computer's name, whose displayed short fingerprint is key, and also lets it bring its own Alfonso. Introducer is the phone's name. Here says whether local_computer, this computer's name, is supplied.",

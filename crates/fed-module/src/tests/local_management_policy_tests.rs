@@ -354,6 +354,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.join_new_approval", "direct caller"),
         ("callosum.join_new_accept", "direct caller"),
         ("callosum.join_new_stop", "direct caller"),
+        ("callosum.join_leave", "direct caller"),
         ("callosum.devices_read", "direct caller"),
         ("callosum.devices_watch", "direct caller"),
         ("callosum.sharing_set", "direct caller"),
@@ -650,6 +651,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "fed_module::new_computer_join::APPROVAL" => "callosum.join_new_approval",
                 "fed_module::new_computer_join::ACCEPT" => "callosum.join_new_accept",
                 "fed_module::new_computer_join::STOP" => "callosum.join_new_stop",
+                "pair_join::join_leave::LEAVE" => "callosum.join_leave",
 
                 "DEVICES_READ_OPERATION" => "callosum.devices_read",
                 "DEVICES_WATCH_OPERATION" => "callosum.devices_watch",

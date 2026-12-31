@@ -80,6 +80,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::new_computer_join::APPROVAL,
     crate::new_computer_join::ACCEPT,
     crate::new_computer_join::STOP,
+    crate::pair_join::join_leave::LEAVE,
     crate::RENAME_OPERATION,
     crate::DEVICES_READ_OPERATION,
     crate::DEVICE_NAMES_OPERATION,

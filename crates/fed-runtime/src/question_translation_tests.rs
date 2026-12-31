@@ -77,6 +77,9 @@ fn question_phrases_render_the_same_english() {
                 );
             }
         }
+        if phrase.code == "leave_account_on_this_computer" {
+            assert!(rendered.chars().count() <= 200, "{rendered}");
+        }
     }
     let fixed = [
         "accept_new_account_key",
@@ -108,6 +111,7 @@ fn question_phrases_render_the_same_english() {
         "join_device_to_account",
         "keep_account_device",
         "keep_replaced_computer",
+        "leave_account_on_this_computer",
         "pair_computer",
         "pair_computer_replacing",
         "pair_computer_replacing_and_add_devices_and_computers",
@@ -139,6 +143,8 @@ fn question_samples(name: &str) -> Vec<Question> {
     let mut cases = vec![
         crate::pair_join::accept_new_key_question(),
         crate::new_computer_join::start_question(),
+        crate::pair_join::join_leave::question(name, true, true),
+        crate::pair_join::join_leave::question("Studio", false, false),
         crate::fleet_carrier::command_question(),
         crate::fleet_carrier::account_move_question(),
         start_anew_question(),
