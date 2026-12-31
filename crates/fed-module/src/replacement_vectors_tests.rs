@@ -114,7 +114,7 @@ async fn next_notice(module: &mut ModuleHarness, route: RouteHandle, corr: u64) 
     serde_json::from_slice(&frame.body).expect("notice JSON")
 }
 
-fn seed_row(store: &FedStore, by: Option<&str>, at_ms: u64) {
+pub(super) fn seed_row(store: &FedStore, by: Option<&str>, at_ms: u64) {
     store
         .record_sign_out_of_removed_computer(
             "01ARZ3NDEKTSV4RRFFQ69G5FAV",

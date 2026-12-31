@@ -35,6 +35,7 @@ const ASKING: &[&str] = &[
     crate::REPLACEMENT_KEEP_OPERATION,
     // Connected Devices asks here if there is no identity item; otherwise the vault asks.
     crate::START_ANEW_OPERATION,
+    subc_control::approver::START_ANEW,
     crate::device_approvals::ANSWER,
     crate::secret_ops::REMOVAL_CANCEL,
     crate::pair_join::ACCEPT_NEW_KEY,

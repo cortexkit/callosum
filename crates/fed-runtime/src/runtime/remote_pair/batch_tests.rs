@@ -1320,9 +1320,13 @@ mod review_requests {
                 handle: handle.clone(),
                 completed,
             };
-            let (sdk, serve, stream) =
-                scripted_daemon::register_module(rig.fixture.path.parent().unwrap(), handler, ops)
-                    .await;
+            let (sdk, serve, stream) = scripted_daemon::register_module(
+                rig.fixture.path.parent().unwrap(),
+                handler,
+                ops,
+                &[],
+            )
+            .await;
             assert!(handle.set(sdk).is_ok());
             let mut daemon = Self {
                 stream,

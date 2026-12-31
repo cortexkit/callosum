@@ -63,27 +63,24 @@ async fn run(
         if shutdown.is_cancelled() {
             return;
         }
-        enrollments.borrow_and_update();
-        pairing.borrow_and_update();
-        let account = if shared.roster.held_for_copy() {
-            None
-        } else {
+        let look = || async {
+            if shared.roster.held_for_copy() {
+                return Err("held_for_copy");
+            }
             let secrets = Arc::clone(&secrets);
-            run_blocking("computer link account", move || {
+            match run_blocking("computer link account", move || {
                 secrets.computer_link_account()
             })
             .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
-        };
-        let Some((account, lifetime)) = account else {
-            tokio::select! {
-                () = shutdown.cancelled() => return,
-                _ = enrollments.changed() => {},
-                _ = pairing.changed() => {},
+            {
+                Ok(Ok(Some(account))) => Ok(account),
+                Ok(Ok(None)) => Err("not_signed_in"),
+                Ok(Err(_)) | Err(_) => Err("sign_in_unreadable"),
             }
-            continue;
+        };
+        let (account, lifetime) = tokio::select! {
+            () = shutdown.cancelled() => return,
+            account = signed_in(look, &mut enrollments, &mut pairing) => account,
         };
         let current = || {
             !shutdown.is_cancelled()
@@ -116,6 +113,35 @@ async fn run(
                     () = tokio::time::sleep(MIN_RETRY) => {},
                 }
             },
+        }
+    }
+}
+
+/// Wait until this computer can speak for its account.
+///
+/// Looks again after a while even if nothing changed: a finished join deletes its saved
+/// request only after it announced the new sign-in, and a failed read announces nothing.
+async fn signed_in<T, E, P, F: Future<Output = Result<T, &'static str>>>(
+    look: impl Fn() -> F,
+    enrollments: &mut watch::Receiver<E>,
+    pairing: &mut watch::Receiver<P>,
+) -> T {
+    let mut delay = MIN_RETRY;
+    let mut last = None;
+    loop {
+        enrollments.borrow_and_update();
+        pairing.borrow_and_update();
+        let reason = match look().await {
+            Ok(account) => return account,
+            Err(reason) => reason,
+        };
+        if last.replace(reason) != Some(reason) {
+            tracing::info!(target: "computer-link", reason, "waiting to link this computer's two entries in the account");
+        }
+        tokio::select! {
+            _ = enrollments.changed() => delay = MIN_RETRY,
+            _ = pairing.changed() => delay = MIN_RETRY,
+            () = tokio::time::sleep(delay) => delay = (delay * 2).min(HOUR),
         }
     }
 }
@@ -175,7 +201,7 @@ struct Token {
 async fn token(vault: &dyn LocalManagementCall, account: &str) -> Result<String, Outcome> {
     let request = json!({"method":"credential.account_token", "params":{"audience":AUDIENCE}});
     let bytes = vault
-        .call_management_with_error(
+        .call_management_on_new_route(
             "claustrum",
             request.to_string().into_bytes(),
             VAULT_DEADLINE,
@@ -326,7 +352,12 @@ impl Retry {
         self.retried_challenge = false;
         if matches!(
             outcome,
-            Outcome::Offline | Outcome::ChallengeExpired | Outcome::InvalidReply
+            // The vault answers this, too, for a moment after its start, before the
+            // service vouches for our declared right.
+            Outcome::VaultNotFound
+                | Outcome::Offline
+                | Outcome::ChallengeExpired
+                | Outcome::InvalidReply
         ) {
             let delay = MIN_RETRY.saturating_mul(1 << self.offline).min(HOUR);
             self.offline = (self.offline + 1).min(10);
@@ -334,19 +365,20 @@ impl Retry {
         }
         self.offline = 0;
         match outcome {
-            // An updated vault or a new account key doesn't restart this task,
-            // so a refusal is asked about again the next day, too.
+            // A new account key doesn't restart this task, so a refusal is asked about again the next day, too.
             Outcome::AlreadyLinked
             | Outcome::Linked
             | Outcome::FormerHalfInUse
-            | Outcome::VaultNotFound
             | Outcome::Terminal
             | Outcome::Mismatch => After(DAY + spread()),
             Outcome::RemovalPending => After(HOUR),
             Outcome::DevicePending => Approval,
             Outcome::Unavailable(delay) => After(delay),
             Outcome::Fenced => End,
-            Outcome::Offline | Outcome::ChallengeExpired | Outcome::InvalidReply => unreachable!(),
+            Outcome::VaultNotFound
+            | Outcome::Offline
+            | Outcome::ChallengeExpired
+            | Outcome::InvalidReply => unreachable!(),
         }
     }
 }
@@ -358,6 +390,7 @@ async fn run_session<F: Future<Output = Result<Outcome, Outcome>>>(
     control: &mut watch::Receiver<Option<bool>>,
 ) {
     let mut retry = Retry::default();
+    let mut last = None;
     loop {
         // An approval delivered during the request also counts, but a snapshot
         // that already listed this device must not shorten every retry.
@@ -372,14 +405,14 @@ async fn run_session<F: Future<Output = Result<Outcome, Outcome>>>(
             Outcome::Mismatch => {
                 tracing::warn!(target: "computer-link", "computer link reply named a different account or device")
             }
-            Outcome::VaultNotFound => {
-                tracing::debug!(target: "computer-link", "the vault does not offer computer link tokens")
-            }
             Outcome::Fenced => {}
-            _ => {
-                tracing::debug!(target: "computer-link", outcome = outcome.name(), "computer link check finished")
+            // Only a new outcome, so that a computer that stays offline doesn't fill the log.
+            _ if last != Some(outcome.name()) => {
+                tracing::info!(target: "computer-link", outcome = outcome.name(), "checked whether this computer's two entries in the account belong together")
             }
+            _ => {}
         }
+        last = Some(outcome.name());
         let schedule = retry.schedule(outcome, &spread);
         if schedule == Schedule::End {
             return;

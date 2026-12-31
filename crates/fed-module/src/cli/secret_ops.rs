@@ -559,15 +559,17 @@ async fn preview_self_removal(
     Ok(preview)
 }
 
-/// Say after the removal of a computer that its account key isn't removed with it.
-/// The account keeps that key in a list of its own, and only computers have one. This
-/// program can't see that list, and the key may be out already: the guide takes it
-/// out first.
+/// Say after the removal of a computer what may be left to do about its account key. The
+/// account removes the two keys of one computer together. The key stays if it was never
+/// linked with this entry, or belongs to a newer entry of a computer that is in use. This
+/// program can't see which: the account keeps those keys in a list of its own.
 pub(super) fn say_account_key_stays(mut output: impl Write) -> Result<(), CliError> {
     writeln!(
         output,
-        "This doesn't take out its account key. If you haven't done that yet: \
-         `ck account devices list`, then `ck account devices remove <key ID>`."
+        "A computer's account key usually leaves with it. If the computer is gone for good and \
+         its key is still in `ck account devices list`, take it out with \
+         `ck account devices remove <key ID>`. Keep the key of a computer that you still use: \
+         without it, that computer is signed out."
     )
     .and_then(|_| output.flush())
     .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))
@@ -1114,7 +1116,7 @@ mod tests {
     /// the person has to hear about it. A phone and Alfonso, also on a computer, have none.
     #[tokio::test]
     async fn only_the_removal_of_a_computer_names_the_way_to_its_account_key() {
-        const HINT: &str = "\nThis doesn't take out its account key. If you haven't done that yet: `ck account devices list`, then `ck account devices remove <key ID>`.\n";
+        const HINT: &str = "\nA computer's account key usually leaves with it. If the computer is gone for good and its key is still in `ck account devices list`, take it out with `ck account devices remove <key ID>`. Keep the key of a computer that you still use: without it, that computer is signed out.\n";
         const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
         struct Refuses;
         impl PairOps for Refuses {

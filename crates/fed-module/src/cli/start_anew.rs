@@ -1,8 +1,16 @@
 use super::{computer_pair::DaemonOps, *};
+use fed_runtime::approvers::TAKE_OVER_ANSWERED_METRIC;
 use std::{future::Future, io::IsTerminal, process::Stdio, time::Duration};
+use subc_client_rs::CallError;
+use subc_control::approver::{self, StartAnewResult};
 use subc_protocol::ErrorBody;
+use tokio::time::{sleep_until, timeout_at, Instant};
 
 const WARNING: &str = "This computer gets a new identity. Every pairing on it ends, and your other devices have to be paired with it again. If you still have the vault's data from before, put that back instead.";
+const APPROVERS_PENDING: &str =
+    "No device can approve on this computer yet; run ck config approvers start-anew.";
+const RESTART_LIMIT: Duration = Duration::from_secs(120);
+const TAKE_OVER_LIMIT: Duration = Duration::from_secs(15);
 
 pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     no_extra_arguments(args.first())?;
@@ -18,8 +26,14 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
 
 trait StartOps {
     fn request(&self) -> impl Future<Output = Result<serde_json::Value, ErrorBody>>;
-    fn healthy(&self) -> impl Future<Output = bool>;
+    fn restart_status(&self) -> impl Future<Output = RestartStatus>;
+    fn start_approver_list_anew(&self) -> impl Future<Output = Result<StartAnewResult, CallError>>;
     fn terminal_ck(&self) -> Option<PathBuf>;
+}
+
+enum RestartStatus {
+    Starting,
+    Running { take_over_answered: Option<bool> },
 }
 
 impl StartOps for DaemonOps {
@@ -35,16 +49,26 @@ impl StartOps for DaemonOps {
         hub_join::installed_ck(&data_home()?.join("cortexkit"))
     }
 
-    async fn healthy(&self) -> bool {
-        self.consumer
+    async fn restart_status(&self) -> RestartStatus {
+        let metrics = self
+            .consumer
             .supervisor_health_probe("callosum")
             .await
-            .is_ok_and(|health| {
-                health.status == subc_protocol::session::HealthStatus::Ok
-                    && health
-                        .metrics
-                        .is_some_and(|metrics| metrics.get("startup_stage").is_none())
-            })
+            .ok()
+            .filter(|health| health.status == subc_protocol::session::HealthStatus::Ok)
+            .and_then(|health| health.metrics)
+            .filter(|metrics| metrics.get("startup_stage").is_none());
+        match metrics {
+            Some(metrics) => RestartStatus::Running {
+                take_over_answered: metrics[TAKE_OVER_ANSWERED_METRIC].as_bool(),
+            },
+            None => RestartStatus::Starting,
+        }
+    }
+
+    async fn start_approver_list_anew(&self) -> Result<StartAnewResult, CallError> {
+        let _waiting = verify_you::until_answered(approver::START_ANEW);
+        self.consumer.approver_start_anew().await
     }
 }
 
@@ -128,6 +152,43 @@ async fn set_aside_at_terminal(ck: PathBuf, version: u64, message: &str) -> Resu
     Err(CliError::new(EXIT_FAILURE, explanation))
 }
 
+async fn wait_for_restart(ops: &impl StartOps) -> Result<bool, CliError> {
+    let restart_deadline = Instant::now() + RESTART_LIMIT;
+    let mut take_over_deadline = None;
+    loop {
+        let deadline = take_over_deadline.unwrap_or(restart_deadline);
+        if Instant::now() >= deadline {
+            break;
+        }
+        match timeout_at(deadline, ops.restart_status()).await {
+            Ok(RestartStatus::Running {
+                take_over_answered: Some(true),
+            }) => return Ok(true),
+            Ok(RestartStatus::Running {
+                take_over_answered: None,
+            }) => return Ok(false),
+            Ok(RestartStatus::Running {
+                take_over_answered: Some(false),
+            }) => {
+                take_over_deadline
+                    .get_or_insert_with(|| restart_deadline.min(Instant::now() + TAKE_OVER_LIMIT));
+            }
+            Ok(RestartStatus::Starting) => {}
+            Err(_) => break,
+        }
+        let deadline = take_over_deadline.unwrap_or(restart_deadline);
+        sleep_until(deadline.min(Instant::now() + Duration::from_secs(1))).await;
+    }
+    if take_over_deadline.is_some() {
+        // The computer started, but the service may not know about the new identity yet.
+        return Ok(false);
+    }
+    Err(CliError::new(
+        EXIT_FAILURE,
+        "This computer hasn't finished starting. Run ck health callosum to check.",
+    ))
+}
+
 async fn run_command(
     ops: &impl StartOps,
     mut print: impl FnMut(&str) -> Result<(), CliError>,
@@ -159,21 +220,16 @@ async fn run_command(
     if reply["restart_needed"] == true {
         return print("Run ck module restart callosum to finish starting over.");
     }
-    if tokio::time::timeout(Duration::from_secs(120), async {
-        while !ops.healthy().await {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    })
-    .await
-    .is_err()
-    {
-        return Err(CliError::new(
-            EXIT_FAILURE,
-            "This computer hasn't finished starting. Run ck health callosum to check.",
-        ));
+    let take_over_answered = wait_for_restart(ops).await?;
+    match ops.start_approver_list_anew().await {
+        Ok(StartAnewResult::StartedAnew) => {}
+        Ok(StartAnewResult::NothingToDo) if take_over_answered => {}
+        Err(error) if error.code() == Some("unknown_control_op") => {}
+        _ => print(APPROVERS_PENDING)?,
     }
     print("Sign in with ck account login --pair.")?;
     print("Pair your devices again with ck callosum pair --computer <name> or ck callosum pair --qr --class phone.")?;
+    print("On a computer that was paired with this one before, first remove the old pairing with ck callosum unpair <name>.")?;
     // The account links the old entry with the account key, which this computer keeps
     // using. Removing the entry takes the key along, so nobody may be sent there.
     print("Your account still lists this computer's old entry. Leave it there: removing it can sign this computer out of your account.")

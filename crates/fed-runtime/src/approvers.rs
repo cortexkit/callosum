@@ -33,6 +33,9 @@ use crate::{
     store::{ApproverSnapshot, FedStore},
 };
 
+/// Health metric used by the local start-anew command to wait for the service's answer.
+pub const TAKE_OVER_ANSWERED_METRIC: &str = "approver_take_over_answered";
+
 /// The longest wait for one answer of the service. The client's own limit doesn't cover the
 /// time in which a request waits to be sent.
 const CALL_WAIT: Duration = Duration::from_secs(10);
@@ -401,6 +404,7 @@ pub struct Approvers {
     local: Arc<dyn Local>,
     computer: String,
     registrations: watch::Receiver<u64>,
+    take_over_answered: watch::Sender<Option<u64>>,
     state: Mutex<State>,
     /// What the person still has to be told, as the service's last answer has it.
     notice: watch::Sender<Option<TakenOverNotice>>,
@@ -466,11 +470,19 @@ impl Approvers {
             local,
             computer: computer.to_hex(),
             registrations,
+            take_over_answered: watch::Sender::new(None),
             state: Mutex::default(),
             notice: watch::Sender::new(None),
             offered: Notify::new(),
             stopped: CancellationToken::new(),
         })
+    }
+
+    /// Whether this registration has a take-over reply, including a refusal, or
+    /// uses a service that doesn't keep an approval list.
+    pub fn take_over_answered(&self) -> bool {
+        !self.service.supported()
+            || *self.take_over_answered.borrow() == Some(*self.registrations.borrow())
     }
 
     /// Take over and compare at the start, after each registration, and whenever a device or
@@ -638,7 +650,14 @@ impl Approvers {
             _ => state.refused = None,
         }
         let answer = self.service.take_over(request.clone());
-        let reply = match self.call(state, registration, answer).await {
+        let answer = self.call(state, registration, answer).await;
+        if matches!(
+            &answer,
+            Ok(_) | Err(Failure::Refused(_) | Failure::Unsupported)
+        ) {
+            self.take_over_answered.send_replace(Some(registration));
+        }
+        let reply = match answer {
             Err(failure) if failure.is_final() => {
                 state.refused = Some((registration, request, failure.clone()));
                 return Err(failure);

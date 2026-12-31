@@ -821,7 +821,9 @@ async fn an_answer_of_an_earlier_registration_does_not_count() {
 async fn a_service_that_does_not_keep_the_list_hears_nothing_until_one_does() {
     let phone = peer();
     let rig = Rig::new(phones(&[(phone, "p:1", Some(1))]));
+    assert!(!rig.approvers.take_over_answered());
     rig.service.supported.store(false, SeqCst);
+    assert!(rig.approvers.take_over_answered());
     let (_task, _, _) = rig.run();
     a_while().await;
     // The answer comes even while the lane is taken.
@@ -835,7 +837,12 @@ async fn a_service_that_does_not_keep_the_list_hears_nothing_until_one_does() {
 
     rig.service.supported.store(true, SeqCst);
     rig.reconnect();
-    until("a take-over", || rig.service.take_overs() == 1).await;
+    assert!(!rig.approvers.take_over_answered());
+    until("an answered take-over", || {
+        rig.approvers.take_over_answered()
+    })
+    .await;
+    assert_eq!(rig.service.take_overs(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -849,8 +856,10 @@ async fn a_refused_take_over_waits_for_what_can_change_the_answer() {
     ] {
         let rig = Rig::new(phones(&[(phone, "p:1", Some(1))]));
         rig.kept().fault = Some(Fault::Refuses(code));
+        assert!(!rig.approvers.take_over_answered());
         let (_task, _, _) = rig.run();
-        until("a take-over", || rig.service.take_overs() == 1).await;
+        until("a refused take-over", || rig.approvers.take_over_answered()).await;
+        assert_eq!(rig.service.take_overs(), 1, "{code}");
         // Neither time, nor a signal without a change, nor an offer.
         rig.store.change(|_| {});
         tokio::time::sleep(BACKSTOP * 2).await;
@@ -862,10 +871,12 @@ async fn a_refused_take_over_waits_for_what_can_change_the_answer() {
         a_while().await;
         assert_eq!(rig.service.take_overs(), 1 + usize::from(changes_help));
         rig.reconnect();
-        until("a new take-over", || {
-            rig.service.take_overs() == 2 + usize::from(changes_help)
+        assert!(!rig.approvers.take_over_answered());
+        until("a refused take-over on the new registration", || {
+            rig.approvers.take_over_answered()
         })
         .await;
+        assert_eq!(rig.service.take_overs(), 2 + usize::from(changes_help));
         rig.store.change(|here| {
             here.phones.insert(phone, ("p:1", Some(1)));
         });

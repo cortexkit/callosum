@@ -95,6 +95,8 @@ const OTHER_TARGET: Codes = &[
     (403, "action_key_required"),
     (403, "target_not_allowed"),
     (403, "step_up_required"),
+    // The service doesn't offer this removal, or not any more.
+    (404, "removal_not_found"),
     (404, "target_not_found"),
     (409, "removal_self"),
 ];

@@ -1574,8 +1574,7 @@ async fn run_module(
         keypair.public(),
         handler_state.registrations.subscribe(),
     );
-    let offers: Arc<dyn fed_runtime::consent_key::LiveApproverOffers> =
-        Arc::new(approval_service::Offers(Arc::clone(&approvers)));
+    let offers = Arc::new(approval_service::Offers(Arc::clone(&approvers)));
     let _ = handler_state.approver_offers.set(offers.clone());
     shared.dispatch.install_consent_keys(Arc::new(
         fed_module::consent_key::ConsentKeys::new(Arc::clone(&store), keypair.public())
@@ -2198,7 +2197,7 @@ struct FedModuleHandlerState {
     service_reads: tokio::sync::watch::Sender<Option<fleet_carrier::Reads>>,
     /// Counts the registrations with the daemon after the first one.
     registrations: tokio::sync::watch::Sender<u64>,
-    approver_offers: std::sync::OnceLock<Arc<dyn fed_runtime::consent_key::LiveApproverOffers>>,
+    approver_offers: std::sync::OnceLock<Arc<approval_service::Offers>>,
     listen_addr: std::sync::OnceLock<std::net::SocketAddr>,
     pairing_qr: std::sync::OnceLock<Arc<fed_module::pairing_qr::PairingQr>>,
     device_approvals: std::sync::OnceLock<device_approvals::Cloud>,
@@ -2216,6 +2215,12 @@ struct FedModuleHandlerState {
 }
 
 impl FedModuleHandlerState {
+    fn approver_offers(&self) -> Option<&dyn fed_runtime::consent_key::LiveApproverOffers> {
+        self.approver_offers
+            .get()
+            .map(|offers| offers.as_ref() as _)
+    }
+
     fn proofs_supported(&self) -> bool {
         self.module_handle
             .get()
@@ -2403,6 +2408,11 @@ impl FedModuleHandler {
                 causes = None;
             }
         }
+        metrics[fed_runtime::approvers::TAKE_OVER_ANSWERED_METRIC] = serde_json::json!(self
+            .state
+            .approver_offers
+            .get()
+            .is_some_and(|offers| offers.0.take_over_answered()));
         let first = self
             .state
             .settings
@@ -3326,7 +3336,7 @@ impl ModuleHandler for FedModuleHandler {
                     &request.value,
                     self.state.module_handle.get(),
                     &ctx,
-                    self.state.approver_offers.get().map(Arc::as_ref),
+                    self.state.approver_offers(),
                 )
                 .await
             }
@@ -3336,9 +3346,8 @@ impl ModuleHandler for FedModuleHandler {
                     caller.as_ref(),
                     &request.value,
                     self.state
-                        .approver_offers
-                        .get()
-                        .map(|sink| (sink.as_ref(), ctx.cancellation_token())),
+                        .approver_offers()
+                        .map(|sink| (sink, ctx.cancellation_token())),
                 )
                 .await
             }
