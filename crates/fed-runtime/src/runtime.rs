@@ -780,6 +780,8 @@ pub struct PeerHealthEntry {
     pairing_counter: Option<u64>,
     #[serde(skip)]
     lets_us_add: Option<fed_core::frame::LetsYouAdd>,
+    #[serde(skip)]
+    our_app: Option<Arc<crate::remote_pair_runtime::OwnAppReport>>,
     /// Unix ms of the dormant reconnect deadline, present only while dormant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deadline_unix_ms: Option<u64>,

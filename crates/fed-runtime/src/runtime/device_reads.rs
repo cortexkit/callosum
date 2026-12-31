@@ -295,12 +295,20 @@ impl RendezvousRuntime {
                 device["batch_left_out"] = serde_json::json!(left_out.as_str());
             }
             if trust == "verified" && entry.device_class == Some(DeviceClass::Computer) {
-                if let Some(classes) = live.and_then(|live| {
-                    let generation = live.pairing_counter?;
-                    (metadata.get(&key)?.computer_pairing_generation == Some(generation))
-                        .then_some(live.lets_us_add?)
+                if let Some(live) = live.filter(|live| {
+                    live.pairing_counter.is_some()
+                        && metadata
+                            .get(&key)
+                            .and_then(|row| row.computer_pairing_generation)
+                            == live.pairing_counter
                 }) {
-                    device["lets_us_add"] = serde_json::json!(classes.classes());
+                    if let Some(classes) = live.lets_us_add {
+                        device["lets_us_add"] = serde_json::json!(classes.classes());
+                    }
+                    if let Some(status) = live.our_app.as_ref().and_then(|report| report.snapshot())
+                    {
+                        device["our_app"] = serde_json::json!(status);
+                    }
                 }
                 if let Some(row) = own_apps.remove(&key) {
                     device["own_app"] = serde_json::json!({

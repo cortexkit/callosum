@@ -1107,21 +1107,46 @@ async fn connect_permission_peers(
     .expect("both ordinary sessions activate")
 }
 
+async fn await_app_notice(
+    notices: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    classes: &Value,
+    app: &Value,
+) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let bytes = notices.recv().await.expect("the watch is still open");
+            let snapshot: Value = serde_json::from_slice(&bytes).unwrap();
+            let row = &snapshot["devices"][0];
+            if &row["lets_us_add"] == classes && &row["our_app"] == app {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the watch never reported {classes} and {app}"));
+}
+
 #[tokio::test]
 async fn lets_you_add_permission_change_renews_only_its_peer_and_updates_devices_watch() {
+    use crate::approval_public_key::{
+        fixture::{FINGERPRINT, SPKI},
+        ApprovalKey,
+    };
     use std::future::{pending, ready};
     use subc_client_rs::HandlerOutcome;
     use subc_protocol::Principal;
     let [peer, other] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap());
     let mut sender = node(
         "pair-permission-sender",
-        None,
-        &[(peer.public(), None), (other.public(), None)],
+        Some(ID_LOCAL),
+        &[(peer.public(), Some(ID_X)), (other.public(), None)],
     );
     let sender_key = sender.keypair.public();
     let root = temp_root("pair-permission-recipient");
-    drop(open_store(&root));
-    pair(&root, sender_key, None);
+    open_store(&root)
+        .record_machine_id(&MachineId::parse(ID_X).unwrap())
+        .unwrap();
+    pair(&root, sender_key, Some(ID_LOCAL));
     let mut recipient = Node::start(&root, Arc::new(peer.clone()), &[sender_key]);
     sender.set_class(peer.public(), DeviceClass::Computer);
     sender.set_class(other.public(), DeviceClass::Computer);
@@ -1135,6 +1160,32 @@ async fn lets_you_add_permission_change_renews_only_its_peer_and_updates_devices
             .unwrap()
             .unwrap(),
     );
+    for node in [&sender, &recipient] {
+        node.shared
+            .remote_pairing
+            .get()
+            .unwrap()
+            .configure(crate::cpair_runtime::CpairConfig {
+                keypair: Arc::clone(&node.keypair),
+                relay_control: None,
+                shutdown: node.shared.shutdown.clone(),
+            });
+    }
+    let local_store = Arc::clone(&recipient.shared.store);
+    let key = ApprovalKey::parse(SPKI).unwrap();
+    let register_key = || {
+        local_store
+            .local_approval_key_register(
+                local_store.local_approval_key().unwrap(),
+                key.clone(),
+                || 23,
+                || true,
+            )
+            .unwrap()
+            .unwrap();
+    };
+    let app = |state| json!({"state": state, "approval_key_fingerprint": FINGERPRINT});
+    register_key();
     let store = &sender.shared.store;
     let (generation, expected) = store
         .remote_pair_permission(peer.public())
@@ -1147,6 +1198,7 @@ async fn lets_you_add_permission_change_renews_only_its_peer_and_updates_devices
             expected,
             crate::store::RemotePairPermission {
                 phone: true,
+                app: true,
                 ..Default::default()
             }
         )
@@ -1160,7 +1212,7 @@ async fn lets_you_add_permission_change_renews_only_its_peer_and_updates_devices
             .peer_announcement
             .lets_you_add
             .map(LetsYouAdd::classes),
-        Some(vec!["phone"]),
+        Some(vec!["app", "phone"]),
     );
     let (mut a_slot, mut b_slot) = (None, None);
     from.install_active_session(&mut a_slot, a);
@@ -1172,6 +1224,15 @@ async fn lets_you_add_permission_change_renews_only_its_peer_and_updates_devices
         .unwrap();
     let mut other_slot = None;
     other_manager.install_active_session(&mut other_slot, opened);
+
+    let read = || recipient.runtime.devices_read().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while read()["devices"][0]["our_app"] != app("kept") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the first offer is kept");
 
     let watch_end = CancellationToken::new();
     let (send, mut notices) = mpsc::unbounded_channel();
@@ -1200,61 +1261,80 @@ async fn lets_you_add_permission_change_renews_only_its_peer_and_updates_devices
     let first = notice(first);
     assert_eq!(
         first["devices"][0]["lets_us_add"],
-        json!(["phone"]),
+        json!(["app", "phone"]),
         "{first}"
     );
+    assert_eq!(first["devices"][0]["our_app"], app("kept"));
+
+    assert_eq!(
+        local_store
+            .local_approval_key_remove(None, || true)
+            .unwrap(),
+        Some(true)
+    );
+    await_app_notice(
+        &mut notices,
+        &json!(["app", "phone"]),
+        &json!({"state": "none"}),
+    )
+    .await;
+    register_key();
+    await_app_notice(&mut notices, &json!(["app", "phone"]), &app("kept")).await;
 
     let hub = sender.shared.remote_pairing.get().unwrap();
-    let set = async |phone| {
+    let set = async |allowed, widens: bool| {
         let outcome = crate::remote_pairing::serve(Some(hub), Some(&Principal::Direct),
             &json!({"method": crate::REMOTE_PAIRING_PERMISSION_SET_OPERATION,
-                "params": {"fingerprint": peer.public().fingerprint(), "phone": phone, "app": false}}),
-            false, |_| async { panic!("a no-op or withdrawal does not prompt") }, |_| ready(true), pending(),
+                "params": {"fingerprint": peer.public().fingerprint(), "phone": allowed, "app": allowed}}),
+            true, |_| {
+                assert!(widens, "a no-op or withdrawal does not prompt");
+                ready(Ok(()))
+            }, |_| ready(true), pending(),
         ).await;
         assert!(
             matches!(outcome, HandlerOutcome::Response(_)),
             "{outcome:?}"
         );
     };
-    set(true).await;
+    set(true, false).await;
     assert!(tokio::time::timeout(
         Duration::from_millis(250),
         a_slot.as_mut().unwrap().notices.recv()
     )
     .await
     .is_err());
-    set(false).await;
-    let notice_a = tokio::time::timeout(
-        Duration::from_secs(30),
-        a_slot.as_mut().unwrap().notices.recv(),
-    )
-    .await;
-    assert!(
-        matches!(notice_a, Ok(Some(SessionNotice::RekeyDue(_)))),
-        "withdrawal renews the affected session"
-    );
-    assert!(other_slot.as_mut().unwrap().notices.try_recv().is_err());
+    for (allowed, classes, state) in [
+        (false, json!([]), "refused"),
+        (true, json!(["app", "phone"]), "kept"),
+    ] {
+        set(allowed, allowed).await;
+        let notice_a = tokio::time::timeout(
+            Duration::from_secs(30),
+            a_slot.as_mut().unwrap().notices.recv(),
+        )
+        .await;
+        assert!(
+            matches!(notice_a, Ok(Some(SessionNotice::RekeyDue(_)))),
+            "changing the right renews the affected session"
+        );
+        assert!(other_slot.as_mut().unwrap().notices.try_recv().is_err());
 
-    let a = from.take_active_session(&mut a_slot).unwrap();
-    let b = to.take_active_session(&mut b_slot).unwrap();
-    let _ = a.handle.bye(FED_REKEY_NEEDED_BYE).await;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        let _ = tokio::join!(a.task, b.task);
-    })
-    .await
-    .unwrap();
-    let (a, b) = connect_permission_peers(&mut from, &mut to).await;
-    from.install_active_session(&mut a_slot, a);
-    to.install_active_session(&mut b_slot, b);
-    assert_eq!(
-        recipient.runtime.devices_read().unwrap()["devices"][0]["lets_us_add"],
-        json!([])
-    );
-    let update = tokio::time::timeout(Duration::from_secs(30), notices.recv())
+        let a = from.take_active_session(&mut a_slot).unwrap();
+        let b = to.take_active_session(&mut b_slot).unwrap();
+        let _ = a.handle.bye(FED_REKEY_NEEDED_BYE).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let _ = tokio::join!(a.task, b.task);
+        })
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(notice(update)["devices"][0]["lets_us_add"], json!([]));
+        let (a, b) = connect_permission_peers(&mut from, &mut to).await;
+        from.install_active_session(&mut a_slot, a);
+        to.install_active_session(&mut b_slot, b);
+        await_app_notice(&mut notices, &classes, &app(state)).await;
+        let inventory = read();
+        assert_eq!(inventory["devices"][0]["lets_us_add"], classes);
+        assert_eq!(inventory["devices"][0]["our_app"], app(state));
+    }
     assert!(tokio::time::timeout(
         crate::devices_watch::NOTICE_INTERVAL + Duration::from_millis(250),
         notices.recv()

@@ -913,6 +913,7 @@ fn pair_in_store(fixture: &InventoryFixture, peer: PublicKey, class: &str) -> i6
 
 #[tokio::test]
 async fn devices_lets_us_add_vectors_match_production() {
+    use fed_core::approval_key::{OwnAppOutcome, OwnAppRefusal};
     use fed_core::frame::LetsYouAdd;
     let fixture = local_network_fixture();
     let peer = PublicKey::from_hex(&"42".repeat(32)).unwrap();
@@ -923,7 +924,9 @@ async fn devices_lets_us_add_vectors_match_production() {
     entry.device_class = Some(DeviceClass::Computer);
     fixture.runtime.publish_roster_entry_startup(peer, entry);
     let health = &fixture.shared.health;
-    let announce = |classes| health.set_pairing_announcement_for_tests(peer, counter, classes);
+    let announce = |classes| {
+        health.set_pairing_announcement_for_tests(peer, counter, classes, false);
+    };
     let all = Some(LetsYouAdd {
         app: true,
         computer: true,
@@ -952,11 +955,91 @@ async fn devices_lets_us_add_vectors_match_production() {
     announce(None);
     let unknown = sample().await;
     assert!(unknown["devices"][0].get("lets_us_add").is_none());
+    assert!(unknown["devices"][0].get("our_app").is_none());
 
     announce(all);
     health.set_for_peer(peer, "Studio computer", "unpaired");
     assert!(sample().await["devices"][0].get("lets_us_add").is_none());
-    announce(all);
+
+    let report = health
+        .set_pairing_announcement_for_tests(peer, counter, all, true)
+        .unwrap();
+    let app_sample = async || {
+        let mut reply = sample().await;
+        reply["devices"][0]["name"] = json!("Workshop computer");
+        reply
+    };
+    let first = [1; 32];
+    let successor = [2; 32];
+    let first_key = "a1".repeat(32);
+    let next_key = "b2".repeat(32);
+    let unknown_app = app_sample().await;
+    assert!(unknown_app["devices"][0].get("our_app").is_none());
+    report.offer_for_tests(first, Some(first_key.clone())).await;
+    report.answer_for_tests(first, OwnAppOutcome::Kept).await;
+    let kept = app_sample().await;
+    assert_eq!(
+        kept["devices"][0]["our_app"],
+        json!({
+            "state": "kept", "approval_key_fingerprint": first_key,
+        })
+    );
+    health.set_for_peer(peer, "Workshop computer", "away");
+    assert_eq!(
+        app_sample().await["devices"][0]["our_app"],
+        kept["devices"][0]["our_app"]
+    );
+    let report = health
+        .set_pairing_announcement_for_tests(peer, counter, all, true)
+        .unwrap();
+    assert_eq!(
+        app_sample().await["devices"][0]["our_app"],
+        kept["devices"][0]["our_app"]
+    );
+
+    report.offer_for_tests(first, Some(first_key.clone())).await;
+    assert!(app_sample().await["devices"][0].get("our_app").is_none());
+    report.offer_for_tests(successor, Some(first_key)).await;
+    report
+        .offer_for_tests(successor, Some(next_key.clone()))
+        .await;
+    assert!(app_sample().await["devices"][0].get("our_app").is_none());
+    report.answer_for_tests(first, OwnAppOutcome::Kept).await;
+    report
+        .answer_for_tests(successor, OwnAppOutcome::Kept)
+        .await;
+    assert!(app_sample().await["devices"][0].get("our_app").is_none());
+    let not_allowed = OwnAppOutcome::Refused(OwnAppRefusal::NotAllowed);
+    report.answer_for_tests(successor, not_allowed).await;
+    let refused = app_sample().await;
+    assert_eq!(
+        refused["devices"][0]["our_app"],
+        json!({
+            "state": "refused", "approval_key_fingerprint": next_key,
+        })
+    );
+    report
+        .answer_for_tests(successor, OwnAppOutcome::Kept)
+        .await;
+    assert_eq!(app_sample().await["devices"][0]["our_app"]["state"], "kept");
+    report
+        .answer_for_tests(successor, OwnAppOutcome::Refused(OwnAppRefusal::BadKey))
+        .await;
+    assert_eq!(
+        app_sample().await["devices"][0]["our_app"],
+        refused["devices"][0]["our_app"]
+    );
+
+    report.offer_for_tests(successor, None).await;
+    report.answer_for_tests(successor, not_allowed).await;
+    assert!(app_sample().await["devices"][0].get("our_app").is_none());
+    report.offer_for_tests(successor, None).await;
+    report
+        .answer_for_tests(successor, OwnAppOutcome::None)
+        .await;
+    let none = app_sample().await;
+    assert_eq!(none["devices"][0]["our_app"], json!({"state": "none"}));
+
     let db =
         rusqlite::Connection::open(fixture.store_root.as_ref().unwrap().join("store.db")).unwrap();
     db.execute(
@@ -965,12 +1048,31 @@ async fn devices_lets_us_add_vectors_match_production() {
     )
     .unwrap();
     assert!(sample().await["devices"][0].get("lets_us_add").is_none());
+    assert!(app_sample().await["devices"][0].get("our_app").is_none());
+    let new_pairing = health
+        .set_pairing_announcement_for_tests(peer, counter + 1, all, true)
+        .unwrap();
+    assert!(app_sample().await["devices"][0].get("our_app").is_none());
+    new_pairing.offer_for_tests(successor, None).await;
+    new_pairing
+        .answer_for_tests(successor, OwnAppOutcome::None)
+        .await;
+    assert_eq!(
+        app_sample().await["devices"][0]["our_app"],
+        json!({"state": "none"})
+    );
+    health.set_for_peer(peer, "Workshop computer", "unpaired");
+    assert!(app_sample().await["devices"][0].get("our_app").is_none());
 
     let request = json!({"method": crate::DEVICES_READ_OPERATION, "params": {}});
     let cases = json!({"cases": [
         {"name": "known", "request": request, "reply": known},
         {"name": "empty", "request": request, "reply": empty},
         {"name": "unknown", "request": request, "reply": unknown},
+        {"name": "our_app_kept", "request": request, "reply": kept},
+        {"name": "our_app_refused", "request": request, "reply": refused},
+        {"name": "our_app_none", "request": request, "reply": none},
+        {"name": "our_app_unknown", "request": request, "reply": unknown_app},
     ]});
     let bytes = format!("{}\n", serde_json::to_string_pretty(&cases).unwrap());
     if let Some(output) = std::env::var_os("DEVICES_LETS_US_ADD_VECTOR_OUTPUT") {

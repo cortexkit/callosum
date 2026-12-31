@@ -2915,6 +2915,12 @@ impl ConnectionManager {
         let remote_pair = computer && negotiated.peer_supports_remote_pairing();
         let approval_key = computer && negotiated.peer_supports_approval_key();
         let own_app_key = computer && negotiated.peer_supports_own_app_key();
+        let our_app = pairing_counter.filter(|_| own_app_key).map(|generation| {
+            self.runtime
+                .shared
+                .health
+                .own_app_for_pairing(peer.public_key, generation)
+        });
         let introduce = computer && negotiated.peer_supports_introductions();
         if let Some(hub) = self
             .runtime
@@ -2956,6 +2962,7 @@ impl ConnectionManager {
                     approval_key,
                     rsa_approval_key: approval_key && negotiated.peer_supports_rsa_approval_key(),
                     own_app_key,
+                    our_app: our_app.clone(),
                     own_app_heard: Arc::default(),
                     introduce,
                     rotate: Some(rotate.clone()),
@@ -3280,6 +3287,7 @@ impl ConnectionManager {
                 pairing_counter,
                 last_seen,
                 negotiated.peer_announcement.lets_you_add,
+                our_app,
             ),
         );
 
