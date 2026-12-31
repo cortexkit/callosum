@@ -61,7 +61,7 @@ fn printed_commands(source: &str) -> Vec<Vec<String>> {
 #[test]
 fn every_command_that_health_names_exists() {
     /// Commands of `ck` itself, which this program's help doesn't list.
-    const OF_CK: [&str; 2] = ["account", "doctor"];
+    const OF_CK: [&str; 4] = ["account", "auth", "doctor", "module"];
 
     let health = printed_commands(include_str!("../../../fed-runtime/src/runtime/health.rs"));
     let count = |command: &str| health.iter().filter(|words| words[0] == command).count();

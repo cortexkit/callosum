@@ -146,7 +146,7 @@ pair_computer_replacing = { $access ->
     [alfonso] Only if both computers show the code { $digits }.
    *[add_devices] Only if both show { $digits }.
     }
-pair_computer_replacing_and_add_devices_and_computers = Pair with "{ $target }" (key { $key }) instead of "{ $old }"? It may add computers that share like it, and phones and Alfonso to use sign-ins and keys and confirm here. Only if both show { $digits }.
+pair_computer_replacing_and_add_devices_and_computers = Pair with "{ $target }" (key { $key }) instead of "{ $old }"? It may add computers sharing like it, and phones and Alfonso to use sign-ins and keys and confirm here. Only if both show { $digits }.
 pair_computer_replacing_with_alfonso_and_add_computers = Pair with "{ $target }" (key { $key }) instead of "{ $old }"? Alfonso can use it{ $answers ->
     [yes] { " " }and answer its confirmations
    *[no] { "" }
