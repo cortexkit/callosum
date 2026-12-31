@@ -1344,12 +1344,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/hub-leave-v1/README.md",
     },
     "test-vectors/hub-leave-v1/SHA256SUMS": {
-        "sha256": "d8812fe0e22f61e9a9fd2cb837b092219f72313b9dc633fc280e5828e582448b",
+        "sha256": "f32ad14e46e7a6663a5ad32c4e8f9ab7f4f964a09687dff7a3a0d485eb9b0428",
         "source_repo": "callosum (hub-leave-v1 vectors)",
         "source_path": "test-vectors/hub-leave-v1/SHA256SUMS",
     },
     "test-vectors/hub-leave-v1/cases.json": {
-        "sha256": "856529d16c55ea3ca9c93bd0e598e0260359ca9177ee8d93378297bbf22ce4b1",
+        "sha256": "75250e59d98491587c600e9ad2520c20fceaa51210879ed25329796e00c925d0",
         "source_repo": "callosum (production-generated hub-leave-v1 vectors)",
         "source_path": "crates/fed-runtime/src/runtime/hub_leave_vectors_tests.rs:hub_leave_vectors_production_matches_published_samples",
     },

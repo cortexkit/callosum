@@ -332,6 +332,19 @@ fn hub_link(id: &str, generation: impl ToString) -> Value {
     json!({"linked":true,"state":"ok","hub":{"id":id,"generation":generation.to_string()}})
 }
 
+fn unreachable_hub(id: &str, generation: impl ToString) -> Value {
+    json!({"linked":false,"state":"unreachable","hub":{"id":id,"generation":generation.to_string()}})
+}
+
+fn script_unreachable_target(services: &Services) -> (Value, Value) {
+    let status = unreachable_hub(REMOTE, services.generation);
+    let preview = json!({"result":{"hub_id":REMOTE,"installed_hub_id":OWN,"join_id":JOIN}});
+    services.script("ckbus.hub_status", Ok(status.clone()));
+    services.script("hub.leave_preview", Ok(preview.clone()));
+    services.script("ckbus.hub_status", Ok(status.clone()));
+    (status, preview)
+}
+
 fn no_link() -> Value {
     json!({"linked":false,"state":"unreachable","hub":null})
 }
@@ -838,7 +851,8 @@ async fn hub_leave_commits_atomically_and_waits_for_the_own_link() {
     let hello_revision = store.hub_hello_revision().unwrap();
     let rotations = rig.f.shared.health.own_record_sessions().generation();
     let mut hub_changes = store.management_signals.subscribe_hub();
-    script_finalize_bus(&services, own_hub(json!("007")), Some(no_link()));
+    script_unreachable_target(&services);
+    services.script("ckbus.hub_status", Ok(unreachable_hub(OWN, "007")));
     services.script("ckbus.hub_status", Ok(own_linked()));
     services.script(
         "hub.leave_finalize",
@@ -846,8 +860,11 @@ async fn hub_leave_commits_atomically_and_waits_for_the_own_link() {
     );
     let runtime = rig.f.runtime.clone();
     let expected = pending_row(&rig);
+    let store_path = rig.account.path.clone();
     let commit = Arc::new(CommitFn(
         move |store: &FedStore, prepared: &PreparedLeave, generation: &str| {
+            let conn = rusqlite::Connection::open(&store_path).unwrap();
+            assert_saved_intent(&conn, &prepared.intent.request_key, "");
             let outcome = leave::StoreCommit.commit(
                 store,
                 &runtime.own_fingerprint(),
@@ -874,6 +891,10 @@ async fn hub_leave_commits_atomically_and_waits_for_the_own_link() {
         .concat(),
     );
     let key = calls[3]["params"]["request_key"].as_str().unwrap();
+    assert_eq!(
+        calls[3]["params"],
+        json!({"request_key":key,"hub_id":REMOTE,"installed_hub_id":OWN,"join_id":JOIN})
+    );
     assert_eq!(
         calls[10]["params"],
         json!({"request_key":key,"reservation_id":RESERVATION})
@@ -1256,7 +1277,10 @@ async fn hub_leave_checks_the_complete_proof_before_asking() {
     let rig = joined("leave-proof");
     let services = Services::new(&rig);
     for (method, reply) in [
-        ("ckbus.hub_status", no_link()),
+        (
+            "ckbus.hub_status",
+            json!({"linked":false,"state":"not_set_up","hub":null}),
+        ),
         ("ckbus.hub_status", hub_link(OWN, services.generation)),
         (
             "ckbus.hub_status",
@@ -1274,7 +1298,7 @@ async fn hub_leave_checks_the_complete_proof_before_asking() {
         services.script(method, Ok(reply));
         assert_eq!(
             error(ask(&rig, &services, no_question).await).0,
-            "join_report_changed"
+            "hub_not_ready"
         );
         services.take_calls(PREFLIGHT);
         assert_eq!(
@@ -1286,7 +1310,7 @@ async fn hub_leave_checks_the_complete_proof_before_asking() {
         UPDATE hub SET spki_sha256 = NULL, leaf_port = NULL", rig.peer.fingerprint()));
     assert_eq!(
         error(ask(&rig, &services, no_question).await).0,
-        "join_report_changed"
+        "hub_not_ready"
     );
     services.take_calls(PREFLIGHT);
     assert!(rig.store().hub_move_recovery().unwrap().null_binding);
@@ -1555,6 +1579,16 @@ async fn hub_leave_revalidates_the_confirmed_choice_pin_pairing_and_name() {
         );
         assert_aborted(&rig, &services, calls);
     }
+    let answer = ask(&rig, &services, |_| {
+        services.script(
+            "ckbus.hub_status",
+            Ok(unreachable_hub(REMOTE, services.generation + 1)),
+        );
+        std::future::ready(Ok(()))
+    })
+    .await;
+    assert_eq!(error(answer).0, "join_report_changed");
+    assert_aborted(&rig, &services, VERIFY_PREPARED);
     rig.bind_peer_machine(JOIN);
     let withheld = ask(&rig, &services, |question| {
         assert!(question.english().contains("Studio"));
@@ -1818,7 +1852,7 @@ async fn hub_leave_recovery_aborts_a_delayed_prepare_before_it_can_reserve() {
     // Let the transport deliver the original prepare only after recovery's abort.
     let service = holds.connect(ProviderRequirement::Leave).await.unwrap();
     let preview = LeavePreview {
-        fleet_id: FLEET.into(),
+        fleet_id: Some(FLEET.into()),
         hub_id: REMOTE.into(),
         installed_hub_id: OWN.into(),
         join_id: JOIN.into(),
@@ -2126,6 +2160,17 @@ impl CommitLeave for PreparedProbe {
     }
 }
 
+fn assert_saved_intent(conn: &rusqlite::Connection, key: &str, fleet_id: &str) {
+    let saved: (String, String, String, String, String, String) = conn.query_row(
+        "SELECT request_key, join_id, fleet_id, hub_id, own_hub_id, own_generation FROM hub_leave_intent",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+    ).unwrap();
+    assert_eq!(
+        (&*saved.0, &*saved.1, &*saved.2, &*saved.3, &*saved.4, &*saved.5),
+        (key, JOIN, fleet_id, REMOTE, OWN, "007")
+    );
+}
+
 #[tokio::test]
 async fn hub_leave_keeps_the_confirmed_join_and_prepared_work_outlives_the_caller() {
     let rig = joined("leave-owned-prepare");
@@ -2188,14 +2233,7 @@ async fn hub_leave_keeps_the_confirmed_join_and_prepared_work_outlives_the_calle
     assert_eq!(sent["join_id"], JOIN);
     let key = sent["request_key"].as_str().unwrap();
     let conn = rusqlite::Connection::open(&rig.account.path).unwrap();
-    let saved: (String, String, String, String, String, String) = conn.query_row(
-        "SELECT request_key, join_id, fleet_id, hub_id, own_hub_id, own_generation FROM hub_leave_intent",
-        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
-    ).unwrap();
-    assert_eq!(
-        (&*saved.0, &*saved.1, &*saved.2, &*saved.3, &*saved.4, &*saved.5),
-        (key, JOIN, FLEET, REMOTE, OWN, "007")
-    );
+    assert_saved_intent(&conn, key, FLEET);
     assert_eq!(
         conn.query_row("SELECT count(*) FROM hub_detachment", [], |row| row
             .get::<_, i64>(0))

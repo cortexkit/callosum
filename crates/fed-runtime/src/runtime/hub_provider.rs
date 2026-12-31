@@ -273,9 +273,13 @@ impl HubRequest<'_> {
                 request_key,
                 preview,
             } if valid_local_id(request_key) && preview.valid() => {
-                json!({"request_key": request_key, "fleet_id": preview.fleet_id,
+                let mut params = json!({"request_key": request_key,
                     "hub_id": preview.hub_id, "installed_hub_id": preview.installed_hub_id,
-                    "join_id": preview.join_id})
+                    "join_id": preview.join_id});
+                if let Some(fleet_id) = &preview.fleet_id {
+                    params["fleet_id"] = json!(fleet_id);
+                }
+                params
             }
             Self::LeaveFinalize {
                 request_key,
@@ -319,7 +323,8 @@ pub(crate) enum AdmissionHold {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct LeavePreview {
-    pub(crate) fleet_id: String,
+    #[serde(default, deserialize_with = "decode_present_fleet_id")]
+    pub(crate) fleet_id: Option<String>,
     pub(crate) hub_id: String,
     pub(crate) installed_hub_id: String,
     pub(crate) join_id: String,
@@ -327,11 +332,18 @@ pub(crate) struct LeavePreview {
 
 impl LeavePreview {
     fn valid(&self) -> bool {
-        valid_local_id(&self.fleet_id)
+        self.fleet_id.as_deref().is_none_or(valid_local_id)
             && valid_hub_id(&self.hub_id)
             && valid_hub_id(&self.installed_hub_id)
             && valid_local_id(&self.join_id)
     }
+}
+
+fn decode_present_fleet_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    // Missing means unknown, but an explicit null is not a fleet ID.
+    String::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -349,7 +361,7 @@ pub(crate) struct OwnHub {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HubStatus {
     pub(crate) linked: bool,
-    /// The generation and id of the linked hub; `None` while there is no link.
+    /// The named hub's generation and ID, even if the bus can't reach it.
     pub(crate) generation: Option<String>,
     pub(crate) hub_id: Option<String>,
     /// Only a pending leave may include this already display-safe detail.
@@ -474,14 +486,14 @@ fn decode_own_hub(body: &Value) -> Option<Option<OwnHub>> {
 
 fn decode_hub_status(body: &Value) -> Option<HubStatus> {
     let linked = body.get("linked")?.as_bool()?;
-    // Without a link the bus can send `hub: null`, or a hub that it can't reach.
-    let (hub_id, generation) = if linked {
-        let hub = body.get("hub")?;
-        let id = hub.get("id")?.as_str().filter(|id| valid_hub_id(id))?;
-        let generation = hub.get("generation")?.as_str()?;
-        (Some(id.to_owned()), Some(generation.to_owned()))
-    } else {
-        (None, None)
+    let (hub_id, generation) = match body.get("hub") {
+        None | Some(Value::Null) if !linked => (None, None),
+        Some(hub) => {
+            let id = hub.get("id")?.as_str().filter(|id| valid_hub_id(id))?;
+            let generation = hub.get("generation")?.as_str()?;
+            (Some(id.to_owned()), Some(generation.to_owned()))
+        }
+        None => return None,
     };
     let hub_setup_error = body
         .get("hub_setup_error")

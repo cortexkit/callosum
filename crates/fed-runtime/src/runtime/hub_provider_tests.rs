@@ -106,6 +106,17 @@ fn ento_admission_takes_its_kind_from_the_reply() {
 
 #[test]
 fn ento_validates_every_id_in_leave_replies() {
+    let mut without_fleet = preview();
+    without_fleet.as_object_mut().unwrap().remove("fleet_id");
+    assert_eq!(
+        success(Operation::LeavePreview, json!({"result": without_fleet})),
+        Ok(HubReply::LeavePreview(LeavePreview {
+            fleet_id: None,
+            hub_id: HUB.into(),
+            installed_hub_id: HUB.into(),
+            join_id: KEY.into(),
+        }))
+    );
     for (operation, payload) in [
         (Operation::LeavePrepare, prepared()),
         (Operation::LeavePreview, preview()),
@@ -196,7 +207,7 @@ fn ento_replays_production_recordings_at_the_raw_boundary() {
                     "00000000000000000000000000000001" | "00000000000000000000000000000002"
                 ));
                 HubReply::LeavePreview(LeavePreview {
-                    fleet_id: "c".repeat(32),
+                    fleet_id: Some("c".repeat(32)),
                     hub_id: "02".repeat(32),
                     installed_hub_id: "01".repeat(32),
                     join_id: join_id.into(),
@@ -283,7 +294,7 @@ fn bus_own_hub_decodes_both_forms_without_interpreting_generation() {
 }
 
 #[test]
-fn bus_status_requires_link_proof_and_only_retains_safe_setup_detail() {
+fn bus_status_keeps_named_hub_and_only_retains_safe_setup_detail() {
     for (detail, expected) in [
         (json!("Restore the own hub."), Some("Restore the own hub.")),
         (Value::Null, None),
@@ -306,17 +317,25 @@ fn bus_status_requires_link_proof_and_only_retains_safe_setup_detail() {
             );
         }
     }
-    for unlinked in [
-        json!({"linked": false, "state": "not_set_up", "hub": null}),
-        json!({"linked": false, "state": "unreachable", "hub": {"id": HUB, "generation": "1"},
-            "not_connected": {"reason": "peer_away"}}),
+    for (unlinked, id, generation) in [
+        (
+            json!({"linked": false, "state": "not_set_up", "hub": null}),
+            None,
+            None,
+        ),
+        (
+            json!({"linked": false, "state": "unreachable", "hub": {"id": HUB, "generation": "1"},
+                "not_connected": {"reason": "peer_away"}}),
+            Some(HUB),
+            Some("1"),
+        ),
     ] {
         assert_eq!(
             success(Operation::HubStatus, unlinked),
             Ok(HubReply::HubStatus(HubStatus {
                 linked: false,
-                generation: None,
-                hub_id: None,
+                generation: generation.map(str::to_owned),
+                hub_id: id.map(str::to_owned),
                 hub_setup_error: None,
             }))
         );
@@ -324,16 +343,26 @@ fn bus_status_requires_link_proof_and_only_retains_safe_setup_detail() {
     for bad in [
         json!({"hub": {"id": HUB, "generation": "1"}}),
         json!({"linked": "true", "hub": {"id": HUB, "generation": "1"}}),
-        json!({"linked": true, "generation": "1", "hub": {"id": HUB}}),
-        json!({"linked": true, "hub": {"id": HUB, "generation": 1}}),
         json!({"linked": true, "hub": null}),
-        json!({"linked": true, "hub": {"id": KEY, "generation": "1"}}),
-        json!({"linked": true, "hub": {"id": HUB.to_uppercase(), "generation": "1"}}),
     ] {
         assert_eq!(
             success(Operation::HubStatus, bad),
             Err(ProviderError::MalformedReply)
         );
+    }
+    for hub in [
+        json!({"id": HUB}),
+        json!({"id": HUB, "generation": 1}),
+        json!({"id": KEY, "generation": "1"}),
+        json!({"id": HUB.to_uppercase(), "generation": "1"}),
+    ] {
+        for linked in [true, false] {
+            assert_eq!(
+                success(Operation::HubStatus, json!({"linked": linked, "hub": hub})),
+                Err(ProviderError::MalformedReply),
+                "linked={linked}, hub={hub}"
+            );
+        }
     }
 }
 
@@ -443,7 +472,7 @@ fn provider_errors_keep_typed_codes_and_only_known_numeric_details() {
 #[test]
 fn provider_requests_encode_the_key_and_explicit_targets() {
     let preview = LeavePreview {
-        fleet_id: KEY.into(),
+        fleet_id: Some(KEY.into()),
         hub_id: HUB.into(),
         installed_hub_id: HUB.into(),
         join_id: KEY.into(),
