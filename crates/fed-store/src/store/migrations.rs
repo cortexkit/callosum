@@ -2949,6 +2949,10 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
         version: COMPUTER_APPROVALS_SCHEMA,
         because: "Older programs ignore the approvals, so a computer that waits for one stays unpaired until a newer program runs again. The trigger ends an approval when an older program ends a pairing that it depends on. One that the account took back meanwhile can't be used, because its computer never joins. Their introductions get the column's default, which is what they are.",
     },
+    HarmlessStep {
+        version: NEW_COMPUTER_JOIN_SCHEMA,
+        because: "Older programs have no codes for adding this computer, so they need neither the count of guesses nor the request's details, and they ignore the approvals. Nothing here grants trust by itself.",
+    },
 ];
 
 pub(super) const CHAIN: MarkedChain<'static> = MarkedChain::new(MIGRATIONS, HARMLESS);

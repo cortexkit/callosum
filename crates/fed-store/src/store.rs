@@ -709,6 +709,7 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "introduction_questions",
     // An approval belongs to the account and pairings of the receiving store.
     "computer_approvals",
+    "new_computer_guesses",
     "qr_foreign_attempts",
     "qr_pairing_windows",
     "qr_account_devices",
