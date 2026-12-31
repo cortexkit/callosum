@@ -67,6 +67,142 @@ fn hub_move_key_is_single_and_ends_with_its_choice() {
 }
 
 #[test]
+fn hub_move_restores_only_the_same_unpaired_hub_after_a_person_paired_it() {
+    let f = Fixture::new();
+    let own = f.local.public();
+    let peer = f.phone;
+    let former = PublicKey::from_hex(&"cd".repeat(32)).unwrap();
+    let former_id = former.fingerprint();
+    let own_id = own.fingerprint();
+    let peer_id = peer.fingerprint();
+    let pin = "dd".repeat(32);
+    let now = fed_core::time::now_ms();
+    let ended_at = i64::try_from(now).unwrap();
+    let machine = MachineId::parse(&"ab".repeat(16)).unwrap();
+    rdv_cli_begin_pairing_ceremony_for_machine(&f.path, peer, now + 60_000, Some(&machine))
+        .unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony_for_device(&f.path, peer, Some(&machine), "computer")
+            .unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+    f.store.hub_set(Some(&former_id), &own_id, None).unwrap();
+    let db = rusqlite::Connection::open(&f.path).unwrap();
+    db.execute("UPDATE hub SET spki_sha256 = ?1, leaf_port = 4000", [&pin])
+        .unwrap();
+    db.execute(
+        "INSERT INTO cpair_windows (generation, target_pubkey_hex, role, pinned_roster_version,
+                                    opened_at_ms, expires_at_ms, state, end_detail, ended_at_ms)
+         VALUES (1, ?1, 'dialer', 0, 1, 2, 'granted', 'typed', ?2)",
+        rusqlite::params![peer.to_hex(), ended_at],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO cpair_peer_evidence (peer_pubkey_hex, window_id, generation, attempt, roster_version)
+         SELECT peer_pubkey_hex, last_insert_rowid(), 1, 'attempt', roster_version FROM roster
+         WHERE peer_pubkey_hex = ?1", [peer.to_hex()],
+    ).unwrap();
+    let mut hello = f.store.hub_read().unwrap().unwrap();
+    hello.choice.fingerprint = Some(peer_id.clone());
+    hello.pin.as_mut().unwrap().leaf_port = 7422;
+    let plan = |hello: &HubAnnouncement| {
+        f.store
+            .hub_restored_after_pairing_move_plan(own, peer, false, hello.clone())
+            .unwrap()
+    };
+    let refused = |hello: &HubAnnouncement| {
+        assert_eq!(
+            f.store
+                .hub_move_begin_checked(&plan(hello), KEY, |_, _| true)
+                .unwrap(),
+            HubMoveWrite::ConfirmationRequired
+        );
+    };
+
+    let mut wrong = hello.clone();
+    wrong.choice.fingerprint = Some(own_id.clone());
+    refused(&wrong);
+    wrong.choice = hello.choice.clone();
+    wrong.pin.as_mut().unwrap().spki_sha256 = "ee".repeat(32);
+    refused(&wrong);
+    wrong.pin = None;
+    refused(&wrong);
+    db.execute("UPDATE hub SET spki_sha256 = NULL, leaf_port = NULL", [])
+        .unwrap();
+    refused(&hello);
+    db.execute("UPDATE hub SET spki_sha256 = ?1, leaf_port = 4000", [&pin])
+        .unwrap();
+    db.execute("UPDATE hub SET fingerprint = ?1", [&own_id])
+        .unwrap();
+    refused(&hello);
+    db.execute("UPDATE hub SET fingerprint = ?1", [&former_id])
+        .unwrap();
+    db.execute("UPDATE cpair_windows SET ended_at_ms = 1", [])
+        .unwrap();
+    refused(&hello);
+    db.execute("UPDATE cpair_windows SET ended_at_ms = ?1", [ended_at])
+        .unwrap();
+    db.execute(
+        "UPDATE roster SET device_class = 'phone' WHERE peer_pubkey_hex = ?1",
+        [peer.to_hex()],
+    )
+    .unwrap();
+    let ineligible = plan(&hello);
+    assert_eq!(
+        ineligible.after_pairing_choice(),
+        Some(AfterPairingChoice::ConfirmationRequired)
+    );
+    assert_eq!(
+        f.store
+            .hub_move_begin_checked(&ineligible, KEY, |_, _| true)
+            .unwrap(),
+        HubMoveWrite::TargetChanged
+    );
+    db.execute(
+        "UPDATE roster SET device_class = 'computer' WHERE peer_pubkey_hex = ?1",
+        [peer.to_hex()],
+    )
+    .unwrap();
+
+    let plan = plan(&hello);
+    assert_eq!(
+        f.store
+            .hub_move_begin_checked(&plan, KEY, |_, _| true)
+            .unwrap(),
+        HubMoveWrite::Done
+    );
+    // A detached or closed session doesn't supply a guarded announcement to the write.
+    let commit = |announcement| {
+        f.store
+            .hub_move_commit_hold(&plan, KEY, HubMoveHold::Timed(LIVE), |_, _| announcement)
+            .unwrap()
+    };
+    assert_eq!(commit(None), HubMoveWrite::ConfirmationRequired);
+    db.execute(
+        "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class)
+         VALUES (?1, 'local_verified', 1, 0, 'computer')", [former.to_hex()],
+    ).unwrap();
+    assert_eq!(
+        commit(Some(((), hello.clone()))),
+        HubMoveWrite::ConfirmationRequired
+    );
+    db.execute(
+        "DELETE FROM roster WHERE peer_pubkey_hex = ?1",
+        [former.to_hex()],
+    )
+    .unwrap();
+    assert_eq!(
+        f.store.hub_read().unwrap().unwrap().choice.fingerprint,
+        Some(former_id)
+    );
+    assert_eq!(commit(Some(((), hello.clone()))), HubMoveWrite::Done);
+    let saved = f.store.hub_read().unwrap().unwrap();
+    assert_eq!(saved.choice.fingerprint, Some(peer_id));
+    assert_eq!(saved.choice.generation, 2);
+    assert_eq!(saved.pin, hello.pin);
+}
+
+#[test]
 fn hub_move_timed_hold_expires_during_revalidation() {
     for wanted in [HubMoveTarget::Own, HubMoveTarget::Clear] {
         check_expiry_during_revalidation(wanted);

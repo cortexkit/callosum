@@ -2157,7 +2157,7 @@ means none, and an absent member means unknown. The last known list stays while
 the computer is away, but not after a process restart, the pairing ending or
 being made anew, or a new ordinary session that omits the announcement. Use it
 for display, not as permission to pair; the other computer still checks that
-when asked. See the [samples](../test-vectors/devices-lets-us-add-v1-pretag/README.md).
+when asked. See the [samples](../test-vectors/devices-lets-us-add-v1/README.md).
 
 `our_app` is on a paired computer's row when it has answered an offer of this
 computer's Alfonso approval key. `state` is `kept` if the other computer kept
@@ -5839,9 +5839,9 @@ Otherwise, if it can't bootstrap, it returns `fed_hub_confirmation_required`
 without writing. `only_if_lone` is valid
 only as `true` with exactly `self: true`; all other uses return `fed_bad_request`.
 
-Right after a pairing, `{"fingerprint":"<32 hex>","after_pairing":true}` joins the
+Right after a pairing, `{"fingerprint":"<32 hex>","after_pairing":true}` can join the
 other computer without a question, because the person has just confirmed the
-pairing. It goes through only if all of this is true:
+pairing. For a first join, all of this must be true:
 
 - A person confirmed the pairing with exactly this computer here, by the code
   that both computers showed, less than five minutes ago. A computer that came
@@ -5855,8 +5855,19 @@ pairing. It goes through only if all of this is true:
 - This computer's safety level is known and isn't Locked. At Locked only the
   Alfonso app may change the hub, and the question is what checks that.
 
-Callosum can't tell whether this computer has a Fonso, project or workspace of its
-own. A caller sends `after_pairing` only if it has checked that there is none.
+For a first join, Callosum can't tell whether this computer has a Fonso, project or
+workspace of its own. A caller sends `after_pairing` only if it has checked that there is none.
+
+The same request can recover a main computer that started anew with a different
+fingerprint. The current choice must name neither this computer nor a verified
+paired computer here, and the same recent pairing and safety checks apply. The
+newly paired computer must announce itself as its own hub in a live hello, without
+being detached, and both choices must have the same `spki_sha256` pin. The move
+requires the ordinary admission from Agents and Projects and retains that pin.
+Connected Devices also tries this move on its own when the hello arrives and
+retries a temporary refusal while the pairing is still recent. When the computers
+agree again, the old unpaired choice and the conflict clear. With no matching pin
+or no recent pairing, a person must still choose.
 
 `{"self":true,"after_pairing":true}` steps back to this computer. It goes through
 only if this computer has just joined the other one in this way, that is, with
@@ -7711,7 +7722,7 @@ the test-vector set that publishes them.
 | `introduce-v1.1` | The question of `callosum.remote_pairing_permission_set` says that phones can confirm things here, too. A question about an introduced computer (`callosum.introduce_ask`) doesn't go to devices that the introducing computer added or vouched for. No request or reply changed. |
 | Pairing a device again | A device that another computer pairs again while it's paired here keeps its group and its switches. No member changed. |
 | `devices-batch-left-out-v1` | Added the optional `batch_left_out` to the rows of `callosum.devices_read` and `callosum.devices_watch`: `older_version` or `too_many` for a connected computer that a pairing with all computers leaves out. Absent otherwise. |
-| `devices-lets-us-add-v1` | Added optional `lets_us_add` (which devices the other computer says this one may add) and `our_app` (whether it kept this computer's Alfonso approval key) to paired computer rows in `callosum.devices_read` and `callosum.devices_watch`. Omission means unknown. See the [samples](../test-vectors/devices-lets-us-add-v1-pretag/README.md). |
+| `devices-lets-us-add-v1` | Added optional `lets_us_add` (which devices the other computer says this one may add) and `our_app` (whether it kept this computer's Alfonso approval key) to paired computer rows in `callosum.devices_read` and `callosum.devices_watch`. Omission means unknown. See the [samples](../test-vectors/devices-lets-us-add-v1/README.md). |
 | `devices-identity-in-use-v1` | Added the optional `self.identity_in_use_elsewhere` to `callosum.devices_read` and `callosum.devices_watch`: another computer uses this computer's identity. Absent otherwise. |
 | `devices-computer-returned-v1` | `trust` in `callosum.devices_read` and `callosum.devices_watch` is `suspended` for a computer that has to be paired again because this computer was removed from the account and joined it again. It was `verified` before. No member is new. |
 | `devices-local-network-v1.1` | Added the optional `self.local_network_name` beside `self.local_network`: the name of the macOS app that Callosum runs in, under which the person finds it in the system's settings. Absent for a plain program. |

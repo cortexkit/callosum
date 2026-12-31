@@ -1701,6 +1701,133 @@ fn withdraw_uses_verified_owner_p_proof_and_deletes_token() {
 }
 
 #[test]
+fn enrollment_recovers_the_kept_name_only_as_a_default_on_both_paths() {
+    use crate::{
+        pair_join,
+        secret_ops::{Context, EnrollParams},
+        secret_source::SecretSource,
+    };
+    use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+    use subc_client_rs::HandlerOutcome;
+
+    const TOKEN: &str = "e30.eyJzdWIiOiJhY2NvdW50In0.fixture";
+    let dir = Dir::new();
+    let open = |path: &Path, device: &DeviceKeypair| {
+        let store = Arc::new(
+            crate::store::FedStore::open(&StorageDescriptor {
+                module_id: "callosum".into(),
+                storage_namespace: "default".into(),
+                isolation: Isolation::Module,
+                backend: StorageBackend::Sqlite {
+                    path: path.to_str().unwrap().into(),
+                },
+            })
+            .unwrap(),
+        );
+        store
+            .record_public_key(device.public(), device.cloud_signing_public_hex())
+            .unwrap();
+        store
+    };
+    let previous = DeviceKeypair::generate().unwrap();
+    let kept = dir.0.join("before-2026-04-04");
+    fs::create_dir(&kept).unwrap();
+    let kept_db = kept.join("store.db");
+    drop(open(&kept_db, &previous));
+    let kept = rusqlite::Connection::open(&kept_db).unwrap();
+    kept.execute(
+        "INSERT INTO rdv_own_registry_name VALUES (1, ?1, 'Café', 'prior-account')",
+        [previous.public().to_hex()],
+    )
+    .unwrap();
+
+    let device = Arc::new(DeviceKeypair::generate().unwrap());
+    let key = dir.0.join("device.key");
+    device.save(&key).unwrap();
+    let db = dir.0.join("store.db");
+    let store = open(&db, &device);
+    let current = rusqlite::Connection::open(&db).unwrap();
+    let source = Arc::new(SecretSource::from_keypair(device.clone(), store));
+    source.initialize_credential(&dir.credential()).unwrap();
+    let host = fed_core::rdv::to_nfc(&crate::cli::default_enroll_device_name().unwrap());
+    let runtime = test_runtime();
+    let check = |join, explicit: Option<&str>, expected: &str| {
+        let expected = expected.to_owned();
+        let server = Server::new(vec![Step::post("/v1/device/enroll/challenge", json!({}))
+            .bearer(Some(TOKEN))
+            .refusal(403, "account_deleted")
+            .check(move |req| assert_eq!(req.body["device_name"], expected))]);
+        let context = Arc::new(
+            Context::new(
+                source.clone(),
+                key.clone(),
+                &server.url,
+                true,
+                db.clone(),
+                Arc::new(crate::rdv_renew::production(source.clone(), &server.url)),
+            )
+            .unwrap(),
+        );
+        runtime.block_on(async {
+            let _guard = context.writer.lock().await;
+            if join {
+                let result = pair_join::handle(
+                    &context,
+                    pair_join::ENROLL,
+                    json!({
+                        "account_token": TOKEN, "signin_context": "fixture-login",
+                    }),
+                )
+                .await;
+                assert!(
+                    matches!(result, HandlerOutcome::ErrorWithDetail { detail, .. }
+                    if detail["cloud_code"] == "account_deleted")
+                );
+            } else {
+                let error = crate::cli::enrollment::start_or_poll(
+                    &context,
+                    EnrollParams {
+                        account_token: Some(TOKEN.into()),
+                        device_name: explicit.map(str::to_owned),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(error.to_string(), "the account was deleted");
+            }
+        });
+        assert_eq!(server.finish(), 1);
+    };
+    check(false, Some("Explicit"), "Explicit");
+    for join in [false, true] {
+        check(join, None, "Café");
+    }
+    current
+        .execute(
+            "INSERT INTO rdv_own_registry_name VALUES (1, ?1, 'Later Rename', 'current-account')",
+            [device.public().to_hex()],
+        )
+        .unwrap();
+    for join in [false, true] {
+        check(join, None, &host);
+    }
+    current
+        .execute("DELETE FROM rdv_own_registry_name", [])
+        .unwrap();
+    kept.execute("UPDATE rdv_own_registry_name SET name = 'not|valid'", [])
+        .unwrap();
+    for join in [false, true] {
+        check(join, None, &host);
+    }
+    kept.execute("DROP TABLE rdv_own_registry_name", [])
+        .unwrap();
+    for join in [false, true] {
+        check(join, None, &host);
+    }
+}
+
+#[test]
 fn the_service_sets_the_wait_and_transport_errors_back_off() {
     assert_eq!(delay(0, 0, 48), Duration::from_secs(48));
     assert_eq!(delay(0, 5, 60), Duration::from_secs(5));

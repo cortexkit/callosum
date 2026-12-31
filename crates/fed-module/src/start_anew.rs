@@ -17,6 +17,7 @@ use fed_module::{
         vault::{SetAsideError, Vault, VaultError, DEVICE_TOKEN, IDENTITY, PENDING, TRANSITION},
         IdentityObservation, RecordedIdentity,
     },
+    store::{latest_kept_folder, valid_kept_folder_name},
 };
 use fed_runtime::trust_confirmation::{start_anew_question, start_anew_refused};
 use serde::{Deserialize, Serialize};
@@ -74,7 +75,7 @@ impl Marker {
             Err(error) => return Err(error),
         }
         let marker: Self = serde_json::from_slice(&fs::read(path)?)?;
-        if !valid_folder_name(&marker.kept_in) || !valid_recorded(&marker.recorded) {
+        if !valid_kept_folder_name(&marker.kept_in) || !valid_recorded(&marker.recorded) {
             return Err(invalid(
                 "invalid folder or public identity in the recovery marker",
             ));
@@ -95,24 +96,6 @@ fn valid_recorded(recorded: &RecordedIdentity) -> bool {
             .into_iter()
             .flatten()
             .all(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
-}
-
-fn valid_folder_name(name: &str) -> bool {
-    let Some(date) = name.strip_prefix("before-") else {
-        return false;
-    };
-    let Some(base) = date.get(..10) else {
-        return false;
-    };
-    base.bytes().enumerate().all(|(i, b)| match i {
-        4 | 7 => b == b'-',
-        _ => b.is_ascii_digit(),
-    }) && (date.len() == 10
-        || date
-            .get(10..)
-            .and_then(|n| n.strip_prefix('-'))
-            .and_then(|n| n.parse::<u64>().ok())
-            .is_some_and(|n| n >= 2))
 }
 
 fn invalid(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
@@ -804,23 +787,6 @@ pub(super) async fn finish_marked(
     }
 }
 
-/// The kept folder that was made last. Its name carries the day and, from the second one of
-/// that day on, a number.
-fn latest_kept_folder(dir: &Path) -> io::Result<Option<PathBuf>> {
-    let mut latest = None;
-    for entry in fs::read_dir(dir)? {
-        let name = entry?.file_name();
-        let Some(name) = name.to_str().filter(|name| valid_folder_name(name)) else {
-            continue;
-        };
-        let (day, number) = name.split_at("before-".len() + 10);
-        let number = number.strip_prefix('-').map_or(Ok(1), str::parse::<u64>);
-        let Ok(number) = number else { continue };
-        latest = latest.max(Some((day.to_owned(), number, name.to_owned())));
-    }
-    Ok(latest.map(|(_, _, name)| dir.join(name)))
-}
-
 /// Make this computer its own hub again if it was that before it started anew.
 ///
 /// The hub's data belong to the computer and stay where they are, but the choice was in the
@@ -833,11 +799,11 @@ pub(super) fn keep_own_hub(
     store: &fed_module::store::FedStore,
     own: fed_core::identity::PublicKey,
 ) -> Result<bool, String> {
-    if store
-        .hub_read()
-        .map_err(|error| error.to_string())?
-        .is_some()
-    {
+    let choice = store.hub_read().map_err(|error| error.to_string())?;
+    if choice.as_ref().is_some_and(|hub| {
+        hub.choice.fingerprint.is_none()
+            || hub.choice.fingerprint.as_deref() == Some(&own.fingerprint())
+    }) {
         return Ok(false);
     }
     let (Some(dir), Some(name)) = (db.parent(), db.file_name()) else {
@@ -847,10 +813,18 @@ pub(super) fn keep_own_hub(
         return Ok(false);
     };
     let kept = kept.join(name);
-    if !exists(&kept).map_err(|error| error.to_string())?
-        || !fed_module::store::kept_store_was_own_hub(&kept).map_err(|error| error.to_string())?
-    {
+    if !exists(&kept).map_err(|error| error.to_string())? {
         return Ok(false);
+    }
+    let Some(previous) =
+        fed_module::store::kept_store_own_hub(&kept).map_err(|error| error.to_string())?
+    else {
+        return Ok(false);
+    };
+    if choice.is_some() {
+        return store
+            .hub_restore_own_identity(own, previous)
+            .map_err(|error| error.to_string());
     }
     // Does nothing if this computer has had any choice or paired computer since.
     store

@@ -1026,7 +1026,7 @@ async fn enroll(context: &Arc<Context>, params: JoinEnrollParams) -> Result<Valu
              join cancel",
         ));
     }
-    let device_name = crate::cli::enrollment::host_name()
+    let device_name = crate::cli::enrollment::enrollment_name(context, None)
         .await
         .map_err(|_| HostName.unavailable("the system doesn't say what this computer is called"))?;
     // From here on, only this join is what `status` answers for.

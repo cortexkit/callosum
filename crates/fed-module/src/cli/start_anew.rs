@@ -9,7 +9,10 @@ use tokio::time::{sleep_until, timeout_at, Instant};
 const WARNING: &str = "This computer gets a new identity. Every pairing on it ends, and your other devices have to be paired with it again. If you still have the vault's data from before, put that back instead.";
 const APPROVERS_PENDING: &str =
     "No device can approve on this computer yet; run ck config approvers start-anew.";
-const RESTART_LIMIT: Duration = Duration::from_secs(120);
+/// The service restarts a module for the same reason only once in ten minutes.
+const RESTART_LIMIT: Duration = Duration::from_secs(660);
+/// A restart usually takes a few seconds. After this, say why it takes longer.
+const SAY_THAT_IT_WAITS: Duration = Duration::from_secs(15);
 const TAKE_OVER_LIMIT: Duration = Duration::from_secs(15);
 
 pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
@@ -152,13 +155,22 @@ async fn set_aside_at_terminal(ck: PathBuf, version: u64, message: &str) -> Resu
     Err(CliError::new(EXIT_FAILURE, explanation))
 }
 
-async fn wait_for_restart(ops: &impl StartOps) -> Result<bool, CliError> {
-    let restart_deadline = Instant::now() + RESTART_LIMIT;
+async fn wait_for_restart(
+    ops: &impl StartOps,
+    mut print: impl FnMut(&str) -> Result<(), CliError>,
+) -> Result<bool, CliError> {
+    let started = Instant::now();
+    let restart_deadline = started + RESTART_LIMIT;
+    let mut said = false;
     let mut take_over_deadline = None;
     loop {
         let deadline = take_over_deadline.unwrap_or(restart_deadline);
         if Instant::now() >= deadline {
             break;
+        }
+        if !said && take_over_deadline.is_none() && started.elapsed() >= SAY_THAT_IT_WAITS {
+            said = true;
+            print("Connected Devices is still restarting. This can take up to ten minutes if it restarted a short time ago.")?;
         }
         match timeout_at(deadline, ops.restart_status()).await {
             Ok(RestartStatus::Running {
@@ -220,7 +232,7 @@ async fn run_command(
     if reply["restart_needed"] == true {
         return print("Run ck module restart callosum to finish starting over.");
     }
-    let take_over_answered = wait_for_restart(ops).await?;
+    let take_over_answered = wait_for_restart(ops, &mut print).await?;
     match ops.start_approver_list_anew().await {
         Ok(StartAnewResult::StartedAnew) => {}
         Ok(StartAnewResult::NothingToDo) if take_over_answered => {}

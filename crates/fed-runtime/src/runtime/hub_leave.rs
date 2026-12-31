@@ -235,7 +235,7 @@ async fn before_question(
 fn matches_upstream(target: &HubLeaveTarget, status: &HubStatus) -> bool {
     status.linked
         && status.hub_id.as_deref() == Some(&target.pin.spki_sha256)
-        && status.generation == target.generation.to_string()
+        && status.generation.as_deref() == Some(&target.generation.to_string())
 }
 
 async fn read_bus(bus: &dyn PinnedHolds) -> Result<(OwnHub, HubStatus), HandlerOutcome> {
@@ -578,6 +578,22 @@ enum Program {
 }
 
 fn before_intent(program: Program, why: ProviderError) -> HandlerOutcome {
+    // The answer to the person has no room for which part said what.
+    let code = match &why {
+        ProviderError::Unavailable => "unavailable",
+        ProviderError::Unsupported => "unsupported",
+        ProviderError::InvalidRequest => "invalid_request",
+        ProviderError::MalformedReply => "malformed_reply",
+        ProviderError::NotSent(code) => code.as_deref().unwrap_or("not_sent"),
+        ProviderError::Unclear(code) => code.as_deref().unwrap_or("unclear"),
+        ProviderError::Refused { code, .. } => code,
+    };
+    let module = match program {
+        Program::Bus => "ckbus",
+        Program::Ento => crate::fleet_carrier::ENTORHINAL_MODULE,
+    };
+    tracing::info!(target: "runtime", module_code = %module, code = %code,
+        "an unfinished join isn't cancelled yet: another part gave no usable answer");
     match why {
         ProviderError::NotSent(Some(code)) | ProviderError::Unclear(Some(code))
             if code == "caller_forbidden" =>

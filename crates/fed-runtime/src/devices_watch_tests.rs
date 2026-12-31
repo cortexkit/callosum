@@ -1081,7 +1081,7 @@ async fn devices_lets_us_add_vectors_match_production() {
         std::fs::write(output.join("cases.json"), bytes).unwrap();
     } else {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/devices-lets-us-add-v1-pretag/cases.json");
+            .join("../../test-vectors/devices-lets-us-add-v1/cases.json");
         assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
     }
 }

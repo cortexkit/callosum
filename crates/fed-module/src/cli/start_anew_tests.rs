@@ -123,7 +123,7 @@ async fn start_anew_waits_for_the_take_over_and_keeps_the_identity_on_approver_e
         (3, None, Err("unknown_control_op"), Some(2), false),
         (3, None, Ok(NothingToDo), Some(2), true),
         (3, Some(usize::MAX), Ok(NothingToDo), Some(17), true),
-        (118, Some(usize::MAX), Ok(NothingToDo), Some(120), true),
+        (658, Some(usize::MAX), Ok(NothingToDo), Some(660), true),
         (usize::MAX, Some(usize::MAX), Ok(NothingToDo), None, false),
     ] {
         let ops = Fake {
@@ -175,6 +175,15 @@ async fn start_anew_waits_for_the_take_over_and_keeps_the_identity_on_approver_e
             assert!(!lines.iter().any(|line| line == notice));
         }
         assert_eq!(ops.calls.get(), 1);
+        // Said once, and only if the restart itself takes long.
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("is still restarting"))
+                .count(),
+            usize::from(running > 15),
+            "running on probe {running}"
+        );
     }
 }
 

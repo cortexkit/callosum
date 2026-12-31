@@ -253,11 +253,7 @@ async fn preflight_cases(cases: &mut Cases) {
         );
     }
     for (name, method, reply) in [
-        (
-            "bus_not_linked_to_remote",
-            "ckbus.hub_status",
-            json!({"linked": false, "generation": "1"}),
-        ),
+        ("bus_not_linked_to_remote", "ckbus.hub_status", no_link()),
         (
             "remote_pin_disagrees_with_bus",
             "ckbus.hub_status",
@@ -266,7 +262,7 @@ async fn preflight_cases(cases: &mut Cases) {
         (
             "remote_generation_disagrees_with_bus",
             "ckbus.hub_status",
-            json!({"linked": true, "generation": "2", "hub": {"id": REMOTE}}),
+            hub_link(REMOTE, "2"),
         ),
         (
             "remote_pin_disagrees_with_preview",
@@ -600,13 +596,15 @@ async fn detached_hello(rig: &Rig) -> Value {
         quantum_safe_link: true,
         app_version: None,
     };
-    let header: Value = serde_json::from_slice(&fed_core::session::encode_hello(
+    let mut header: Value = serde_json::from_slice(&fed_core::session::encode_hello(
         &params,
         &hello.announcement,
     ))
     .unwrap();
     assert_eq!(header["hub_detached"], true);
     assert!(header.get("hub").is_none());
+    // Not about the main computer, and newer than these samples.
+    header.as_object_mut().unwrap().remove("lets_you_add");
     json!({"frame": "hello", "header": header})
 }
 
@@ -703,7 +701,8 @@ async fn finalization_cases(cases: &mut Cases) {
             "Private first line.\nPrivate second line.",
         ),
     ] {
-        let status = json!({"linked":false,"generation":"007","hub_setup_error":text});
+        let mut status = no_link();
+        status["hub_setup_error"] = json!(text);
         for _ in 0..retries {
             services.script("ckbus.hub_status", Ok(status.clone()));
         }

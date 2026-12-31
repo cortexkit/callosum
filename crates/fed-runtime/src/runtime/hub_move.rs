@@ -52,6 +52,7 @@ pub(super) const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
 /// What held up the main computer change after an account move, for example a Fonso on its way to
 /// another computer, usually ends without a new registration of Agents and Projects.
 const ACCOUNT_MOVE_RETRY: Duration = Duration::from_secs(10 * 60);
+const RESTORED_HUB_RETRY: Duration = Duration::from_secs(15);
 
 /// Agents and Projects on this computer, which keeps Fonsos from moving between
 /// computers while the main computer changes.
@@ -385,7 +386,7 @@ struct Wanted {
     target: HubTarget,
     plan: HubMovePlan,
     name: String,
-    rejoin: Option<Arc<PeerHubAnnouncement>>,
+    session: Option<Arc<PeerHubAnnouncement>>,
 }
 
 struct RequestedChoice {
@@ -509,7 +510,7 @@ impl RendezvousRuntime {
             target,
             plan,
             name,
-            rejoin,
+            session: rejoin,
         }))
     }
 }
@@ -713,6 +714,64 @@ pub(crate) enum SetSelector {
     Clear,
 }
 
+/// A matching live hello is only a candidate. The admission plan rechecks the
+/// pairing, both choices and the TLS pin before the write.
+async fn restored_hub(
+    runtime: &Arc<RendezvousRuntime>,
+    fingerprint: Option<String>,
+    activation: HubLeaveActivation,
+) -> Option<Wanted> {
+    let runtime = Arc::clone(runtime);
+    crate::blocking::run_blocking("find the recovered main computer", move || {
+        let own = runtime.shared.keypair.public();
+        let store = &runtime.shared.store;
+        let pin = store.hub_read().ok().flatten()?.pin?.spki_sha256;
+        let sessions = runtime.shared.health.hub_sessions();
+        for (peer, session) in sessions.own_hub_announcements() {
+            let peer_id = peer.fingerprint();
+            if fingerprint
+                .as_ref()
+                .is_some_and(|wanted| wanted != &peer_id)
+                || session.own_pin(peer) != Some(&pin)
+            {
+                continue;
+            }
+            let Some(hub) = session.own_hub(peer) else {
+                continue;
+            };
+            let Ok(plan) = store.hub_restored_after_pairing_move_plan(
+                own,
+                peer,
+                activation.enabled(),
+                hub.clone(),
+            ) else {
+                continue;
+            };
+            if plan.after_pairing_choice() != Some(AfterPairingChoice::Chosen)
+                || plan.target_pairing() != Some(session.pairing)
+            {
+                continue;
+            }
+            let Ok(target) = runtime.hub_target(Some(peer_id)) else {
+                continue;
+            };
+            if target.peer_key() != Some(peer) {
+                continue;
+            }
+            return Some(Wanted {
+                name: plan.target_name().unwrap_or(&target.name).to_owned(),
+                plan,
+                target,
+                session: Some(session),
+            });
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 pub(crate) async fn select_set<F, Fut>(
     runtime: Arc<RendezvousRuntime>,
     selector: SetSelector,
@@ -742,6 +801,24 @@ where
         activation.enabled(),
     ) {
         return answer;
+    }
+    if let SetSelector::AfterPairing(fingerprint) = &selector {
+        if !runtime.shared.store.kept_yeses.locked().await {
+            if let Some(wanted) =
+                restored_hub(&runtime, Some(fingerprint.clone()), activation).await
+            {
+                return admit_selection(
+                    runtime,
+                    wanted,
+                    Selection::AfterPairing,
+                    holds,
+                    false,
+                    activation.enabled(),
+                    confirm,
+                )
+                .await;
+            }
+        }
     }
     if let SetSelector::ThisComputer { only_if_lone } = selector {
         if only_if_lone
@@ -903,6 +980,22 @@ where
         Ok(Err(refusal)) => return refusal,
         Err(_) => return unreadable(),
     };
+    admit_selection(runtime, wanted, selection, holds, ask, targeted, confirm).await
+}
+
+async fn admit_selection<F, Fut>(
+    runtime: Arc<RendezvousRuntime>,
+    wanted: Wanted,
+    selection: Selection,
+    holds: Arc<dyn MoveHolds>,
+    ask: bool,
+    targeted: bool,
+    confirm: F,
+) -> HandlerOutcome
+where
+    F: FnOnce(Question) -> Fut,
+    Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
+{
     if !targeted {
         if let Err(refusal) = reader_preflight(&runtime, &holds, false).await {
             return refusal;
@@ -927,7 +1020,7 @@ where
             "Agents and Projects on this computer can't take part in this change now.",
         );
     };
-    let question = if wanted.rejoin.is_some() {
+    let question = if wanted.plan.is_rejoin() {
         HubQuestion::Rejoin {
             paired_name: wanted.plan.target_name(),
             name_withheld: wanted.plan.target_name_withheld(),
@@ -1007,13 +1100,13 @@ async fn carry_out(
         target,
         plan,
         name,
-        rejoin,
+        session,
     } = wanted;
     let cause_target = target.cause_target();
     let key = format!("{:032x}", rand::random::<u128>());
     match on_store(&store, {
         let (plan, key) = (plan.clone(), key.clone());
-        let expected = rejoin.clone();
+        let expected = session.clone();
         let runtime = Arc::clone(&runtime);
         move |store| {
             let sessions = runtime.shared.health.hub_sessions();
@@ -1092,7 +1185,7 @@ async fn carry_out(
                     Ok(
                         match store.hub_move_commit_hold(&plan, &key, hold, |peer, pairing| {
                             let sessions = current.shared.health.hub_sessions();
-                            let announced = match rejoin {
+                            let announced = match session {
                                 Some(expected) => expected,
                                 None => sessions.read(peer, pairing)?,
                             };
@@ -1539,6 +1632,7 @@ async fn recover_moves(
     let mut hub_updates = shared.store.management_signals.subscribe_hub();
     let sessions = shared.health.hub_sessions();
     let mut attempted_account_move = None;
+    let mut retry_restoration = None;
     loop {
         // Mark it seen first, so a restart during the attempt causes another one.
         if registration.has_changed().unwrap_or(false) {
@@ -1568,6 +1662,11 @@ async fn recover_moves(
         if move_settled {
             if let Some((runtime, activation)) = account_move {
                 recover_account_move(runtime, holds, &mut attempted_account_move, activation).await;
+                if retry_restoration.is_none_or(|at| tokio::time::Instant::now() >= at) {
+                    retry_restoration = recover_restored_hub(runtime, holds, activation)
+                        .await
+                        .then(|| tokio::time::Instant::now() + RESTORED_HUB_RETRY);
+                }
             }
         }
         let retry = !move_settled || abort_unsettled;
@@ -1583,11 +1682,38 @@ async fn recover_moves(
             () = tokio::time::sleep(ACCOUNT_MOVE_RETRY), if attempted_account_move.is_some() => {
                 attempted_account_move = None;
             }
+            () = tokio::time::sleep_until(retry_restoration.unwrap_or_else(tokio::time::Instant::now)), if move_settled && retry_restoration.is_some() => {}
             _ = catalog.wait_for(|value| super::hub::ckbus_target_pin(value) != bus_registration) => {}
             () = tokio::time::sleep(RECOVERY_INTERVAL), if retry => {}
             () = tokio::time::sleep_until(retry_finalize.unwrap_or_else(tokio::time::Instant::now)), if retry_finalize.is_some() => {}
         }
     }
+}
+
+async fn recover_restored_hub(
+    runtime: &Arc<RendezvousRuntime>,
+    holds: &Arc<dyn MoveHolds>,
+    activation: HubLeaveActivation,
+) -> bool {
+    if runtime.shared.store.kept_yeses.locked().await {
+        return false;
+    }
+    let Some(wanted) = restored_hub(runtime, None, activation).await else {
+        return false;
+    };
+    !matches!(
+        admit_selection(
+            Arc::clone(runtime),
+            wanted,
+            Selection::AfterPairing,
+            Arc::clone(holds),
+            false,
+            activation.enabled(),
+            |_| async { Err(OperatorConfirmError::OperationInvalid) },
+        )
+        .await,
+        HandlerOutcome::Response(_)
+    )
 }
 
 /// Try the saved account decision once per registration and then every ten minutes. The

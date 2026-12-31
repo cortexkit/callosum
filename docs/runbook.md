@@ -340,7 +340,7 @@ declarations now cover. Add `--json` to print the read reply unchanged.
 Consumed services stay unexposable, with one exception: these `claustrum`
 management operations, `secret.home`, `secret.phone_keys_register`,
 `secret.deposit_keys`, `secret.deposit`, `secret.approve`, `secret.list`,
-`secret.delete`, `secret.revoke_grant`, `manifest.approve`, `access.approve`,
+`secret.copies_check`, `secret.copies`, `secret.delete`, `secret.revoke_grant`, `manifest.approve`, `access.approve`,
 `recovery.passkey_seal_phone`, `connect.describe`, `key.deposit`,
 `connectors.list`, `manage.logout`, `manage.remove`, `manage.reactivate`,
 `manage.set_plan`, `manage.set_charge_basis`, `manage.clear_condition`,
@@ -348,7 +348,8 @@ management operations, `secret.home`, `secret.phone_keys_register`,
 `manage.secret_set_this_computer_only`, `manage.secret_edit` and
 `push.secrets_read`. With them,
 phones deposit sealed secrets and post signed approvals straight to the vault,
-ask any vault which computer holds the secrets, approve a bot's GitHub App
+ask any vault which computer holds the secrets, list the names of the keys and
+passwords to change after a lost computer was removed, approve a bot's GitHub App
 gaining a repository, approve a module's request for access to a vault item,
 seal the vault's recovery passkey file after the person approves its card, and,
 during a package review, see which connections a computer already has and add

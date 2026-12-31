@@ -287,39 +287,42 @@ fn bus_status_requires_link_proof_and_only_retains_safe_setup_detail() {
         (json!("two\u{2028}lines"), None),
         (json!("é".repeat(257)), None),
     ] {
-        let body = json!({"linked": true, "generation": "007", "hub": {"id": HUB, "name": "untrusted"}, "extra": {}, "hub_setup_error": detail});
+        let body = json!({"linked": true, "state": "ok", "hub": {"id": HUB, "generation": "007", "name": "untrusted"}, "extra": {}, "hub_setup_error": detail});
         for reply in [body.clone(), json!({"result": body})] {
             assert_eq!(
                 success(Operation::HubStatus, reply),
                 Ok(HubReply::HubStatus(HubStatus {
                     linked: true,
-                    generation: "007".into(),
+                    generation: Some("007".into()),
                     hub_id: Some(HUB.into()),
                     hub_setup_error: expected.map(str::to_owned),
                 }))
             );
         }
     }
-    assert_eq!(
-        success(
-            Operation::HubStatus,
-            json!({"linked": false, "generation": ""})
-        ),
-        Ok(HubReply::HubStatus(HubStatus {
-            linked: false,
-            generation: String::new(),
-            hub_id: None,
-            hub_setup_error: None,
-        }))
-    );
+    for unlinked in [
+        json!({"linked": false, "state": "not_set_up", "hub": null}),
+        json!({"linked": false, "state": "unreachable", "hub": {"id": HUB, "generation": "1"},
+            "not_connected": {"reason": "peer_away"}}),
+    ] {
+        assert_eq!(
+            success(Operation::HubStatus, unlinked),
+            Ok(HubReply::HubStatus(HubStatus {
+                linked: false,
+                generation: None,
+                hub_id: None,
+                hub_setup_error: None,
+            }))
+        );
+    }
     for bad in [
-        json!({"generation": "1", "hub": {"id": HUB}}),
-        json!({"linked": "true", "generation": "1", "hub": {"id": HUB}}),
-        json!({"linked": true, "hub": {"id": HUB}}),
-        json!({"linked": true, "generation": 1, "hub": {"id": HUB}}),
-        json!({"linked": true, "generation": "1"}),
-        json!({"linked": true, "generation": "1", "hub": {"id": KEY}}),
-        json!({"linked": true, "generation": "1", "hub": {"id": HUB.to_uppercase()}}),
+        json!({"hub": {"id": HUB, "generation": "1"}}),
+        json!({"linked": "true", "hub": {"id": HUB, "generation": "1"}}),
+        json!({"linked": true, "generation": "1", "hub": {"id": HUB}}),
+        json!({"linked": true, "hub": {"id": HUB, "generation": 1}}),
+        json!({"linked": true, "hub": null}),
+        json!({"linked": true, "hub": {"id": KEY, "generation": "1"}}),
+        json!({"linked": true, "hub": {"id": HUB.to_uppercase(), "generation": "1"}}),
     ] {
         assert_eq!(
             success(Operation::HubStatus, bad),

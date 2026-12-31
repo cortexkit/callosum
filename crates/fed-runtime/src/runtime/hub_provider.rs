@@ -314,7 +314,8 @@ pub(crate) struct OwnHub {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HubStatus {
     pub(crate) linked: bool,
-    pub(crate) generation: String,
+    /// The generation and id of the linked hub; `None` while there is no link.
+    pub(crate) generation: Option<String>,
     pub(crate) hub_id: Option<String>,
     /// Only a pending leave may include this already display-safe detail.
     pub(crate) hub_setup_error: Option<String>,
@@ -438,17 +439,14 @@ fn decode_own_hub(body: &Value) -> Option<Option<OwnHub>> {
 
 fn decode_hub_status(body: &Value) -> Option<HubStatus> {
     let linked = body.get("linked")?.as_bool()?;
-    let generation = body.get("generation")?.as_str()?.to_owned();
-    let hub_id = if linked {
-        Some(
-            body.get("hub")?
-                .get("id")?
-                .as_str()
-                .filter(|id| valid_hub_id(id))?
-                .to_owned(),
-        )
+    // Without a link the bus can send `hub: null`, or a hub that it can't reach.
+    let (hub_id, generation) = if linked {
+        let hub = body.get("hub")?;
+        let id = hub.get("id")?.as_str().filter(|id| valid_hub_id(id))?;
+        let generation = hub.get("generation")?.as_str()?;
+        (Some(id.to_owned()), Some(generation.to_owned()))
     } else {
-        None
+        (None, None)
     };
     let hub_setup_error = body
         .get("hub_setup_error")

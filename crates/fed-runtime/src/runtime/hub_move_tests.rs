@@ -2996,6 +2996,148 @@ async fn announcing_session_with(
     }
 }
 
+fn plant_restored_hub(rig: &Rig, pin: &str) {
+    allow_automatic_hub_choice_for_hello_test(rig.store());
+    rig.choose(Some(OTHER));
+    let peer = rig.peer.to_hex();
+    rig.sql(&format!(
+        "UPDATE hub SET spki_sha256 = '{pin}', leaf_port = 4000;
+         INSERT INTO cpair_windows (generation, target_pubkey_hex, role, pinned_roster_version,
+                                    opened_at_ms, expires_at_ms, state, end_detail, ended_at_ms)
+            VALUES (1, '{peer}', 'dialer', 0, 1, 2, 'granted', 'typed', {});
+         INSERT INTO cpair_peer_evidence (peer_pubkey_hex, window_id, generation, attempt, roster_version)
+            SELECT peer_pubkey_hex, last_insert_rowid(), 1, 'attempt', roster_version FROM roster
+            WHERE peer_pubkey_hex = '{peer}';",
+        now_ms().saturating_sub(1000),
+    ));
+}
+
+#[tokio::test]
+async fn hub_recovers_from_the_new_identity_hello_without_an_operation() {
+    for refuse_first in [false, true] {
+        let remote = Arc::new(DeviceKeypair::generate().unwrap());
+        let peer = remote.public();
+        let rig = Rig::with_peer("hub-restore-from-hello", peer);
+        let pin = "dd".repeat(32);
+        plant_restored_hub(&rig, &pin);
+        let gate = Arc::new(Semaphore::new(0));
+        *rig.holds.gate.lock().unwrap() = Some(gate.clone());
+        if refuse_first {
+            rig.holds
+                .script(|| Err(refusal(Some("agent_move_open"), Value::Null)));
+        }
+        let runtime = rig.f.runtime.clone();
+        let holds: Arc<dyn MoveHolds> = rig.holds.clone();
+        let recovery = tokio::spawn(async move {
+            let registration = runtime.shared.catalog.entorhinal_registration();
+            recover_moves(
+                &runtime.shared,
+                &holds,
+                false,
+                registration,
+                Some((&runtime, HubLeaveActivation::for_test(false))),
+            )
+            .await;
+        });
+        let session = announcing_session(&rig, remote, &pin, 1).await;
+        let attempt = rig.store().hub_hello_attempt(peer).unwrap();
+        rig.store()
+            .record_session_facts(
+                peer,
+                attempt.pairing.unwrap(),
+                attempt,
+                &session.negotiated.peer_announcement,
+                fed_core::time::now_ms(),
+            )
+            .unwrap();
+        let sessions = rig.f.shared.health.hub_sessions();
+        let mut slot = None;
+        sessions.install(peer, &mut slot, session);
+        let mut changes = rig.store().management_signals.subscribe_hub();
+        tokio::time::timeout(SOON, rig.holds.entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(rig.choice().unwrap().fingerprint.as_deref(), Some(OTHER));
+        assert!(!rig
+            .store()
+            .hub_inventory(&rig.own())
+            .unwrap()
+            .conflicts
+            .is_empty());
+        let answered = tokio::time::Instant::now();
+        gate.add_permits(1);
+        if refuse_first {
+            tokio::time::timeout(SOON, rig.holds.entered.notified())
+                .await
+                .unwrap();
+            assert!(answered.elapsed() >= RESTORED_HUB_RETRY);
+            assert_eq!(rig.choice().unwrap().fingerprint.as_deref(), Some(OTHER));
+            gate.add_permits(1);
+        }
+        tokio::time::timeout(SOON, changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = rig.store().hub_read().unwrap().unwrap();
+        assert_eq!(saved.choice.fingerprint, Some(peer.fingerprint()));
+        assert_eq!(saved.pin.unwrap().spki_sha256, pin);
+        assert!(rig
+            .store()
+            .hub_inventory(&rig.own())
+            .unwrap()
+            .conflicts
+            .is_empty());
+        assert_eq!(
+            rig.holds.methods(),
+            vec!["hub.admit_move"; if refuse_first { 2 } else { 1 }]
+        );
+        recovery.abort();
+        sessions.take(peer, &mut slot).unwrap().task.abort();
+    }
+}
+
+#[tokio::test]
+async fn hub_set_after_pairing_restores_a_hub_with_the_active_admission_path() {
+    for targeted in [false, true] {
+        let remote = Arc::new(DeviceKeypair::generate().unwrap());
+        let peer = remote.public();
+        let rig = Rig::with_peer("hub-set-restored", peer);
+        let pin = "dd".repeat(32);
+        plant_restored_hub(&rig, &pin);
+        rig.bind_peer_machine(OTHER);
+        let session = announcing_session(&rig, remote, &pin, 1).await;
+        let sessions = rig.f.shared.health.hub_sessions();
+        let mut slot = None;
+        sessions.install(peer, &mut slot, session);
+        if targeted {
+            rig.holds.script(persistent_hold);
+        }
+        let params = json!({"fingerprint": peer.fingerprint(), "after_pairing": true});
+        assert_done(
+            rig.set(params, targeted, |_| async {
+                panic!("a recovered hub does not ask")
+            })
+            .await,
+        );
+        assert_eq!(
+            rig.holds.recorded.lock().unwrap()[0]["params"],
+            if targeted {
+                json!({"request_key": SAMPLE_KEY, "target_machine_id": OTHER})
+            } else {
+                json!({"request_key": SAMPLE_KEY})
+            }
+        );
+        if targeted {
+            assert!(rig.settle().await);
+            assert_eq!(
+                rig.holds.recorded.lock().unwrap()[1]["params"]["target_hub_id"],
+                pin
+            );
+        }
+        sessions.take(peer, &mut slot).unwrap().task.abort();
+    }
+}
+
 #[tokio::test]
 async fn hub_move_targeted_saves_the_installed_sessions_exact_pin() {
     let remote = Arc::new(DeviceKeypair::generate().unwrap());
