@@ -162,6 +162,7 @@ const CONFIRMING: &[(&str, &str)] = &[
         crate::runtime::computer_add::CONFIRM,
     ),
     ("join new-start", crate::new_computer_join::START),
+    ("join leave", crate::pair_join::join_leave::LEAVE),
     ("start-anew", crate::START_ANEW_OPERATION),
     ("start-anew", subc_control::approver::START_ANEW),
     ("share studio aft/tools on", crate::SHARING_SET_OPERATION),
