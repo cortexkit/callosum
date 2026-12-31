@@ -129,6 +129,7 @@ An optional member that is there must have the right form, too.
 These forms hold here and in the statement:
 
 - An **account id** is a canonical ULID: 26 characters, `[0-7][0-9A-HJKMNP-TV-Z]{25}`.
+- A **request's id** and an **enrollment id** have the same form as an account id.
 - A **signing key's id** (`key_id`) is 1 to 64 characters of `[A-Za-z0-9._-]`.
 - A **pairing id** is 1 to 96 characters of `[A-Za-z0-9:._-]`. It's compared as text.
 - **Keys** are 64 lowercase hex characters. This crate checks the form only; whoever uses a
@@ -144,7 +145,7 @@ These forms hold here and in the statement:
 | `machine_id` | 32 lowercase hex characters |
 | `name` | what the computer calls itself. It's the other side's word: show it as text and never as proof |
 | `platform` | `macos`, `windows` or `linux` |
-| `member` | optional: `{"account","enrollment_id"}` if it is in an account already: the account id, and its id in the account's signed device list. The exchange then only connects it with other computers |
+| `member` | optional: `{"account","enrollment_id"}` if it is in an account already: the account id, and its id in the account's signed device list. The exchange then only connects it with other computers, and `account` in `m3` has to be the same account: P refuses to approve another one, and N refuses such an `m3` |
 
 **`m3`, the decision.** `{"decision":"no"}`, or:
 
@@ -210,6 +211,8 @@ The statement is canonical JSON (RFC 8785) with exactly these members:
 - `enrollment_id` is the new computer's id in the account's signed device list. For a
   computer that joins by this exchange, that's the request's id. For one with `member` in
   `m2` it's the id given there. A receiver uses it to tell this membership from a later one.
+- `request` is the request's id in both cases. When an approval is taken back, the service
+  names it by this id.
 - `name` is the name from `m2`, as the person saw it.
 - A receiver takes a statement for the first time only before `expires_at_ms`, and refuses
   one whose `issued_at_ms` is more than five minutes ahead of its own clock. What follows
