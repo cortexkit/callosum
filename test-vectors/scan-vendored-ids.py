@@ -191,6 +191,18 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
+        f"test-vectors/computer-approval-v1-pretag/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (synthetic computer approval vectors)",
+            "source_path": f"test-vectors/computer-approval-v1-pretag/{name}",
+        }
+        for name, sha256 in {
+            "README.md": "74bf8875a0c72e949994f56331037671fb3a366cb784d7f634bfe3316fa9791f",
+            "SHA256SUMS": "184c2665253eb7248552c9981fd502a648e4ffae70d123e66de2bb12d5d325d6",
+            "control.json": "e4cacbb2622f88b8fdd1fee4e9fba7de4a9ab75bce6d33f7dbe3be04d1ff0ca2",
+        }.items()
+    },
+    **{
         f"test-vectors/computer-link-v1/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (synthetic computer-link-v1 signer sample)",
