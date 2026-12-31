@@ -882,6 +882,7 @@ async fn missing_fed_serve_capability_is_announced_with_sorted_union() {
         serde_json::json!([
             "alpha",
             "approval-rows-v1",
+            "computer-added-v1",
             "device-approval-v1",
             "fed-serve",
             "z-other"
@@ -4381,6 +4382,24 @@ async fn deliver_tombstone(
     .await
 }
 
+/// The next control session that a client opens. A connected computer also asks
+/// for saved approvals over plain HTTP, and a service that has none says so.
+async fn accept_control_session(listener: &TcpListener) -> std::io::Result<tokio::net::TcpStream> {
+    const SESSION: &[u8] = b"GET /v1/ws ";
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let mut start = [0; SESSION.len()];
+        if stream.peek(&mut start).await.is_ok() && start == SESSION {
+            return Ok(stream);
+        }
+        let _ = tokio::io::AsyncWriteExt::write_all(
+            &mut stream,
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+    }
+}
+
 #[allow(clippy::result_large_err)]
 fn negotiate_rdv_subprotocol(
     _: &Request,
@@ -4868,7 +4887,7 @@ async fn stale_pong_reconnects_through_the_existing_control_client_loop() {
             );
             first_closed.send(()).unwrap();
 
-            let (second, _) = listener.accept().await.unwrap();
+            let second = accept_control_session(&listener).await.unwrap();
             second_dial_seen.send(()).unwrap();
             server_hold_cancel.cancelled().await;
             drop((first, second));

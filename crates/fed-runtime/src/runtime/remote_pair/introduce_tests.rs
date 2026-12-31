@@ -1636,6 +1636,26 @@ mod vectors {
                     .replace("(80b4 6baa) add new", "(key 80b4 6baa) add new")
                     .replace("phones, desktops and", "phones, desktop apps and")
                     .replace("Phones and desktops can", "Phones and desktop apps can");
+                let mut expected: serde_json::Value = serde_json::from_str(&expected).unwrap();
+                if name == "operations.json" {
+                    // Since then, an introduced computer may bring its own Alfonso.
+                    let case = expected["cases"]
+                        .as_array_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|case| case["name"] == "introduced_by")
+                        .unwrap();
+                    let introduced = case["reply"]["devices"]
+                        .as_array_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|device| device.get("introduced_by").is_some())
+                        .unwrap();
+                    introduced["remote_pairing"] = json!({
+                        "confirm_classes": ["app"], "confirmed_devices": [], "one_app": true
+                    });
+                }
+                let expected = format!("{}\n", serde_json::to_string_pretty(&expected).unwrap());
                 assert_eq!(expected, generated, "{name}");
             }
         }

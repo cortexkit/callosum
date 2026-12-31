@@ -2298,7 +2298,7 @@ mod tests {
         }
     }
 
-    /// Pins `test-vectors/pairing-qr-open-refusals-v1-pretag/cases.json`: why no
+    /// Pins `test-vectors/pairing-qr-open-refusals-v1/cases.json`: why no
     /// code could be made. No refusal leaves an open window behind. Regenerate
     /// with `WRITE_PAIRING_QR_OPEN_REFUSALS`.
     #[tokio::test]
@@ -2367,7 +2367,7 @@ mod tests {
         } else {
             let path = concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../test-vectors/pairing-qr-open-refusals-v1-pretag/cases.json"
+                "/../../test-vectors/pairing-qr-open-refusals-v1/cases.json"
             );
             assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
         }

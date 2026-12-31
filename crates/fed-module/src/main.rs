@@ -5028,6 +5028,7 @@ mod tests {
         expected.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY);
         expected.push(removal_other_surface::CAPABILITY);
         expected.push("account-move-asked/v1");
+        expected.push("computer-add/v1");
         let provides = &wire["capabilities"]["provides"];
         assert_eq!(provides, &json!(expected));
         assert!(!provides

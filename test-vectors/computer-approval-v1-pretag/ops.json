@@ -1,0 +1,199 @@
+[
+  {
+    "name": "no approval key",
+    "reply": {
+      "ready": false,
+      "reason": "no_approval_key"
+    },
+    "request": {
+      "method": "callosum.computer_approval_ready",
+      "params": {}
+    }
+  },
+  {
+    "name": "ready",
+    "reply": {
+      "ready": true
+    },
+    "request": {
+      "method": "callosum.computer_approval_ready",
+      "params": {}
+    }
+  },
+  {
+    "name": "pairing changed",
+    "reply": {
+      "ready": false,
+      "reason": "pairing"
+    },
+    "request": {
+      "method": "callosum.computer_approval_ready",
+      "params": {}
+    }
+  },
+  {
+    "name": "only the local app",
+    "reply": {
+      "ready": false,
+      "reason": "app_only"
+    },
+    "request": {
+      "method": "callosum.computer_approval_ready",
+      "params": {}
+    }
+  },
+  {
+    "name": "waiting for account",
+    "reply": {
+      "reason": "account",
+      "state": "waiting"
+    },
+    "request": {
+      "method": "callosum.computer_approval_deliver",
+      "params": {
+        "statements": "[{\"statement\":\"{\\\"account\\\":\\\"01K00000000000000000000013\\\",\\\"approval_id\\\":\\\"01010101010101010101010101010101\\\",\\\"approver\\\":\\\"b307ae8660efaed4d6a65f6640896892ea4a1f0075555c489d1312a2e1677c28\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\\\",\\\"ed25519\\\":\\\"d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\\\",\\\"machine_id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"machine_key\\\":\\\"1212121212121212121212121212121212121212121212121212121212121212\\\",\\\"name\\\":\\\"Juniper studio\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"expires_at_ms\\\":1798743474085,\\\"for\\\":[{\\\"device_key\\\":\\\"5855784cb3c8c796d84ac93e8f4a53dab0bb31e80960042cfa87f03a4293b308\\\",\\\"pairing_id\\\":\\\"9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e:0\\\"}],\\\"issued_at_ms\\\":1798743414085,\\\"request\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"run\\\":\\\"1313131313131313131313131313131313131313131313131313131313131313\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\",\"signature\":\"MEQCIHmvwwEBrMG_Cs2fk5a_tl2RwB1Yr6Yn64aoVo7TTqu-AiAfpwR2tpggzUmNRUIsxKMBSf2S86zJrC6KuA0AGQVCow\"}]"
+      }
+    }
+  },
+  {
+    "name": "statement expired",
+    "reply": {
+      "reason": "expired",
+      "state": "refused"
+    },
+    "request": {
+      "method": "callosum.computer_approval_deliver",
+      "params": {
+        "statements": "[{\"statement\":\"{\\\"account\\\":\\\"01K00000000000000000000013\\\",\\\"approval_id\\\":\\\"02020202020202020202020202020202\\\",\\\"approver\\\":\\\"b307ae8660efaed4d6a65f6640896892ea4a1f0075555c489d1312a2e1677c28\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\\\",\\\"ed25519\\\":\\\"d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\\\",\\\"machine_id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"machine_key\\\":\\\"1212121212121212121212121212121212121212121212121212121212121212\\\",\\\"name\\\":\\\"Juniper studio\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"expires_at_ms\\\":1798743474085,\\\"for\\\":[{\\\"device_key\\\":\\\"5855784cb3c8c796d84ac93e8f4a53dab0bb31e80960042cfa87f03a4293b308\\\",\\\"pairing_id\\\":\\\"9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e:0\\\"}],\\\"issued_at_ms\\\":1798743414085,\\\"request\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"run\\\":\\\"1313131313131313131313131313131313131313131313131313131313131313\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\",\"signature\":\"MEQCIFwdmUt3Qzh9z9evSKwMnBdj_OX9os0Kv7RK3oL5CG7TAiAGQUnyQFQokLFWzHMwuszIFYoyVZYvROrtYdwM5u8c0w\"}]"
+      }
+    }
+  },
+  {
+    "name": "waiting for a person",
+    "reply": {
+      "reason": "person",
+      "state": "waiting"
+    },
+    "request": {
+      "method": "callosum.computer_approval_deliver",
+      "params": {
+        "statements": "[{\"statement\":\"{\\\"account\\\":\\\"01K00000000000000000000013\\\",\\\"approval_id\\\":\\\"01010101010101010101010101010101\\\",\\\"approver\\\":\\\"b307ae8660efaed4d6a65f6640896892ea4a1f0075555c489d1312a2e1677c28\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\\\",\\\"ed25519\\\":\\\"d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\\\",\\\"machine_id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"machine_key\\\":\\\"1212121212121212121212121212121212121212121212121212121212121212\\\",\\\"name\\\":\\\"Juniper studio\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"expires_at_ms\\\":1798743474085,\\\"for\\\":[{\\\"device_key\\\":\\\"5855784cb3c8c796d84ac93e8f4a53dab0bb31e80960042cfa87f03a4293b308\\\",\\\"pairing_id\\\":\\\"9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e:0\\\"}],\\\"issued_at_ms\\\":1798743414085,\\\"request\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"run\\\":\\\"1313131313131313131313131313131313131313131313131313131313131313\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\",\"signature\":\"MEQCIHmvwwEBrMG_Cs2fk5a_tl2RwB1Yr6Yn64aoVo7TTqu-AiAfpwR2tpggzUmNRUIsxKMBSf2S86zJrC6KuA0AGQVCow\"}]"
+      }
+    }
+  },
+  {
+    "name": "waiting for the time",
+    "reply": {
+      "reason": "time",
+      "state": "waiting",
+      "works_at_ms": 1798744014085
+    },
+    "request": {
+      "method": "callosum.computer_approval_deliver",
+      "params": {
+        "statements": "[{\"statement\":\"{\\\"account\\\":\\\"01K00000000000000000000013\\\",\\\"approval_id\\\":\\\"01010101010101010101010101010101\\\",\\\"approver\\\":\\\"b307ae8660efaed4d6a65f6640896892ea4a1f0075555c489d1312a2e1677c28\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\\\",\\\"ed25519\\\":\\\"d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\\\",\\\"machine_id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"machine_key\\\":\\\"1212121212121212121212121212121212121212121212121212121212121212\\\",\\\"name\\\":\\\"Juniper studio\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"expires_at_ms\\\":1798743474085,\\\"for\\\":[{\\\"device_key\\\":\\\"5855784cb3c8c796d84ac93e8f4a53dab0bb31e80960042cfa87f03a4293b308\\\",\\\"pairing_id\\\":\\\"9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e:0\\\"}],\\\"issued_at_ms\\\":1798743414085,\\\"request\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"run\\\":\\\"1313131313131313131313131313131313131313131313131313131313131313\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\",\"signature\":\"MEQCIHmvwwEBrMG_Cs2fk5a_tl2RwB1Yr6Yn64aoVo7TTqu-AiAfpwR2tpggzUmNRUIsxKMBSf2S86zJrC6KuA0AGQVCow\"}]"
+      }
+    }
+  },
+  {
+    "name": "inventory waiting",
+    "reply": {
+      "adding": [
+        {
+          "allowed_by": "9c000c5031f864f994d5ff77cfacd782",
+          "name": "Juniper studio",
+          "reason": "time",
+          "state": "waiting",
+          "works_at_ms": 1798744014085
+        }
+      ]
+    },
+    "request": {
+      "method": "callosum.devices_read",
+      "params": {}
+    }
+  },
+  {
+    "name": "granted",
+    "reply": {
+      "state": "granted"
+    },
+    "request": {
+      "method": "callosum.computer_approval_deliver",
+      "params": {
+        "statements": "[{\"statement\":\"{\\\"account\\\":\\\"01K00000000000000000000013\\\",\\\"approval_id\\\":\\\"01010101010101010101010101010101\\\",\\\"approver\\\":\\\"b307ae8660efaed4d6a65f6640896892ea4a1f0075555c489d1312a2e1677c28\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\\\",\\\"ed25519\\\":\\\"d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\\\",\\\"machine_id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"machine_key\\\":\\\"1212121212121212121212121212121212121212121212121212121212121212\\\",\\\"name\\\":\\\"Juniper studio\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"expires_at_ms\\\":1798743474085,\\\"for\\\":[{\\\"device_key\\\":\\\"5855784cb3c8c796d84ac93e8f4a53dab0bb31e80960042cfa87f03a4293b308\\\",\\\"pairing_id\\\":\\\"9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e:0\\\"}],\\\"issued_at_ms\\\":1798743414085,\\\"request\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"run\\\":\\\"1313131313131313131313131313131313131313131313131313131313131313\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\",\"signature\":\"MEQCIHmvwwEBrMG_Cs2fk5a_tl2RwB1Yr6Yn64aoVo7TTqu-AiAfpwR2tpggzUmNRUIsxKMBSf2S86zJrC6KuA0AGQVCow\"}]"
+      }
+    }
+  },
+  {
+    "name": "inventory after grant",
+    "reply": {
+      "devices": [
+        {
+          "introduced_by": {
+            "fingerprint": "9c000c5031f864f994d5ff77cfacd782",
+            "kind": "phone"
+          },
+          "name": "d19bf3f082782c87b783fe7134698aef",
+          "waiting_there": true
+        }
+      ]
+    },
+    "request": {
+      "method": "callosum.devices_read",
+      "params": {}
+    }
+  },
+  {
+    "name": "cancelled",
+    "reply": {
+      "reason": "ended",
+      "state": "refused"
+    },
+    "request": {
+      "method": "callosum.computer_approval_deliver",
+      "params": {
+        "statements": "[{\"statement\":\"{\\\"account\\\":\\\"01K00000000000000000000013\\\",\\\"approval_id\\\":\\\"01010101010101010101010101010101\\\",\\\"approver\\\":\\\"b307ae8660efaed4d6a65f6640896892ea4a1f0075555c489d1312a2e1677c28\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\\\",\\\"ed25519\\\":\\\"d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\\\",\\\"machine_id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"machine_key\\\":\\\"1212121212121212121212121212121212121212121212121212121212121212\\\",\\\"name\\\":\\\"Juniper studio\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"expires_at_ms\\\":1798743474085,\\\"for\\\":[{\\\"device_key\\\":\\\"5855784cb3c8c796d84ac93e8f4a53dab0bb31e80960042cfa87f03a4293b308\\\",\\\"pairing_id\\\":\\\"9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e:0\\\"}],\\\"issued_at_ms\\\":1798743414085,\\\"request\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"run\\\":\\\"1313131313131313131313131313131313131313131313131313131313131313\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\",\"signature\":\"MEQCIHmvwwEBrMG_Cs2fk5a_tl2RwB1Yr6Yn64aoVo7TTqu-AiAfpwR2tpggzUmNRUIsxKMBSf2S86zJrC6KuA0AGQVCow\"}]"
+      }
+    }
+  },
+  {
+    "name": "removed",
+    "reply": {
+      "reason": "removed",
+      "state": "refused"
+    },
+    "request": {
+      "method": "callosum.computer_approval_deliver",
+      "params": {
+        "statements": "[{\"statement\":\"{\\\"account\\\":\\\"01K00000000000000000000013\\\",\\\"approval_id\\\":\\\"01010101010101010101010101010101\\\",\\\"approver\\\":\\\"b307ae8660efaed4d6a65f6640896892ea4a1f0075555c489d1312a2e1677c28\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\\\",\\\"ed25519\\\":\\\"d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\\\",\\\"machine_id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"machine_key\\\":\\\"1212121212121212121212121212121212121212121212121212121212121212\\\",\\\"name\\\":\\\"Juniper studio\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"expires_at_ms\\\":1798743474085,\\\"for\\\":[{\\\"device_key\\\":\\\"5855784cb3c8c796d84ac93e8f4a53dab0bb31e80960042cfa87f03a4293b308\\\",\\\"pairing_id\\\":\\\"9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e:0\\\"}],\\\"issued_at_ms\\\":1798743414085,\\\"request\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"run\\\":\\\"1313131313131313131313131313131313131313131313131313131313131313\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\",\"signature\":\"MEQCIHmvwwEBrMG_Cs2fk5a_tl2RwB1Yr6Yn64aoVo7TTqu-AiAfpwR2tpggzUmNRUIsxKMBSf2S86zJrC6KuA0AGQVCow\"}]"
+      }
+    }
+  },
+  {
+    "name": "changed",
+    "reply": {
+      "reason": "changed",
+      "state": "refused"
+    },
+    "request": {
+      "method": "callosum.computer_approval_deliver",
+      "params": {
+        "statements": "[{\"statement\":\"{\\\"account\\\":\\\"01K00000000000000000000013\\\",\\\"approval_id\\\":\\\"01010101010101010101010101010101\\\",\\\"approver\\\":\\\"b307ae8660efaed4d6a65f6640896892ea4a1f0075555c489d1312a2e1677c28\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\\\",\\\"ed25519\\\":\\\"d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\\\",\\\"machine_id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"machine_key\\\":\\\"1212121212121212121212121212121212121212121212121212121212121212\\\",\\\"name\\\":\\\"Juniper studio\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"expires_at_ms\\\":1798743474085,\\\"for\\\":[{\\\"device_key\\\":\\\"5855784cb3c8c796d84ac93e8f4a53dab0bb31e80960042cfa87f03a4293b308\\\",\\\"pairing_id\\\":\\\"9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e:0\\\"}],\\\"issued_at_ms\\\":1798743414085,\\\"request\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"run\\\":\\\"1313131313131313131313131313131313131313131313131313131313131313\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\",\"signature\":\"MEQCIHmvwwEBrMG_Cs2fk5a_tl2RwB1Yr6Yn64aoVo7TTqu-AiAfpwR2tpggzUmNRUIsxKMBSf2S86zJrC6KuA0AGQVCow\"}]"
+      }
+    }
+  },
+  {
+    "name": "machine already paired",
+    "reply": {
+      "reason": "machine_already_paired",
+      "state": "refused"
+    },
+    "request": {
+      "method": "callosum.computer_approval_deliver",
+      "params": {
+        "statements": "[{\"statement\":\"{\\\"account\\\":\\\"01K00000000000000000000013\\\",\\\"approval_id\\\":\\\"01010101010101010101010101010101\\\",\\\"approver\\\":\\\"b307ae8660efaed4d6a65f6640896892ea4a1f0075555c489d1312a2e1677c28\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\\\",\\\"ed25519\\\":\\\"d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\\\",\\\"machine_id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"machine_key\\\":\\\"1212121212121212121212121212121212121212121212121212121212121212\\\",\\\"name\\\":\\\"Juniper studio\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"expires_at_ms\\\":1798743474085,\\\"for\\\":[{\\\"device_key\\\":\\\"5855784cb3c8c796d84ac93e8f4a53dab0bb31e80960042cfa87f03a4293b308\\\",\\\"pairing_id\\\":\\\"9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e:0\\\"}],\\\"issued_at_ms\\\":1798743414085,\\\"request\\\":\\\"01MB6QCN9D4VMZDV001MA0JXH9\\\",\\\"run\\\":\\\"1313131313131313131313131313131313131313131313131313131313131313\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\",\"signature\":\"MEQCIHmvwwEBrMG_Cs2fk5a_tl2RwB1Yr6Yn64aoVo7TTqu-AiAfpwR2tpggzUmNRUIsxKMBSf2S86zJrC6KuA0AGQVCow\"}]"
+      }
+    }
+  }
+]
