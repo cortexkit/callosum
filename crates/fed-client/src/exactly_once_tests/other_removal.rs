@@ -587,6 +587,7 @@ async fn approvals_other_removal_reads_recorded_refusals() {
             None,
         ),
         ("phone: target already gone", 404, "target_not_found", None),
+        ("device feature off", 404, "removal_not_found", None),
         (
             "phone: eleventh hour challenge",
             429,
@@ -655,11 +656,17 @@ async fn approvals_other_removal_never_confirms_an_inconsistent_signed_reply() {
     let service = Service::new().await;
     service.set(CHALLENGE, [recorded_removal_reply(&sample.challenge)]);
     let client = sample.client(&service);
-    for (code, reply) in [
-        ("removal_changed", changed),
+    for (status, code, reply) in [
+        (409, "removal_changed", changed),
         (
+            409,
             "removal_self",
             answer(409, json!({"error": "removal_self"})),
+        ),
+        (
+            404,
+            "removal_not_found",
+            answer(404, json!({"error": "removal_not_found"})),
         ),
     ] {
         service.set(DECIDE, [reply]);
@@ -669,7 +676,7 @@ async fn approvals_other_removal_never_confirms_an_inconsistent_signed_reply() {
             sample.confirm(&client, prepared, &person).await.err(),
             Some(ApprovalError::Refused(Refusal {
                 code,
-                status: 409,
+                status,
                 retry_after_s: None,
             }))
         );
