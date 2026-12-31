@@ -184,6 +184,12 @@ the other computer may add, and nothing is paired without your confirmation.
 If a name matches more than one computer, the command lists the matches with
 their fingerprints. Use the fingerprint instead.
 
+If you set the other computer up again, or it started over, it can still have its old
+entry here. The command then names that entry before it asks about the code, and your
+yes ends the old pairing and starts the new one with the usual access. It does that
+only while the old entry isn't connected. If the other computer is a copy of one that
+you still use, answer `n`.
+
 Pairing two computers turns on these built-in sharing switches for that
 computer: `claustrum/vault`, `ckbus/hub`, `entorhinal/hub-move`,
 `prefrontal/alfonso-coordination`, `astrocyte/spending-figures` and
@@ -364,14 +370,17 @@ Run `ck config approvers start-anew` to start the list over. You have to pair yo
 devices again and allow them before they can approve here.
 
 A computer that was its own main computer stays that, without a question. Computers
-that used it as their main computer can find it again after you unpair its old entry
-and pair it again. If it used another computer as its main computer, pair the two again, then run
-`ck hub join <its name>`.
+that used it as their main computer go on with it by themselves after you pair them
+with it again. If it used another computer as its main computer, pair the two again,
+then run `ck hub join <its name>`.
 
 The command names the `before-<date>` folder that keeps the old files. Once the
 computer starts, sign in with `ck account login --pair`. Pair your computers
 with `ck callosum pair --computer <name>` or your phone with
 `ck callosum pair --qr --class phone`.
+A computer that was paired with this one before still has its old entry. Before you
+confirm the code there, it names that entry, and your yes ends the old pairing. If its
+Connected Devices is older than 0.1.17, unpair the old entry there first.
 When you join the account without supplying a name, Connected Devices can reuse
 the name from the latest kept folder instead of the name from the operating system.
 
