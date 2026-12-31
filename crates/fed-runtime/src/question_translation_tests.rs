@@ -135,6 +135,7 @@ fn question_samples(name: &str) -> Vec<Question> {
     let key = "0123456789abcdef0123456789abcdef";
     let mut cases = vec![
         crate::pair_join::accept_new_key_question(),
+        crate::new_computer_join::start_question(),
         crate::fleet_carrier::command_question(),
         crate::fleet_carrier::account_move_question(),
         start_anew_question(),

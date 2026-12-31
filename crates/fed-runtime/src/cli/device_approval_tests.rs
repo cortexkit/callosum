@@ -379,6 +379,7 @@ fn pending(server: &Server, device: &DeviceKeypair) -> PendingEnrollment {
         control_url: server.url.clone(),
         push_seal_pubkey_hex: Some("11".repeat(32)),
         join: false,
+        add_computer_pin: None,
     }
 }
 
@@ -695,6 +696,7 @@ fn enrollment_recovery_releases_only_the_pending_install_it_completed() {
             control_url: "wss://rdv.example.invalid".into(),
             push_seal_pubkey_hex: Some(public.clone()),
             join: false,
+            add_computer_pin: None,
         };
         rdv_pending::save(&dir.credential(), &pending).unwrap();
         let reply = active();
@@ -3235,6 +3237,7 @@ fn an_answer_about_another_enrollment_is_not_success() {
 /// account` drives it: material, proofs, adopt, then status until the credential is in.
 mod join_flow {
     use super::*;
+
     use crate::pair_join::{ADOPT, CANCEL, ENROLL, MATERIAL, PROOFS, REFUSED, STATUS};
     use ed25519_dalek::SigningKey;
     use fed_core::rdv::{
@@ -3438,6 +3441,454 @@ mod join_flow {
             "machine_ed25519_pubkey_hex": machine, "name": name,
             "machine_key_id": MACHINE_KEY_ID,
         })
+    }
+
+    fn new_join_params(request: &str, machine: &str, connect_only: bool) -> Value {
+        json!({"request":request, "machine_key_id":MACHINE_KEY_ID,
+            "machine_public_key":machine, "name":"Studio computer",
+            "system":std::env::consts::OS,"connect_only":connect_only})
+    }
+
+    async fn new_join_start(h: &Harness, params: Value, yes: bool) -> Result<Value, Value> {
+        use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
+        match crate::new_computer_join::start(
+            Some(h.context.clone()),
+            Some(&Principal::Direct),
+            &json!({"params":params}),
+            |_| async move {
+                if yes {
+                    Ok(())
+                } else {
+                    Err(OperatorConfirmError::PresenceUnavailable)
+                }
+            },
+        )
+        .await
+        {
+            HandlerOutcome::Response(bytes) => Ok(serde_json::from_slice(&bytes).unwrap()),
+            HandlerOutcome::ErrorWithDetail {
+                code,
+                detail,
+                message,
+            } => {
+                assert_eq!(code, REFUSED, "{message}: {detail}");
+                Err(detail)
+            }
+            _ => panic!("expected a public start result or refusal"),
+        }
+    }
+
+    #[tokio::test]
+    async fn new_computer_join_does_not_consume_a_waiting_sign_in() {
+        use cortexkit_fed_client::enrollment::PushSealProvider;
+        let machine = ed25519_hex(6);
+        let h = harness("http://127.0.0.1:9", Some(machine.clone()));
+        h.context
+            .secrets
+            .store()
+            .record_machine_id(&subc_protocol::MachineId::parse(&"a0".repeat(16)).unwrap())
+            .unwrap();
+        let old = seed_pending(&h, &machine);
+        let public = old.push_seal_pubkey_hex.unwrap();
+        let started = new_join_start(&h, new_join_params(FLOW, &machine, false), true)
+            .await
+            .unwrap();
+        assert_ne!(started["material"]["push_seal_pubkey_hex"], public);
+        assert!(push(&h).find_staged(&public).unwrap().is_some());
+        assert_eq!(
+            h.context
+                .enrollment_client()
+                .saved_pending()
+                .await
+                .unwrap()
+                .unwrap()
+                .enrollment,
+            old.enrollment
+        );
+    }
+
+    #[tokio::test]
+    async fn new_computer_join_rejects_another_account_and_can_connect_only() {
+        use crate::new_computer_join::{ACCEPT, APPROVAL, CODE, MESSAGE};
+        use cortexkit_add_computer::{
+            Account, Approval, Approver, ApproverClass, ApprovingDevice, Entered, NotStoredReason,
+            Receipt,
+        };
+        let machine = ed25519_hex(6);
+        let h = harness("http://127.0.0.1:9", Some(machine.clone()));
+        let store = h.context.secrets.store();
+        store
+            .record_machine_id(&subc_protocol::MachineId::parse(&"a0".repeat(16)).unwrap())
+            .unwrap();
+        let own = h.device.public();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let peer_ed = ed25519_hex(17);
+        let other = "01ARZ3NDEKTSV4RRFFQ69G5FAZ";
+        let pin = active().account_signing_key;
+        let decision = Approval {
+            approval_id: Approval::random_id(),
+            account: Account {
+                id: ACCOUNT.into(),
+                key_id: pin.key_id.clone(),
+                public_key: pin.ed25519_pubkey_hex.clone(),
+            },
+            approver: ApprovingDevice {
+                device_key: peer.to_hex(),
+                ed25519: peer_ed.clone(),
+                name: "Laptop".into(),
+                class: ApproverClass::Computer,
+                machine_id: Some("12".repeat(16)),
+            },
+            computers: vec![],
+            replaces: None,
+            effective_after_ms: 0,
+            proof: None,
+        };
+        for (request, connect_only) in [(ID, false), (FLOW, true)] {
+            let first = new_join_start(&h, new_join_params(request, &machine, connect_only), true)
+                .await
+                .unwrap();
+            let code = call(&h, CODE, json!({"request":request,"find":"1234"}))
+                .await
+                .unwrap();
+            let m0 = URL_SAFE_NO_PAD
+                .decode(first["m0"].as_str().unwrap())
+                .unwrap();
+            let (approver, m1) = Approver::begin(
+                Entered::scanned(code["qr"].as_str().unwrap()).unwrap(),
+                request,
+                &m0,
+            )
+            .unwrap();
+            let m2 = call(
+                &h,
+                MESSAGE,
+                json!({"request":request,"m1":URL_SAFE_NO_PAD.encode(m1)}),
+            )
+            .await
+            .unwrap();
+            let (approver, about) = approver
+                .read(&URL_SAFE_NO_PAD.decode(m2["m2"].as_str().unwrap()).unwrap())
+                .unwrap();
+            let mut decision = decision.clone();
+            if connect_only {
+                let member = about.member.unwrap();
+                assert_eq!(member.account, other);
+                assert_eq!(member.enrollment_id, ID);
+                decision.account.id = other.into();
+            } else {
+                // A separate sign-in completed after N described itself as not yet in an account.
+                h.context
+                    .secrets
+                    .publish_sign_in(enrollment_token(other, "current"), pin.clone())
+                    .unwrap();
+            }
+            let (approver, m3) = approver.approve(&decision).unwrap();
+            let m4 = call(
+                &h,
+                APPROVAL,
+                json!({"request":request,"m3":URL_SAFE_NO_PAD.encode(m3)}),
+            )
+            .await
+            .unwrap();
+            let receipt = approver
+                .read(&URL_SAFE_NO_PAD.decode(m4["m4"].as_str().unwrap()).unwrap())
+                .unwrap();
+            if connect_only {
+                assert!(matches!(receipt, Receipt::Stored(_)));
+                assert!(store.roster_entry(peer).unwrap().is_none());
+                assert_eq!(
+                    call(&h, ACCEPT, json!({"request":FLOW})).await.unwrap(),
+                    json!({"accepted":true})
+                );
+                store
+                    .computer_approvals_evaluate(
+                        own,
+                        fed_core::time::now_ms,
+                        || Some(true),
+                        |_| Some(()),
+                        |_| {},
+                    )
+                    .unwrap();
+                assert!(store
+                    .roster_entry(peer)
+                    .unwrap()
+                    .unwrap()
+                    .effective_verified());
+            } else {
+                assert!(matches!(
+                    receipt,
+                    Receipt::NotStored(NotStoredReason::AccountNotAccepted)
+                ));
+                assert!(store.computer_approvals_waiting().unwrap().is_empty());
+                let refusal = new_join_start(&h, new_join_params(request, &machine, false), true)
+                    .await
+                    .unwrap_err();
+                assert_eq!(refusal["reason"], "in_other_account");
+                assert_eq!(refusal["account_id"], other);
+                // This harness publishes a credential without the daemon's
+                // vault backend that selects the current signed-list binding.
+                store
+                    .qr_select_vault_credential(true, fed_core::time::now_ms())
+                    .unwrap();
+                let binding = store.qr_account_binding().unwrap().unwrap();
+                store
+                    .rdv_apply_authoritative_registry_snapshot_retaining(
+                        &[
+                            (own, &[][..], None, None, false),
+                            (peer, &[][..], None, None, false),
+                        ],
+                        1,
+                        &[(peer, "macos")],
+                        &[],
+                        Some(&binding),
+                        &[(peer, &peer_ed)],
+                        Some(own),
+                        Some(ID),
+                        None,
+                        &Default::default(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    store
+                        .paired_computers(|_| true, Some(own))
+                        .unwrap()
+                        .own_enrollment_id
+                        .as_deref(),
+                    Some(ID)
+                );
+                let db = rusqlite::Connection::open(store.data_dir().join("store.db")).unwrap();
+                db.execute("UPDATE rdv_registry_platform SET enrollment_id = ?1, capabilities = '[\"fed-serve\"]', supersession_generation = '0' WHERE peer_pubkey_hex = ?2", rusqlite::params![other, peer.to_hex()]).unwrap();
+            }
+        }
+        let refusal = new_join_start(&h, new_join_params(ID, &machine, true), true)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal["reason"], "already_connected");
+        assert_eq!(refusal["account_id"], other);
+    }
+
+    #[tokio::test]
+    async fn new_computer_join_exchange_keeps_no_trust_before_continue() {
+        use crate::new_computer_join::{ACCEPT, APPROVAL, CODE, MESSAGE, STOP};
+        use cortexkit_add_computer::{
+            Account, Approval, Approver, ApproverClass, ApprovingDevice, Entered, PairedComputer,
+            Receipt,
+        };
+        use fed_core::time::now_ms;
+
+        let machine = ed25519_hex(6);
+        let h = harness("http://127.0.0.1:9", Some(machine.clone()));
+        let store = h.context.secrets.store();
+        store
+            .record_machine_id(&subc_protocol::MachineId::parse(&"a0".repeat(16)).unwrap())
+            .unwrap();
+        assert_eq!(
+            call(&h, STATUS, json!({})).await.unwrap(),
+            json!({"state":"none"})
+        );
+        assert_eq!(
+            call(&h, STATUS, json!({"with_new":true})).await.unwrap(),
+            json!({"state":"none","new_needs_confirm":true})
+        );
+        let params = new_join_params(ID, &machine, false);
+        let refusal = new_join_start(&h, params.clone(), false).await.unwrap_err();
+        assert_eq!(refusal["reason"], "not_confirmed");
+        assert_eq!(refusal["causes"][0]["code"], "add_computer_not_confirmed");
+        let started = new_join_start(&h, params.clone(), true).await.unwrap();
+        let other_params = new_join_params(FLOW, &machine, false);
+        let replaced = new_join_start(&h, other_params.clone(), true)
+            .await
+            .unwrap();
+        assert!(call(&h, CODE, json!({"request":ID,"find":"1234"}))
+            .await
+            .is_err());
+
+        let code = call(&h, CODE, json!({"request":FLOW,"find":"1234"}))
+            .await
+            .unwrap();
+        let good = code["digits"].as_str().unwrap();
+        let wrong = format!(
+            "{}{}",
+            &good[..11],
+            if good.ends_with('0') { '1' } else { '0' }
+        );
+        let m0 = URL_SAFE_NO_PAD
+            .decode(replaced["m0"].as_str().unwrap())
+            .unwrap();
+        let (_, wrong_message) =
+            Approver::begin(Entered::typed(&wrong).unwrap(), FLOW, &m0).unwrap();
+        assert_eq!(
+            call(
+                &h,
+                MESSAGE,
+                json!({"request":FLOW,"m1":URL_SAFE_NO_PAD.encode(wrong_message)})
+            )
+            .await
+            .unwrap(),
+            json!({"used_up":true})
+        );
+        assert!(call(&h, CODE, json!({"request":FLOW,"find":"1234"}))
+            .await
+            .is_err());
+        let started_again = new_join_start(&h, params.clone(), true).await.unwrap();
+        assert_ne!(started["m0"], started_again["m0"]);
+
+        let approver_key = DeviceKeypair::generate().unwrap().public();
+        let other_key = DeviceKeypair::generate().unwrap().public();
+        let pin = active().account_signing_key;
+        let decision = Approval {
+            approval_id: Approval::random_id(),
+            account: Account {
+                id: ACCOUNT.into(),
+                key_id: pin.key_id,
+                public_key: pin.ed25519_pubkey_hex,
+            },
+            approver: ApprovingDevice {
+                device_key: approver_key.to_hex(),
+                ed25519: ed25519_hex(17),
+                name: "Laptop".into(),
+                class: ApproverClass::Computer,
+                machine_id: Some("12".repeat(16)),
+            },
+            computers: vec![PairedComputer {
+                device_key: other_key.to_hex(),
+                machine_id: "13".repeat(16),
+                name: "Server".into(),
+            }],
+            replaces: None,
+            effective_after_ms: 600_000,
+            proof: None,
+        };
+        for (request, first, fail) in [
+            (ID, started_again.clone(), true),
+            (FLOW, Value::Null, false),
+        ] {
+            let first = if first.is_null() {
+                new_join_start(&h, other_params.clone(), true)
+                    .await
+                    .unwrap()
+            } else {
+                first
+            };
+            let code = call(&h, CODE, json!({"request":request,"find":"1234"}))
+                .await
+                .unwrap();
+            let m0 = URL_SAFE_NO_PAD
+                .decode(first["m0"].as_str().unwrap())
+                .unwrap();
+            let (phone, m1) = Approver::begin(
+                Entered::scanned(code["qr"].as_str().unwrap()).unwrap(),
+                request,
+                &m0,
+            )
+            .unwrap();
+            let m2 = call(
+                &h,
+                MESSAGE,
+                json!({"request":request,"m1":URL_SAFE_NO_PAD.encode(m1)}),
+            )
+            .await
+            .unwrap();
+            let (phone, about) = phone
+                .read(&URL_SAFE_NO_PAD.decode(m2["m2"].as_str().unwrap()).unwrap())
+                .unwrap();
+            assert_eq!(about.name, "Studio computer");
+            assert_eq!(about.machine_key, machine);
+            assert_eq!(about.member, None);
+            let (phone, m3) = phone.approve(&decision).unwrap();
+            let db = rusqlite::Connection::open(store.data_dir().join("store.db")).unwrap();
+            if fail {
+                db.execute_batch("CREATE TRIGGER refuse_second_approval BEFORE INSERT ON computer_approvals
+                    WHEN EXISTS (SELECT 1 FROM computer_approvals) BEGIN SELECT RAISE(ABORT, 'no room'); END;").unwrap();
+            }
+            let result = call(
+                &h,
+                APPROVAL,
+                json!({"request":request,"m3":URL_SAFE_NO_PAD.encode(m3)}),
+            )
+            .await
+            .unwrap();
+            let receipt = phone
+                .read(
+                    &URL_SAFE_NO_PAD
+                        .decode(result["m4"].as_str().unwrap())
+                        .unwrap(),
+                )
+                .unwrap();
+            if fail {
+                assert!(matches!(
+                    receipt,
+                    Receipt::NotStored(cortexkit_add_computer::NotStoredReason::Storage)
+                ));
+                assert!(store.computer_approvals_waiting().unwrap().is_empty());
+                db.execute_batch("DROP TRIGGER refuse_second_approval")
+                    .unwrap();
+            } else {
+                assert!(matches!(receipt, Receipt::Stored(_)));
+                assert_eq!(result["account"], ACCOUNT);
+                assert_eq!(
+                    result["works_with"],
+                    json!([{"name":"Laptop","connected":false},{"name":"Server","connected":false}])
+                );
+                assert!(result["waits_until_ms"].as_u64().unwrap() > now_ms());
+            }
+        }
+        assert_eq!(
+            new_join_start(&h, params.clone(), true).await.unwrap_err()["reason"],
+            "already_waiting"
+        );
+        assert_eq!(
+            call(&h, STOP, json!({"request":FLOW})).await.unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            call(&h, STATUS, json!({})).await.unwrap(),
+            json!({"state":"none"})
+        );
+        let status = call(&h, STATUS, json!({"with_new":true})).await.unwrap();
+        assert_eq!(status["accepted"], false);
+        assert_eq!(status["works_with"].as_array().unwrap().len(), 2);
+        assert!(store.roster_entry(approver_key).unwrap().is_none());
+        for _ in 0..2 {
+            assert_eq!(
+                call(&h, ACCEPT, json!({"request":FLOW})).await.unwrap(),
+                json!({"accepted":true})
+            );
+        }
+        assert!(store.roster_entry(other_key).unwrap().is_none());
+        use cortexkit_fed_client::enrollment::EnrollmentStore;
+        let mut pending = seed_pending(&h, &machine);
+        pending.enrollment.enrollment_id = FLOW.into();
+        pending.add_computer_pin = Some(active().account_signing_key);
+        h.context
+            .secrets
+            .write_pending(&serde_json::to_vec(&pending).unwrap())
+            .unwrap();
+        assert_eq!(
+            call(&h, STOP, json!({"request":FLOW,"ended":true}))
+                .await
+                .unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            call(&h, ACCEPT, json!({"request":FLOW}))
+                .await
+                .unwrap_err()
+                .1["detail"]["reason"],
+            "over"
+        );
+        let status = call(&h, STATUS, json!({})).await.unwrap_err();
+        assert_eq!(status.0, REFUSED);
+        assert_eq!(status.1["detail"]["reason"], "ended");
+        assert!(h.context.secrets.read_pending().unwrap().is_none());
+        assert!(new_join_start(&h, params.clone(), true).await.is_ok());
+        for _ in 0..10 {
+            let _ = store.new_computer_count_guess(now_ms()).unwrap();
+        }
+        let refusal = new_join_start(&h, params, true).await.unwrap_err();
+        assert_eq!(refusal["reason"], "too_many_codes");
+        assert!(refusal["retry_after_s"].as_u64().unwrap() > 0);
     }
 
     #[tokio::test]
@@ -3896,6 +4347,7 @@ mod join_flow {
             control_url: h.context.control_url.clone(),
             push_seal_pubkey_hex: Some(push(h).stage().unwrap().to_hex()),
             join: false,
+            add_computer_pin: None,
         };
         h.context
             .secrets

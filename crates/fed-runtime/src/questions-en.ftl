@@ -1,4 +1,5 @@
 # What Connected Devices asks in the system's verification window.
+show_add_computer_code = Show the code for adding this computer to an account?
 accept_new_account_key = Accept the new signing key of your CortexKit account on this computer? Say yes only if CortexKit support asked you to. Otherwise somebody may be pretending to be the account service.
 allow_alfonso_to_answer_approvals = Let Alfonso on this computer answer approvals from "{ $target }"?
 allow_device_actions = Let "{ $device }" { $availability ->

@@ -120,6 +120,138 @@ fn paired_phone(rig: &Rig, phone: PublicKey) -> u64 {
         .unwrap()
 }
 
+#[test]
+fn new_computer_guess_limit_survives_reopen_in_both_windows() {
+    use crate::store::NewComputerGuess;
+
+    let mut rig = Rig::new(&[]);
+    let now = 1_800_000_000_000;
+    for window in 0..3 {
+        let at = now + window * 3_600_000;
+        let NewComputerGuess::Counted(success) = rig.store().new_computer_count_guess(at).unwrap()
+        else {
+            panic!("expected a reserved attempt");
+        };
+        rig.store().new_computer_clear_guess(success).unwrap();
+        for _ in 0..10 {
+            assert!(matches!(
+                rig.store().new_computer_count_guess(at).unwrap(),
+                NewComputerGuess::Counted(_)
+            ));
+        }
+        reopen(&mut rig);
+        assert_eq!(
+            rig.store().new_computer_retry_after(at).unwrap(),
+            if window == 2 { 79_200 } else { 3600 }
+        );
+        assert!(matches!(
+            rig.store().new_computer_count_guess(at).unwrap(),
+            NewComputerGuess::Limited(_)
+        ));
+    }
+    assert_eq!(
+        rig.store()
+            .new_computer_retry_after(now + 86_399_999)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        rig.store()
+            .new_computer_retry_after(now + 86_400_000)
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn new_computer_join_waits_for_its_own_enrollment() {
+    let peer = key(0x44);
+    let rig = Rig::new(&[]);
+    let own = rig.own();
+    let store = rig.store();
+    let ed = hex::encode(ed25519());
+    store.record_public_key(own, Some(ed.clone())).unwrap();
+    let binding = store.qr_account_binding().unwrap().unwrap();
+    let registry = |seq, enrollment| {
+        store
+            .rdv_apply_authoritative_registry_snapshot_retaining(
+                &[
+                    (own, &[][..], None, None, false),
+                    (peer, &[][..], None, None, false),
+                ],
+                seq,
+                &[],
+                &[],
+                Some(&binding),
+                &[(peer, ed.as_str())],
+                Some(own),
+                enrollment,
+                None,
+                &Default::default(),
+            )
+            .unwrap();
+        rig.register(peer, "macos", r#"["fed-serve"]"#, REQUEST);
+    };
+    registry(1, None);
+    let mut pending = approval(&rig, 1, peer, 0x44);
+    pending.source = ApprovalSource::ExchangeNew;
+    pending.approver = peer;
+    pending.effective_after_ms = DELAY;
+    let material = crate::store::NewComputerJoin {
+        account: REQUEST.into(),
+        pin: fed_core::rdv::AccountSigningKeyPair::from_seed("key", [7; 32]).pin(),
+        machine_key_id: "machine:1".into(),
+        machine_public_key: ed.clone(),
+        name: "Incoming computer".into(),
+        connect_only: false,
+    };
+    let now = now_unix_ms();
+    assert!(matches!(
+        store
+            .new_computer_save_approval(own, &pending, &material, REQUEST, now)
+            .unwrap(),
+        SaveApproval::Stored(_)
+    ));
+    store.computer_approval_accept(pending.id, || now).unwrap();
+    let at = now + DELAY;
+    evaluate(&rig, at);
+    assert_eq!(
+        state(&rig, 1),
+        ApprovalState::Waiting(ApprovalReason::Account)
+    );
+    assert!(!rig.paired(peer));
+    registry(2, Some(LATER));
+    evaluate(&rig, at);
+    assert_eq!(
+        state(&rig, 1),
+        ApprovalState::Refused(ApprovalReason::Changed)
+    );
+    assert!(!rig.paired(peer));
+    // A matching enrollment is the only difference in this decision.
+    let next = ComputerApproval {
+        id: [2; 16],
+        request: Some(LATER.into()),
+        ..pending
+    };
+    assert!(matches!(
+        store
+            .new_computer_save_approval(own, &next, &material, LATER, now)
+            .unwrap(),
+        SaveApproval::Stored(_)
+    ));
+    evaluate(&rig, at);
+    assert!(!rig.paired(peer));
+    store.computer_approval_accept(next.id, || now).unwrap();
+    evaluate(&rig, at - 1);
+    assert!(!rig.paired(peer));
+    evaluate(&rig, at);
+    assert!(rig.paired(peer));
+    assert_eq!(
+        store.computer_approval_accept(next.id, || at).unwrap(),
+        ApprovalAcceptance::Accepted
+    );
+}
+
 fn statement(
     rig: &Rig,
     id: u8,
@@ -717,7 +849,7 @@ fn save_bounds_each_decision_the_waiting_queue_and_the_retained_rows() {
     let mut pending = approval(&rig, 15, key(0x59), 0x59);
     pending.source = ApprovalSource::ExchangeNew;
     pending.approver = pending.devices[0].key;
-    for n in 2u8..=51 {
+    for n in 2u8..=52 {
         pending.devices.push(ApprovalDevice {
             key: key(n),
             machine_id: Some(machine(n)),
@@ -725,6 +857,8 @@ fn save_bounds_each_decision_the_waiting_queue_and_the_retained_rows() {
         });
     }
     assert_eq!(save(&rig, &pending, now), SaveApproval::Invalid);
+    pending.devices.pop();
+    assert!(valid(&pending, rig.own()));
     pending.devices.pop();
     for n in 15..19 {
         pending.id = [n; 16];

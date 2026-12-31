@@ -4,7 +4,8 @@ use super::{introduce::Pins, *};
 use crate::android_proof::CheckedProof;
 use fed_core::app_attest::{AttestedKey, Environment};
 
-const MAX_DEVICES: usize = 50;
+// The decision can name up to 50 computers in addition to the approver.
+const MAX_DEVICES: usize = 51;
 const MAX_WAITING: usize = 200;
 const MAX_ROWS: usize = 2_000;
 const DAY_MS: u64 = 86_400_000;
@@ -184,6 +185,7 @@ struct Saved {
     run: [u8; 32],
     account_binding: String,
     request: Option<String>,
+    own_enrollment_id: Option<String>,
     approver: PublicKey,
     approver_class: ApprovalDeviceClass,
     source: ApprovalSource,
@@ -216,7 +218,7 @@ fn unsigned_column(row: &rusqlite::Row<'_>, column: &str) -> rusqlite::Result<u6
     sql_unsigned(row, row.as_ref().column_index(column)?)
 }
 
-fn display_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ComputerApprovalRow> {
+pub(super) fn display_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ComputerApprovalRow> {
     let reason = || ApprovalReason::parse(&row.get::<_, String>("reason")?);
     let state = match row.get::<_, String>("state")?.as_str() {
         "waiting" => ApprovalState::Waiting(reason()?),
@@ -277,6 +279,7 @@ fn saved_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Saved> {
         run: hex_bytes(&row.get::<_, String>("run")?)?,
         account_binding: row.get("account_binding")?,
         request: row.get("request")?,
+        own_enrollment_id: row.get("own_enrollment_id")?,
         approver: optional_key_column(row, "approver_key")?.ok_or(rusqlite::Error::InvalidQuery)?,
         approver_class: ApprovalDeviceClass::parse(&row.get::<_, String>("approver_class")?)?,
         source,
@@ -411,7 +414,7 @@ fn phone_can_approve(
         && !cpair::device_pairing_ended_by_rejoin(conn, phone)?)
 }
 
-fn save_rows_tx(
+pub(super) fn save_rows_tx(
     tx: &rusqlite::Transaction<'_>,
     approval: &ComputerApproval,
     own: PublicKey,
@@ -582,6 +585,9 @@ fn checked_pins_tx(
     if pairing::selected_binding(tx)?.as_ref() != Some(&saved.account_binding) {
         return Ok(Err(Refused(Changed)));
     }
+    if let Some(state) = own_enrollment_state(tx, saved)? {
+        return Ok(Err(state));
+    }
     let pins = match device.class {
         ApprovalDeviceClass::Computer => {
             let Some(found) = introduce::account_computer(tx, device.key)? else {
@@ -641,6 +647,33 @@ fn checked_pins_tx(
     Ok(Ok(pins))
 }
 
+fn own_enrollment_state(
+    tx: &rusqlite::Transaction<'_>,
+    saved: &Saved,
+) -> rusqlite::Result<Option<ApprovalState>> {
+    let Some(expected) = &saved.own_enrollment_id else {
+        return Ok(None);
+    };
+    let waiting = ApprovalState::Waiting(ApprovalReason::Account);
+    let own: Option<String> = tx
+        .query_row(
+            "SELECT public_key_hex FROM fed_identity WHERE id = 0",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(own) = own else {
+        return Ok(Some(waiting));
+    };
+    let own = PublicKey::from_hex(&own).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    Ok(match pairing::own_enrollment_on_bound_list(tx, own)? {
+        Some(enrollment_id) if enrollment_id == *expected => None,
+        Some(_) => Some(ApprovalState::Refused(ApprovalReason::Changed)),
+        None => Some(waiting),
+    })
+}
+
 enum Decision {
     State(ApprovalState),
     Grant {
@@ -666,6 +699,19 @@ fn decide_tx<H>(
     let state = |state| Ok(Decision::State(state));
     if saved.row.expires_ms <= now {
         return state(Refused(Expired));
+    }
+    if saved.own_enrollment_id.is_some()
+        && (!pairing::bound(tx)?
+            || pairing::selected_binding(tx)?.as_ref() != Some(&saved.account_binding))
+    {
+        return state(if pairing::bound(tx)? {
+            Refused(Changed)
+        } else {
+            Waiting(Account)
+        });
+    }
+    if let Some(own_state) = own_enrollment_state(tx, saved)? {
+        return state(own_state);
     }
     if let ApprovalSource::Statement {
         approver_generation,
@@ -794,10 +840,14 @@ pub(super) fn introduction_approval_tx(
             waiting = true;
             continue;
         }
-        if saved.device.machine_id.as_ref().map(MachineId::as_str) == Some(machine_id)
-            && checked_pins_tx(tx, &saved)?.is_ok()
-        {
-            return Ok(IntroductionApproval::Ready);
+        if saved.device.machine_id.as_ref().map(MachineId::as_str) == Some(machine_id) {
+            match checked_pins_tx(tx, &saved)? {
+                Ok(_) => return Ok(IntroductionApproval::Ready),
+                Err(ApprovalState::Waiting(_)) if saved.own_enrollment_id.is_some() => {
+                    waiting = true
+                }
+                Err(_) => {}
+            }
         }
     }
     Ok(if waiting {
@@ -940,30 +990,39 @@ impl FedStore {
         clock: impl Fn() -> u64,
     ) -> Result<ApprovalAcceptance, StoreError> {
         let id = hex::encode(id);
-        let (result, changed) =
-            with_maybe_write_transaction(self, |tx| {
-                let now = sql_integer(clock())?;
-                let mut rows = tx.prepare_cached(
-                "SELECT device_key, accepted_ms FROM computer_approvals WHERE approval_id = ?1
-                 AND source = 'exchange_new' AND state = 'waiting' AND expires_ms > ?2",
-            )?.query_map(rusqlite::params![id, now], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
-            })?.collect::<rusqlite::Result<Vec<_>>>()?;
-                if rows.is_empty() {
-                    return Ok(((ApprovalAcceptance::Over, false), false));
-                }
-                rows.retain(|(_, accepted)| accepted.is_none());
-                for (hex, _) in &rows {
+        let (result, changed) = with_maybe_write_transaction(self, |tx| {
+            let now = sql_integer(clock())?;
+            let mut rows = tx
+                .prepare_cached(
+                    "SELECT device_key, accepted_ms, state = 'waiting' FROM computer_approvals
+                 WHERE approval_id = ?1 AND source = 'exchange_new' AND expires_ms > ?2
+                 AND new_join_ended = 0 AND (state = 'waiting' OR new_join_material IS NOT NULL)",
+                )?
+                .query_map(rusqlite::params![id, now], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if rows.is_empty() {
+                return Ok(((ApprovalAcceptance::Over, false), false));
+            }
+            rows.retain(|(_, accepted, _)| accepted.is_none());
+            for (hex, _, waiting) in &rows {
+                if *waiting {
                     introduce::clear_mark_tx(tx, hex)?;
-                    tx.execute(
-                        "UPDATE computer_approvals SET accepted_ms = ?3, person_said_yes = 1
-                     WHERE approval_id = ?1 AND device_key = ?2",
-                        rusqlite::params![id, hex, now],
-                    )?;
                 }
-                let changed = !rows.is_empty();
-                Ok(((ApprovalAcceptance::Accepted, changed), changed))
-            })?;
+                tx.execute(
+                    "UPDATE computer_approvals SET accepted_ms = ?3, person_said_yes = 1
+                     WHERE approval_id = ?1 AND device_key = ?2",
+                    rusqlite::params![id, hex, now],
+                )?;
+            }
+            let changed = !rows.is_empty();
+            Ok(((ApprovalAcceptance::Accepted, changed), changed))
+        })?;
         if changed {
             self.management_signals.introductions_changed();
         }
@@ -978,11 +1037,20 @@ impl FedStore {
         self.cancel_approvals("(request = ?1 OR enrollment_id = ?1)", id)
     }
 
+    pub fn new_computer_join_end(&self, request: &str) -> Result<usize, StoreError> {
+        self.cancel_approvals("request = ?1 AND source = 'exchange_new'", request)
+    }
+
     fn cancel_approvals(&self, condition: &str, id: &str) -> Result<usize, StoreError> {
         let changed = with_maybe_write_transaction(self, |tx| {
             let changed = tx.execute(
-                &format!("UPDATE computer_approvals SET state = 'refused', reason = 'cancelled', ended_ms = ?2
-                          WHERE {condition} AND state = 'waiting'"),
+                &format!("UPDATE computer_approvals
+                          SET state = CASE WHEN state = 'waiting' THEN 'refused' ELSE state END,
+                              reason = CASE WHEN state = 'waiting' THEN 'cancelled' ELSE reason END,
+                              ended_ms = CASE WHEN state = 'waiting' THEN ?2 ELSE ended_ms END,
+                              new_join_ended = CASE WHEN source = 'exchange_new' THEN 1 ELSE new_join_ended END
+                          WHERE {condition} AND (state = 'waiting' OR
+                              (source = 'exchange_new' AND new_join_material IS NOT NULL AND new_join_ended = 0))"),
                 rusqlite::params![id, sql_integer(now_unix_ms())?],
             )?;
             Ok((changed, changed != 0))

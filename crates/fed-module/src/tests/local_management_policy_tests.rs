@@ -342,6 +342,12 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.join_copy", "direct caller"),
         ("callosum.join_cancel", "direct caller"),
         ("callosum.join_accept_new_key", "direct caller"),
+        ("callosum.join_new_start", "direct caller"),
+        ("callosum.join_new_code", "direct caller"),
+        ("callosum.join_new_message", "direct caller"),
+        ("callosum.join_new_approval", "direct caller"),
+        ("callosum.join_new_accept", "direct caller"),
+        ("callosum.join_new_stop", "direct caller"),
         ("callosum.devices_read", "direct caller"),
         ("callosum.devices_watch", "direct caller"),
         ("callosum.sharing_set", "direct caller"),
@@ -556,6 +562,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                     && body.contains("removal_other_surface::handle_value("))
                 // Authorizes the caller before it reads the params.
                 || body.contains("pair_join::accept_new_key(")
+                || body.contains("new_computer_join::start(")
                 || body.contains("paired_devices_read::handle_value(")
                 || body.contains("paired_devices_read::handle_watch_value(")
                 || body.contains("remote_providers::handle_value(")
@@ -627,6 +634,12 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "pair_join::COPY" => "callosum.join_copy",
                 "pair_join::CANCEL" => "callosum.join_cancel",
                 "pair_join::ACCEPT_NEW_KEY" => "callosum.join_accept_new_key",
+                "fed_module::new_computer_join::START" => "callosum.join_new_start",
+                "fed_module::new_computer_join::CODE" => "callosum.join_new_code",
+                "fed_module::new_computer_join::MESSAGE" => "callosum.join_new_message",
+                "fed_module::new_computer_join::APPROVAL" => "callosum.join_new_approval",
+                "fed_module::new_computer_join::ACCEPT" => "callosum.join_new_accept",
+                "fed_module::new_computer_join::STOP" => "callosum.join_new_stop",
 
                 "DEVICES_READ_OPERATION" => "callosum.devices_read",
                 "DEVICES_WATCH_OPERATION" => "callosum.devices_watch",

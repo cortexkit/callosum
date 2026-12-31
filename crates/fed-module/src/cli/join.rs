@@ -39,6 +39,12 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         "proofs" => (PROOFS, true),
         "adopt" => (ADOPT, true),
         "enroll" => (ENROLL, true),
+        "new-start" => (crate::new_computer_join::START, true),
+        "new-code" => (crate::new_computer_join::CODE, true),
+        "new-message" => (crate::new_computer_join::MESSAGE, true),
+        "new-approval" => (crate::new_computer_join::APPROVAL, true),
+        "new-accept" => (crate::new_computer_join::ACCEPT, true),
+        "new-stop" => (crate::new_computer_join::STOP, true),
         "status" => {
             return status_with(rest, request_management, &mut std::io::stdout().lock());
         }
@@ -61,6 +67,10 @@ fn status_with(
 ) -> Result<(), CliError> {
     let reply = match args.split_first() {
         None => request(STATUS, json!({})),
+        Some((flag, rest)) if flag == "--with-new" => {
+            no_extra_arguments(rest.first())?;
+            request(STATUS, json!({"with_new": true}))
+        }
         Some((flag, rest)) if flag == "--with-waiting-date" => {
             no_extra_arguments(rest.first())?;
             match request(STATUS, json!({"with_waiting_date": true})) {

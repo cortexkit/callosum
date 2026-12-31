@@ -2854,6 +2854,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 run TEXT NOT NULL,
                 account_binding TEXT NOT NULL,
                 request TEXT,
+                own_enrollment_id TEXT,
                 enrollment_id TEXT,
                 approver_key TEXT NOT NULL,
                 approver_name TEXT NOT NULL,
@@ -2886,6 +2887,14 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 WHERE state = 'waiting' AND (device_key = OLD.peer_pubkey_hex
                     OR (approver_class = 'phone' AND approver_key = OLD.peer_pubkey_hex));
             END;
+        ",
+    },
+    Migration {
+        version: NEW_COMPUTER_JOIN_SCHEMA,
+        statements: "
+            ALTER TABLE computer_approvals ADD COLUMN new_join_material TEXT;
+            ALTER TABLE computer_approvals ADD COLUMN new_join_ended INTEGER NOT NULL DEFAULT 0;
+            CREATE TABLE new_computer_guesses (used_ms INTEGER NOT NULL);
         ",
     },
 ];

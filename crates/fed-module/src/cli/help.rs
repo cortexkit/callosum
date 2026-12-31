@@ -36,6 +36,12 @@ impl Help {
                 | "join copy"
                 | "join cancel"
                 | "join accept-new-key"
+                | "join new-start"
+                | "join new-code"
+                | "join new-message"
+                | "join new-approval"
+                | "join new-accept"
+                | "join new-stop"
                 | "rename"
                 | "peer access"
                 | "unpair"
@@ -142,13 +148,14 @@ website.
         ("join", "proofs") => ("join proofs", "\n\nRead a computer join challenge as JSON on standard input and print this computer's two\npossession proofs. Signs only over this computer's own keys and staged material, and only\nbeside the account machine key the material was staged for."),
         ("join", "adopt") => ("join adopt", "\n\nRead a registered computer join as JSON on standard input and save this computer's half\nas its pending enrollment. Accepts only a join its proofs were made for."),
         ("join", "enroll") => ("join enroll", "\n\nRead {\"account_token\", \"signin_context\"} as JSON on standard input and enroll only\nConnected Devices, on a computer whose account key works already. Both values are secret\nand appear nowhere else. Prints {\"state\": \"active\"}, or {\"state\": \"pending\"} with the\n12-digit code to compare. join status goes on from there, and join cancel stops it."),
-        ("join", "status") => ("join status", " [--with-waiting-date]
+        ("join", "status") => ("join status", " [--with-waiting-date | --with-new]
 
 Check this computer's join once, collecting its credential if the join is approved.
 Prints {\"state\": \"none\" | \"pending\" | \"active\"}; a join that ended exits 3.
 
   --with-waiting-date     Include the last known activate_after_ms (Unix milliseconds as
-                          a decimal string) if pending and the local service supports it."),
+                          a decimal string) if pending and the local service supports it.
+  --with-new             Include the confirmation and connection status for adding by code."),
         ("join", "copy") => ("join copy", "\n\nPrint the optional device-copy header for ck account as a JSON object. Reads no standard input."),
         ("join", "cancel") => ("join cancel", " [--enrollment <id>]
 
@@ -159,7 +166,13 @@ the join ended only here because nothing could tell how it stands in the cloud.
   --enrollment <id>       Stop only the join saved under this id. If another request waits,
                           nothing changes and the command exits 3."),
         ("join", "accept-new-key") => ("join accept-new-key", "\n\nAccept another signing key of your account. An account's key never changes by itself, so\nrun this only if CortexKit support tells you to. Asks you to verify it's you, then\nfinishes this computer's saved join. Works only while this computer\nis signed out. Prints what join status prints."),
-        ("join", _) => ("join", " <material|proofs|adopt|enroll|status|cancel|accept-new-key>
+        ("join", "new-start") => ("join new-start", "\n\nRead the request and this computer's information as JSON from standard input. Ask for\nconfirmation when required, then print the first message and the public join material."),
+        ("join", "new-code") => ("join new-code", "\n\nRead the request and the four-digit finder as JSON from standard input. Print the\none-use code and its expiry. Keep this reply private."),
+        ("join", "new-message") => ("join new-message", "\n\nRead the request and the first answer as JSON from standard input. Use up the code\nand print the reply if the answer is valid."),
+        ("join", "new-approval") => ("join new-approval", "\n\nRead the request and the decision as JSON from standard input. Save the approval\nbefore printing its receipt."),
+        ("join", "new-accept") => ("join new-accept", "\n\nRead the request as JSON from standard input and accept its saved approval on this\ncomputer. This does not shorten a waiting period."),
+        ("join", "new-stop") => ("join new-stop", "\n\nRead the request as JSON from standard input and stop its code. Set ended to true only\nwhen the account service says that the request has ended."),
+        ("join", _) => ("join", " <command>
 
 Give ck account this computer's half when it adds this computer to an account in one step.
 JSON in on standard input (material, proofs, adopt, enroll) and out on standard output. Exit
@@ -174,7 +187,13 @@ Commands:
   copy          Print the optional device-copy header for ck account.
   cancel        Stop the join and discard its staged key.
   accept-new-key
-                Accept another signing key of your account. Only if support tells you to."),
+                 Accept another signing key of your account. Only if support tells you to.
+  new-start      Start adding this computer by code.
+  new-code       Read the one-use code to show on this computer.
+  new-message    Take the first answer to the code.
+  new-approval   Save the decision to add this computer.
+  new-accept     Accept the decision here and let the devices connect when ready.
+  new-stop       End this computer's code."),
         ("pair", _) => ("pair", " --qr --class <phone|sim|app> [--group <group>]
        ck callosum pair --qr --attest <fingerprint>
        ck callosum pair --computer <name-or-fingerprint> [--allow | --no-allow]

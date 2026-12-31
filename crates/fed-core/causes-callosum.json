@@ -30,6 +30,36 @@
       ]
     },
     {
+      "code": "add_computer_already_connected",
+      "group": "sign_in",
+      "about": "This computer is in your account and already works with other computers."
+    },
+    {
+      "code": "add_computer_in_other_account",
+      "group": "sign_in",
+      "about": "This computer is in an account already. Take it out of that account first."
+    },
+    {
+      "code": "add_computer_not_confirmed",
+      "group": "permission",
+      "about": "No code was shown because nobody confirmed on this computer."
+    },
+    {
+      "code": "add_computer_over",
+      "group": "not_found",
+      "about": "This request to add a computer has ended."
+    },
+    {
+      "code": "add_computer_too_many_codes",
+      "group": "limit",
+      "about": "Too many codes were used up without adding this computer. Try again after the wait."
+    },
+    {
+      "code": "add_computer_waiting",
+      "group": "wait",
+      "about": "An approval to add this computer is still waiting. Finish it before starting another code."
+    },
+    {
       "code": "address_unusable",
       "group": "settings",
       "about": "Connected Devices can't accept direct connections at the address in its settings. Devices connect through the account meanwhile.",
@@ -1743,6 +1773,11 @@
       "code": "set_local_approval_key_on_computers",
       "as": "sentence",
       "about": "Asked before Alfonso gains a new approval key on a computer that is paired with other computers. Yes also lets what the person allows with the key count on those computers that let this computer add apps."
+    },
+    {
+      "code": "show_add_computer_code",
+      "as": "sentence",
+      "about": "Asked before showing a code on a computer that is not known to be fresh. Yes shows a code someone can use to add this computer to an account."
     },
     {
       "code": "start_as_new_computer",

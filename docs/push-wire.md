@@ -1770,6 +1770,41 @@ another sign-in over the join.
   asks nothing if no key is kept for the saved join's account. On a computer that
   is signed in it is refused with `already_joined`.
 
+## Adding this computer by code
+
+These steps require a direct local caller and are never federated. `ck account`
+uses `ck callosum join new-*` with one JSON object on standard input and one on
+standard output. `request` is a canonical Universally Unique Lexicographically
+Sortable Identifier (ULID). The messages are base64url without
+padding; see [Adding a computer with one code](add-computer-wire.md).
+
+| Step | Input | Reply |
+| --- | --- | --- |
+| `new-start` | `{request, machine_key_id, machine_public_key, name, system, connect_only}` | `{m0, material}` with the same public material as `join material`. Starts a fresh code, replacing an earlier one unless an approval is still waiting. Asks the person to verify before showing a code unless the computer is known to be fresh. |
+| `new-code` | `{request, find}` with the four digits the service uses to find the request | `{digits, qr, expires_at_ms}`. The twelve digits and QR text are private while the code lives. |
+| `new-message` | `{request, m1}` | `{m2}` if the answer matched, otherwise `{used_up: true}`. An answer uses up both forms of the code, even when it fails. |
+| `new-approval` | `{request, m3}` | `{m4, account, by, works_with, waits_until_ms}` after saving, `{m4}` if the approval could not be saved, `{declined: true}` for a no, or `{used_up: true}` for an unusable request. |
+| `new-accept` | `{request}` | `{accepted: true}` on the first or a repeated acceptance; `over` if the approval has ended. Acceptance does not shorten the waiting time. |
+| `new-stop` | `{request}` or `{request, ended: true}` | `{}`. Stops the code; only `ended: true` also ends this request's saved approval. Send it when the account service says the request was declined, ended or is gone, not when merely closing the page. |
+
+`new-start` can refuse with `not_confirmed`, `too_many_codes` (with
+`detail.retry_after_s`), `in_other_account`, or `already_connected` (the last two
+with `detail.account_id`). A waiting sign-in with the same keys does not stop
+the code. With `connect_only`, the computer is already in its account; the
+exchange can add pairings but never enrolls it again.
+
+`join proofs` takes `request` for the add-by-code path. `join adopt` still has its
+ordinary input shape: the enrollment id must be the approved request, and the
+account and collected signing key must match the saved approval. Neither step
+uses an ended approval. The credential can be collected before `new-accept`,
+but no pairings or sharing are granted before acceptance and the waiting time.
+
+`join status --with-new` sends `{"with_new":true}` and adds `new_needs_confirm`
+and, for a saved approval, `works_with` (entries of `{name, connected}`),
+`waits_until_ms` (Unix milliseconds or null) and `accepted`. The plain reply does
+not have these members. `connected` is true only while a connection to that
+computer is established.
+
 ## Local device approvals: `callosum.device_approvals_read`, `callosum.device_approvals_watch`, `callosum.device_approval_answer`
 
 These operations require the daemon-stamped direct caller and are never
@@ -5059,6 +5094,12 @@ it.
 | `callosum.join_status` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_cancel` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_accept_new_key` | Direct caller (`ck` commands) | Never federated |
+| `callosum.join_new_start` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_new_code` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_new_message` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_new_approval` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_new_accept` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_new_stop` | Direct caller (`ck account`) | Never federated |
 | `callosum.devices_read` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.devices_watch` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.sharing_set` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
