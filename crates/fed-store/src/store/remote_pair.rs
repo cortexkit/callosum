@@ -226,8 +226,12 @@ fn allow_confirmer(
         "SELECT EXISTS(SELECT 1 FROM remote_pair_grants g JOIN roster r USING (peer_pubkey_hex)
              WHERE g.confirmer = ?1 AND g.peer_pubkey_hex <> ?2
                  AND g.pairing_generation = r.ceremony_counter AND r.device_class = 'app'
-                 AND r.provenance = 'local_verified' AND r.gone_from_account = 0)",
-        rusqlite::params![hex, device.to_hex()],
+                 AND r.provenance = ?3 AND r.gone_from_account = 0)",
+        rusqlite::params![
+            hex,
+            device.to_hex(),
+            super::roster::encode_provenance(Provenance::Local(LocalTrust::Verified))
+        ],
         |row| row.get::<_, bool>(0),
     )?;
     if occupied {
