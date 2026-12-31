@@ -36,6 +36,8 @@ use tokio::{
     time::timeout,
 };
 
+#[path = "added_computer.rs"]
+mod added_computer;
 #[path = "approvals.rs"]
 mod approvals;
 #[path = "arriving_answers.rs"]

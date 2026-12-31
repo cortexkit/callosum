@@ -4,7 +4,7 @@
 //! decides when a proof is due, computes what it must cover, and builds and
 //! sends the frame. The app only makes the key and signs.
 
-use std::{error::Error, sync::Arc, time::Duration};
+use std::{error::Error, fmt::Display, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use fed_core::identity::PublicKey;
@@ -42,8 +42,9 @@ pub enum PairingProofOutcome {
     /// gives a result.
     Unknown,
     /// This key will never be used, and can be deleted. The proof came too late,
-    /// was too long, or the attempt ended before it was sent. In a pairing by QR
-    /// code it can also mean that the person didn't confirm the grant.
+    /// was too long, or the attempt ended without using it. In a pairing by QR
+    /// code this includes not confirming the grant. When adding a computer it
+    /// includes an exchange that ended without a valid stored receipt.
     NotUsed,
 }
 
@@ -70,9 +71,9 @@ pub trait AppProof: Send + Sync {
     /// comes later is reported as [`PairingProofOutcome::NotUsed`].
     ///
     /// Save the key before returning, and keep an older key for this computer
-    /// until the new one is accepted. The person sees nothing to confirm until
-    /// this call returns or its time is over. Return `None` when the app has no
-    /// proof to offer.
+    /// until the new one is accepted. QR pairing shows the confirmation words
+    /// after this call; when adding a computer the call can run while the person
+    /// reads the question. Return `None` when the app has no proof to offer.
     async fn pairing_proof(
         &self,
         computer: PublicKey,
@@ -107,6 +108,7 @@ pub trait AppProof: Send + Sync {
 /// The duty to tell the app what became of its proof. Dropping it, as a
 /// cancelled pairing does, reports what is known by then.
 pub(crate) struct ProofSettlement {
+    runtime: Handle,
     hook: Option<Arc<dyn AppProof>>,
     computer: PublicKey,
     challenge: ProofChallenge,
@@ -116,6 +118,7 @@ pub(crate) struct ProofSettlement {
 impl ProofSettlement {
     fn new(hook: Arc<dyn AppProof>, computer: PublicKey, challenge: ProofChallenge) -> Self {
         Self {
+            runtime: Handle::current(),
             hook: Some(hook),
             computer,
             challenge,
@@ -140,7 +143,7 @@ impl ProofSettlement {
     pub(crate) async fn settle(mut self, outcome: PairingProofOutcome) {
         if let Some(hook) = self.hook.take() {
             let (computer, challenge) = (self.computer, self.challenge);
-            let told = tokio::spawn(async move {
+            let told = self.runtime.spawn(async move {
                 hook.pairing_proof_settled(computer, challenge, outcome)
                     .await;
             });
@@ -157,12 +160,10 @@ impl Drop for ProofSettlement {
             return;
         };
         let (computer, challenge, outcome) = (self.computer, self.challenge, self.if_dropped);
-        if let Ok(runtime) = Handle::try_current() {
-            runtime.spawn(async move {
-                hook.pairing_proof_settled(computer, challenge, outcome)
-                    .await;
-            });
-        }
+        self.runtime.spawn(async move {
+            hook.pairing_proof_settled(computer, challenge, outcome)
+                .await;
+        });
     }
 }
 
@@ -177,7 +178,22 @@ pub(crate) async fn make_pairing_proof(
     challenge: ProofChallenge,
     deadline: Instant,
 ) -> Option<(Vec<u8>, ProofSettlement)> {
-    let limit = deadline.min(Instant::now() + PAIRING_PROOF_LIMIT);
+    make_pairing_proof_with(hook, computer, challenge, Some(deadline), |proof| {
+        proof.frame()
+    })
+    .await
+}
+
+/// Share the pairing timeout and settlement across the two proof encodings.
+pub(crate) async fn make_pairing_proof_with<T: Send + 'static, E: Display + Send + 'static>(
+    hook: &Arc<dyn AppProof>,
+    computer: PublicKey,
+    challenge: ProofChallenge,
+    deadline: Option<Instant>,
+    encode: impl FnOnce(PairingProof) -> Result<T, E> + Send + 'static,
+) -> Option<(T, ProofSettlement)> {
+    let limit = Instant::now() + PAIRING_PROOF_LIMIT;
+    let limit = deadline.map_or(limit, |deadline| deadline.min(limit));
     let hook = Arc::clone(hook);
     let fingerprint = computer.fingerprint();
     let (answer, answered) = oneshot::channel();
@@ -192,7 +208,7 @@ pub(crate) async fn make_pairing_proof(
             }
         };
         let settlement = ProofSettlement::new(hook, computer, challenge);
-        match proof.frame() {
+        match encode(proof) {
             // If nobody waits any more, the returned settlement is dropped here.
             Ok(frame) => drop(answer.send((frame, settlement))),
             Err(error) => {
