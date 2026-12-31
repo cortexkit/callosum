@@ -2941,7 +2941,7 @@ async fn computer_added_vectors_authenticate_and_get_receipts_without_a_statemen
     let mut extended = first["payload"].clone();
     extended["future"] = json!(true);
     extended["add"]["future"] = json!(["extra"]);
-    extended["add"]["approved_by"]["future"] = json!({"extra": 17});
+    extended["add"]["approved_by"]["future"] = json!({"extra": "17"});
     extended["add"]["network"] = json!("future_network");
     // The local delay is from the statement, not from either time here.
     extended["add"]["works_at_ms"] = json!("1798743414086");

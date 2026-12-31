@@ -3581,6 +3581,8 @@ bytes, and readback after a lost unpair reply.
 `app_only` (this computer takes access changes only from its own app) and
 `pairing` (this pairing cannot authorize an addition). This is separate from
 `callosum.consent_key_status`; that reply is unchanged.
+On v0.1.17, a phone with no explicit exposure for `callosum` gets `fed_unknown_module`
+when it calls this operation, not a `ready` reply.
 
 `callosum.computer_approval_deliver` takes the array of signed statements as a
 JSON string, in the form of [the phone's statement](add-computer-wire.md#5-the-statement-of-a-phone).

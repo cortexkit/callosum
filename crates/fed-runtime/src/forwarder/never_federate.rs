@@ -103,8 +103,6 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::REMOTE_PAIRING_CANDIDATES_READ_OPERATION,
     crate::REMOTE_PAIRING_PERMISSION_SET_OPERATION,
     crate::INTRODUCE_OPERATION,
-    crate::runtime::computer_approval::DELIVER,
-    crate::runtime::computer_approval::READY,
     crate::remote_pair_runtime::introduce::ASK_OPERATION,
     crate::remote_pair_runtime::introduction_question::OPERATION,
     crate::VAULT_HOLD_CLEAR_OPERATION,

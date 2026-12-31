@@ -232,14 +232,29 @@ async fn phone_management_call_checks_authority_before_params_even_with_a_profil
         peer.cleanup();
     }
 
-    let mut peer = phone_fixture(Some(DeviceClass::Phone), true, Some("production"), false).await;
+    let mut harness = phone_harness().await;
+    let (settings, receiver) = watch::channel(Some(crate::settings::Settings::default()));
+    harness.settings = Some(receiver);
+    let mut peer = phone_with_harness(
+        harness,
+        Some(DeviceClass::Phone),
+        true,
+        Some("production"),
+        false,
+    );
     let page = page(&mut peer, 1).await;
     assert_eq!(page["phone"], peer.harness.peer_fp);
-    let ready = peer.call(11, json!({"method": READY, "params": {}})).await;
+    let ready = peer.call(2, json!({"method": READY, "params": {}})).await;
     assert_eq!(ready.kind, "response", "{}", body(&ready));
-    assert_eq!(body(&ready)["ready"], false);
+    assert_eq!(
+        body(&ready),
+        json!({"ready":false,"reason":"no_approval_key"})
+    );
+    settings.send_replace(None);
+    let unavailable = peer.call(3, json!({"method": READY, "params": {}})).await;
+    assert_eq!(body(&unavailable)["code"], "fed_target_unavailable");
     let wrong = peer
-        .call(12, json!({"method": DELIVER, "params": {"statements": []}}))
+        .call(4, json!({"method": DELIVER, "params": {"statements": []}}))
         .await;
     assert_eq!(body(&wrong)["code"], "fed_bad_request");
     for (i, params) in [json!([]), json!(null), json!({"phone":"other"})]
@@ -247,12 +262,12 @@ async fn phone_management_call_checks_authority_before_params_even_with_a_profil
         .enumerate()
     {
         assert_eq!(
-            body(&peer.call(i as u64 + 2, read_request(params)).await)["code"],
+            body(&peer.call(i as u64 + 5, read_request(params)).await)["code"],
             "fed_bad_request"
         );
     }
     assert_eq!(
-        body(&peer.call(10, json!({"method": WATCH, "params": {}})).await)["code"],
+        body(&peer.call(8, json!({"method": WATCH, "params": {}})).await)["code"],
         "fed_not_exposed",
         "a watch is not a unary call"
     );
@@ -260,16 +275,16 @@ async fn phone_management_call_checks_authority_before_params_even_with_a_profil
         .admission
         .close_session_admission("test session fence");
     assert_eq!(
-        body(&peer.call(5, read_request(json!({}))).await)["code"],
+        body(&peer.call(9, read_request(json!({}))).await)["code"],
         "fed_session_closed"
     );
     for (seq, method) in [
-        (6, RENAME),
-        (7, INTRODUCE),
-        (8, UNPAIR),
-        (9, LEAVE),
-        (13, DELIVER),
-        (14, READY),
+        (10, RENAME),
+        (11, INTRODUCE),
+        (12, UNPAIR),
+        (13, LEAVE),
+        (14, DELIVER),
+        (15, READY),
     ] {
         assert_eq!(
             body(

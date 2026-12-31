@@ -52,19 +52,8 @@ impl Setup {
             Arc::clone(&store),
             Arc::new(device(14)),
         );
-        let publisher = Arc::new(crate::runtime::GrantPublisher::default());
-        publisher.attach(&fixture.runtime);
-        assert!(fixture
-            .shared
-            .remote_pairing
-            .set(
-                crate::remote_pair_runtime::RemotePairHub::with_grant_publisher(
-                    Arc::clone(&store),
-                    publisher
-                )
-            )
-            .is_ok());
         fixture.store_root = Some(root);
+        fixture.apply_settings(json!({"devices":{"access_changes_from":"computer"}}));
         let pin = AccountSigningKeyPair::from_seed("synthetic-approval-account", [15; 32]).pin();
         store
             .set_enrollment_fields(&[
