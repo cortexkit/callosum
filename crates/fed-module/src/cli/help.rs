@@ -187,9 +187,9 @@ Enter the four words that the phone shows, then approve the pairing on this comp
                                the device can use what modules offer to such devices.
   --attest <fingerprint>       Verify the release build on an already paired phone.
   --computer <name-or-fingerprint>  Pair with another computer by name or fingerprint.
-                               Both computers show a code. If it's the same, this command
-                               asks whether the other computer may also add your phones,
-                               Alfonso and your other computers to this computer. The new
+                               Run it on both. This command first asks whether the other
+                               computer may also add your phones, Alfonso and your other
+                               computers to this computer. Then both show a code. The new
                                computer is then also paired with this one's other
                                computers, without a code; see ck callosum introduce --help.
   --allow                      With --computer: answer that question with yes. The

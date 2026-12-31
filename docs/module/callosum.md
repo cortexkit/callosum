@@ -160,24 +160,23 @@ Both computers must be enrolled in the same account. On one of them, run:
 ck callosum pair --computer <name or fingerprint>
 ```
 
-The command waits for the other computer to take part. It then shows a
-comparison code and lists what the other computer can use here once it's paired.
-Then it asks `Do they match? [y/n]:`. Answer `y` only if the code matches the one
-on the other computer.
-
-The command then asks whether the other computer may also add your phones,
-Alfonso and your other computers to this computer:
+Then do the same on the other computer, because neither one starts the pairing on
+the other. The command first asks whether the other computer may also add your
+phones, Alfonso and your other computers to this computer:
 
 ```text
 Let "Ada's laptop" also add your phones, Alfonso and your other computers to this computer?
-This computer is then also paired with the other computers of "Ada's laptop", if it has any.
 You need this to use this computer from Alfonso there, and to confirm things for it. [y/n]:
 ```
 
-The second line is there only if this computer has no other computers yet. If it has
-some, the command lists them instead, because the other computer is paired with them,
-too. If you answer `n`, the computers still pair, but the other one can't add any
+If you answer `n`, the computers still pair, but the other one can't add any
 device here. To answer in advance, add `--allow` or `--no-allow` to the command.
+
+The command then waits for the other computer to take part. It shows a comparison
+code and lists what the other computer can use here once it's paired, and which
+other computers are then paired as well. Then it asks `Do they match? [y/n]:`.
+Answer `y` only if the code matches the one on the other computer. Answer within two
+minutes; otherwise the pairing expires, and you start again on both computers.
 
 At the end, verify it's you when this computer asks. That question repeats what
 the other computer may add, and nothing is paired without your confirmation.

@@ -150,8 +150,8 @@ async fn a_failed_confirmation_is_shown_without_a_code() {
     assert_eq!(hub.message, NOT_SET_UP);
 
     let (typed, answers) = tokio::sync::mpsc::channel(2);
-    typed.send("y\n".into()).await.unwrap();
     typed.send("n\n".into()).await.unwrap();
+    typed.send("y\n".into()).await.unwrap();
     let mut output = Vec::new();
     let paired = pair_computer(
         &ops(
@@ -371,7 +371,9 @@ async fn pair_computer_prints_the_code_takes_a_typed_answer_and_reports_the_outc
     let output = String::from_utf8(output).unwrap();
     let hint = "Build box still has this computer as paired. Run this there, then pair again there: ck callosum unpair 33333333333333333333333333333333";
     assert!(
-        output.starts_with(&format!("Waiting for the other computer…\n{hint}\n")),
+        output.starts_with(&format!(
+            "{ADD_DEVICES}Waiting for the other computer…\n{hint}\n"
+        )),
         "{output}"
     );
     assert_eq!(output.matches(hint).count(), 1, "{output}");
@@ -1000,12 +1002,11 @@ async fn pair_computer_success_lists_the_automatic_shares() {
         ops.automatic_shares = shares;
         let (sender, answers) = tokio::sync::mpsc::channel(4);
         sender.send("y\n".to_string()).await.unwrap();
-        sender.send("y\n".to_string()).await.unwrap();
         let mut output = Vec::new();
         assert!(pair_computer(
             &ops,
             "Build box",
-            None,
+            Some(false),
             &mut TypedLines::Channel(answers),
             &mut output
         )
@@ -1169,7 +1170,7 @@ async fn the_terminal_is_read_only_while_a_line_is_waited_for() {
     assert_eq!(next.await, None, "the input was closed");
 }
 
-const ADD_DEVICES: &str = "Let \"Build box\" also add your phones, Alfonso and your other computers to this computer?\nThis computer is then also paired with the other computers of \"Build box\", if it has any.\nYou need this to use this computer from Alfonso there, and to confirm things for it. [y/n]: ";
+const ADD_DEVICES: &str = "Let \"Build box\" also add your phones, Alfonso and your other computers to this computer?\nYou need this to use this computer from Alfonso there, and to confirm things for it. [y/n]: ";
 
 /// Run the ceremony with these typed lines, after which the input is closed.
 /// Returns the confirmations sent and the output.
@@ -1203,8 +1204,8 @@ async fn answer(
     (paired, confirmations, String::from_utf8(output).unwrap())
 }
 
-/// The person answers both questions before anything is sent, and both answers
-/// go in one request, so the system asks once and can name what they allow.
+/// The question about adding devices comes before the code, and both answers go in
+/// one request, so the system asks once and can name what they allow.
 #[tokio::test(start_paused = true)]
 async fn pair_computer_sends_both_answers_in_one_request() {
     let window = 4294967297_i64;
@@ -1213,26 +1214,17 @@ async fn pair_computer_sends_both_answers_in_one_request() {
             "window_id": window, "match": true, "allow_remote_pairing": allow, "allow_introductions": allow
         })
     };
-    for (allow, typed, asked, sent) in [
-        (None, &["y", "y"][..], true, matched(true)),
-        (None, &["y", "n"], true, matched(false)),
-        (None, &["y", "maybe", "yes"], true, matched(true)),
-        // Closed input is a no to the second question only.
-        (None, &["y"], true, matched(false)),
-        (
-            None,
-            &["n", "y"],
-            false,
-            serde_json::json!({"window_id": window, "match": false}),
-        ),
-        (Some(true), &["y"], false, matched(true)),
-        (Some(false), &["y"], false, matched(false)),
-        (
-            Some(true),
-            &["n"],
-            false,
-            serde_json::json!({"window_id": window, "match": false}),
-        ),
+    let no_match = serde_json::json!({"window_id": window, "match": false});
+    for (allow, typed, may_add, sent) in [
+        (None, &["y", "y"][..], true, Some(matched(true))),
+        (None, &["n", "y"], false, Some(matched(false))),
+        (None, &["maybe", "yes", "y"], true, Some(matched(true))),
+        // Input that closes after the first answer never says that the codes match.
+        (None, &["y"], true, None),
+        (None, &["y", "n"], true, Some(no_match.clone())),
+        (Some(true), &["y"], true, Some(matched(true))),
+        (Some(false), &["y"], false, Some(matched(false))),
+        (Some(true), &["n"], true, Some(no_match)),
     ] {
         let case = format!("{allow:?} {typed:?}");
         let (paired, confirmations, output) = answer(
@@ -1245,18 +1237,17 @@ async fn pair_computer_sends_both_answers_in_one_request() {
         )
         .await;
         assert!(paired, "{case}");
-        assert_eq!(confirmations, [sent], "{case}");
+        assert_eq!(confirmations, Vec::from_iter(sent), "{case}");
         assert_eq!(
-            output.matches(ADD_DEVICES).count(),
-            usize::from(asked),
+            output.starts_with(ADD_DEVICES),
+            allow.is_none(),
             "{case}: {output}"
         );
-        // With the answer given in advance, it stands above the only question.
         assert_eq!(
             output.contains(
                 "same code.\nThis computer is then also paired with the other computers of \"Build box\", if it has any.\nDo they match?"
             ),
-            allow == Some(true),
+            may_add,
             "{case}: {output}"
         );
         assert_eq!(
@@ -1267,7 +1258,7 @@ async fn pair_computer_sends_both_answers_in_one_request() {
     }
 }
 
-/// The other person's answer can arrive while the second question is open. Its
+/// The other computer's answer can arrive while the question is open. Its
 /// line would leave the terminal without a question, so it's shown again.
 #[tokio::test(start_paused = true)]
 async fn pair_computer_repeats_the_open_question_after_the_other_computers_answer() {
@@ -1291,13 +1282,13 @@ async fn pair_computer_repeats_the_open_question_after_the_other_computers_answe
     assert!(!paired);
     let output = String::from_utf8(output).unwrap();
     assert!(
-        output.contains("The other computer says they match.\nLet \"Build box\" also add your phones, Alfonso and your other computers to this computer? [y/n]: "),
+        output.contains("The other computer says they match.\nDo they match? [y/n]: "),
         "{output}"
     );
 }
 
 #[test]
-fn pair_computer_flags_answer_the_second_question() {
+fn pair_computer_flags_answer_the_question_about_devices() {
     let parse = |line: &str| parse(&line.split(' ').map(OsString::from).collect::<Vec<_>>());
     for (line, allow) in [
         ("--computer studio", None),

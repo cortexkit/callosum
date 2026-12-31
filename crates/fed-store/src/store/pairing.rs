@@ -843,6 +843,23 @@ fn attest_target_refusal(
     Ok(None)
 }
 
+fn account_refusal(conn: &rusqlite::Connection) -> rusqlite::Result<Option<&'static str>> {
+    Ok(if bound(conn)? {
+        None
+    } else if selected_binding(conn)?.is_some() {
+        Some(NO_DEVICE_LIST)
+    } else {
+        Some(NOT_IN_ACCOUNT)
+    })
+}
+
+/// Why no code can be made because of the account, for a caller that finds
+/// another reason first: the one about the account is what the person can change.
+pub fn qr_account_refusal(path: &Path) -> Result<Option<&'static str>, StoreError> {
+    let conn = open_daemon_migrated_store(path)?;
+    db(account_refusal(&conn))
+}
+
 /// Insert a new open window, replacing any active one. `kind` runs in the
 /// same transaction, after the account binding is checked and before the
 /// replacement, and returns the window's class, group and attest target; an
@@ -862,12 +879,7 @@ fn open_window_row(
         if let Some(credential_path) = credential_path {
             select_credential(&tx, Some(credential_path), now)?;
         }
-        if !bound(&tx)? {
-            let refusal = if selected_binding(&tx)?.is_some() {
-                NO_DEVICE_LIST
-            } else {
-                NOT_IN_ACCOUNT
-            };
+        if let Some(refusal) = account_refusal(&tx)? {
             tx.commit()?;
             return Err(sql_error(QrPairingError::new(refusal)));
         }
