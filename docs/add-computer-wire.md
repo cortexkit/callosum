@@ -70,7 +70,7 @@ it got, because the keys depend on them.
 | `m0` | N | `v` (the number 1), `run`, `digits` (Ya for that kind), `qr` (Ya for that kind) | 4,096 bytes |
 | `m1` | P | `v`, `kind`, `share` (Yb), `tag` (Tb) | 4,096 bytes |
 | `m2` | N | `tag` (Ta), `sealed` | 4,096 bytes |
-| `m3` | P | `sealed` | 16,384 bytes |
+| `m3` | P | `sealed` | 32,768 bytes |
 | `m4` | N | `sealed` | 4,096 bytes |
 
 `m0` goes to the service with the request. Another number in `v` means that one of the
@@ -113,6 +113,17 @@ carries the same bytes.
 
 The plaintexts are JSON objects, strict as in fed-wire §5.0. A receiver ignores members
 that it doesn't know, and refuses the message if a required one is missing or malformed.
+An optional member that is there must have the right form, too.
+
+These forms hold here and in the statement:
+
+- An **account id** is a canonical ULID: 26 characters, `[0-7][0-9A-HJKMNP-TV-Z]{25}`.
+- A **signing key's id** (`key_id`) is 1 to 64 characters of `[A-Za-z0-9._-]`.
+- A **pairing id** is 1 to 96 characters of `[A-Za-z0-9:._-]`. It's compared as text.
+- **Keys** are 64 lowercase hex characters. This crate checks the form only; whoever uses a
+  key checks that it is a valid point.
+- A **name** is in NFC, has 1 to 64 Unicode scalar values and none of them is a control
+  character.
 
 **`m2`, the new computer:**
 
@@ -120,9 +131,9 @@ that it doesn't know, and refuses the message if a required one is missing or ma
 |---|---|
 | `device_key`, `ed25519`, `machine_key` | its three public keys, 64 lowercase hex characters each: Connected Devices' X25519 and Ed25519 keys and the vault's account machine key |
 | `machine_id` | 32 lowercase hex characters |
-| `name` | what the computer calls itself, NFC, 1 to 64 characters. It's the other side's word: show it as text and never as proof |
+| `name` | what the computer calls itself. It's the other side's word: show it as text and never as proof |
 | `platform` | `macos`, `windows` or `linux` |
-| `account` | optional: the id of the account that it is in already |
+| `account` | optional: the account id of the account that it is in already |
 
 **`m3`, the decision.** `{"decision":"no"}`, or:
 
@@ -131,10 +142,20 @@ that it doesn't know, and refuses the message if a required one is missing or ma
 | `decision` | `add` |
 | `approval_id` | 16 random bytes, 32 lowercase hex characters |
 | `account` | `{"id","key_id","public_key"}`: the account and its signing key, as P has verified them. N refuses to join if the service names others |
-| `approver` | `{"device_key","ed25519","class","name"}`; `class` is `computer`, `phone` or `app`. A computer adds `machine_id`. A phone or app may add `approval_key`, its P-256 key for confirmations, as base64 of the compressed point |
-| `computers` | up to 50 of `{"device_key","machine_id","name"}`: the computers that the question named, without the approver. The values are the ones bound at P's own pairings, never ones from the account's list |
+| `approver` | `{"device_key","ed25519","class","name"}`; `class` is `computer` or `phone`. A computer has to add `machine_id`, and a phone must not. Alfonso on a computer isn't an approver of its own: Connected Devices there is |
+| `proof` | optional, only from a phone: its proof of a release build, see below |
+| `computers` | up to 50 of `{"device_key","machine_id","name"}`: the computers that the question named, without the approver and without repeats of a key or a machine id. It can be empty. The values are the ones bound at P's own pairings, never ones from the account's list |
 | `replaces` | optional: the `device_key` of an earlier entry of the same computer that this one replaces |
 | `effective_after_ms` | `0` or `600000`. The longer one if the service didn't say that both are on the same network |
+
+**The proof of a release build** has the forms of fed-wire §3.6, without `type`:
+`{"format":"app-attest","key_id","attestation"}` or
+`{"format":"android-key-attestation","chain":[…]}` with 1 to 10 certificates. All bytes are
+base64url without padding. The challenge is
+`SHA-256("ck-add-computer-attest-v1" || T)`, with the `T` of `m3`. An Android key is made
+with it as the attestation challenge; App Attest's `clientDataHash` is its SHA-256. The
+crate gives the challenge to both sides and checks only the form. N checks the proof as
+fed-wire §3.6 says. A proof that isn't good earns no mark and doesn't stop the rest.
 
 **`m4`, the receipt:** `{"stored":true}`, or `{"stored":false,"reason":"<code>"}` with
 `account_not_accepted`, `storage` or `expired`.
@@ -169,9 +190,11 @@ The statement is canonical JSON (RFC 8785) with exactly these members:
 }
 ```
 
-- `for` has 1 to 50 entries, in ascending order of `device_key`, without repeats.
+- `for` has 1 to 50 entries, in ascending order of `device_key`, without repeats. Each is one
+  of the `computers` in `m3`.
 - `replaces`, 64 hex characters, is there only if `m3` has it.
-- Times are Unix milliseconds. `expires_at_ms` is at most seven days after `issued_at_ms`.
+- Times are Unix milliseconds. `expires_at_ms` is later than
+  `issued_at_ms` by 1 to 604,800,000 (seven days).
 - The phone signs the UTF-8 bytes with ECDSA P-256 and SHA-256, with the approval key that the
   receiving computer has registered for this pairing. If the computers know different keys of
   the phone, it makes one statement for each key, naming only the computers that know it.
