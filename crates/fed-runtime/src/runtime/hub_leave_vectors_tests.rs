@@ -600,13 +600,15 @@ async fn detached_hello(rig: &Rig) -> Value {
         quantum_safe_link: true,
         app_version: None,
     };
-    let header: Value = serde_json::from_slice(&fed_core::session::encode_hello(
+    let mut header: Value = serde_json::from_slice(&fed_core::session::encode_hello(
         &params,
         &hello.announcement,
     ))
     .unwrap();
     assert_eq!(header["hub_detached"], true);
     assert!(header.get("hub").is_none());
+    // Not about the main computer, and newer than these samples.
+    header.as_object_mut().unwrap().remove("lets_you_add");
     json!({"frame": "hello", "header": header})
 }
 
