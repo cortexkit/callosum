@@ -899,7 +899,7 @@ fn the_question_fits_and_names_this_computer() {
         introducer: key(0x22),
         introducer_name: "studio".into(),
     };
-    let text = question_text(Some("server"), &question, true);
+    let text = question_text(Some("server"), &question);
     let text = text.english();
     assert!(text.chars().count() <= crate::trust_confirmation::MAX_PROMPT_CHARS);
     assert!(text.starts_with("Pair \"server\" with \"l"), "{text}");
