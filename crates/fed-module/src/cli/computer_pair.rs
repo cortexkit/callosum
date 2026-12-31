@@ -211,6 +211,7 @@ pub(crate) async fn pair_computer(
     let waiting = "Waiting for the other computer…";
     // This computer's other computers. It introduces the new one to them.
     let mut others = Vec::new();
+    let mut replacement: Option<(String, String)> = None;
     let mut question = Some(Question::Match);
     // Closed input (Ctrl-D, or stdin read from nothing) yields no more lines;
     // reading it again would return at once, so stop asking and wait for the
@@ -243,7 +244,7 @@ pub(crate) async fn pair_computer(
                 };
                 // Both answers go in one request: the person confirms it once,
                 // and that question names everything they allow.
-                let params = match (question, allow) {
+                let mut params = match (question, allow) {
                     (Some(Question::Match), _) if !yes => {
                         serde_json::json!({"window_id": window_id, "match": false})
                     }
@@ -267,12 +268,21 @@ pub(crate) async fn pair_computer(
                         "allow_introductions": yes
                     }),
                 };
+                if params["match"] == true {
+                    if let Some((_, fingerprint)) = &replacement {
+                        params["take_place_of"] = serde_json::json!(fingerprint);
+                    }
+                }
+                let replaces = params.get("take_place_of").is_some();
                 question = None;
                 if let Err(refusal) = ops
                     .call("callosum.pairing_computer_confirm", params)
                     .await
                 {
                     writeln!(output, "Your answer wasn't taken: {}", refusal.1).map_err(io)?;
+                    if replaces && refusal.0 == "fed_pairing_not_pending" {
+                        question = Some(Question::Match);
+                    }
                 }
                 continue;
             }
@@ -309,12 +319,35 @@ pub(crate) async fn pair_computer(
                 continue;
             }
         }
-        if state == last {
+        let mut replacement_changed = false;
+        if matches!(state.as_str(), "code" | "peer_confirmed") && question.is_some() {
+            let shown = event["takes_place_of"]["name"]
+                .as_str()
+                .zip(event["takes_place_of"]["fingerprint"].as_str())
+                .map(|(name, key)| (fed_core::pairing::display_safe(name), key.to_owned()));
+            replacement_changed = replacement != shown;
+            if replacement_changed {
+                if asked && shown.is_none() {
+                    writeln!(
+                        output,
+                        "\nThe earlier pairing is no longer available to replace."
+                    )
+                    .map_err(io)?;
+                }
+                if let Some((old, _)) = &shown {
+                    writeln!(output, "\"{old}\" is already paired here and has the same computer ID. If you set that computer up again, this pairing takes its place. If it's a copy of a computer that you still use, answer that the codes don't match.").map_err(io)?;
+                }
+                replacement = shown;
+                question = Some(Question::Match);
+                asked = false;
+            }
+        }
+        if state == last && !replacement_changed {
             continue;
         }
         last = state.clone();
-        if let Some(also) = event["also_pairs"].as_array() {
-            others.clone_from(also);
+        if matches!(state.as_str(), "code" | "peer_confirmed") {
+            others = event["also_pairs"].as_array().cloned().unwrap_or_default();
         }
         match state.as_str() {
             "waiting_for_device" => writeln!(output, "{waiting}").map_err(io)?,
@@ -362,6 +395,11 @@ pub(crate) async fn pair_computer(
                 // failed: the other computer can't start again while this one
                 // lists it as paired.
                 let name = event["name"].as_str().unwrap_or("the other computer");
+                if let Some(old) = event["took_place_of"]["name"].as_str() {
+                    let old = fed_core::pairing::display_safe(old);
+                    writeln!(output, "The earlier pairing with \"{old}\" has ended.")
+                        .map_err(io)?;
+                }
                 let access = if automatic_shares.is_empty() {
                     "It can't use anything here until you turn sharing on.".to_owned()
                 } else {

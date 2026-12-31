@@ -94,6 +94,12 @@ impl HubProvider {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ArchivedNames {
+    pub(crate) shown: Vec<String>,
+    pub(crate) total: usize,
+}
+
 /// The caller maps typed codes to local text. No provider error message or
 /// arbitrary detail crosses the adapter.
 #[derive(Debug, PartialEq, Eq)]
@@ -108,6 +114,7 @@ pub(crate) enum ProviderError {
         code: String,
         hold_until_ms: Option<i64>,
         retry_after_ms: Option<u64>,
+        archived_names: Option<ArchivedNames>,
     },
 }
 
@@ -135,10 +142,38 @@ impl From<CallError> for ProviderError {
                 let retry_after_ms = (body.code == "not_ready")
                     .then(|| detail?.get("retry_after_ms")?.as_u64())
                     .flatten();
+                let archived_names = matches!(
+                    body.code.as_str(),
+                    "join_archived_agents_present" | "join_agent_archived_in_fleet"
+                )
+                .then(|| {
+                    let agents = detail?.get("agents")?.as_array()?;
+                    let mut names = ArchivedNames {
+                        shown: Vec::new(),
+                        total: 0,
+                    };
+                    for agent in agents {
+                        let Some(name) = agent.get("name").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let safe = fed_core::pairing::display_safe(name);
+                        let safe: String = safe.chars().take(60).collect();
+                        if safe.trim().is_empty() {
+                            continue;
+                        }
+                        names.total += 1;
+                        if names.shown.len() < 5 {
+                            names.shown.push(safe);
+                        }
+                    }
+                    Some(names)
+                })
+                .flatten();
                 Self::Refused {
                     code: body.code,
                     hold_until_ms,
                     retry_after_ms,
+                    archived_names,
                 }
             }
             _ => Self::Unclear(error.code().map(str::to_owned)),

@@ -12,7 +12,8 @@
 
 use super::hub::{pairing_changed, Committed, HubTarget};
 use super::hub_provider::{
-    AdmissionHold, HubProvider, HubReply, HubRequest, ProviderError, ProviderRequirement,
+    AdmissionHold, ArchivedNames, HubProvider, HubReply, HubRequest, ProviderError,
+    ProviderRequirement,
 };
 use super::hub_sessions::PeerHubAnnouncement;
 use super::*;
@@ -1328,10 +1329,19 @@ fn read_targeted_admission(answer: Result<HubReply, ProviderError>, now_ms: i64)
             Admission::Held(HubMoveHold::Timed(until))
         }
         Err(ProviderError::NotSent(_)) => Admission::Refused(None),
-        Err(ProviderError::Refused { code, .. }) if code == "join_archived_agents_present" => {
+        Err(ProviderError::Refused {
+            code,
+            archived_names,
+            ..
+        }) if matches!(
+            code.as_str(),
+            "join_archived_agents_present" | "join_agent_archived_in_fleet"
+        ) =>
+        {
+            tracing::info!(target: "runtime", %code, "Agents and Projects refused admission");
             Admission::Refused(Some(plain(
                 &code,
-                "Restore the archived Fonsos on this computer before joining another group.",
+                &archived_refusal(&code, archived_names.as_ref()),
             )))
         }
         Err(ProviderError::Refused {
@@ -1340,6 +1350,18 @@ fn read_targeted_admission(answer: Result<HubReply, ProviderError>, now_ms: i64)
             ..
         }) => admission_refusal(&code, hold_until_ms),
         _ => Admission::Unclear,
+    }
+}
+
+fn archived_refusal(code: &str, names: Option<&ArchivedNames>) -> String {
+    let names = names.filter(|names| !names.shown.is_empty());
+    match (code, names) {
+        ("join_archived_agents_present", None) => "Restore the archived Fonsos on this computer before joining another group.".into(),
+        ("join_archived_agents_present", Some(names)) if names.total == 1 => format!("Restore the archived Fonso {} on this computer before joining another group.", names.shown[0]),
+        ("join_archived_agents_present", Some(names)) => format!("Restore these archived Fonsos on this computer before joining another group: {}.", fed_core::phrases::english_names(&names.shown, names.total)),
+        (_, None) => "A Fonso of this computer is archived in the group you want to join. Restore it there first.".into(),
+        (_, Some(names)) if names.total == 1 => format!("A Fonso of this computer is archived in the group you want to join: {}. Restore it there first.", names.shown[0]),
+        (_, Some(names)) => format!("These Fonsos of this computer are archived in the group you want to join: {}. Restore them there first.", fed_core::phrases::english_names(&names.shown, names.total)),
     }
 }
 
@@ -1356,19 +1378,21 @@ fn admission_refusal(code: &str, until: Option<i64>) -> Admission {
         }
         "request_key_reused" => "This change was already ended. Try again.",
         _ => {
-            tracing::warn!(target: "runtime", error = %code, "Agents and Projects didn't confirm a hold on Fonso moves");
             // These codes turn the request itself away, so there is no hold. A
             // cancellation would be turned away, too, and never settle the key.
             return if matches!(
                 code,
                 "write_not_permitted" | "caller_forbidden" | "invalid_request" | "invalid_params"
             ) {
+                tracing::info!(target: "runtime", %code, "Agents and Projects refused admission");
                 Admission::Refused(None)
             } else {
+                tracing::warn!(target: "runtime", error = %code, "Agents and Projects didn't confirm a hold on Fonso moves");
                 Admission::Unclear
             };
         }
     };
+    tracing::info!(target: "runtime", %code, "Agents and Projects refused admission");
     let until = until.filter(|_| code == "hub_move_held");
     Admission::Refused(Some(match until {
         Some(until) => HandlerOutcome::ErrorWithDetail {

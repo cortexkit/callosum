@@ -952,6 +952,10 @@ impl<'a> RetirementJournal<'a> {
         self.started
     }
 
+    pub(super) fn file_mut(&mut self) -> &mut File {
+        self.file
+    }
+
     fn append_tx(
         &mut self,
         transaction: &rusqlite::Transaction<'_>,

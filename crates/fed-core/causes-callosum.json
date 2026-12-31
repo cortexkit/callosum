@@ -285,6 +285,17 @@
       "about": "The vault's data is from another computer, so no paired device can connect. Put this computer's own vault data back. If you don't have it, run ck callosum start-anew."
     },
     {
+      "code": "identity_put_aside",
+      "group": "settings",
+      "about": "This computer's own identity was put aside in the Credential Vault. Put it back with ck auth module-secret put-back --module callosum --name <name>, then run ck module restart callosum.",
+      "values": [
+        {
+          "name": "name",
+          "type": "name"
+        }
+      ]
+    },
+    {
       "code": "identity_waiting",
       "group": "wait",
       "about": "The vault hasn't answered yet, so this computer's key isn't loaded and no device can connect."
@@ -1301,6 +1312,128 @@
         },
         {
           "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "others",
+          "type": "count",
+          "optional": true
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "pair_computer_replacing",
+      "as": "sentence",
+      "about": "Asked before pairing with target and ending the pairing with old. Key is the target's short fingerprint and digits must match. Access says what else the pairing allows; answers says whether Alfonso can answer confirmations on the target. Introduces says whether the question includes pairing with the person's other computers; others is their count.",
+      "values": [
+        {
+          "name": "access",
+          "type": "choice",
+          "options": [
+            "pair_only",
+            "add_devices",
+            "add_computers",
+            "alfonso"
+          ]
+        },
+        {
+          "name": "answers",
+          "type": "choice",
+          "options": [
+            "no",
+            "yes"
+          ],
+          "optional": true
+        },
+        {
+          "name": "digits",
+          "type": "name"
+        },
+        {
+          "name": "introduces",
+          "type": "choice",
+          "options": [
+            "none",
+            "some"
+          ]
+        },
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "old",
+          "type": "name"
+        },
+        {
+          "name": "others",
+          "type": "count",
+          "optional": true
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "pair_computer_replacing_and_add_devices_and_computers",
+      "as": "sentence",
+      "about": "Asked before pairing with target and ending the pairing with old. Yes also lets the target add computers that share like it, and phones and Alfonso to use sign-ins and keys and confirm here. Key is the target's short fingerprint and digits must match.",
+      "values": [
+        {
+          "name": "digits",
+          "type": "name"
+        },
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "old",
+          "type": "name"
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "pair_computer_replacing_with_alfonso_and_add_computers",
+      "as": "sentence",
+      "about": "Asked before pairing with target and ending the pairing with old. Yes also lets Alfonso use the target and lets the target add computers here sharing like it. Answers says whether Alfonso can answer its confirmations. Key is the target's short fingerprint and digits must match. Introduces says whether the question includes pairing with the person's other computers; others is their count.",
+      "values": [
+        {
+          "name": "answers",
+          "type": "choice",
+          "options": [
+            "no",
+            "yes"
+          ]
+        },
+        {
+          "name": "digits",
+          "type": "name"
+        },
+        {
+          "name": "introduces",
+          "type": "choice",
+          "options": [
+            "none",
+            "some"
+          ]
+        },
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "old",
           "type": "name"
         },
         {

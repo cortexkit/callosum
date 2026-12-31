@@ -67,6 +67,12 @@ const ALLOWED: &[(&str, &str)] = &[
     // an app is told about that pairing. Its file is included from a
     // `#[cfg(test)]` module this per-file scan cannot see.
     ("computer_pairing_tests.rs", "machine_already_paired_cases"),
+    // Test fixtures give two keys one machine ID to exercise the replacement ceremony.
+    ("computer_pairing_tests.rs", "replacement_cases"),
+    (
+        "introduce_tests.rs",
+        "cpair_replacement_rechecks_the_named_offline_pairing_and_audits_the_swap",
+    ),
     (
         "hub_tests.rs",
         "hub_conflict_vectors_production_matches_published_samples",

@@ -14,28 +14,29 @@ type SessionContact = (
     Option<Arc<OwnAppReport>>,
 );
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(super) enum IdentityBoot {
     Waiting,
     Unavailable,
     UpgradeRequired,
     Missing,
     OfAnotherComputer,
+    PutAside(String),
 }
 
 impl IdentityBoot {
-    fn code(self) -> &'static str {
+    fn code(&self) -> &'static str {
         match self {
             Self::Waiting | Self::Unavailable => "identity_unavailable",
             Self::UpgradeRequired => "vault_upgrade_required",
             Self::Missing => "identity_missing",
-            Self::OfAnotherComputer => "identity_of_another_computer",
+            Self::OfAnotherComputer | Self::PutAside(_) => "identity_of_another_computer",
         }
     }
 
     /// What the person has to do before Connected Devices can start. `None` while waiting may
     /// be enough. Nothing else that health could say matters until then.
-    fn needs_the_person(self) -> Option<HealthReason> {
+    fn needs_the_person(&self) -> Option<HealthReason> {
         match self {
             Self::Waiting | Self::Unavailable => None,
             Self::UpgradeRequired => Some(HealthReason::new(
@@ -49,6 +50,10 @@ impl IdentityBoot {
             Self::OfAnotherComputer => Some(HealthReason::new(
                 "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back. If you don't have it, run ck callosum start-anew.",
                 causes::identity_of_another_computer(),
+            )),
+            Self::PutAside(name) => Some(HealthReason::new(
+                format!("This computer's own identity was put aside in the Credential Vault, so no device can connect. Run ck auth module-secret put-back --module callosum --name {name}, then ck module restart callosum."),
+                causes::identity_put_aside(name),
             )),
         }
     }
@@ -1449,8 +1454,9 @@ impl HealthState {
             issues.degraded[0] = Some(HealthReason::new(CHECK_FAILED, causes::check_failed()));
             (issues, serde_json::json!({"error": error.to_string()}))
         });
-        let identity = *crate::lock_poison::lock(&self.identity_error);
-        issues.identity_blocker = identity.and_then(IdentityBoot::needs_the_person);
+        issues.identity_blocker = crate::lock_poison::lock(&self.identity_error)
+            .as_ref()
+            .and_then(IdentityBoot::needs_the_person);
         let identity_ready = issues.identity_blocker.is_none() && self.identity_ready();
         let status = if issues.identity_blocker.is_some() || issues.failing.is_some() {
             HealthStatus::Failing
@@ -1601,6 +1607,9 @@ impl HealthState {
     }
     pub fn set_identity_of_another_computer(&self) {
         *crate::lock_poison::lock(&self.identity_error) = Some(IdentityBoot::OfAnotherComputer);
+    }
+    pub(crate) fn set_identity_put_aside(&self, name: String) {
+        *crate::lock_poison::lock(&self.identity_error) = Some(IdentityBoot::PutAside(name));
     }
     pub fn clear_identity_error(&self) {
         *crate::lock_poison::lock(&self.identity_error) = None;
@@ -2091,7 +2100,7 @@ impl HealthState {
             "rendezvous_credential_error": rendezvous_credential_error,
             "bus": matches!(bus, BusPublishHealth::NotSetUp).then_some("not_set_up"),
             "bus_unreachable": bus_unreachable,
-            "identity_error": crate::lock_poison::lock(&self.identity_error).map(IdentityBoot::code),
+            "identity_error": crate::lock_poison::lock(&self.identity_error).as_ref().map(IdentityBoot::code),
             "candidate_publication": candidate_publication,
             "listen_error": listen_error,
             "wan_port_mapping": wan_port_mapping,

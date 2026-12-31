@@ -48,8 +48,8 @@ use crate::{
         RelayNoiseRole,
     },
     store::{
-        CpairGrantOutcome, CpairOpenRefusal, CpairState, CpairWindow, FedStore, OldDevice,
-        PairingAllows,
+        CpairGrantOutcome, CpairMachineHolder, CpairOpenRefusal, CpairState, CpairWindow, FedStore,
+        OldDevice, PairingAllows,
     },
 };
 
@@ -131,6 +131,8 @@ pub enum WatchState {
     Paired {
         name: String,
         confirmed_with: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        took_place_of: Option<OldDevice>,
     },
     /// `by` is `here` or `peer`.
     Declined { by: String },
@@ -249,6 +251,7 @@ impl WatchState {
             CpairState::Granted => Self::Paired {
                 name: display_name(row),
                 confirmed_with: row.end_detail.clone().unwrap_or_else(|| "prompt".into()),
+                took_place_of: row.old_device.clone(),
             },
             CpairState::Declined => Self::Declined { by: detail() },
             CpairState::Expired => Self::Expired { by: detail() },
@@ -281,6 +284,12 @@ pub enum OperatorAnswer {
         confirmed_with: &'static str,
         allows: PairingAllows,
     },
+    /// The same answer with consent bound to the old device's full public key.
+    Replace {
+        confirmed_with: &'static str,
+        allows: PairingAllows,
+        old: PublicKey,
+    },
     /// "They don't match".
     NoMatch,
     /// The answer couldn't be collected: the prompt was refused, broke or
@@ -300,6 +309,9 @@ struct LiveWindow {
     status: watch::Sender<WatchState>,
     cancel: CancellationToken,
     answer: StdMutex<Option<oneshot::Sender<OperatorAnswer>>>,
+    /// Set only after the pairing frames have passed verification. The holder
+    /// of the claimed ID is always looked up again, not kept in the window.
+    transcript_ids: OnceLock<(MachineId, MachineId)>,
     /// How many acceptor attempts have sent message 2 for this window. An
     /// attempt that ends without owning the window may put the watchers
     /// back to waiting only while it is still the latest one; a later
@@ -890,6 +902,7 @@ impl CpairHub {
             status,
             cancel,
             answer: StdMutex::new(None),
+            transcript_ids: OnceLock::new(),
             attempts: StdMutex::new(0),
             taken: CancellationToken::new(),
             relay_wait: StdMutex::new(CancellationToken::new()),
@@ -1049,6 +1062,32 @@ impl CpairHub {
     }
 
     pub(crate) async fn watch_notice(self: &Arc<Self>, id: i64, state: &WatchState) -> Vec<u8> {
+        if matches!(
+            state,
+            WatchState::Code { .. } | WatchState::PeerConfirmed { .. }
+        ) {
+            if let Ok(Some((_, takes_place_of))) = self.replacement(id, None).await {
+                #[derive(Serialize)]
+                struct Notice {
+                    #[serde(flatten)]
+                    state: WatchState,
+                    takes_place_of: OldDevice,
+                }
+                let mut state = state.clone();
+                match &mut state {
+                    WatchState::Code { also_pairs, .. }
+                    | WatchState::PeerConfirmed { also_pairs, .. } => {
+                        also_pairs.retain(|other| other.fingerprint != takes_place_of.fingerprint)
+                    }
+                    _ => unreachable!("only a state with a code names a replacement"),
+                }
+                return serde_json::to_vec(&Notice {
+                    state,
+                    takes_place_of,
+                })
+                .expect("a pairing notice can be serialized");
+            }
+        }
         if !state.needs_cause_target() {
             return state.to_bytes();
         }
@@ -1064,6 +1103,53 @@ impl CpairHub {
         .ok()
         .flatten();
         state.bytes_with_target(target)
+    }
+
+    pub(crate) fn session_changes(&self) -> Option<watch::Receiver<()>> {
+        self.grant_publisher
+            .runtime()
+            .map(|runtime| runtime.health().hub_sessions().changes())
+    }
+
+    /// `Ok(None)` means no other device holds the ID. An ineligible holder,
+    /// stale fingerprint or failed check must not silently authorize retirement.
+    pub(crate) async fn replacement(
+        &self,
+        id: i64,
+        expected: Option<&str>,
+    ) -> Result<Option<(PublicKey, OldDevice)>, ()> {
+        let live = self.live_window(id).ok_or(())?;
+        let (own, machine) = live.transcript_ids.get().ok_or(())?;
+        if own == machine {
+            return Err(());
+        }
+        let store = Arc::clone(&self.store);
+        let machine = machine.clone();
+        let peer = live.window.target;
+        let runtime = self.grant_publisher.runtime();
+        let holder =
+            crate::blocking::run_blocking("pairing replacement holder", move || {
+                match store.cpair_replacement_holder(peer, &machine)? {
+                    None => Ok(Ok(None)),
+                    Some(CpairMachineHolder::Eligible(old, shown))
+                        if runtime.as_ref().is_none_or(|runtime| {
+                            runtime.health().hub_sessions().lock_idle(old).is_some()
+                        }) =>
+                    {
+                        Ok(Ok(Some((old, shown))))
+                    }
+                    _ => Ok(Err(())),
+                }
+            })
+            .await
+            .map_err(|_| ())?
+            .map_err(|_: cortexkit_store::StoreError| ())??;
+        if holder.as_ref().is_some_and(|(_, shown)| {
+            expected.is_some_and(|expected| shown.fingerprint != expected)
+        }) {
+            return Err(());
+        }
+        Ok(holder)
     }
 
     fn publish(&self, id: i64, state: WatchState) {
@@ -1189,6 +1275,16 @@ impl CpairHub {
     #[cfg(test)]
     pub(crate) fn test_publish(&self, id: i64, state: WatchState) {
         self.publish(id, state);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_transcript_ids(&self, id: i64, own: MachineId, peer: MachineId) {
+        assert!(self
+            .live_window(id)
+            .unwrap()
+            .transcript_ids
+            .set((own, peer))
+            .is_ok());
     }
 
     /// Publish how the store says the window ended, as a session would.
@@ -2194,8 +2290,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
 
     /// Show the code, collect both answers, and grant only on both "match".
     async fn confirm(&mut self, mut exchange: Exchange, cancel: CancellationToken) {
+        let Ok(peer_mid) = MachineId::parse(&hex::encode(exchange.peer_mid)) else {
+            return self
+                .end(Some(ByeCode::Failed), CpairState::Failed, "protocol")
+                .await;
+        };
         let (sender, mut answers) = oneshot::channel();
         if let Some(live) = self.hub.live_window(self.id) {
+            let _ = live
+                .transcript_ids
+                .set((exchange.own_mid.clone(), peer_mid));
             *live.answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(sender);
         }
         let peer = self.window.target;
@@ -2221,7 +2325,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         let mut peer_confirmed = false;
         let mut answered = false;
         loop {
-            if let (Some((confirmed_with, allows)), true) = (local, peer_confirmed) {
+            if let (Some((confirmed_with, allows, old)), true) = (local, peer_confirmed) {
                 // A frame already decoded behind the peer's confirmation (a
                 // second confirm in the same record, say) is out of order:
                 // refuse it before anything is granted.
@@ -2230,7 +2334,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                         .end(Some(ByeCode::Failed), CpairState::Failed, "protocol")
                         .await;
                 }
-                return self.grant(&exchange, confirmed_with, allows, cancel).await;
+                return self
+                    .grant(&exchange, confirmed_with, allows, old, cancel)
+                    .await;
             }
             enum Event {
                 Answer(Option<OperatorAnswer>),
@@ -2248,15 +2354,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             match event {
                 Event::Answer(answer) => {
                     answered = true;
+                    let old = match answer {
+                        Some(OperatorAnswer::Replace { old, .. }) => Some(old),
+                        _ => None,
+                    };
                     match answer {
-                        Some(OperatorAnswer::Match {
-                            confirmed_with,
-                            allows,
-                        }) => {
+                        Some(
+                            OperatorAnswer::Match {
+                                confirmed_with,
+                                allows,
+                            }
+                            | OperatorAnswer::Replace {
+                                confirmed_with,
+                                allows,
+                                ..
+                            },
+                        ) => {
                             if !self.send(CpairFrame::Confirm { matched: true }).await {
                                 return self.end(None, CpairState::Failed, "peer_failed").await;
                             }
-                            local = Some((confirmed_with, allows));
+                            local = Some((confirmed_with, allows, old));
                             exchange.said_yes();
                             if !peer_confirmed {
                                 self.hub.publish(self.id, show_code(&exchange));
@@ -2318,6 +2435,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         exchange: &Exchange,
         confirmed_with: &'static str,
         allows: PairingAllows,
+        old: Option<PublicKey>,
         cancel: CancellationToken,
     ) {
         if cancel.is_cancelled() {
@@ -2329,14 +2447,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 .await;
         };
         let outcome = self
-            .commit_grant(
-                peer_mid,
-                exchange.own_mid.clone(),
-                confirmed_with,
-                allows,
-                exchange,
-                &cancel,
-            )
+            .commit_grant(peer_mid, confirmed_with, allows, old, exchange, &cancel)
             .await;
         let outcome = match outcome {
             GrantWait::Done(outcome) => outcome,
@@ -2378,6 +2489,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                     .end(Some(ByeCode::Failed), CpairState::Failed, "interrupted")
                     .await;
             }
+        }
+        if let (Some(old), Some(runtime)) = (old, self.hub.grant_publisher.runtime()) {
+            runtime.refresh_roster_entry_from_store(old).await;
         }
         if self
             .hub
@@ -2447,9 +2561,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
     async fn commit_grant(
         &mut self,
         peer_mid: MachineId,
-        own_mid: MachineId,
         confirmed_with: &'static str,
         allows: PairingAllows,
+        old: Option<PublicKey>,
         exchange: &Exchange,
         cancel: &CancellationToken,
     ) -> GrantWait {
@@ -2464,9 +2578,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             return GrantWait::Deadline;
         }
         let first_yes_ms = exchange.first_yes_ms;
+        let own_mid = exchange.own_mid.clone();
         let own = self.hub.config.get().map(|config| config.keypair.public());
+        let runtime = self.hub.grant_publisher.runtime();
         let granted = crate::blocking::run_blocking("pairing grant", move || {
-            store.cpair_grant_with_device(
+            store.cpair_grant_replacing(
                 id,
                 generation,
                 &attempt,
@@ -2478,6 +2594,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 now_ms(),
                 own.map(|own| (own, name.as_str())),
                 first_yes_ms,
+                old,
+                |old| match &runtime {
+                    Some(runtime) => runtime.health().hub_sessions().lock_idle(old).map(Some),
+                    None => Some(None),
+                },
+                |old| {
+                    if let Some(runtime) = &runtime {
+                        runtime.fence_replaced_computer(old);
+                    }
+                },
             )
         })
         .await;

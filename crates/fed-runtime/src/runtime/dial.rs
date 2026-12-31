@@ -2479,15 +2479,23 @@ impl ConnectionManager {
             active.is_none(),
             "active session slot must be empty before install"
         );
-        self.runtime.shared.leaf_bridges.note_ordinary_session(
+        let refused = self.runtime.shared.health.hub_sessions.install(
             self.peer().public_key,
-            Some((&session.handle, &session.negotiated, session.carrier)),
+            active,
+            session,
+            || self.runtime.admission.pairing_removal_bye().is_none(),
         );
-        self.runtime
-            .shared
-            .health
-            .hub_sessions
-            .install(self.peer().public_key, active, session);
+        if let Some(refused) = refused {
+            refused.handle.fence();
+            refused.task.abort();
+            return;
+        }
+        if let Some(session) = active {
+            self.runtime.shared.leaf_bridges.note_ordinary_session(
+                self.peer().public_key,
+                Some((&session.handle, &session.negotiated, session.carrier)),
+            );
+        }
         self.runtime.shared.register_active_peer(self.peer());
     }
 

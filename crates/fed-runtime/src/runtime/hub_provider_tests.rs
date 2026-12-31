@@ -170,6 +170,12 @@ fn ento_replays_production_recordings_at_the_raw_boundary() {
                     code: code.into(),
                     hold_until_ms: None,
                     retry_after_ms: None,
+                    archived_names: (code == "join_archived_agents_present").then(|| {
+                        ArchivedNames {
+                            shown: vec!["Robin".into()],
+                            total: 1,
+                        }
+                    }),
                 }),
                 "{source} {row}"
             );
@@ -373,7 +379,15 @@ fn provider_errors_keep_typed_codes_and_only_known_numeric_details() {
             Err(ProviderError::Refused {
                 code: code.into(),
                 hold_until_ms,
-                retry_after_ms
+                retry_after_ms,
+                archived_names: if code == "join_archived_agents_present" {
+                    Some(ArchivedNames {
+                        shown: vec![],
+                        total: 0,
+                    })
+                } else {
+                    None
+                },
             })
         );
         assert!(!format!("{error:?}").contains("private"));
@@ -390,6 +404,40 @@ fn provider_errors_keep_typed_codes_and_only_known_numeric_details() {
     }
     let untyped = CallError::NotSent(Box::new(std::io::Error::other("target_changed")));
     assert_eq!(ProviderError::from(untyped), ProviderError::Unclear(None));
+
+    let long = format!("\u{1b}{}\n", "é".repeat(80));
+    for code in [
+        "join_archived_agents_present",
+        "join_agent_archived_in_fleet",
+        "other",
+    ] {
+        let error = refusal(
+            Operation::AdmitMove,
+            json!({
+                "code": code, "message": "private provider message",
+                "detail": {"agents": [
+                    {"agent_id": "private", "name": "linnet"}, {"name": "wren"},
+                    {"name": long}, {"name": "d"}, {"name": "e"}, {"name": "f"},
+                    {"name": "g"}, {"name": "h"}, {"name": "\u{1b}\n"},
+                    {"name": 12}, "private"
+                ], "other": "private"}
+            }),
+        );
+        let Err(ProviderError::Refused { archived_names, .. }) = &error else {
+            panic!("{error:?}")
+        };
+        if code == "other" {
+            assert!(archived_names.is_none());
+        } else {
+            let names = archived_names.as_ref().unwrap();
+            assert_eq!(names.total, 8);
+            assert_eq!(
+                names.shown,
+                vec!["linnet", "wren", &"é".repeat(60), "d", "e"]
+            );
+        }
+        assert!(!format!("{error:?}").contains("private"));
+    }
 }
 
 #[test]

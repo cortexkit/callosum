@@ -17,6 +17,8 @@
 //! Every other end is terminal too (`failed`, `declined`, `expired`). On
 //! restart an `owned` or `consumed` window becomes `failed` for good.
 
+use super::pairing_cli::{retire_roster_entry_tx, retirement_committed, RetirementJournal};
+use super::trust::append_locked_roster_retirement_journal;
 use super::*;
 use fed_core::cpair::{Role, CONFIRM_DEADLINE_MS, WINDOW_LIFETIME_MS};
 
@@ -24,6 +26,11 @@ use fed_core::cpair::{Role, CONFIRM_DEADLINE_MS, WINDOW_LIFETIME_MS};
 /// before a store sweep fails it. The session ends it at the deadline itself;
 /// the sweep only catches a session that died without saying so.
 const SWEEP_SLACK_MS: u64 = 5_000;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static CRASH_REPLACEMENT_BEFORE_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// The `end_detail` of a granted window whose grant was withdrawn before
 /// this computer could use it (see [`FedStore::cpair_mark_grant_withdrawn`]).
@@ -35,11 +42,24 @@ pub const GRANT_WITHDRAWN: &str = "grant_withdrawn";
 pub const MACHINE_ALREADY_PAIRED: &str = "machine_already_paired";
 
 /// The paired device that stood in the way of a pairing.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OldDevice {
     /// Safe to print.
     pub name: String,
     pub fingerprint: String,
+}
+
+/// A machine ID is reserved by any roster row, but only a verified computer
+/// that is still paired here can be replaced by a person.
+pub enum CpairMachineHolder {
+    Eligible(PublicKey, OldDevice),
+    Ineligible,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReplacementGrant {
+    confirmed_with: String,
+    took_place_of: OldDevice,
 }
 
 /// The states a window can be in. Only the first four are active; at most one
@@ -118,7 +138,7 @@ pub struct CpairWindow {
     pub end_detail: Option<String>,
     /// For a window that ended as `machine_already_paired`, the device that has
     /// the machine id, while it is still paired here. Read with the window, not
-    /// stored in it.
+    /// stored in it. For a granted replacement, the old device actually retired.
     pub old_device: Option<OldDevice>,
 }
 
@@ -202,6 +222,16 @@ fn cpair_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CpairWindow> {
     let target: String = row.get(2)?;
     let role: String = row.get(4)?;
     let state: String = row.get(9)?;
+    let mut end_detail: Option<String> = row.get(15)?;
+    let mut old_device = None;
+    if let Some(replacement) = end_detail
+        .as_deref()
+        .filter(|_| state == "granted")
+        .and_then(|detail| serde_json::from_str::<ReplacementGrant>(detail).ok())
+    {
+        end_detail = Some(replacement.confirmed_with);
+        old_device = Some(replacement.took_place_of);
+    }
     Ok(CpairWindow {
         id: row.get(0)?,
         generation: row.get(1)?,
@@ -222,9 +252,9 @@ fn cpair_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CpairWindow> {
         claimed_at_ms: sql_optional_unsigned(row, 12)?,
         own_machine_id: row.get(13)?,
         peer_machine_id: row.get(14)?,
-        end_detail: row.get(15)?,
+        end_detail,
         hold_expires_at_ms: sql_optional_unsigned(row, 16)?,
-        old_device: None,
+        old_device,
     })
 }
 
@@ -245,10 +275,41 @@ fn old_device(
     };
     let holder = PublicKey::from_hex(&holder).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let name = super::paired_devices::paired_device_name_conn(conn, holder)?;
-    Ok(Some(OldDevice {
-        name: super::paired_devices::computer_display_name(holder, name.as_deref().unwrap_or("")),
+    Ok(Some(old_device_display(
+        holder,
+        name.as_deref().unwrap_or(""),
+    )))
+}
+
+fn old_device_display(holder: PublicKey, name: &str) -> OldDevice {
+    OldDevice {
+        name: super::paired_devices::computer_display_name(holder, name),
         fingerprint: holder.fingerprint(),
-    }))
+    }
+}
+
+fn replacement_holder(
+    conn: &rusqlite::Connection,
+    peer: PublicKey,
+    machine_id: &MachineId,
+) -> rusqlite::Result<Option<CpairMachineHolder>> {
+    let Some(hex) = machine_id_holder(conn, &peer.to_hex(), machine_id.as_str())? else {
+        return Ok(None);
+    };
+    let holder = PublicKey::from_hex(&hex).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let verified = super::roster::roster_entry_conn(conn, &hex)?.is_some_and(|entry| {
+        entry.device_class == Some(DeviceClass::Computer)
+            && entry.provenance == Provenance::Local(LocalTrust::Verified)
+            && entry.effective_verified()
+    });
+    Ok(Some(
+        match super::paired_devices::paired_device_name_conn(conn, holder)? {
+            Some(name) if verified => {
+                CpairMachineHolder::Eligible(holder, old_device_display(holder, &name))
+            }
+            _ => CpairMachineHolder::Ineligible,
+        },
+    ))
 }
 
 fn cpair_window_conn(
@@ -266,7 +327,9 @@ fn cpair_window_conn(
     )
     .optional()?
     .map(|mut window| {
-        window.old_device = old_device(conn, &window)?;
+        if window.state == CpairState::Failed {
+            window.old_device = old_device(conn, &window)?;
+        }
         Ok(window)
     })
     .transpose()
@@ -591,6 +654,18 @@ fn coordinates(
 }
 
 impl FedStore {
+    /// Read the current holder from one SQLite snapshot.
+    pub fn cpair_replacement_holder(
+        &self,
+        peer: PublicKey,
+        machine_id: &MachineId,
+    ) -> Result<Option<CpairMachineHolder>, StoreError> {
+        self.store.with_conn(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            replacement_holder(&snapshot, peer, machine_id)
+        })
+    }
+
     /// Open a window naming `target`, ending any older one. The role is frozen
     /// here from the two keys, and the target's registry coordinates are
     /// pinned for the grant.
@@ -959,6 +1034,45 @@ impl FedStore {
         device: Option<(PublicKey, &str)>,
         first_yes_ms: Option<u64>,
     ) -> Result<CpairGrantOutcome, StoreError> {
+        self.cpair_grant_replacing(
+            id,
+            generation,
+            attempt,
+            peer,
+            own_machine_id,
+            peer_machine_id,
+            confirmed_with,
+            allows,
+            now,
+            device,
+            first_yes_ms,
+            None,
+            |_| Some(()),
+            |_| {},
+        )
+    }
+
+    /// Grant a pairing, retiring only the computer that the operator was asked about.
+    /// Obtain the session guard after reading the holder in the write transaction, and
+    /// keep it through commit and the synchronous withdrawal of cached admission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cpair_grant_replacing<H>(
+        &self,
+        id: i64,
+        generation: i64,
+        attempt: &str,
+        peer: PublicKey,
+        own_machine_id: &MachineId,
+        peer_machine_id: &MachineId,
+        confirmed_with: &str,
+        allows: impl Into<PairingAllows>,
+        now: u64,
+        device: Option<(PublicKey, &str)>,
+        first_yes_ms: Option<u64>,
+        take_place_of: Option<PublicKey>,
+        lock_idle: impl FnOnce(PublicKey) -> Option<H>,
+        withdraw: impl FnOnce(PublicKey),
+    ) -> Result<CpairGrantOutcome, StoreError> {
         let allows = allows.into();
         let mut journal = match lock_roster_retirement_journal(self.data_dir()) {
             Ok(journal) => journal,
@@ -973,7 +1087,11 @@ impl FedStore {
                 ));
             }
         };
-        let granted = with_hello_pairing_transaction(self, |tx| {
+        let mut retirement = RetirementJournal::new(&mut journal);
+        let mut guard = None;
+        let mut replaced = None;
+        let mut renamed = false;
+        let grant = with_hello_pairing_transaction(self, |tx| {
             // The deadline is judged by the clock now, after the journal and
             // the write lock were taken, not by when the caller asked.
             let now = now.max(fed_core::time::now_ms());
@@ -1038,7 +1156,23 @@ impl FedStore {
             // A computer with our own id would be left out wherever this computer's others are
             // listed by id, so nobody would see that it's paired.
             let is_a_copy = own_machine_id == peer_machine_id;
-            if is_a_copy || machine_id_holder(tx, &hex, peer_machine_id.as_str())?.is_some() {
+            let holder = if is_a_copy {
+                None
+            } else if take_place_of.is_some() {
+                replacement_holder(tx, peer, peer_machine_id)?
+            } else {
+                machine_id_holder(tx, &hex, peer_machine_id.as_str())?
+                    .map(|_| CpairMachineHolder::Ineligible)
+            };
+            let has_holder = holder.is_some();
+            let replacement = match holder {
+                Some(CpairMachineHolder::Eligible(old, shown)) if Some(old) == take_place_of => {
+                    guard = lock_idle(old);
+                    guard.as_ref().map(|_| (old, shown))
+                }
+                _ => None,
+            };
+            if is_a_copy || (has_holder && replacement.is_none()) {
                 // Kept so that reading the window tells the two apart and finds the old device.
                 tx.execute(
                     "UPDATE cpair_windows SET own_machine_id = ?2, peer_machine_id = ?3
@@ -1051,6 +1185,10 @@ impl FedStore {
                 } else {
                     "another paired device has the computer's machine id"
                 }));
+            }
+            if take_place_of.is_some() && replacement.is_none() {
+                end_window(tx, &row, CpairState::Failed, "device_changed", now)?;
+                return Ok(Err("the pairing to replace is no longer there"));
             }
             // The row that this pairing replaces can still name the computer's
             // enrollment in a former account. The window opened for this very
@@ -1070,6 +1208,42 @@ impl FedStore {
                 end_window(tx, &row, CpairState::Failed, "device_changed", now)?;
                 return Ok(Err("the roster row changed since the window opened"));
             }
+            let end_detail = if let Some((old, shown)) = replacement {
+                // Every error from here must roll back, not just end the window:
+                // the old pairing and the grant are one SQLite transaction.
+                replaced = Some(old);
+                let (outcome, name_changed) = retire_roster_entry_tx(
+                    tx,
+                    &mut retirement,
+                    self.data_dir(),
+                    &old.to_hex(),
+                    None,
+                    false,
+                    true,
+                )
+                .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;
+                if outcome != RosterRetirementOutcome::Retired {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                renamed = name_changed;
+                cpair_audit(
+                    tx,
+                    &row,
+                    "replaced",
+                    Some(&format!(
+                        "{}: same machine ID; operator confirmed the replacement",
+                        shown.fingerprint
+                    )),
+                    now,
+                )?;
+                serde_json::to_string(&ReplacementGrant {
+                    confirmed_with: confirmed_with.into(),
+                    took_place_of: shown,
+                })
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?
+            } else {
+                confirmed_with.to_owned()
+            };
             let granted = roster_cli_compare_and_grant_tx(
                 tx,
                 &hex,
@@ -1080,10 +1254,13 @@ impl FedStore {
             )
             .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;
             if !granted {
+                if replaced.is_some() {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
                 end_window(tx, &row, CpairState::Failed, "device_changed", now)?;
                 return Ok(Err("the roster row changed since the window opened"));
             }
-            note_known_retirement_tx(tx, &mut journal, self.data_dir(), &hex)?;
+            note_known_retirement_tx(tx, retirement.file_mut(), self.data_dir(), &hex)?;
             tx.execute(
                 "UPDATE roster SET device_class = 'computer' WHERE peer_pubkey_hex = ?1",
                 [&hex],
@@ -1149,17 +1326,50 @@ impl FedStore {
                     id,
                     own_machine_id.as_str(),
                     peer_machine_id.as_str(),
-                    confirmed_with,
+                    end_detail,
                     sql_integer(now)?
                 ],
             )?;
             cpair_audit(tx, &row, "granted", Some(confirmed_with), now)?;
             super::introduce::paired_by_code_tx(tx, peer, now)?;
+            #[cfg(test)]
+            if replaced.is_some() && CRASH_REPLACEMENT_BEFORE_COMMIT.replace(false) {
+                panic!("crash after retirement append, before grant commit");
+            }
             Ok(Ok(confirmed))
         });
-        let granted = match granted {
+        if matches!(grant, Ok(Ok(_))) {
+            if let Some(old) = replaced {
+                withdraw(old);
+            }
+        }
+        drop(guard);
+        let started = retirement.into_started();
+        let granted = match grant {
             Ok(granted) => granted,
             Err(error) => {
+                if let Some((old, line)) = replaced.zip(started) {
+                    let old = old.to_hex();
+                    let repaired = self
+                        .store
+                        .with_conn(|conn| retirement_committed(conn, &old, &line))
+                        .and_then(|committed| {
+                            if !committed {
+                                append_locked_roster_retirement_journal(
+                                    &mut journal,
+                                    &RosterJournalEntry::Repair {
+                                        peer_pubkey_hex: old,
+                                        at_ms: now_unix_ms(),
+                                    },
+                                )?;
+                            }
+                            Ok(())
+                        });
+                    if let Err(failure) = repaired {
+                        tracing::warn!(target: "store", error = %failure,
+                            "could not settle the retirement of a computer pairing that failed");
+                    }
+                }
                 // The transaction rolled back, so the roster is unchanged.
                 // Fail the window for good in a transaction of its own.
                 let _ = self.cpair_end(id, Some(attempt), CpairState::Failed, "interrupted", now);
@@ -1169,6 +1379,9 @@ impl FedStore {
         match granted {
             Err(reason) => Ok(CpairGrantOutcome::Refused(reason)),
             Ok(confirmed) => {
+                if renamed {
+                    self.name_only_this_instance();
+                }
                 self.first_apps
                     .paired(peer, confirmed.filter(|_| allows.remote_pairing));
                 self.kept_yeses.paired(id, peer, confirmed);

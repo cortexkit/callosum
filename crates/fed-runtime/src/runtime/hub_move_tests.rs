@@ -209,14 +209,12 @@ impl PinnedHolds for Arc<Holds> {
         match reply {
             Ok(body) => request.decode_success(&body),
             Err(error) => Err(match error.code {
-                Some(code) => ProviderError::Refused {
-                    code,
-                    hold_until_ms: error
-                        .detail
-                        .as_ref()
-                        .and_then(|detail| detail["hold_until_ms"].as_i64()),
-                    retry_after_ms: None,
-                },
+                Some(code) => ProviderError::from(subc_client_rs::CallError::Module(
+                    serde_json::from_value(
+                        json!({"code": code, "message": "private", "detail": error.detail}),
+                    )
+                    .unwrap(),
+                )),
                 None => ProviderError::Unclear(None),
             }),
         }
@@ -2646,6 +2644,34 @@ async fn hub_move_targeted_settles_only_when_delivery_and_capability_allow_it() 
     );
     assert!(rig.store().hub_move_pending().unwrap().is_none());
 
+    for (code, detail, expected) in [
+        ("join_archived_agents_present", json!({"agents": [{"name": "linnet"}]}), "Restore the archived Fonso linnet on this computer before joining another group."),
+        ("join_archived_agents_present", json!({"agents": [{"name": "linnet"}, {"name": "wren"}]}), "Restore these archived Fonsos on this computer before joining another group: linnet and wren."),
+        ("join_archived_agents_present", json!({"agents": [{"name": "a"}, {"name": "b"}, {"name": "c"}, {"name": "d"}, {"name": "e"}, {"name": "f"}, {"name": "g"}, {"name": "h"}]}), "Restore these archived Fonsos on this computer before joining another group: a, b, c, d, e and 3 more."),
+        ("join_agent_archived_in_fleet", json!({"agents": [{"name": "linnet"}]}), "A Fonso of this computer is archived in the group you want to join: linnet. Restore it there first."),
+        ("join_agent_archived_in_fleet", json!({"agents": [{"name": "linnet"}, {"name": "wren"}]}), "These Fonsos of this computer are archived in the group you want to join: linnet and wren. Restore them there first."),
+    ] {
+        rig.holds.calls.lock().unwrap().clear();
+        rig.holds.script(move || Err(refusal(Some(code), detail)));
+        assert_plain(rig.yes_targeted(rig.to_peer()).await, code, expected);
+        rig.holds.assert_calls(&["hub.admit_move"], "the refusal settles its key");
+        assert!(rig.store().hub_move_pending().unwrap().is_none());
+        assert_eq!(rig.choice(), before);
+    }
+
+    rig.holds.calls.lock().unwrap().clear();
+    rig.holds
+        .script(|| Err(refusal(Some("join_agent_archived_in_fleet"), Value::Null)));
+    assert_plain(
+        rig.yes_targeted(rig.to_peer()).await,
+        "join_agent_archived_in_fleet",
+        "A Fonso of this computer is archived in the group you want to join. Restore it there first.",
+    );
+    rig.holds
+        .assert_calls(&["hub.admit_move"], "the refusal settles its key");
+    assert!(rig.store().hub_move_pending().unwrap().is_none());
+    assert_eq!(rig.choice(), before);
+
     let machine = "bc".repeat(16);
     rig.bind_peer_machine(&machine);
     assert_done(rig.yes_targeted(rig.to_peer()).await);
@@ -3148,7 +3174,7 @@ async fn hub_move_targeted_saves_the_installed_sessions_exact_pin() {
     let active = announcing_session(&rig, remote, &pin, 1).await;
     let sessions = rig.f.shared.health.hub_sessions();
     let mut slot = None;
-    sessions.install(peer, &mut slot, active);
+    assert!(sessions.install(peer, &mut slot, active, || true).is_none());
     rig.holds
         .script(|| Ok(json!({"result": {"admitted": true, "persistent": true}})));
     assert_done(rig.yes_targeted(rig.to_peer()).await);
@@ -3265,7 +3291,7 @@ async fn hub_rejoin_adopts_the_installed_choice_and_pin_without_publishing_a_loc
         let active = announcing_session_with(&rig, remote.clone(), &announcement).await;
         let sessions = rig.f.shared.health.hub_sessions();
         let mut slot = None;
-        sessions.install(peer, &mut slot, active);
+        assert!(sessions.install(peer, &mut slot, active, || true).is_none());
         let no_question = |_| async { panic!("a reader must not ask about a rejoin") };
         assert_eq!(
             error(
@@ -3422,17 +3448,21 @@ async fn hub_rejoin_rejects_missing_or_replaced_session_evidence_and_rolls_back_
         (announces_hub(OTHER, 5, &fingerprint, Some(&pin)), changed),
     ] {
         let session = announcing_session_with(&rig, remote.clone(), &announcement).await;
-        sessions.install(peer, &mut slot.lock().unwrap(), session);
+        assert!(sessions.install(peer, &mut slot.lock().unwrap(), session, || true).is_none());
         assert_changed(rig.ask_with_activation(rig.to_peer(), true, no_question).await, message);
         sessions.take(peer, &mut slot.lock().unwrap()).unwrap().task.abort();
     }
     let original = announcing_session_with(&rig, remote.clone(), &good).await;
     let replacement = announcing_session_with(&rig, remote.clone(), &good).await;
-    sessions.install(peer, &mut slot.lock().unwrap(), original);
+    assert!(sessions
+        .install(peer, &mut slot.lock().unwrap(), original, || true)
+        .is_none());
     let replace_in_question = |_| async {
         let mut slot = slot.lock().unwrap();
         sessions.take(peer, &mut slot).unwrap().task.abort();
-        sessions.install(peer, &mut slot, replacement);
+        assert!(sessions
+            .install(peer, &mut slot, replacement, || true)
+            .is_none());
         Ok(())
     };
     assert_changed(
@@ -3465,7 +3495,9 @@ async fn hub_rejoin_rejects_missing_or_replaced_session_evidence_and_rolls_back_
     assert_eq!(rig.f.runtime.hub_role().unwrap(), before);
 
     let session = announcing_session_with(&rig, remote, &good).await;
-    sessions.install(peer, &mut slot.lock().unwrap(), session);
+    assert!(sessions
+        .install(peer, &mut slot.lock().unwrap(), session, || true)
+        .is_none());
     rig.sql(
         "CREATE TRIGGER refuse_rejoin BEFORE DELETE ON hub_detachment
              BEGIN SELECT RAISE(ABORT, 'could not end detachment'); END;",
@@ -3555,7 +3587,7 @@ async fn hub_move_refinement_uses_winning_session_and_retries_saved_id_after_imp
     record(&winner);
     let sessions = rig.f.shared.health.hub_sessions();
     let mut slot = None;
-    sessions.install(peer, &mut slot, winner);
+    assert!(sessions.install(peer, &mut slot, winner, || true).is_none());
     tokio::time::timeout(SOON, sessions.installed_pin.notified())
         .await
         .unwrap();

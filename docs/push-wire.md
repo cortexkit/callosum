@@ -4023,9 +4023,9 @@ do not know:
 | --- | --- | --- |
 | `waiting_for_device` | `peer_still_paired` (optional) | Nothing to reach yet (dialer), or waiting to be dialed (acceptor) |
 | `connecting` | `peer_still_paired` (optional) | An attempt is under way; no code yet |
-| `code` | `code` (`"NNN NNN"`), `confirm_by_ms`, `also_pairs` | Compare this code; this operator must answer by `confirm_by_ms`, at first 120 s after the claim. After this operator's own yes, the same `code` comes once more with a later `confirm_by_ms`: the time that the other computer now has. Show that time; don't ask again |
-| `peer_confirmed` | `code`, `confirm_by_ms`, `also_pairs` | The other computer's operator said the codes match. `confirm_by_ms` starts anew then: this operator has 120 s from that yes |
-| `paired` (terminal) | `name`, `confirmed_with` (`"prompt"` or `"typed"`) | The local grant committed |
+| `code` | `code` (`"NNN NNN"`), `confirm_by_ms`, `also_pairs`, `takes_place_of` (optional) | Compare this code; this operator must answer by `confirm_by_ms`, at first 120 s after the claim. After this operator's own yes, the same `code` comes once more with a later `confirm_by_ms`: the time that the other computer now has. Show that time; don't ask again |
+| `peer_confirmed` | `code`, `confirm_by_ms`, `also_pairs`, `takes_place_of` (optional) | The other computer's operator said the codes match. `confirm_by_ms` starts anew then: this operator has 120 s from that yes |
+| `paired` (terminal) | `name`, `confirmed_with` (`"prompt"` or `"typed"`), `took_place_of` (optional) | The local grant committed |
 | `declined` (terminal) | `by` (`"here"` or `"peer"`) | An operator said the codes don't match |
 | `expired` (terminal) | `by` (`"here"` or `"peer"`) | The deadline passed, or the window was cancelled or replaced, here or on the other computer |
 | `failed` (terminal) | `reason`, `old_device` or `this_computer` (only with `machine_already_paired`) | See below |
@@ -4046,6 +4046,18 @@ are none. The other computer can't know these names yet: its own list has its ow
 other computers. Afterwards `missing_links` in `callosum.devices_read` says which
 pairs still wait, and for what.
 
+`takes_place_of: {name, fingerprint}` names an earlier pairing that the new one
+can replace. The name is safe to show and the fingerprint is 32 lowercase hex
+digits. It is offered only after the pairing frames are verified and only for
+another verified, paired computer with the same machine ID and no established
+session here, direct or relayed. A reconnect grace period alone does not count
+as a session. The watch sends the current state again if a connection changes
+whether replacement is available. Show the old name before asking if the codes
+match, and tell the person to decline if the new computer is a copy of one still
+in use. The old computer is left out of `also_pairs` while replacement is offered.
+`took_place_of` has the same shape and appears only if the committed grant ended
+that pairing. See [the v17 pairing samples](../test-vectors/computer-pairing-ops-v17-pretag/README.md).
+
 `reason` is exactly one of `commit_mismatch`, `protocol` (a frame refused
 under §3.8 Strictness, including an equal nonce), `device_changed` (the grant
 was refused because the pinned coordinates changed or the device is no longer
@@ -4054,7 +4066,9 @@ broke or timed out), `peer_failed` (the other computer's
 `fed_pairing_failed`, or the connection dropped mid-exchange),
 `interrupted` (the window was owned or consumed when this computer restarted
 or shut down, or a local store write failed after the claim; nothing reopens
-it), `grant_withdrawn` (the local grant committed, but the other computer
+it; a process crash after journaling the old retirement but before the replacement
+grant commits can leave neither pairing after restart, so pair again),
+`grant_withdrawn` (the local grant committed, but the other computer
 was unpaired, removed from the account or retired before its admission took effect; the
 other computer is sent `fed_pairing_failed`) and `machine_already_paired`.
 
@@ -4066,29 +4080,39 @@ disk of a computer, or a server image, that was made after CortexKit's first sta
 has the machine id of the original, and its vault, its message bus account and
 its place for backups as well. Such a copy can't be made a computer of its own.
 CortexKit has to be installed on a system that never had it, so make a server
-image before CortexKit's first start. Nothing here can tell the two cases apart,
-so callosum never removes the old device itself. Name both to the person: in the
-first case they unpair the old device and start again, in the second they must
-not, because the old device is another computer that works.
+image before CortexKit's first start. Nothing here can tell the two cases apart.
+Without explicit consent to replace the earlier pairing, or while that computer
+has an established session, the grant still refuses the collision.
 
 If the other computer has this computer's own machine id, one of the two is a copy of
 the other. The state then has `this_computer: true` and no `old_device`: there is
 nothing to unpair, and only a new installation of the copy helps. A reader that
 doesn't know the member shows `machine_already_paired` without a device.
 
-In every case the other computer is sent `fed_pairing_failed`. It has usually saved
+On this failure the other computer is sent `fed_pairing_failed`. It has usually saved
 its own half by then and shows `paired`; otherwise it shows `peer_failed`. In both
 cases its half has to be unpaired too before the next attempt.
 
 `callosum.pairing_computer_confirm` (mutate) takes `{"window_id": <integer>,
-"match": <boolean>, "allow_remote_pairing": <optional boolean>, "allow_introductions": <optional boolean>, "app": <optional object>}` and replies
+"match": <boolean>, "allow_remote_pairing": <optional boolean>, "allow_introductions": <optional boolean>, "take_place_of": <optional 32 lowercase hex>, "app": <optional object>}` and replies
 `{}`. With `app`, the installed Alfonso asks for the pairing and for itself with
 one question: see [One question for a computer and Alfonso](#one-question-for-a-computer-and-alfonso).
 `allow_remote_pairing` and `allow_introductions` default to `false`; with
 `match: false` they have no effect. The request is valid only while the window shows
 its code (`code` or `peer_confirmed`), once; otherwise `fed_pairing_not_pending`
 (or `fed_pairing_not_found` for an unknown id). `match: false` needs no
-prompt. `match: true` first asks the daemon's operator confirmation with kind
+prompt. With `match: true`, send `take_place_of` only if the person was shown the
+earlier pairing, using the fingerprint from `takes_place_of`. The service asks
+about that exact pairing, or asks about an ordinary pairing if the old entry is
+gone and no other device holds the ID. A malformed fingerprint or a fingerprint
+with `match: false` gets `fed_bad_request`. If a different or ineligible device
+holds the ID, or the named device now has a session, the reply is
+`fed_pairing_not_pending` without taking the answer or ending the window. Read
+the current watch state before asking again. The grant rechecks that the named
+device is still the paired, offline computer holding the machine ID; it ends
+the earlier pairing as an unpair and saves the new one in the same store
+transaction. The new pairing inherits none of the earlier permissions or settings.
+`match: true` first asks the daemon's operator confirmation with kind
 `enrollment`. The question is
 `Pair this computer with "<name>" (key <4 hex> <4 hex>)? Only if both computers show the code <NNN NNN>.`
 With `allow_remote_pairing: true` it is
@@ -4097,7 +4121,12 @@ With `allow_introductions: true` as well it is
 `Pair with "<name>" (key <4 hex> <4 hex>)? It may then add computers that share like it, and phones and Alfonso to use sign-ins and keys and confirm things here. Only if both show <NNN NNN>.`
 With `allow_introductions: true` alone it is
 `Pair this computer with "<name>" (key <4 hex> <4 hex>)? It may then add other computers here. They share like one you pair by hand. Only if both show <NNN NNN>.`
-If the question would exceed the daemon's 200-scalar limit, the name is shortened with an ellipsis; the key, the code and what the other computer may do stay whole. What a yes allows is what this question says,
+When replacing a pairing, the first question names the old computer with
+`and end the pairing with "<old>"` or the shorter `instead of "<old>"`. The
+permission sentences may use shorter wording with the same meaning. If the
+question would exceed the daemon's 200-scalar limit, the names are shortened
+with an ellipsis; the key, the code and what the other computer may do stay
+whole. What a yes allows is what this question says,
 whichever program sent the request: see
 [What `allow_remote_pairing` allows](#what-allow_remote_pairing-allows). Every yes also turns on the
 `automatic_shares` that `pairing_candidates_read` lists. The question has no room
@@ -4191,7 +4220,8 @@ With `allow_introductions: true` it is
 `Pair this computer and Alfonso with "<name>" (key <4 hex> <4 hex>)? Alfonso can use it and answer its confirmations. "<name>" may add computers here sharing like it. Only if both show <NNN NNN>.`
 and without an approval key `Alfonso can use it.` stands in the place of the longer
 sentence.
-Only the name is shortened to stay within 200 Unicode scalars. One question has
+For a replacement the question names the old pairing too, using the same
+200-Unicode-scalar limit. One question has
 no room for `allow_remote_pairing` as well, so that combination is always refused
 with `fed_bad_request`.
 
@@ -6069,7 +6099,8 @@ It never repeats the change by itself.
 | `fed_hub_confirmation_required` | the automatic choice isn't covered, including `after_pairing` for another computer while detached |
 | `hub_move_unavailable` | target-aware admission is unavailable: "Update Agents and Projects before changing the main computer." Nobody was asked or admitted. In reader-only mode, an unresolved null binding can also prevent another selection |
 | `hub_choice_changed` | the choice or role revision changed; or on rejoin the target's current session or announcement is missing, unsuitable or changed. `detail.fingerprint`, if present, is the effective main computer, so it names this computer while detached |
-| `join_archived_agents_present` | Agents and Projects refused a cross-fleet admission: "Restore the archived Fonsos on this computer before joining another group." |
+| `join_archived_agents_present` | Agents and Projects refused a cross-fleet admission because Fonsos are archived on this computer. The message names up to five when available and asks for them to be restored here; without names it says "Restore the archived Fonsos on this computer before joining another group." There is no `detail`. |
+| `join_agent_archived_in_fleet` | Agents and Projects refused a cross-fleet admission because Fonsos of this computer are archived in the group being joined. The message names up to five when available and asks for them to be restored there first; there is no `detail`. |
 | `agent_move_open` | a Fonso is moving; wait until it has arrived |
 | `backfill_incomplete` | this computer hasn't received everything from the present hub yet |
 | `hub_move_held` | Agents and Projects holds another change; its refusal can carry `detail.hold_until_ms`, also for `clear`. A `clear` that can't settle an earlier key or notification, would leave a binding unresolved, or gets a persistent admission is refused locally without detail |

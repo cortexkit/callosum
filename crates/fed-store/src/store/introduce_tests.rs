@@ -645,6 +645,201 @@ fn a_computer_with_this_computers_own_machine_id_is_refused() {
     );
 }
 
+fn computer_replacement_grant(
+    rig: &Rig,
+    window: &CpairWindow,
+    machine_id: &MachineId,
+    old: PublicKey,
+    idle: bool,
+    withdraw: impl FnOnce(PublicKey),
+) -> Result<CpairGrantOutcome, StoreError> {
+    rig.store().cpair_grant_replacing(
+        window.id,
+        window.generation,
+        "attempt",
+        window.target,
+        &machine(0x0f),
+        machine_id,
+        "prompt",
+        false,
+        now_unix_ms(),
+        Some((rig.own(), "New computer")),
+        None,
+        Some(old),
+        |_| idle.then_some(()),
+        withdraw,
+    )
+}
+
+#[test]
+fn cpair_replacement_rechecks_the_named_offline_pairing_and_audits_the_swap() {
+    let (old, next, other) = (key(0x0b), key(0x0d), key(0x0e));
+    let mid = machine(0xc0);
+    for (change, reason) in [
+        ("success", "prompt"),
+        ("key", MACHINE_ALREADY_PAIRED),
+        ("class", MACHINE_ALREADY_PAIRED),
+        ("trust", MACHINE_ALREADY_PAIRED),
+        ("not saved", MACHINE_ALREADY_PAIRED),
+        ("connected", MACHINE_ALREADY_PAIRED),
+        ("machine id", "device_changed"),
+        ("removed", "device_changed"),
+        ("off account", "device_changed"),
+    ] {
+        let rig = Rig::new(&[old, next, other]);
+        rig.pair_by_code(old, &mid, ALL);
+        let window = rig.code_window(next);
+        match change {
+            "class" => {
+                rig.sql(
+                    "UPDATE roster SET device_class = 'phone' WHERE peer_pubkey_hex = ?1",
+                    &[&old.to_hex()],
+                );
+            }
+            "trust" => {
+                rig.sql(
+                    "UPDATE roster SET provenance = 'local_revoked' WHERE peer_pubkey_hex = ?1",
+                    &[&old.to_hex()],
+                );
+            }
+            "not saved" => {
+                rig.sql(
+                    "DELETE FROM paired_devices WHERE public_key_hex = ?1",
+                    &[&old.to_hex()],
+                );
+            }
+            "machine id" => {
+                rig.sql(
+                    "UPDATE roster SET peer_machine_id = ?2 WHERE peer_pubkey_hex = ?1",
+                    &[&old.to_hex(), &machine(0xc1).as_str()],
+                );
+            }
+            "removed" => {
+                crate::store::rdv_cli_unpair_device(&rig.fixture.path, old).unwrap();
+            }
+            "off account" => {
+                rig.store().rdv_withdraw_registry_peer(next).unwrap();
+            }
+            _ => {}
+        }
+        let before = rig.store().roster_entry(old).unwrap();
+        let withdrawn = std::cell::Cell::new(None);
+        let result = computer_replacement_grant(
+            &rig,
+            &window,
+            &mid,
+            if change == "key" { other } else { old },
+            change != "connected",
+            |key| withdrawn.set(Some(key)),
+        )
+        .unwrap();
+        let ended = rig
+            .store()
+            .cpair_window(window.id, now_unix_ms())
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.end_detail.as_deref(), Some(reason), "{change}");
+        if change == "success" {
+            assert_eq!(result, CpairGrantOutcome::Granted);
+            assert_eq!(withdrawn.get(), Some(old));
+            assert_eq!(ended.old_device.unwrap().fingerprint, old.fingerprint());
+            assert!(rig.marked(old));
+            assert!(rig.store().roster_entry(old).unwrap().is_none());
+            assert!(rig.paired(next));
+            let audit = rusqlite::Connection::open(&rig.fixture.path).unwrap();
+            let detail: String = audit.query_row("SELECT detail FROM fed_audit WHERE tool = 'pair_computer' AND decision = 'replaced'", [], |row| row.get(0)).unwrap();
+            assert!(detail.contains(&old.fingerprint()) && detail.contains("same machine ID"));
+            let permission_rows: i64 = audit
+                .query_row("SELECT count(*) FROM remote_pair_permissions", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(permission_rows, 0, "permissions do not carry over");
+        } else {
+            assert!(matches!(result, CpairGrantOutcome::Refused(_)), "{change}");
+            assert_eq!(withdrawn.get(), None, "{change}");
+            assert_eq!(rig.store().roster_entry(old).unwrap(), before, "{change}");
+            assert!(!rig.paired(next), "{change}");
+        }
+    }
+}
+
+#[test]
+fn cpair_replacement_observed_rollback_and_crashes_replay_the_retirement_journal() {
+    let (old, next) = (key(0x0b), key(0x0d));
+    let mid = machine(0xc0);
+    for cut in ["rollback", "before commit", "after commit"] {
+        let mut rig = Rig::new(&[old, next]);
+        rig.pair_by_code(old, &mid, ALL);
+        let window = rig.code_window(next);
+        if cut == "rollback" {
+            rig.sql("CREATE TRIGGER refuse_grant BEFORE UPDATE OF state ON cpair_windows WHEN NEW.state = 'granted' BEGIN SELECT RAISE(ABORT, 'no grant'); END", &[]);
+            assert!(
+                computer_replacement_grant(&rig, &window, &mid, old, true, |_| panic!(
+                    "uncommitted retirement"
+                ))
+                .is_err()
+            );
+        } else {
+            crate::store::cpair::CRASH_REPLACEMENT_BEFORE_COMMIT.set(cut == "before commit");
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                computer_replacement_grant(&rig, &window, &mid, old, true, |_| {
+                    panic!("crash after commit")
+                })
+            }))
+            .is_err());
+        }
+        let descriptor = cortexkit_store::StorageDescriptor {
+            module_id: "qr-test".into(),
+            storage_namespace: "default".into(),
+            isolation: cortexkit_store::Isolation::Module,
+            backend: cortexkit_store::StorageBackend::Sqlite {
+                path: rig.fixture.path.to_string_lossy().into_owned(),
+            },
+        };
+        let own = rig.own();
+        // Release the writer lease without having the fixture remove the files.
+        let dir = std::mem::take(&mut rig.fixture.dir);
+        drop(rig);
+        let reopened = FedStore::open_for_serving(&descriptor).unwrap();
+        reopened.cpair_recover_after_restart(now_unix_ms()).unwrap();
+        assert_eq!(
+            reopened.roster_entry(old).unwrap().is_some(),
+            cut == "rollback",
+            "{cut}"
+        );
+        assert_eq!(
+            reopened.roster_entry(next).unwrap().is_some(),
+            cut == "after commit",
+            "{cut}"
+        );
+        let ended = reopened
+            .cpair_window(window.id, now_unix_ms())
+            .unwrap()
+            .unwrap();
+        if cut == "after commit" {
+            assert_eq!(ended.state, CpairState::Granted);
+            assert_eq!(ended.old_device.unwrap().fingerprint, old.fingerprint());
+        } else {
+            assert_eq!(ended.state, CpairState::Failed);
+            assert_eq!(ended.end_detail.as_deref(), Some("interrupted"));
+        }
+        if cut == "before commit" {
+            assert!(reopened
+                .cpair_replacement_holder(next, &mid)
+                .unwrap()
+                .is_none());
+            let retry = code_window_in(&reopened, own, next);
+            assert_eq!(
+                code_outcome_in(&reopened, own, &retry, &mid, PairingAllows::default()),
+                CpairGrantOutcome::Granted
+            );
+        }
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[test]
 fn a_share_that_was_switched_off_stays_off() {
     let (rig, _, c, at) = receiver();
