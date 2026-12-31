@@ -182,6 +182,16 @@ impl From<CliError> for OpenFailure {
     }
 }
 
+/// A refusal because of the account, with its cause.
+fn account_refused(sentence: &'static str) -> OpenFailure {
+    let cause = if sentence == crate::store::NOT_IN_ACCOUNT {
+        fed_core::causes::not_in_account()
+    } else {
+        fed_core::causes::device_list_missing()
+    };
+    OpenFailure::Refused(failure(sentence), Box::new(cause))
+}
+
 fn open_managed(
     store: &Path,
     class: &str,
@@ -203,6 +213,9 @@ fn open_managed(
     // A code is worth showing if there is at least one way to use it: an
     // address in it, or a relay pipe that the phone opens through the account.
     if hints.is_empty() && !relay_ready {
+        if let Some(refusal) = crate::store::qr_account_refusal(store).map_err(failure)? {
+            return Err(account_refused(refusal));
+        }
         return Err(OpenFailure::Refused(failure(
             "a phone can't reach this computer now: it has no local address that accepts connections, and it isn't connected to your account",
         ), Box::new(fed_core::causes::nobody_can_connect())));
@@ -227,18 +240,10 @@ fn open_managed(
         attest,
         now,
     )
-    .map_err(|error| {
-        use fed_core::causes;
-        let cause = match crate::store::qr_refusal_sentence(&error) {
-            Some(crate::store::NOT_IN_ACCOUNT) => Some(causes::not_in_account()),
-            Some(crate::store::NO_DEVICE_LIST) => Some(causes::device_list_missing()),
-            _ => None,
-        };
-        let error = store_failure(error);
-        match cause {
-            Some(cause) => OpenFailure::Refused(error, Box::new(cause)),
-            None => OpenFailure::Other(error),
-        }
+    .map_err(|error| match crate::store::qr_refusal_sentence(&error) {
+        Some(crate::store::NOT_IN_ACCOUNT) => account_refused(crate::store::NOT_IN_ACCOUNT),
+        Some(crate::store::NO_DEVICE_LIST) => account_refused(crate::store::NO_DEVICE_LIST),
+        _ => OpenFailure::Other(store_failure(error)),
     })?;
     Ok(OpenedWindow {
         window_id,
@@ -2284,6 +2289,12 @@ mod tests {
                 ("fed_target_unavailable", sentence)
             );
             assert_eq!(detail["causes"][0]["code"], cause);
+            // The same without any way to reach this computer: a person can do
+            // something about the account first.
+            assert!(matches!(
+                open_managed(&f.path, "phone", None, None, None, false),
+                Err(OpenFailure::Refused(error, _)) if error.message == sentence
+            ));
         }
     }
 

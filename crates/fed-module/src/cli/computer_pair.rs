@@ -4,8 +4,8 @@
 //! The ceremony itself runs inside the daemon (fed-wire §3.8): this command
 //! drives it through callosum's local management operations as the daemon's
 //! direct caller, exactly as the desktop app does. It opens a window for the
-//! named computer, prints the code, asks whether both computers show it and
-//! what the other computer may do here, and prints how the pairing ended.
+//! named computer, prints the code, asks whether both computers show it, and
+//! prints how the pairing ended. What the other computer may do here is asked first.
 
 use super::*;
 use std::future::Future;
@@ -127,16 +127,6 @@ fn choose(devices: &Value, wanted: &str) -> Result<(String, String), CliError> {
     }
 }
 
-/// The question that the person at the terminal answers next.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Question {
-    /// Whether both computers show the same code.
-    Match,
-    /// Whether the other computer may add the person's phones, Alfonso and
-    /// other computers.
-    AddDevices,
-}
-
 fn yes_or_no(typed: &str) -> Option<bool> {
     match typed.trim() {
         "y" | "Y" | "yes" => Some(true),
@@ -194,6 +184,12 @@ pub(crate) async fn pair_computer(
             automatic_shares.join(", ")
         )
     };
+    // This comes before the window opens: once the code is shown, the pairing
+    // expires after a while, and nobody should lose it over a second question.
+    let allow = match allow {
+        Some(allow) => allow,
+        None => may_add_devices(&name, answers, output).await.map_err(io)?,
+    };
     let opened = ops
         .call(
             "callosum.pairing_computer_open",
@@ -212,7 +208,7 @@ pub(crate) async fn pair_computer(
     // This computer's other computers. It introduces the new one to them.
     let mut others = Vec::new();
     let mut replacement: Option<(String, String)> = None;
-    let mut question = Some(Question::Match);
+    let mut open = true;
     // Closed input (Ctrl-D, or stdin read from nothing) yields no more lines;
     // reading it again would return at once, so stop asking and wait for the
     // ceremony's own outcome.
@@ -220,21 +216,14 @@ pub(crate) async fn pair_computer(
     loop {
         let event = tokio::select! {
             event = events.recv() => event,
-            typed = answers.next(), if asked && question.is_some() && input_open => {
+            typed = answers.next(), if asked && open && input_open => {
                 let answer = match &typed {
                     Some(typed) => yes_or_no(typed),
                     None => {
                         input_open = false;
-                        if question == Some(Question::Match) {
-                            writeln!(output, "\nNo answer can be read; waiting for the pairing to end.")
-                                .map_err(io)?;
-                            continue;
-                        }
-                        // The person has already said that the codes match, so
-                        // the pairing goes on without this permission.
-                        writeln!(output, "\nNo answer can be read, so {name} can't add devices here.")
+                        writeln!(output, "\nNo answer can be read; waiting for the pairing to end.")
                             .map_err(io)?;
-                        Some(false)
+                        continue;
                     }
                 };
                 let Some(yes) = answer else {
@@ -244,29 +233,13 @@ pub(crate) async fn pair_computer(
                 };
                 // Both answers go in one request: the person confirms it once,
                 // and that question names everything they allow.
-                let mut params = match (question, allow) {
-                    (Some(Question::Match), _) if !yes => {
-                        serde_json::json!({"window_id": window_id, "match": false})
-                    }
-                    (Some(Question::Match), None) => {
-                        question = Some(Question::AddDevices);
-                        write!(
-                            output,
-                            "Let \"{name}\" also add your phones, Alfonso and your other computers to this computer?{}\nYou need this to use this computer from Alfonso there, and to confirm things for it. [y/n]: ",
-                            comes_with_it(&name, &others, true),
-                        )
-                        .map_err(io)?;
-                        output.flush().map_err(io)?;
-                        continue;
-                    }
-                    (Some(Question::Match), Some(allow)) => serde_json::json!({
+                let mut params = if yes {
+                    serde_json::json!({
                         "window_id": window_id, "match": true, "allow_remote_pairing": allow,
                         "allow_introductions": allow
-                    }),
-                    (Some(Question::AddDevices) | None, _) => serde_json::json!({
-                        "window_id": window_id, "match": true, "allow_remote_pairing": yes,
-                        "allow_introductions": yes
-                    }),
+                    })
+                } else {
+                    serde_json::json!({"window_id": window_id, "match": false})
                 };
                 if params["match"] == true {
                     if let Some((_, fingerprint)) = &replacement {
@@ -274,14 +247,14 @@ pub(crate) async fn pair_computer(
                     }
                 }
                 let replaces = params.get("take_place_of").is_some();
-                question = None;
+                open = false;
                 if let Err(refusal) = ops
                     .call("callosum.pairing_computer_confirm", params)
                     .await
                 {
                     writeln!(output, "Your answer wasn't taken: {}", refusal.1).map_err(io)?;
                     if replaces && refusal.0 == "fed_pairing_not_pending" {
-                        question = Some(Question::Match);
+                        open = true;
                     }
                 }
                 continue;
@@ -320,7 +293,7 @@ pub(crate) async fn pair_computer(
             }
         }
         let mut replacement_changed = false;
-        if matches!(state.as_str(), "code" | "peer_confirmed") && question.is_some() {
+        if matches!(state.as_str(), "code" | "peer_confirmed") && open {
             let shown = event["takes_place_of"]["name"]
                 .as_str()
                 .zip(event["takes_place_of"]["fingerprint"].as_str())
@@ -349,7 +322,6 @@ pub(crate) async fn pair_computer(
                     writeln!(output, "\"{old}\" is already paired here and has the same computer ID. If you set that computer up again, this pairing takes its place. If it's a copy of a computer that you still use, answer that the codes don't match.").map_err(io)?;
                 }
                 replacement = shown;
-                question = Some(Question::Match);
                 asked = false;
             }
         }
@@ -370,7 +342,7 @@ pub(crate) async fn pair_computer(
                     "Code: {}\nCheck that the other computer shows the same code.{shares_after}{}{}",
                     event["code"].as_str().unwrap_or_default(),
                     also_pairs(&name, &others),
-                    comes_with_it(&name, &others, allow == Some(true)),
+                    comes_with_it(&name, &others, allow),
                 )
                 .map_err(io)?;
                 write!(output, "Do they match? [y/n]: ").map_err(io)?;
@@ -385,17 +357,13 @@ pub(crate) async fn pair_computer(
                         "Code: {}{shares_after}{}{}\nDo they match? [y/n]: ",
                         event["code"].as_str().unwrap_or_default(),
                         also_pairs(&name, &others),
-                        comes_with_it(&name, &others, allow == Some(true)),
+                        comes_with_it(&name, &others, allow),
                     )
                     .map_err(io)?;
                     output.flush().map_err(io)?;
-                } else if question == Some(Question::AddDevices) && input_open {
+                } else if open && input_open {
                     // The line above came between the question and its answer.
-                    write!(
-                        output,
-                        "Let \"{name}\" also add your phones, Alfonso and your other computers to this computer? [y/n]: "
-                    )
-                    .map_err(io)?;
+                    write!(output, "Do they match? [y/n]: ").map_err(io)?;
                     output.flush().map_err(io)?;
                 }
             }
@@ -523,6 +491,32 @@ pub(crate) async fn pair_computer(
             _ => {}
         }
     }
+}
+
+/// Ask whether the other computer may add the person's phones, Alfonso and other
+/// computers here. Without a readable answer it may not.
+async fn may_add_devices(
+    name: &str,
+    answers: &mut TypedLines,
+    output: &mut impl Write,
+) -> io::Result<bool> {
+    write!(
+        output,
+        "Let \"{name}\" also add your phones, Alfonso and your other computers to this computer?\nYou need this to use this computer from Alfonso there, and to confirm things for it. [y/n]: "
+    )?;
+    output.flush()?;
+    while let Some(typed) = answers.next().await {
+        if let Some(yes) = yes_or_no(&typed) {
+            return Ok(yes);
+        }
+        write!(output, "Type y or n: ")?;
+        output.flush()?;
+    }
+    writeln!(
+        output,
+        "\nNo answer can be read, so {name} can't add devices here."
+    )?;
+    Ok(false)
 }
 
 /// The names of these computers, safe to print.

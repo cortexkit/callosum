@@ -174,16 +174,16 @@ This command works through the local subc daemon, which must have synced the
 account's device list (enroll first, §3 "Enrolling a computer in the account").
 The name or fingerprint must identify exactly one available computer in that
 list; an ambiguous name lists the matches with fingerprint and platform. The
-command opens a pairing window for that computer and waits for the other
-computer to take part. It then shows a comparison code and asks
-`Do they match? [y/n]:`. Answer `y` only if the code matches the one on the
-other computer.
+command first asks whether the other computer may also add phones, Alfonso and
+other computers to this one. `--allow` and `--no-allow` answer this in advance. An
+unclear answer is asked again, and a closed input counts as a no. The question comes
+first because the pairing expires two minutes after the code is shown.
 
-After a `y`, the command asks whether the other computer may also add phones and
-Alfonso to this one. `--allow` and `--no-allow` answer this in advance. An unclear
-answer is asked again, and a closed input counts as a no to this question only. A
-no to the code skips the question. The command then sends both answers in one
-request, and the daemon asks once, naming everything that a yes allows.
+The command then opens a pairing window for that computer and waits for the other
+computer to take part. It shows a comparison code and asks `Do they match? [y/n]:`.
+Answer `y` only if the code matches the one on the other computer. The command sends
+both answers in one request, and the daemon asks once, naming everything that a yes
+allows.
 
 After a yes to both, the first desktop app that the other computer adds within ten
 minutes starts without the vault hold. The log line `added a desktop app without a
