@@ -416,7 +416,7 @@ fn installed_hub() -> Value {
 }
 
 fn link(hub: &str, generation: &str) -> Value {
-    json!({"linked":true,"generation":generation,"hub":{"id":hub}})
+    json!({"linked":true,"hub":{"id":hub,"generation":generation}})
 }
 
 #[tokio::test]
