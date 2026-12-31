@@ -102,7 +102,11 @@ impl Hub {
                 Work::TakeBack(_) => self
                     .cancel_at_service(&enrolled, &mut entry, &mut saved, cloud)
                     .await
-                    .map(drop),
+                    .map(|joined| {
+                        if entry.ended_ms.is_some() {
+                            live.end_observation(&entry.request, joined);
+                        }
+                    }),
                 Work::Introduce(approved) | Work::Linked(approved) => {
                     self.update_add(&mut entry, &mut saved, cloud, &approved)?;
                     if matches!(saved.work, Work::Introduce(_)) {
@@ -441,6 +445,9 @@ impl Hub {
         if add.is_some_and(|add| add.state == cloud::AddState::Joined) {
             return Err(refused("already_joined"));
         }
+        if let Some(add) = add {
+            live.observe(vec![add.clone()]);
+        }
         if let Some((_, saved)) = &journal {
             let row = saved.row.as_ref().ok_or_else(|| refused("over"))?;
             if row.in_account
@@ -502,13 +509,15 @@ impl Hub {
             .computer_add_take_back_journal(&entry, now_ms())
             .map_err(|_| failure())?;
         self.changed.notify_waiters();
-        if self
+        let joined = self
             .cancel_at_service(&enrolled, &mut entry, &mut saved, add)
-            .await?
-        {
+            .await?;
+        if entry.ended_ms.is_some() {
+            live.end_observation(request, joined);
+        }
+        if joined {
             return Err(refused("already_joined"));
         }
-        live.remote.remove(request);
         saved.row.ok_or_else(failure)
     }
 

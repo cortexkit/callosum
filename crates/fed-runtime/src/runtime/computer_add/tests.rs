@@ -91,6 +91,7 @@ struct Script {
     withhold: Option<u8>,
     ended: bool,
     challenge_error: Option<(u16, &'static str)>,
+    offered: Option<bool>,
 }
 
 impl Script {
@@ -119,6 +120,7 @@ impl Script {
                 withhold: None,
                 ended: false,
                 challenge_error: None,
+                offered: Some(true),
             },
             code,
         )
@@ -181,7 +183,11 @@ impl Script {
             .join(" ");
         let (label, response) = match route.as_str() {
             "GET /v1/device/record" => {
-                return Some((200, "CK-Account-Features: add-computer\r\n", json!({})))
+                return Some(match self.offered {
+                    Some(true) => (200, "CK-Account-Features: add-computer\r\n", json!({})),
+                    Some(false) => (200, "", json!({})),
+                    None => (503, "", json!({"error":"approval_unavailable"})),
+                });
             }
             "GET /v1/device/adds" => (
                 "list",
@@ -779,6 +785,19 @@ async fn cloud_challenge_refusals_do_not_ask_the_person() {
         assert!(rig.saved(&hub).unwrap().1.row.unwrap().step == Step::Asking);
     }
     rig.script.lock().unwrap().challenge_error = None;
+    let operator = hub
+        .confirm(
+            input(NetworkKind::Same),
+            std::future::pending(),
+            |_| async { Err(OperatorConfirmError::Declined) },
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(operator.outcome(), HandlerOutcome::ErrorWithDetail { code, .. } if code == "fed_operator_confirmation_refused")
+    );
+    assert!(rig.saved(&hub).unwrap().1.row.unwrap().step == Step::Asking);
     let accepted = hub
         .confirm(
             input(NetworkKind::Same),
@@ -788,4 +807,182 @@ async fn cloud_challenge_refusals_do_not_ask_the_person() {
         .await;
     assert!(test_result(accepted).step == Step::Deciding);
     hub.stop.cancel();
+}
+
+#[tokio::test]
+async fn unavailable_accounts_and_local_limits_do_not_start_the_exchange() {
+    let rig = Rig::start(false).await;
+    let hub = rig.hub();
+    let input = |code: &str| OpenParams { code: code.into() };
+    assert_eq!(
+        hub.open(input("not a code")).await.err().unwrap().reason(),
+        "code_unreadable"
+    );
+    let secrets = Arc::new(SecretSource::from_keypair(
+        rig.runtime.shared.keypair.clone(),
+        rig.fixture.store.clone(),
+    ));
+    let signed_out = Hub::start(rig.runtime.clone(), secrets, CancellationToken::new());
+    assert_eq!(
+        signed_out
+            .open(input(&rig.code))
+            .await
+            .err()
+            .unwrap()
+            .reason(),
+        "not_enrolled"
+    );
+    signed_out.stop.cancel();
+    for (offered, reason) in [(Some(false), "not_offered"), (None, "not_connected")] {
+        rig.script.lock().unwrap().offered = offered;
+        assert_eq!(
+            hub.open(input(&rig.code)).await.err().unwrap().reason(),
+            reason
+        );
+    }
+    rig.script.lock().unwrap().offered = Some(true);
+    for byte in 0..10 {
+        rig.fixture
+            .store
+            .computer_add_reserve_attempt([byte; 32], now_ms())
+            .unwrap();
+    }
+    assert_eq!(
+        hub.open(input(&rig.code)).await.err().unwrap().reason(),
+        "too_many_codes"
+    );
+    assert!(rig.saved(&hub).is_none());
+    assert!(rig.script.lock().unwrap().messages.is_empty());
+    rig.fixture
+        .store
+        .computer_add_attempt_answered([0; 32])
+        .unwrap();
+    assert!(rig.open(&hub).await.step == Step::Asking);
+    hub.stop.cancel();
+}
+
+#[tokio::test]
+async fn an_incompatible_or_ineligible_new_computer_never_gets_a_question() {
+    for reason in [
+        "update_here",
+        "update_there",
+        "this_computer",
+        "in_other_account",
+    ] {
+        let rig = Rig::start(false).await;
+        {
+            let mut script = rig.script.lock().unwrap();
+            match reason {
+                "update_here" | "update_there" => {
+                    let mut m0: Value = serde_json::from_slice(&script.m0).unwrap();
+                    m0["v"] = json!(if reason == "update_here" { 2 } else { 0 });
+                    script.m0 = serde_json::to_vec(&m0).unwrap();
+                }
+                "this_computer" => script.about.device_key = script.approver.clone(),
+                "in_other_account" => {
+                    script.about.member = Some(exchange::Membership {
+                        account: CHALLENGE.into(),
+                        enrollment_id: REQUEST.into(),
+                    })
+                }
+                _ => unreachable!(),
+            }
+        }
+        let hub = rig.hub();
+        let opened = hub
+            .open(OpenParams {
+                code: rig.code.clone(),
+            })
+            .await;
+        assert_eq!(opened.err().unwrap().reason(), reason);
+        assert!(rig
+            .saved(&hub)
+            .is_some_and(|(entry, saved)| entry.approval_body.is_none() && saved.row.is_none()));
+        hub.stop.cancel();
+    }
+    let rig = Rig::start(false).await;
+    let hub = rig.hub();
+    assert!(rig.open(&hub).await.step == Step::Asking);
+    hub.stop.cancel();
+}
+
+#[tokio::test]
+async fn restart_while_deciding_declines_instead_of_granting() {
+    let rig = Rig::start(false).await;
+    rig.script.lock().unwrap().withhold = Some(4);
+    let first = rig.hub();
+    rig.open(&first).await;
+    let deciding = first
+        .confirm(
+            input(NetworkKind::Same),
+            std::future::pending(),
+            |_| async { Ok(()) },
+        )
+        .await;
+    assert!(test_result(deciding).step == Step::Deciding);
+    wait_for(|| rig.script.lock().unwrap().messages.contains_key(&3)).await;
+    let busy = first
+        .open(OpenParams {
+            code: "8910 1112 1314".into(),
+        })
+        .await;
+    assert_eq!(busy.err().unwrap().reason(), "busy");
+    first.stop.cancel();
+    let second = rig.hub();
+    wait_for(|| rig.script.lock().unwrap().decline_count != 0).await;
+    assert_eq!(
+        rig.saved(&second).unwrap().1.row.unwrap().reason.as_deref(),
+        Some("interrupted")
+    );
+    assert!(rig.script.lock().unwrap().approve_bytes.is_empty());
+    let over = second
+        .confirm(
+            input(NetworkKind::Same),
+            std::future::pending(),
+            |_| async { panic!("interrupted additions cannot ask") },
+        )
+        .await;
+    assert_eq!(over.err().unwrap().reason(), "over");
+    second.stop.cancel();
+}
+
+#[tokio::test]
+async fn take_back_another_devices_addition_only_before_joining() {
+    let rig = Rig::start(false).await;
+    let another = DeviceKeypair::generate().unwrap().public().to_hex();
+    {
+        let mut script = rig.script.lock().unwrap();
+        let now = now_ms().to_string();
+        script.approved = Some(json!({
+            "request_id": REQUEST, "account": ACCOUNT, "device_id": script.about.device_key,
+            "name": script.about.name, "platform": "macos", "network": "same", "state": "ready",
+            "approved_at_ms": now, "works_at_ms": now,
+            "approved_by": { "device_id": another, "name": "Other computer" },
+        }));
+    }
+    let set_state =
+        |state: &str| rig.script.lock().unwrap().approved.as_mut().unwrap()["state"] = json!(state);
+    let first = rig.hub();
+    let open = test_result(first.read().await);
+    assert_eq!(open["adds"][0]["approved_by"]["this_computer"], false);
+    assert_eq!(open["adds"][0]["can_take_back"], true);
+    assert!(open["adds"][0].get("computers").is_none());
+
+    set_state("joined");
+    assert_eq!(
+        first.take_back(REQUEST).await.err().unwrap().reason(),
+        "already_joined"
+    );
+    assert!(rig.saved(&first).is_none());
+    set_state("ready");
+    assert!(test_result(first.take_back(REQUEST).await).step == Step::TakenBack);
+    assert_eq!(
+        test_result(first.read().await)["adds"][0]["step"],
+        "taken_back"
+    );
+    first.stop.cancel();
+
+    let second = rig.hub();
+    assert_eq!(test_result(second.read().await)["adds"], json!([]));
+    second.stop.cancel();
 }

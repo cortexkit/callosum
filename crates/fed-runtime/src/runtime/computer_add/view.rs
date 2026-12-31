@@ -8,6 +8,17 @@ pub(super) struct Seen {
 }
 
 impl Live {
+    pub fn end_observation(&mut self, request: &str, joined: bool) {
+        if let Some(seen) = self.remote.get_mut(request) {
+            seen.add.state = if joined {
+                cloud::AddState::Joined
+            } else {
+                cloud::AddState::Cancelled
+            };
+            seen.ended.get_or_insert_with(now_ms);
+        }
+    }
+
     pub fn observe(&mut self, adds: Vec<cloud::AddView>) {
         let now = now_ms();
         for add in adds {
@@ -243,6 +254,14 @@ impl Hub {
             let Some(mut row) = saved.row.take() else {
                 continue;
             };
+            // Cancelling another device's approval leaves a durable row so the
+            // service can finish it. Only show the end if this process saw it.
+            if entry.ended_ms.is_some()
+                && !row.approved_by.this_computer
+                && !live.remote.contains_key(&entry.request)
+            {
+                continue;
+            }
             match &saved.work {
                 Work::Introduce(approved) | Work::Linked(approved) => {
                     self.project_links(&mut row, approved)?;
