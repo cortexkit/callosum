@@ -25,7 +25,7 @@ pub const ACCEPT: &str = "callosum.join_new_accept";
 pub const STOP: &str = "callosum.join_new_stop";
 
 const CODE_LIFETIME: Duration = Duration::from_secs(600);
-const CONFIRM_TIMEOUT: Duration = Duration::from_secs(300);
+pub(super) const CONFIRM_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -258,6 +258,7 @@ where
     };
     let (code, m0) = NewComputer::start(&params.request).map_err(|_| over())?;
     let run = cortexkit_add_computer::run_of(&m0).map_err(|_| over())?;
+    join_leave::clear_receipt(context).await?;
     let deadline = tokio::time::Instant::now() + CODE_LIFETIME;
     let mut state = crate::lock_poison::lock(&context.new_computer_join);
     state.opening = None;
@@ -806,22 +807,7 @@ async fn accept(context: &Arc<Context>, value: Value) -> Result<Value, JoinError
 async fn stop(context: &Arc<Context>, value: Value) -> Result<Value, JoinError> {
     let params: StopParams = parameters(value)?;
     request_id(&params.request)?;
-    {
-        let mut state = crate::lock_poison::lock(&context.new_computer_join);
-        if state.opening.as_deref() == Some(&params.request)
-            || state
-                .active
-                .as_ref()
-                .is_some_and(|active| active.request == params.request)
-        {
-            state.generation = state.generation.wrapping_add(1);
-            state.opening = None;
-            state.active = None;
-            if let Some(expiry) = state.expiry.take() {
-                expiry.abort();
-            }
-        }
-    }
+    stop_exchange(context, Some(&params.request));
     if params.ended {
         let store = context.secrets.store();
         blocking(LocalStore, "end the add-computer approval", move || {
@@ -832,6 +818,24 @@ async fn stop(context: &Arc<Context>, value: Value) -> Result<Value, JoinError> 
         .await?;
     }
     Ok(json!({}))
+}
+
+pub(super) fn stop_exchange(context: &Context, request: Option<&str>) {
+    let mut state = crate::lock_poison::lock(&context.new_computer_join);
+    if request.is_none_or(|request| {
+        state.opening.as_deref() == Some(request)
+            || state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.request == request)
+    }) {
+        state.generation = state.generation.wrapping_add(1);
+        state.opening = None;
+        state.active = None;
+        if let Some(expiry) = state.expiry.take() {
+            expiry.abort();
+        }
+    }
 }
 
 pub(super) async fn saved(

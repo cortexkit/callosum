@@ -61,6 +61,25 @@ pub(super) fn owner(
     .optional()
 }
 
+impl FedStore {
+    /// Account ownership outlives sign-out. Do not select unrelated, locally paired devices.
+    pub fn account_roster_keys(&self, binding: &str) -> Result<Vec<PublicKey>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut query = conn.prepare_cached(
+                "SELECT peer_pubkey_hex FROM rdv_peer_accounts WHERE binding = ?1
+                 AND (peer_pubkey_hex IN (SELECT peer_pubkey_hex FROM roster)
+                      OR peer_pubkey_hex IN (SELECT public_key_hex FROM paired_devices))
+                 ORDER BY peer_pubkey_hex",
+            )?;
+            let rows = query.query_map([binding], |row| {
+                PublicKey::from_hex(&row.get::<_, String>(0)?)
+                    .map_err(|error| domain_error(StoreDomain::Rendezvous, &error.to_string()))
+            })?;
+            rows.collect()
+        })
+    }
+}
+
 fn set_owner(
     tx: &rusqlite::Transaction<'_>,
     peer_hex: &str,
