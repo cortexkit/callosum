@@ -13,6 +13,17 @@ use zeroize::Zeroizing;
 #[path = "exchange_samples_tests.rs"]
 mod samples_tests;
 
+#[cfg(test)]
+#[test]
+fn a_later_version_with_other_members_asks_for_an_update() {
+    let later = br#"{"v":2,"something":"new"}"#;
+    assert_eq!(run_of(later), Err(Error::Version));
+    assert_eq!(
+        run_of(br#"{"v":1,"something":"new"}"#),
+        Err(Error::Malformed)
+    );
+}
+
 use crate::{
     code::{self, CodeKind},
     cpace::{self, lv_cat, Isk, KeyShare, Share},
@@ -79,6 +90,17 @@ struct ReceiptBody {
     reason: Option<NotStoredReason>,
 }
 
+/// Read `m0` or `m1`. The version is judged first, because a later version may
+/// have other members, and that means an update and not a broken message.
+fn parse_versioned<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
+    #[derive(Deserialize)]
+    struct Version {
+        v: u64,
+    }
+    version(parse::<Version>(bytes, SHORT)?.v)?;
+    parse(bytes, SHORT)
+}
+
 struct ParsedM0 {
     run: [u8; 32],
     digits: Share,
@@ -87,8 +109,7 @@ struct ParsedM0 {
 
 impl ParsedM0 {
     fn read(bytes: &[u8]) -> Result<Self, Error> {
-        let m: M0 = parse(bytes, SHORT)?;
-        version(m.v)?;
+        let m: M0 = parse_versioned(bytes)?;
         let digits = fixed(&m.digits)?;
         let qr = fixed(&m.qr)?;
         check(digits != qr && cpace::valid(&digits) && cpace::valid(&qr))?;
@@ -255,8 +276,7 @@ impl NewComputer {
         m1: &[u8],
         about: &AboutNewComputer,
     ) -> Result<(AwaitDecision, Vec<u8>), AnswerError> {
-        let parsed: M1 = parse(m1, SHORT)?;
-        version(parsed.v)?;
+        let parsed: M1 = parse_versioned(m1)?;
         let peer = fixed(&parsed.share)?;
         let received: [u8; 64] = fixed(&parsed.tag)?;
         check(peer != self.digits_share.share && peer != self.qr_share.share)?;
