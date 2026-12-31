@@ -157,7 +157,7 @@ These forms hold here and in the statement:
 | `account` | `{"id","key_id","public_key"}`: the account and its signing key, as P has verified them. N refuses to join if the service names others |
 | `approver` | `{"device_key","ed25519","class","name"}`; `class` is `computer` or `phone`. A computer has to add `machine_id`, and a phone must not. Alfonso on a computer isn't an approver of its own: Connected Devices there is |
 | `proof` | optional, only from a phone: its proof of a release build, see below |
-| `computers` | up to 50 of `{"device_key","machine_id","name"}`: the computers that the question named, without the approver and without repeats of a key or a machine id. It can be empty. The values are the ones bound at P's own pairings, never ones from the account's list |
+| `computers` | up to 50 of `{"device_key","machine_id","name"}`: the computers that the question named, without the approver, without the entry in `replaces` and without repeats of a key or a machine id. It can be empty. The values are the ones bound at P's own pairings, never ones from the account's list |
 | `replaces` | optional: the `device_key` of an earlier entry of the same computer that this one replaces |
 | `effective_after_ms` | `0` or `600000`. The longer one if the service didn't say that both are on the same network |
 
