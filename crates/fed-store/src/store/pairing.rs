@@ -152,6 +152,23 @@ pub(super) fn own_enrollment_on_bound_list(
         .map(str::to_owned))
 }
 
+/// When this computer joined the account that is signed in now, by that account's own
+/// list. Not known before the first list.
+pub(super) fn joined_present_account_ms(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<Option<u64>> {
+    let Some(selected) = selected_binding(conn)? else {
+        return Ok(None);
+    };
+    Ok(enrollment::read_field(conn, OWN_LISTED_ENROLLMENT)?
+        .filter(|record| record["binding"] == selected)
+        .and_then(|record| {
+            record["enrollment_id"]
+                .as_str()
+                .and_then(fed_core::time::ulid_time_ms)
+        }))
+}
+
 pub(super) fn registry_row(
     tx: &rusqlite::Transaction<'_>,
     peer: PublicKey,

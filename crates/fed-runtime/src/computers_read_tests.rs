@@ -171,6 +171,7 @@ fn before_removals(cases: &[Value]) -> Vec<Value> {
 fn connected(_: PublicKey) -> Option<Connection> {
     Some(Connection {
         connected: true,
+        refuses_this_computer: false,
         last_seen_ms: Some(SEEN_MS),
     })
 }
@@ -178,6 +179,7 @@ fn connected(_: PublicKey) -> Option<Connection> {
 fn away(_: PublicKey) -> Option<Connection> {
     Some(Connection {
         connected: false,
+        refuses_this_computer: false,
         last_seen_ms: Some(SEEN_MS),
     })
 }
@@ -396,6 +398,7 @@ async fn computers_read_vectors_match_production() {
         // Not heard from since this computer's Callosum started.
         Some(Connection {
             connected: false,
+            refuses_this_computer: false,
             last_seen_ms: None,
         })
     })
@@ -509,11 +512,22 @@ async fn computers_read_vectors_match_production() {
         .as_bytes(),
     );
     cases.extend(enrollment_cases().await);
+    let published = std::fs::read(vectors.join("computers-read-v1.8/cases.json")).unwrap();
+    assert_eq!(
+        published,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({"version":1,"cases":cases})).unwrap()
+        )
+        .as_bytes(),
+        "every other reply keeps its bytes"
+    );
+    cases.extend(pair_again_cases().await);
     let generated = format!(
         "{}\n",
         serde_json::to_string_pretty(&json!({"version":1,"cases":cases})).unwrap()
     );
-    let path = vectors.join("computers-read-v1.8/cases.json");
+    let path = vectors.join("computers-read-v1.9/cases.json");
     if let Some(output) = std::env::var_os("WRITE_COMPUTERS_READ_VECTORS") {
         std::fs::write(output, generated).unwrap();
     } else {
@@ -885,6 +899,81 @@ async fn enrollment_cases() -> Vec<Value> {
     let after = observe("engram_removal_after_same_key_rejoins", &own_id).await;
     assert_eq!(after["reply"]["removed"], json!([]));
     cases.push(after);
+    cases
+}
+
+/// What Engram reads about computers whose pairing is over only on the other side.
+async fn pair_again_cases() -> Vec<Value> {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    let (returned_to, unpaired_there) = (key(2), key(3));
+    let id = |byte| MachineId::from_bytes([byte; 16]);
+    store.record_machine_id(&id(0x11)).unwrap();
+    fixture.seed(&[returned_to, unpaired_there]);
+    pair(&fixture, returned_to, Some(&id(0x22)), "computer", "Studio");
+    // This computer was removed from the account, and signs in to it again.
+    store
+        .record_sign_out_of_removed_computer("account-a", &json!({}), SEEN_MS, None)
+        .unwrap();
+    fixture.change_account("account-a", "11");
+    store
+        .qr_select_credential(Some(&fixture.credential), 0)
+        .unwrap();
+    fixture.seed(&[returned_to, unpaired_there]);
+    pair(
+        &fixture,
+        unpaired_there,
+        Some(&id(0x33)),
+        "computer",
+        "Laptop",
+    );
+
+    let engram = Principal::Reserved {
+        module_id: "engram".into(),
+    };
+    let laptop_refuses: fn(PublicKey) -> Option<Connection> = |peer| {
+        Some(Connection {
+            connected: false,
+            refuses_this_computer: peer == key(3),
+            last_seen_ms: None,
+        })
+    };
+    let mut cases = Vec::new();
+    for (name, connection, expected) in [
+        ("engram_pair_again", laptop_refuses, [true, true]),
+        (
+            "engram_pair_again_only_after_the_return",
+            away,
+            [true, false],
+        ),
+        (
+            "engram_connected_after_the_return",
+            connected,
+            [false, false],
+        ),
+    ] {
+        let value = request(json!({}));
+        let reply = response(
+            handle_value(
+                Arc::clone(store),
+                Some(&fixture.local),
+                Some(&engram),
+                &value,
+                connection,
+            )
+            .await,
+        );
+        let rows = reply["computers"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{name}");
+        for (row, expected) in rows.iter().zip(expected) {
+            assert_eq!(
+                row.get("pair_again"),
+                expected.then_some(&json!(true)),
+                "{name}: {row}"
+            );
+        }
+        cases.push(json!({"name":name,"caller":"reserved:engram","request":value,"reply":reply}));
+    }
     cases
 }
 

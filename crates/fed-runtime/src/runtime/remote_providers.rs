@@ -88,6 +88,7 @@ impl RendezvousRuntime {
             .contains_key(&peer.fingerprint());
         crate::computers_read::Connection {
             connected,
+            refuses_this_computer: self.shared.health.unpaired_there(peer),
             last_seen_ms: self.shared.health.peer_last_seen_ms(peer),
         }
     }

@@ -104,3 +104,53 @@ fn the_first_start_answers_once_for_the_devices_that_are_paired_already() {
     );
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn joins_that_a_former_account_reported_arent_new_in_the_present_one() {
+    let dir = temp_dir("join-notice-account");
+    let [own, stranger, moved_along, later] = devices();
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    // The first ten characters of the id are the time of this computer's own join.
+    let list = |account: &str, id: &str, devices: &[PublicKey]| {
+        let binding = sign_in_to(&store, account);
+        let rows: Vec<RdvAuthoritativeRegistryRow<'_>> = devices
+            .iter()
+            .chain([&own])
+            .map(|peer| (*peer, &[][..], Some(1), Some(id), false))
+            .collect();
+        store
+            .rdv_apply_authoritative_registry_snapshot_retaining(
+                &rows,
+                1,
+                &[],
+                &[],
+                binding.as_deref(),
+                &[],
+                Some(own),
+                Some(id),
+                None,
+                &Default::default(),
+            )
+            .unwrap();
+    };
+    let arrives = |at: &str, device: PublicKey| {
+        store
+            .rdv_insert_join_notice(at, device, "Phone", "ios", at, "")
+            .unwrap();
+    };
+    list("former", "00000000Z80000000000000000", &[stranger, moved_along]);
+    arrives("2000", stranger);
+    arrives("3000", moved_along);
+    assert_eq!(unanswered_joins(&dir), ["2000", "3000"]);
+
+    list("present", "00000004W80000000000000000", &[moved_along]);
+    assert_eq!(unanswered_joins(&dir), ["3000"]);
+    // The list doesn't name this one, perhaps because its row can't be read.
+    arrives("6000", later);
+    assert_eq!(unanswered_joins(&dir), ["3000", "6000"]);
+
+    list("former", "00000000Z80000000000000000", &[stranger]);
+    assert_eq!(unanswered_joins(&dir), ["2000", "3000", "6000"]);
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}

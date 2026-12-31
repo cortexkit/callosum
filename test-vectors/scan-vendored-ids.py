@@ -3571,6 +3571,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated computers-read-v1.8 vectors)",
         "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
+    "test-vectors/computers-read-v1.9/README.md": {
+        "sha256": "d57a84e9442743123f9b5c2c1ee293aec9e908326502b78acc6690619906708c",
+        "source_repo": "callosum (production-generated computers-read-v1.9 vectors)",
+        "source_path": "test-vectors/computers-read-v1.9/README.md",
+    },
+    "test-vectors/computers-read-v1.9/SHA256SUMS": {
+        "sha256": "b57751c0b434787fdf34564aa7d97f06d01cca2712bb1ffe23502c3a6ccbd51e",
+        "source_repo": "callosum (production-generated computers-read-v1.9 vectors)",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
+    },
+    "test-vectors/computers-read-v1.9/cases.json": {
+        "sha256": "b323cb9afb6bc546ba1515284e5c27fdfa2628b4325ca8c285d5fe1f75655feb",
+        "source_repo": "callosum (production-generated computers-read-v1.9 vectors)",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
+    },
     "test-vectors/tombstone-self-v1/README.md": {
         "sha256": "087356950586f998eefeeb9446ee9e0e51bb6aad32aa3dcabccdbef50ca6bbf1",
         "source_repo": "CLOUD (canonical tombstone-self-v1 bundle)",

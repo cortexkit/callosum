@@ -1993,6 +1993,9 @@ pub struct PairedComputer {
     pub paired_by_person: bool,
     pub introduced_by: Option<IntroducedBy>,
     pub same_account: Option<bool>,
+    /// The account lists it, but its pairing ended when this computer joined the account again.
+    /// A session with it that is up shows that the pairing still holds.
+    pub ended_by_return: bool,
 }
 
 pub struct PairedDeviceAccountState {
