@@ -790,7 +790,7 @@ impl FedStore {
             pairing::snapshot(tx, rows, names, binding, own.zip(own_enrollment_id))?;
             if pairing::binding_matches(tx, binding)? {
                 shared_permissions::note_device_list(tx, retained.is_empty())?;
-                approvals_woke = super::computer_approvals::note_fresh_list_tx(tx, binding)?;
+                approvals_woke = super::computer_approvals::any_waiting_conn(tx)?;
             }
             let own_name = own
                 .filter(|own| present.contains(own))

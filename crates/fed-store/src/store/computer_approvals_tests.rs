@@ -224,10 +224,10 @@ fn acceptance_and_time_are_independent_across_restart_and_clock_rollback() {
 }
 
 #[test]
-fn statements_wait_for_a_fresh_list_and_a_mark_requires_a_person() {
+fn statements_wait_for_the_computer_in_the_list_and_a_mark_requires_a_person() {
     let (peer, phone) = (key(0x45), key(0x46));
     let rig = Rig::new(&[]);
-    list(&rig, &[(peer, "macos", REQUEST), (phone, "ios", LATER)]);
+    list(&rig, &[(phone, "ios", LATER)]);
     let generation = paired_phone(&rig, phone);
     let pending = statement(&rig, 2, peer, phone, generation);
     let now = now_unix_ms();

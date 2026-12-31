@@ -188,7 +188,6 @@ struct Saved {
     approver_class: ApprovalDeviceClass,
     source: ApprovalSource,
     delay_ms: u64,
-    fresh_list: bool,
     pins: Option<(String, Pins)>,
     person_said_yes: bool,
     accepted: bool,
@@ -282,7 +281,6 @@ fn saved_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Saved> {
         approver_class: ApprovalDeviceClass::parse(&row.get::<_, String>("approver_class")?)?,
         source,
         delay_ms: unsigned_column(row, "delay_ms")?,
-        fresh_list: row.get("fresh_list")?,
         pins: match row.get("pinned_ed25519")? {
             None => None,
             Some(ed25519) => Some((
@@ -389,18 +387,15 @@ fn sweep_tx(tx: &rusqlite::Transaction<'_>, now: u64) -> rusqlite::Result<bool> 
     )? != 0)
 }
 
-pub(super) fn note_fresh_list_tx(
-    tx: &rusqlite::Transaction<'_>,
-    binding: Option<&str>,
-) -> rusqlite::Result<bool> {
-    // The write order, not a wall-clock timestamp, proves that this list came
-    // after the statement. A clock adjustment cannot make an old list fresh.
-    tx.execute(
-        "UPDATE computer_approvals SET fresh_list = 1 WHERE state = 'waiting'
-         AND source = 'statement' AND account_binding = ?1 AND fresh_list = 0",
-        [binding],
+/// Whether a new device list can let an approval go on. An older list can't
+/// name a computer that joined by an approval, because its enrollment id is the
+/// approved request's. So an approval may be decided by the list that is there.
+pub(super) fn any_waiting_conn(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM computer_approvals WHERE state = 'waiting')",
+        [],
+        |row| row.get(0),
     )
-    .map(|changed| changed != 0)
 }
 
 fn phone_can_approve(
@@ -581,9 +576,7 @@ fn checked_pins_tx(
     use ApprovalState::{Refused, Waiting};
     let device = &saved.device;
     let hex = device.key.to_hex();
-    if !pairing::bound(tx)?
-        || (matches!(saved.source, ApprovalSource::Statement { .. }) && !saved.fresh_list)
-    {
+    if !pairing::bound(tx)? {
         return Ok(Err(Waiting(Account)));
     }
     if pairing::selected_binding(tx)?.as_ref() != Some(&saved.account_binding) {

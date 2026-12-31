@@ -2865,7 +2865,6 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 delay_ms INTEGER NOT NULL,
                 effective_ms INTEGER NOT NULL,
                 expires_ms INTEGER NOT NULL,
-                fresh_list INTEGER NOT NULL DEFAULT 0,
                 pinned_ed25519 TEXT,
                 pinned_enrollment_id TEXT,
                 pinned_lineage TEXT,
@@ -2936,6 +2935,10 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
     HarmlessStep {
         version: FLEET_SEEN_SIGNER_SCHEMA,
         because: "Older programs name the columns they write and never change which container a row describes. If they insert a row, the signer is unknown until a newer program sees the signed container. The column explains status and changes no permission decision.",
+    },
+    HarmlessStep {
+        version: COMPUTER_APPROVALS_SCHEMA,
+        because: "Older programs ignore the approvals, so a computer that waits for one stays unpaired until a newer program runs again. The trigger ends an approval when an older program ends a pairing that it depends on. One that the account took back meanwhile can't be used, because its computer never joins. Their introductions get the column's default, which is what they are.",
     },
 ];
 
