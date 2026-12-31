@@ -3602,7 +3602,7 @@ The computer derives the caller from the session, not from parameters. A device
 is **current** if it is effectively verified, neither suspended nor removed, and
 not under a restore hold. A vault hold does not affect this surface.
 
-The six operations appear in an admitted session's catalog with the kinds below;
+The eight operations appear in an admitted session's catalog with the kinds below;
 the watch appears only when the session negotiated subscriptions. They are
 absent from other catalogs. A computer, app, development or unproven phone,
 simulator, or share session receives `fed_not_exposed`. An explicit profile
