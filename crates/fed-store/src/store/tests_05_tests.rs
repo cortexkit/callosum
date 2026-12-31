@@ -293,16 +293,15 @@
                 "cpair_grant_replacing",
                 // A pairing by QR code: a claimed window and the typed words.
                 "grant_window",
-                // An introduction (fed-wire 3.12): stored as accepted for a
-                // computer that is paired here, on the word of a computer that
-                // a person here allowed to introduce others, or on a person's
-                // yes to this very computer.
-                "introduction_commit",
                 // Remote pairing: a window confirmed by an allowed computer.
                 "remote_pair_grant",
                 // Its test-only form without any window, with the same gate as
                 // the typed pairing.
                 "roster_cli_compare_and_grant",
+                // An introduction (fed-wire 3.12): stored as accepted on the
+                // word of an allowed computer or on the person's yes, and
+                // rechecked in the same transaction before the grant.
+                "write_approved_computer_tx",
             ],
             "a new way to mint trust; read this test's comment before editing the list"
         );

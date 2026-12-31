@@ -3,8 +3,8 @@
 //! `introductions_made` belongs to the introducer: which two computers it
 //! introduces, and what each has reported. `introductions_received` belongs to
 //! each of the two: what it was asked and what it decided. The pairing itself
-//! is written by [`FedStore::introduction_commit`] alone, which checks
-//! everything again in the transaction that writes the trust.
+//! is written only after [`FedStore::introduction_commit`] checks everything
+//! again in the transaction that writes the trust.
 //!
 //! "Paired" here always means a pairing that works now, see
 //! [`working_computer`].
@@ -229,7 +229,10 @@ pub(super) fn mark_tx(
     Ok(())
 }
 
-fn clear_mark_tx(tx: &rusqlite::Transaction<'_>, device_hex: &str) -> rusqlite::Result<()> {
+pub(super) fn clear_mark_tx(
+    tx: &rusqlite::Transaction<'_>,
+    device_hex: &str,
+) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM introduction_marks WHERE device_key = ?1",
         [device_hex],
@@ -238,7 +241,7 @@ fn clear_mark_tx(tx: &rusqlite::Transaction<'_>, device_hex: &str) -> rusqlite::
 }
 
 /// Whether the computer needs a question. Marks that can't be read count as set.
-fn marked(conn: &rusqlite::Connection, device_hex: &str) -> bool {
+pub(super) fn marked(conn: &rusqlite::Connection, device_hex: &str) -> bool {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM introduction_marks WHERE device_key = ?1)",
         [device_hex],
@@ -721,20 +724,20 @@ fn running_conn(
 /// take days, so nothing here may change with the computer's addresses, as its
 /// supersession generation does.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Pins {
-    enrollment_id: Option<String>,
-    lineage: Option<String>,
-    roster_version: u64,
+pub(super) struct Pins {
+    pub enrollment_id: Option<String>,
+    pub lineage: Option<String>,
+    pub roster_version: u64,
 }
 
-struct AccountComputer {
-    name: String,
-    pins: Pins,
+pub(super) struct AccountComputer {
+    pub name: String,
+    pub pins: Pins,
 }
 
 /// The named computer in this computer's own signed device list. `None` if it
 /// isn't there, or isn't a computer.
-fn account_computer(
+pub(super) fn account_computer(
     conn: &rusqlite::Connection,
     key: PublicKey,
 ) -> rusqlite::Result<Option<AccountComputer>> {
@@ -885,7 +888,7 @@ fn set_state_tx(
 }
 
 /// Who has a machine id here already.
-enum MachineIdHolder {
+pub(super) enum MachineIdHolder {
     Nobody,
     /// This computer, or another pairing that works or that a person still has
     /// to confirm after a restore. No introduction takes it away.
@@ -894,7 +897,7 @@ enum MachineIdHolder {
     Dead(PublicKey),
 }
 
-fn machine_id_holder_state(
+pub(super) fn machine_id_holder_state(
     conn: &rusqlite::Connection,
     device: PublicKey,
     machine_id: &str,
@@ -1024,6 +1027,117 @@ fn decide_tx(tx: &rusqlite::Transaction<'_>, row: &mut Received) -> rusqlite::Re
     } else {
         State::Waiting(Waiting::Person)
     })
+}
+
+pub(super) struct ApprovedComputerGrant {
+    pub own: PublicKey,
+    pub device: PublicKey,
+    pub name: String,
+    pub machine_id: MachineId,
+    pub pins: Pins,
+    pub person_said_yes: bool,
+    pub introducer: PublicKey,
+    pub introducer_pairing_id: String,
+    pub introduction_id: [u8; 16],
+}
+
+/// Write an approved computer pairing. The caller must check the approval and
+/// any conflicting pairing in the same transaction before calling this.
+pub(super) fn write_approved_computer_tx(
+    tx: &rusqlite::Transaction<'_>,
+    journal: &mut std::fs::File,
+    data_dir: &Path,
+    grant: ApprovedComputerGrant,
+    introducer_name: impl FnOnce() -> rusqlite::Result<Option<String>>,
+) -> rusqlite::Result<bool> {
+    let hex = grant.device.to_hex();
+    // The grant clears the switches of an older pairing. A share that
+    // was switched off for this computer stays off all the same.
+    let switched_off = tx
+        .prepare(
+            "SELECT module, share FROM peer_sharing
+             WHERE peer_pubkey_hex = ?1 AND approval_kind = 'off'",
+        )?
+        .query_map([&hex], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // A pairing that is over can still name an enrollment in a former account.
+    let replaceable = super::roster::roster_entry_conn(tx, &hex)?.is_none()
+        || pairing::adopt_enrollment(
+            tx,
+            &hex,
+            grant.pins.roster_version,
+            grant.pins.lineage.as_deref(),
+        )?;
+    let granted = replaceable
+        && roster_cli_compare_and_grant_tx(
+            tx,
+            &hex,
+            grant.pins.lineage.as_deref(),
+            grant.pins.roster_version,
+            Some(&grant.machine_id),
+            grant.person_said_yes,
+        )
+        .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;
+    if !granted {
+        return Ok(false);
+    }
+    note_known_retirement_tx(tx, journal, data_dir, &hex)?;
+    tx.execute(
+        "UPDATE roster SET device_class = 'computer' WHERE peer_pubkey_hex = ?1",
+        [&hex],
+    )?;
+    sharing::enable_paired_automatic_shares_tx(tx, &hex)?;
+    for (module, share) in switched_off {
+        tx.execute(
+            "INSERT INTO peer_sharing (peer_pubkey_hex, module, share,
+                 approved_operations, approved_digest, approval_kind)
+             VALUES (?1, ?2, ?3, '[]', ?4, 'off')
+             ON CONFLICT(peer_pubkey_hex, module, share) DO UPDATE SET
+                 approved_operations = excluded.approved_operations,
+                 approved_digest = excluded.approved_digest,
+                 approval_kind = excluded.approval_kind",
+            rusqlite::params![
+                hex,
+                module,
+                share,
+                crate::sharing::operation_digest(&BTreeSet::new())
+            ],
+        )?;
+    }
+    super::paired_devices::record_paired_device(
+        tx,
+        grant.own,
+        PairedDevice {
+            public_key: grant.device,
+            name: grant.name,
+            address: None,
+            bind_session: String::new(),
+            permission_group: None,
+        },
+    )
+    .map_err(|error| match error {
+        rusqlite::Error::SqliteFailure(..) => error,
+        // Any other error can quote the names or keys of paired devices.
+        _ => rusqlite::Error::InvalidParameterName(
+            "the saved paired devices can't take the new one".into(),
+        ),
+    })?;
+    tx.execute(
+        "INSERT OR REPLACE INTO introduced_computers (peer_pubkey_hex, pairing_generation,
+             introducer_key, introducer_pairing_id, introducer_name, introduction_id)
+         SELECT peer_pubkey_hex, ceremony_counter, ?2, ?3, ?4, ?5
+         FROM roster WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![
+            hex,
+            grant.introducer.to_hex(),
+            grant.introducer_pairing_id,
+            introducer_name()?,
+            hex::encode(grant.introduction_id)
+        ],
+    )?;
+    Ok(true)
 }
 
 impl FedStore {
@@ -1288,7 +1402,6 @@ impl FedStore {
             ) else {
                 return Err(rusqlite::Error::InvalidQuery);
             };
-            let hex = row.device.to_hex();
             let replaced = match machine_id_holder_state(tx, row.device, &row.machine_id)? {
                 MachineIdHolder::Dead(old) => {
                     let old_hex = old.to_hex();
@@ -1314,37 +1427,23 @@ impl FedStore {
                 }
                 _ => None,
             };
-            // The grant clears the switches of an older pairing. A share that
-            // was switched off for this computer stays off all the same.
-            let switched_off = tx
-                .prepare(
-                    "SELECT module, share FROM peer_sharing
-                     WHERE peer_pubkey_hex = ?1 AND approval_kind = 'off'",
-                )?
-                .query_map([&hex], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            // The decision above accepted only a computer without a row, or one
-            // whose pairing is over. Such a row can still name the computer's
-            // enrollment in a former account.
-            let replaceable = super::roster::roster_entry_conn(tx, &hex)?.is_none()
-                || pairing::adopt_enrollment(
-                    tx,
-                    &hex,
-                    pins.roster_version,
-                    pins.lineage.as_deref(),
-                )?;
-            let granted = replaceable
-                && roster_cli_compare_and_grant_tx(
-                    tx,
-                    &hex,
-                    pins.lineage.as_deref(),
-                    pins.roster_version,
-                    Some(&machine_id),
-                    row.person_said_yes,
-                )
-                .map_err(sql)?;
+            let granted = write_approved_computer_tx(
+                tx,
+                &mut journal,
+                self.data_dir(),
+                ApprovedComputerGrant {
+                    own,
+                    device: row.device,
+                    name: found.name,
+                    machine_id,
+                    pins,
+                    person_said_yes: row.person_said_yes,
+                    introducer: at.introducer,
+                    introducer_pairing_id: pairing_id(self.incarnation(), at.generation),
+                    introduction_id: at.id,
+                },
+                || super::paired_devices::paired_device_name_conn(tx, at.introducer),
+            )?;
             if !granted {
                 set_state_tx(tx, &mut row, State::Refused(Refused::Changed), now)?;
                 return Ok(Commit {
@@ -1352,63 +1451,6 @@ impl FedStore {
                     ..only(row.state)
                 });
             }
-            note_known_retirement_tx(tx, &mut journal, self.data_dir(), &hex)?;
-            tx.execute(
-                "UPDATE roster SET device_class = 'computer' WHERE peer_pubkey_hex = ?1",
-                [&hex],
-            )?;
-            sharing::enable_paired_automatic_shares_tx(tx, &hex)?;
-            for (module, share) in switched_off {
-                tx.execute(
-                    "INSERT INTO peer_sharing (peer_pubkey_hex, module, share,
-                         approved_operations, approved_digest, approval_kind)
-                     VALUES (?1, ?2, ?3, '[]', ?4, 'off')
-                     ON CONFLICT(peer_pubkey_hex, module, share) DO UPDATE SET
-                         approved_operations = excluded.approved_operations,
-                         approved_digest = excluded.approved_digest,
-                         approval_kind = excluded.approval_kind",
-                    rusqlite::params![
-                        hex,
-                        module,
-                        share,
-                        crate::sharing::operation_digest(&BTreeSet::new())
-                    ],
-                )?;
-            }
-            super::paired_devices::record_paired_device(
-                tx,
-                own,
-                PairedDevice {
-                    public_key: row.device,
-                    name: found.name,
-                    address: None,
-                    bind_session: String::new(),
-                    permission_group: None,
-                },
-            )
-            .map_err(|error| match error {
-                rusqlite::Error::SqliteFailure(..) => error,
-                // Any other error can quote the names or keys of paired
-                // devices, and the caller logs the text.
-                _ => rusqlite::Error::InvalidParameterName(
-                    "the saved paired devices can't take the new one".into(),
-                ),
-            })?;
-            let introducer_name =
-                super::paired_devices::paired_device_name_conn(tx, at.introducer)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO introduced_computers (peer_pubkey_hex, pairing_generation,
-                     introducer_key, introducer_pairing_id, introducer_name, introduction_id)
-                 SELECT peer_pubkey_hex, ceremony_counter, ?2, ?3, ?4, ?5
-                 FROM roster WHERE peer_pubkey_hex = ?1",
-                rusqlite::params![
-                    hex,
-                    at.introducer.to_hex(),
-                    pairing_id(self.incarnation(), at.generation),
-                    introducer_name,
-                    hex::encode(at.id)
-                ],
-            )?;
             set_state_tx(tx, &mut row, State::Paired, now)?;
             received_device_paired_tx(tx, row.device)?;
             Ok(Commit {
