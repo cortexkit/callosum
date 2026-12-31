@@ -61,8 +61,8 @@ pub use pairing::{qr_cli_confirm_managed, qr_cli_open_managed, QrConfirmation};
 mod cpair;
 pub use cpair::CpairHold;
 pub use cpair::{
-    CpairGrantOutcome, CpairOpenRefusal, CpairState, CpairWindow, OldDevice, PairingAllows,
-    GRANT_WITHDRAWN, MACHINE_ALREADY_PAIRED,
+    CpairGrantOutcome, CpairMachineHolder, CpairOpenRefusal, CpairState, CpairWindow, OldDevice,
+    PairingAllows, GRANT_WITHDRAWN, MACHINE_ALREADY_PAIRED,
 };
 
 #[path = "store/own_app_key.rs"]
