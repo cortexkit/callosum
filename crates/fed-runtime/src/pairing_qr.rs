@@ -2298,6 +2298,81 @@ mod tests {
         }
     }
 
+    /// Pins `test-vectors/pairing-qr-open-refusals-v1-pretag/cases.json`: why no
+    /// code could be made. No refusal leaves an open window behind. Regenerate
+    /// with `WRITE_PAIRING_QR_OPEN_REFUSALS`.
+    #[tokio::test]
+    async fn pairing_qr_open_refusal_vectors_match_handlers() {
+        let request =
+            json!({"method":crate::PAIRING_QR_OPEN_OPERATION, "params":{"class":"phone"}});
+        let mut cases = Vec::new();
+        for (id, broken, address, cause) in [
+            (
+                "not-in-account",
+                "DELETE FROM qr_account_snapshot; DELETE FROM qr_credential_selector",
+                Some("192.168.1.20:43123"),
+                Some("not_in_account"),
+            ),
+            (
+                "device-list-missing",
+                "DELETE FROM qr_account_snapshot",
+                Some("192.168.1.20:43123"),
+                Some("device_list_missing"),
+            ),
+            ("nobody-can-connect", "", None, Some("nobody_can_connect")),
+            (
+                "any-other-failure",
+                "CREATE TRIGGER refuse BEFORE INSERT ON qr_pairing_windows \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                Some("192.168.1.20:43123"),
+                Some("pairing_failed"),
+            ),
+            ("still-starting", "", None, None),
+        ] {
+            let f = Fixture::new();
+            rusqlite::Connection::open(&f.path)
+                .unwrap()
+                .execute_batch(broken)
+                .unwrap();
+            let outcome = if cause.is_some() {
+                service_at(&f, address, Default::default())
+                    .open(Some(&Principal::Direct), &request)
+                    .await
+            } else {
+                not_ready()
+            };
+            let error = match outcome {
+                HandlerOutcome::Error { code, message } => json!({"code":code, "message":message}),
+                HandlerOutcome::ErrorWithDetail {
+                    code,
+                    message,
+                    detail,
+                } => json!({"code":code, "message":message, "detail":detail}),
+                other => panic!("{id}: {other:?}"),
+            };
+            assert_eq!(
+                error["detail"]["causes"][0]["code"].as_str(),
+                cause,
+                "{id}: {error}"
+            );
+            assert!(
+                f.store.qr_trial_window(now_ms()).unwrap().is_none(),
+                "{id} left a window open"
+            );
+            cases.push(json!({"id":id, "request":request, "outcome":{"error":error}}));
+        }
+        let generated = serde_json::to_string_pretty(&json!({"cases":cases})).unwrap() + "\n";
+        if let Some(path) = std::env::var_os("WRITE_PAIRING_QR_OPEN_REFUSALS") {
+            std::fs::write(path, generated).unwrap();
+        } else {
+            let path = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../test-vectors/pairing-qr-open-refusals-v1-pretag/cases.json"
+            );
+            assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
+        }
+    }
+
     #[tokio::test]
     async fn pairing_qr_open_ops_vectors_match_handlers() {
         let f = Fixture::new();
