@@ -35,7 +35,7 @@ N draws two independent secrets for each request: eight decimal digits (each val
 
 Neither secret is ever sent, logged or stored. Only the finder goes to the service.
 
-A request lives at most ten minutes. Its first `m1` uses it up, whether that is right or
+A code lives at most ten minutes. Its first `m1` uses it up, whether that is right or
 wrong, for both secrets. N then needs a new request with new secrets. A restart ends
 the request as well.
 
@@ -97,6 +97,16 @@ before it: `m0, m1` for `m2`; `m0, m1, m2` for `m3`; `m0, m1, m2, m3` for `m4`.
 7. Only after a valid `m4` with `stored: true` does P approve N at the service and hand out
    statements (§5). Without one, P approves nothing.
 
+P takes `m4` only within 60 seconds after it sent `m3`, and not after a restart. Otherwise
+it ends the request at the service. It approves at the service while the request lives, and
+repeats that with the same bytes.
+
+An approval that N has stored outlives the code. It ends when the service says that P
+declined or that the request ended without an approval, when somebody takes the approval
+back, or 24 hours after the time from which N may join. While one is undecided, N shows no
+new code; it says that it waits for P. N joins no account for which it has no stored
+approval.
+
 No side sends anything twice with other content. A repeated request at the service
 carries the same bytes.
 
@@ -134,7 +144,7 @@ These forms hold here and in the statement:
 | `machine_id` | 32 lowercase hex characters |
 | `name` | what the computer calls itself. It's the other side's word: show it as text and never as proof |
 | `platform` | `macos`, `windows` or `linux` |
-| `account` | optional: the account id of the account that it is in already |
+| `member` | optional: `{"account","enrollment_id"}` if it is in an account already: the account id, and its id in the account's signed device list. The exchange then only connects it with other computers |
 
 **`m3`, the decision.** `{"decision":"no"}`, or:
 
@@ -178,9 +188,11 @@ The statement is canonical JSON (RFC 8785) with exactly these members:
     "device_key": "<64 hex>",
     "ed25519": "<64 hex>",
     "machine_id": "<32 hex>",
-    "machine_key": "<64 hex>"
+    "machine_key": "<64 hex>",
+    "name": "Test Mac"
   },
   "effective_after_ms": 600000,
+  "enrollment_id": "01J…",
   "expires_at_ms": 1798999999000,
   "for": [
     {"device_key": "<64 hex>", "pairing_id": "<pairing id of the phone there>"}
@@ -188,15 +200,20 @@ The statement is canonical JSON (RFC 8785) with exactly these members:
   "issued_at_ms": 1798740799000,
   "request": "01J…",
   "run": "<64 hex>",
-  "v": "ck-add-computer/v1"
+  "v": "ck-add-computer-statement/v1"
 }
 ```
 
 - `for` has 1 to 50 entries, in ascending order of `device_key`, without repeats. Each is one
   of the `computers` in `m3`.
 - `replaces`, 64 hex characters, is there only if `m3` has it.
-- `request` is the request's id. The new computer's row in the account's signed device list
-  has it as its `enrollment_id`, so a receiver can tell this membership from a later one.
+- `enrollment_id` is the new computer's id in the account's signed device list. For a
+  computer that joins by this exchange, that's the request's id. For one with `member` in
+  `m2` it's the id given there. A receiver uses it to tell this membership from a later one.
+- `name` is the name from `m2`, as the person saw it.
+- A receiver takes a statement for the first time only before `expires_at_ms`, and refuses
+  one whose `issued_at_ms` is more than five minutes ahead of its own clock. What follows
+  from a statement that it has taken no longer depends on that time.
 - Times are Unix milliseconds. `expires_at_ms` is later than
   `issued_at_ms` by 1 to 604,800,000 (seven days).
 - The phone signs the UTF-8 bytes with ECDSA P-256 and SHA-256, with the approval key that the
