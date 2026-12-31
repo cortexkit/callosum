@@ -549,8 +549,8 @@
     },
     "bus_not_linked_to_remote": {
       "error": {
-        "code": "join_report_changed",
-        "message": "This computer could not confirm the same join and hubs. Try again."
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
       },
       "operation": "callosum.hub_leave",
       "params": {},
@@ -2030,6 +2030,33 @@
         }
       }
     },
+    "hub_not_ready_before_question": {
+      "error": {
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
+      },
+      "hub_status_reply": {
+        "hub": null,
+        "linked": false,
+        "state": "not_set_up"
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        }
+      ]
+    },
     "installed_hub_changed_after_commit": {
       "error": {
         "code": "hub_leave_pending",
@@ -2046,8 +2073,8 @@
     },
     "installed_hub_disagrees_with_preview": {
       "error": {
-        "code": "join_report_changed",
-        "message": "This computer could not confirm the same join and hubs. Try again."
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
       },
       "operation": "callosum.hub_leave",
       "params": {},
@@ -3020,8 +3047,8 @@
     },
     "remote_generation_disagrees_with_bus": {
       "error": {
-        "code": "join_report_changed",
-        "message": "This computer could not confirm the same join and hubs. Try again."
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
       },
       "operation": "callosum.hub_leave",
       "params": {},
@@ -3042,8 +3069,8 @@
     },
     "remote_pin_disagrees_with_bus": {
       "error": {
-        "code": "join_report_changed",
-        "message": "This computer could not confirm the same join and hubs. Try again."
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
       },
       "operation": "callosum.hub_leave",
       "params": {},
@@ -3064,8 +3091,8 @@
     },
     "remote_pin_disagrees_with_preview": {
       "error": {
-        "code": "join_report_changed",
-        "message": "This computer could not confirm the same join and hubs. Try again."
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
       },
       "operation": "callosum.hub_leave",
       "params": {},
@@ -3086,8 +3113,8 @@
     },
     "remote_pin_missing": {
       "error": {
-        "code": "join_report_changed",
-        "message": "This computer could not confirm the same join and hubs. Try again."
+        "code": "hub_not_ready",
+        "message": "The hubs needed to cancel this join are not ready. Try again."
       },
       "operation": "callosum.hub_leave",
       "params": {},
@@ -3121,6 +3148,73 @@
       },
       "operation": "callosum.hub_leave",
       "params": {}
+    },
+    "target_unreachable_without_fleet_id": {
+      "hub_status_reply": {
+        "hub": {
+          "generation": "1",
+          "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "linked": false,
+        "state": "unreachable"
+      },
+      "leave_preview_reply": {
+        "result": {
+          "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "join_id": "cccccccccccccccccccccccccccccccc"
+        }
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_prepare",
+          "params": {
+            "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "request_key": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "ckbus.hub_status",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_finalize",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "reservation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        }
+      ],
+      "reply": {}
     },
     "unauthorized_caller": {
       "caller": null,

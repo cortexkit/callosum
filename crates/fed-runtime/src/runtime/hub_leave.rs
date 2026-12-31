@@ -216,13 +216,16 @@ async fn before_question(
         Err(why) => return Err(before_intent(Program::Ento, why)),
     };
     let HubLeaveTargetRead::Remote(target) = target else {
-        return Err(report_changed());
+        return Err(unproved_before_question("target_pin_unavailable"));
     };
-    if !matches_upstream(&target, &status)
-        || preview.hub_id != target.pin.spki_sha256
-        || preview.installed_hub_id != own.hub_id
-    {
-        return Err(report_changed());
+    if !matches_upstream(&target, &status) {
+        return Err(unproved_before_question("bus_hub_mismatch"));
+    }
+    if preview.hub_id != target.pin.spki_sha256 {
+        return Err(unproved_before_question("preview_hub_mismatch"));
+    }
+    if preview.installed_hub_id != own.hub_id {
+        return Err(unproved_before_question("preview_installed_hub_mismatch"));
     }
     Ok(BeforeQuestion::Ask(Box::new(Proof {
         target,
@@ -233,8 +236,7 @@ async fn before_question(
 }
 
 fn matches_upstream(target: &HubLeaveTarget, status: &HubStatus) -> bool {
-    status.linked
-        && status.hub_id.as_deref() == Some(&target.pin.spki_sha256)
+    status.hub_id.as_deref() == Some(&target.pin.spki_sha256)
         && status.generation.as_deref() == Some(&target.generation.to_string())
 }
 
@@ -265,7 +267,7 @@ async fn prepare(
     let intent = HubLeaveIntent {
         request_key: format!("{:032x}", rand::random::<u128>()),
         join_id: proof.preview.join_id.clone(),
-        fleet_id: proof.preview.fleet_id.clone(),
+        fleet_id: proof.preview.fleet_id.clone().unwrap_or_default(),
         own_hub_id: proof.own.hub_id,
         own_generation: proof.own.generation,
         target: proof.target,
@@ -683,6 +685,12 @@ fn not_ready() -> HandlerOutcome {
         "hub_not_ready",
         "The hubs needed to cancel this join are not ready. Try again.",
     )
+}
+
+fn unproved_before_question(code: &'static str) -> HandlerOutcome {
+    tracing::info!(target: "runtime", code = %code,
+        "an unfinished join isn't cancelled yet: the hub proof did not match");
+    not_ready()
 }
 
 fn report_changed() -> HandlerOutcome {
