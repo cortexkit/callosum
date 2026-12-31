@@ -117,6 +117,23 @@ impl GrantPublisher {
 }
 
 impl RendezvousRuntime {
+    /// Evaluate saved approvals using the same installed-session fence as a
+    /// pairing by code. The store holds it through replacement and commit.
+    pub(crate) fn evaluate_computer_approvals(&self) -> Result<(), cortexkit_store::StoreError> {
+        let sessions = self.health().hub_sessions();
+        self.shared.store.computer_approvals_evaluate(
+            self.shared.keypair.public(),
+            fed_core::time::now_ms,
+            || {
+                self.shared
+                    .live_settings()
+                    .map(|settings| settings.access.access_changes_from.allows_widening(false))
+            },
+            |peer| sessions.lock_idle(peer),
+            |peer| self.fence_replaced_computer(peer),
+        )
+    }
+
     /// Close cached admission before releasing the installed-session fence.
     /// Normal roster reconciliation still owns removal and its notifications.
     pub(crate) fn fence_replaced_computer(&self, peer: PublicKey) {

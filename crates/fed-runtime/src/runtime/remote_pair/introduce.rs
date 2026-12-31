@@ -544,18 +544,29 @@ impl RemotePairHub {
     /// wait for the next time if nothing happens before.
     async fn introduction_pass(self: &Arc<Self>) -> Duration {
         let store = Arc::clone(&self.store);
+        let runtime = self.grant_publisher.runtime();
         let read = run_blocking("introductions", move || {
             let now = fed_core::time::now_ms();
+            let mut next_approval = None;
+            if let Some(runtime) = runtime {
+                // A failed row stays waiting and is retried on the next pass.
+                let _ = runtime.evaluate_computer_approvals();
+                next_approval = store
+                    .computer_approvals_next_effective_ms(now)
+                    .ok()
+                    .flatten();
+            }
             store.introductions_sweep(now)?;
             Ok::<_, cortexkit_store::StoreError>((
                 store.introduction_links()?,
                 store.introductions_made(now)?,
                 store.introduction_machine_ids()?,
                 store.introductions_evaluate(now)?,
+                next_approval,
             ))
         })
         .await;
-        let (computers, made, machine_ids, received) = match read {
+        let (computers, made, machine_ids, received, next_approval) = match read {
             Ok(Ok(read)) => read,
             Ok(Err(error)) => {
                 tracing::warn!(target: "runtime", %error, "could not read the introductions");
@@ -625,14 +636,20 @@ impl RemotePairHub {
         }
         let sent = futures_util::future::join_all(queues).await;
         self.start_question().await;
-        if sent.contains(&false) {
-            return SEND_RETRY;
-        }
         let live = self.introductions.lock();
         let next = live.ask_after.values().min().copied();
-        next.map_or(PASS_INTERVAL, |at| {
-            at.saturating_duration_since(Instant::now())
-                .clamp(Duration::from_millis(100), PASS_INTERVAL)
+        let introductions = if sent.contains(&false) {
+            SEND_RETRY
+        } else {
+            next.map_or(PASS_INTERVAL, |at| {
+                at.saturating_duration_since(Instant::now())
+                    .clamp(Duration::from_millis(100), PASS_INTERVAL)
+            })
+        };
+        next_approval.map_or(introductions, |at| {
+            introductions.min(Duration::from_millis(
+                at.saturating_sub(fed_core::time::now_ms()),
+            ))
         })
     }
 

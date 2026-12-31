@@ -2838,6 +2838,57 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         version: FLEET_SEEN_SIGNER_SCHEMA,
         statements: "ALTER TABLE fleet_containers_seen ADD COLUMN signer_fingerprint TEXT;",
     },
+    Migration {
+        version: COMPUTER_APPROVALS_SCHEMA,
+        statements: "
+            ALTER TABLE introduced_computers ADD COLUMN introducer_kind TEXT NOT NULL DEFAULT 'computer'
+                CHECK (introducer_kind IN ('computer', 'phone', 'approval'));
+            CREATE TABLE computer_approvals (
+                approval_id TEXT NOT NULL,
+                device_key TEXT NOT NULL,
+                device_class TEXT NOT NULL CHECK (device_class IN ('computer', 'phone')),
+                ed25519 TEXT,
+                machine_key TEXT,
+                machine_id TEXT,
+                name TEXT NOT NULL,
+                run TEXT NOT NULL,
+                account_binding TEXT NOT NULL,
+                request TEXT,
+                enrollment_id TEXT,
+                approver_key TEXT NOT NULL,
+                approver_name TEXT NOT NULL,
+                approver_class TEXT NOT NULL CHECK (approver_class IN ('computer', 'phone')),
+                approver_generation INTEGER,
+                source TEXT NOT NULL CHECK (source IN ('exchange_new', 'exchange_approver', 'statement')),
+                replaces TEXT,
+                received_ms INTEGER NOT NULL,
+                delay_ms INTEGER NOT NULL,
+                effective_ms INTEGER NOT NULL,
+                expires_ms INTEGER NOT NULL,
+                fresh_list INTEGER NOT NULL DEFAULT 0,
+                pinned_ed25519 TEXT,
+                pinned_enrollment_id TEXT,
+                pinned_lineage TEXT,
+                pinned_roster_version INTEGER,
+                proof_kind TEXT,
+                proof_key BLOB,
+                person_said_yes INTEGER NOT NULL DEFAULT 0,
+                accepted_ms INTEGER,
+                state TEXT NOT NULL DEFAULT 'waiting' CHECK (state IN ('waiting', 'granted', 'refused')),
+                reason TEXT,
+                ended_ms INTEGER,
+                PRIMARY KEY (approval_id, device_key)
+            );
+            CREATE INDEX computer_approvals_waiting ON computer_approvals(effective_ms)
+                WHERE state = 'waiting';
+            CREATE TRIGGER computer_approvals_roster_delete AFTER DELETE ON roster BEGIN
+                UPDATE computer_approvals SET state = 'refused', reason = 'ended',
+                    ended_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+                WHERE state = 'waiting' AND (device_key = OLD.peer_pubkey_hex
+                    OR (approver_class = 'phone' AND approver_key = OLD.peer_pubkey_hex));
+            END;
+        ",
+    },
 ];
 
 /// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store
