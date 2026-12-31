@@ -1409,7 +1409,7 @@ Three callers receive additional members:
 | --- | --- | --- |
 | `reserved:claustrum` | `connected`, `last_seen_ms` | — |
 | `reserved:entorhinal` | `verified_by_person`, `introduced_by` | — |
-| `reserved:engram` | `verified_by_person`, `introduced_by`, `same_account`, `connected`, `last_seen_ms` | Optional `self.enrollment_id` and the `removed` array below |
+| `reserved:engram` | `verified_by_person`, `introduced_by`, `same_account`, `connected`, `last_seen_ms`, `pair_again` | Optional `self.enrollment_id` and the `removed` array below |
 
 `verified_by_person` is always present for the last two. It is true only for a
 locally verified pairing with a recorded ceremony; a migrated trust bit or an
@@ -1448,6 +1448,15 @@ stored, so after a restart it's missing for a computer that hasn't connected
 again. Both are omitted while Callosum is still starting its peer connections.
 Other callers' replies are unchanged.
 
+`"pair_again":true` says that the pairing is over for the other computer, although
+it's still saved here. The two can't connect until they are paired again, so don't
+ask the person to turn that computer on. There are two reasons for it. This computer
+was removed from the account and joined it again, which ends its pairings with the
+account's other computers. Or the other computer has unpaired this one and said so
+when this one last tried to connect; that isn't stored, so after a restart the member
+comes back only with the next try. A missing member says nothing: Callosum before
+0.1.15 never sends it, and a computer that is off can't say that it unpaired this one.
+
 **Removed computers.** The reply for `reserved:engram` also has
 `"removed":[{"machine_id":"…","fingerprint":"…","removal_id":"…","removed_at_ms":0}]`,
 sorted by fingerprint: the computers that were taken out of the account. It's
@@ -1483,7 +1492,7 @@ leaves it out. The `machine_ids` filter applies to it too.
   takes a computer off a list of its own does so only if the computer was put on
   that list before `removed_at_ms`, and acts on each `removal_id` once.
 
-See `test-vectors/computers-read-v1.8/` for samples.
+See `test-vectors/computers-read-v1.9/` for samples.
 
 ## Paired device names by fingerprint: `callosum.device_names`
 
@@ -7662,6 +7671,7 @@ the test-vector set that publishes them.
 | `join-cancel-v1` | `callosum.join_cancel` takes an optional `enrollment_id` and then stops only the join saved under it. Without the member nothing changed. |
 | `computers-read-v1.6` | The reply of `callosum.computers_read` for `reserved:engram` has the new member `removed`: the computers that were taken out of the account, with the time. Every other reply keeps its bytes. |
 | `computers-read-v1.7` | Only `reserved:engram` can see the optional boolean `self` on `removed` rows. It is omitted unless the signed tombstone establishes the origin. Removal IDs and previous replies are unchanged. |
+| `computers-read-v1.9` | Only `reserved:engram` can see the optional `"pair_again":true` on `computers` rows: the pairing is over for the other computer, and the two have to be paired again. Every other reply keeps its bytes. |
 | `computers-read-v1.8` | Only `reserved:engram` can see the optional string `enrollment_id` on `self` and on `removed` rows, to distinguish a removed registration from a later registration of the same key. Every other reply keeps its bytes. |
 | `computers-read-v1.5` | The rows of `callosum.computers_read` for `reserved:claustrum` have `connected` and `last_seen_ms`, with the same meaning as for `reserved:engram`. Every other reply keeps its bytes. |
 | `computers-read-v1.4` | The rows of `callosum.computers_read` for `reserved:engram` have the optional member `introduced_by`: the computer whose introduction made the pairing. `verified_by_person` is `false` for such a computer. Two more modules may call it: `reserved:plexus` gets names and ids, and `reserved:entorhinal` gets those with `verified_by_person` and `introduced_by`. Every other reply keeps its bytes. |

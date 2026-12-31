@@ -70,6 +70,9 @@ struct Computer {
     same_account: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     connected: Option<bool>,
+    /// The pairing is over for the other computer, so waiting for it is no use.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pair_again: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_seen_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,6 +82,8 @@ struct Computer {
 /// What this process knows about a paired computer's connection.
 pub struct Connection {
     pub connected: bool,
+    /// It said that this computer isn't paired with it any more.
+    pub refuses_this_computer: bool,
     /// When this process last heard from the computer. None until it has: the
     /// time isn't stored, so a restart forgets it.
     pub last_seen_ms: Option<u64>,
@@ -166,6 +171,7 @@ pub async fn handle_value(
             introduced_by: None,
             same_account: None,
             connected: None,
+            pair_again: false,
             last_seen_ms: None,
             enrollment_id: snapshot.own_enrollment_id,
         },
@@ -219,6 +225,10 @@ fn read_computers(
                 introduced_by: peer.introduced_by.filter(|_| pairing),
                 same_account: peer.same_account,
                 connected: connection.as_ref().map(|live| live.connected),
+                pair_again: everything
+                    && connection.as_ref().is_some_and(|live| {
+                        !live.connected && (peer.ended_by_return || live.refuses_this_computer)
+                    }),
                 last_seen_ms: connection.and_then(|live| live.last_seen_ms),
                 enrollment_id: None,
             }

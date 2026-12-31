@@ -521,6 +521,11 @@ impl FedStore {
             let mut paired = Vec::new();
             let mut paired_ids = std::collections::HashSet::new();
             let mut introduced = super::introduce::introduced_computers_conn(&tx)?;
+            let ended_by_return = if account_for.is_some() {
+                super::cpair::computers_ended_by_own_rejoin(&tx)?
+            } else {
+                Default::default()
+            };
             for device in paired_devices_snapshot_conn(&tx)? {
                 if device.tombstoned
                     || !device.entry.effective_verified()
@@ -536,6 +541,14 @@ impl FedStore {
                     continue;
                 }
                 let introduced_by = introduced.remove(device.key.as_bytes());
+                let same_account = if bound {
+                    account_fact(
+                        super::pairing::live_device_on_bound_list(&tx, device.key)
+                            .map(|member| member.is_some()),
+                    )
+                } else {
+                    None
+                };
                 paired.push(PairedComputer {
                     key: device.key,
                     machine_id,
@@ -545,14 +558,10 @@ impl FedStore {
                         && device.ceremony_counter > 0
                         && introduced_by.is_none(),
                     introduced_by,
-                    same_account: if bound {
-                        account_fact(
-                            super::pairing::live_device_on_bound_list(&tx, device.key)
-                                .map(|member| member.is_some()),
-                        )
-                    } else {
-                        None
-                    },
+                    same_account,
+                    // A computer outside the account didn't see this one's removal.
+                    ended_by_return: same_account == Some(true)
+                        && ended_by_return.contains(&device.key.to_hex()),
                 });
             }
             let mut removed = Vec::new();
