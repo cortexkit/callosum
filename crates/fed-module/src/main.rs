@@ -1328,6 +1328,25 @@ async fn run_module(
                 keypair.public(),
             ));
     }
+    if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
+        let (db, store, own) = (PathBuf::from(path), Arc::clone(&store), keypair.public());
+        match run_blocking("keep the own hub", move || {
+            start_anew::keep_own_hub(&db, &store, own)
+        })
+        .await
+        {
+            Ok(Ok(true)) => {
+                tracing::info!(target: "callosum", "this computer is its own hub again, as before it started anew");
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(target: "callosum", %error, "could not check whether this computer was its own hub before it started anew");
+            }
+            Err(error) => {
+                tracing::warn!(target: "callosum", %error, "could not check whether this computer was its own hub before it started anew");
+            }
+        }
+    }
     let roster_store = Arc::clone(&store);
     let roster_class = Arc::new(move |key| {
         roster_store

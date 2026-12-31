@@ -804,6 +804,61 @@ pub(super) async fn finish_marked(
     }
 }
 
+/// The kept folder that was made last. Its name carries the day and, from the second one of
+/// that day on, a number.
+fn latest_kept_folder(dir: &Path) -> io::Result<Option<PathBuf>> {
+    let mut latest = None;
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str().filter(|name| valid_folder_name(name)) else {
+            continue;
+        };
+        let (day, number) = name.split_at("before-".len() + 10);
+        let number = number.strip_prefix('-').map_or(Ok(1), str::parse::<u64>);
+        let Ok(number) = number else { continue };
+        latest = latest.max(Some((day.to_owned(), number, name.to_owned())));
+    }
+    Ok(latest.map(|(_, _, name)| dir.join(name)))
+}
+
+/// Make this computer its own hub again if it was that before it started anew.
+///
+/// The hub's data belong to the computer and stay where they are, but the choice was in the
+/// store that is now in the kept folder. Without a choice the message server doesn't start,
+/// and nothing else asks for one. This runs at every start, so that a computer that started
+/// anew with an earlier version gets its hub back, too. A computer that used another
+/// computer's hub follows it again only after the two are paired.
+pub(super) fn keep_own_hub(
+    db: &Path,
+    store: &fed_module::store::FedStore,
+    own: fed_core::identity::PublicKey,
+) -> Result<bool, String> {
+    if store
+        .hub_read()
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let (Some(dir), Some(name)) = (db.parent(), db.file_name()) else {
+        return Ok(false);
+    };
+    let Some(kept) = latest_kept_folder(dir).map_err(|error| error.to_string())? else {
+        return Ok(false);
+    };
+    let kept = kept.join(name);
+    if !exists(&kept).map_err(|error| error.to_string())?
+        || !fed_module::store::kept_store_was_own_hub(&kept).map_err(|error| error.to_string())?
+    {
+        return Ok(false);
+    }
+    // Does nothing if this computer has had any choice or paired computer since.
+    store
+        .hub_set_self_unconfirmed_in_account(own)
+        .map(|choice| choice == Some(fed_base::hub::UnconfirmedSelfChoice::FirstChoice))
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 #[path = "start_anew_tests.rs"]
 mod tests;

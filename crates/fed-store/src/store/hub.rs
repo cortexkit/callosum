@@ -31,33 +31,56 @@ pub(super) fn read(conn: &rusqlite::Connection) -> rusqlite::Result<Option<HubAn
 pub fn hub_cli_chosen_fingerprint(path: &Path) -> Result<Option<String>, StoreError> {
     let conn = pairing_cli::open_daemon_migrated_store_read_only(path)?;
     let snapshot = conn.unchecked_transaction().map_err(hub_cli_read_error)?;
-    if !table_has_column(&snapshot, "hub", "fingerprint")? {
+    chosen_fingerprint(&snapshot)
+}
+
+/// Whether a store that isn't in use any more made its own computer the hub.
+pub fn kept_store_was_own_hub(path: &Path) -> Result<bool, StoreError> {
+    let conn = pairing_cli::open_daemon_migrated_store_read_only(path)?;
+    let snapshot = conn.unchecked_transaction().map_err(hub_cli_read_error)?;
+    let Some(chosen) = chosen_fingerprint(&snapshot)? else {
+        return Ok(false);
+    };
+    let has_key = snapshot
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM fed_identity WHERE id = 0 AND public_key_hex IS NOT NULL)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(hub_cli_read_error)?;
+    Ok(has_key && own_fingerprint(&snapshot).map_err(hub_cli_read_error)? == chosen)
+}
+
+fn own_fingerprint(conn: &rusqlite::Connection) -> rusqlite::Result<String> {
+    conn.query_row(
+        "SELECT public_key_hex FROM fed_identity WHERE id = 0",
+        [],
+        |row| {
+            let hex: String = row.get(0)?;
+            let key = PublicKey::from_hex(&hex).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            Ok(key.fingerprint())
+        },
+    )
+}
+
+fn chosen_fingerprint(snapshot: &rusqlite::Connection) -> Result<Option<String>, StoreError> {
+    if !table_has_column(snapshot, "hub", "fingerprint")? {
         return Ok(None);
     }
-    if !table_exists(&snapshot, "hub_local_state").map_err(hub_cli_read_error)? {
-        return read(&snapshot)
+    if !table_exists(snapshot, "hub_local_state").map_err(hub_cli_read_error)? {
+        return read(snapshot)
             .map(|hub| hub.and_then(|hub| hub.choice.fingerprint))
             .map_err(hub_cli_read_error);
     }
-    hub_local::read_effective(&snapshot, || {
-        snapshot.query_row(
-            "SELECT public_key_hex FROM fed_identity WHERE id = 0",
-            [],
-            |row| {
-                let hex: String = row.get(0)?;
-                let key = PublicKey::from_hex(&hex).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    )
-                })?;
-                Ok(key.fingerprint())
-            },
-        )
-    })
-    .map(|role| role.fingerprint().map(str::to_owned))
-    .map_err(hub_cli_read_error)
+    hub_local::read_effective(snapshot, || own_fingerprint(snapshot))
+        .map(|role| role.fingerprint().map(str::to_owned))
+        .map_err(hub_cli_read_error)
 }
 
 /// Whether removing this computer leaves another one that used its hub.

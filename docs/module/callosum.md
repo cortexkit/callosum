@@ -363,6 +363,9 @@ If the approval list couldn't be started over, the new identity still stays.
 Run `ck config approvers start-anew` to start the list over. You have to pair your
 devices again and allow them before they can approve here.
 
+A computer that was its own main computer stays that, without a question. If it used
+another computer as its main computer, it joins that one again after you pair the two.
+
 The command names the `before-<date>` folder that keeps the old files. Once the
 computer starts, sign in with `ck account login --pair`. Pair your computers
 with `ck callosum pair --computer <name>` or your phone with
@@ -1471,6 +1474,9 @@ even a repaired file counts only after a restart. Start with an empty one:
 3. Run `ck module start callosum`, then `ck account login --pair` to sign in again.
 4. Pair your devices again. A computer that still lists this one as paired has to
    unpair it first.
+5. If this is your only computer, or it was your main computer, run
+   `ck callosum hub set self`. Without it, Agents and Projects can't take new projects.
+   Otherwise join your main computer again with `ck hub join`.
 
 Your account and your other devices keep working meanwhile. What you had set for each
 device, and the sharing between your computers, start again with the defaults, so look
