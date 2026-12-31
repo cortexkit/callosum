@@ -15,6 +15,7 @@ exclude = ["tests/", "src/**/tests.rs", "src/**/*_tests.rs", "src/**/*_tests/"]
 async-trait = "0.1"
 base64 = { workspace = true }
 blake3 = { workspace = true }
+cortexkit-add-computer = { path = "../add-computer", version = "0.1.0" }
 cortexkit-tls = { workspace = true }
 cortexkit-trust = { workspace = true }
 ed25519-dalek = { workspace = true }
