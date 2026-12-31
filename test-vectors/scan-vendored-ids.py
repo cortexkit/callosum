@@ -156,6 +156,25 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # which serves the device-token renewal and device name routes.
 VENDORED_FILES: dict[str, dict[str, str]] = {
     **{
+        f"test-vectors/add-computer-service-v1-pretag/{name}": {
+            "sha256": sha256,
+            "source_repo": (
+                "cortexkit-cloud@1dde61cc (approving-computer recording excerpts)"
+                if name.endswith(".json") else "callosum"
+            ),
+            "source_path": (
+                f"recording bundle: {name}" if name.endswith(".json")
+                else f"test-vectors/add-computer-service-v1-pretag/{name}"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "32236810886d17ff2ffb98bf88122eddf6783a7df01a2454be8429b99c42b42b",
+            "SHA256SUMS": "2ebd345b9ae6ddcd72462ce7382c948809c0fa1f52bc6a30f14972cb2a708cbc",
+            "rendezvous.json": "1538d8ff8f99241d714c2b40917970fa6565a258ce4031b133b8e8e1225466c8",
+            "whole-way.json": "3d400101789d4f54b8a232d6e7dc39dccca55b0b421534b9d2afb4f43bfbbc5e",
+        }.items()
+    },
+    **{
         f"test-vectors/add-computer-v1-pretag/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (production-generated add-computer-v1-pretag samples)",
