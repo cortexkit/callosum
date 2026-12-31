@@ -691,7 +691,7 @@ impl Hub {
                         .await?,
                 );
                 match response {
-                    Ok(()) => false,
+                    Ok(_) => false,
                     Err(cloud::Failure::Refused(cloud::Refusal {
                         kind: cloud::RefusalKind::EnrollmentAlreadyActive,
                         ..
