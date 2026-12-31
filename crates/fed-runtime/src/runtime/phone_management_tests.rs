@@ -1,5 +1,7 @@
 use super::*;
-use crate::runtime::phone_management::{self, INTRODUCE, LEAVE, READ, RENAME, UNPAIR, WATCH};
+use crate::runtime::phone_management::{
+    self, DELIVER, INTRODUCE, LEAVE, READ, READY, RENAME, UNPAIR, WATCH,
+};
 use serde_json::{json, Value};
 
 #[path = "phone_introduction_tests.rs"]
@@ -15,7 +17,9 @@ mod phone_rename_tests;
 #[path = "phone_unpair_tests.rs"]
 mod phone_unpair_tests;
 
-const RESERVED: [&str; 6] = [READ, WATCH, RENAME, INTRODUCE, UNPAIR, LEAVE];
+const RESERVED: [&str; 8] = [
+    READ, WATCH, RENAME, INTRODUCE, UNPAIR, LEAVE, DELIVER, READY,
+];
 
 const CALLERS: [(Option<DeviceClass>, bool, Option<&str>); 7] = [
     (Some(DeviceClass::Computer), true, None),
@@ -231,6 +235,13 @@ async fn phone_management_call_checks_authority_before_params_even_with_a_profil
     let mut peer = phone_fixture(Some(DeviceClass::Phone), true, Some("production"), false).await;
     let page = page(&mut peer, 1).await;
     assert_eq!(page["phone"], peer.harness.peer_fp);
+    let ready = peer.call(11, json!({"method": READY, "params": {}})).await;
+    assert_eq!(ready.kind, "response", "{}", body(&ready));
+    assert_eq!(body(&ready)["ready"], false);
+    let wrong = peer
+        .call(12, json!({"method": DELIVER, "params": {"statements": []}}))
+        .await;
+    assert_eq!(body(&wrong)["code"], "fed_bad_request");
     for (i, params) in [json!([]), json!(null), json!({"phone":"other"})]
         .into_iter()
         .enumerate()
@@ -252,7 +263,14 @@ async fn phone_management_call_checks_authority_before_params_even_with_a_profil
         body(&peer.call(5, read_request(json!({}))).await)["code"],
         "fed_session_closed"
     );
-    for (seq, method) in [(6, RENAME), (7, INTRODUCE), (8, UNPAIR), (9, LEAVE)] {
+    for (seq, method) in [
+        (6, RENAME),
+        (7, INTRODUCE),
+        (8, UNPAIR),
+        (9, LEAVE),
+        (13, DELIVER),
+        (14, READY),
+    ] {
         assert_eq!(
             body(
                 &peer
@@ -306,6 +324,7 @@ async fn phone_management_catalog_is_derived_from_current_authority_not_the_prof
                 row["name"].as_str().is_some_and(|name| {
                     name.starts_with("callosum.phone_")
                         || name.starts_with("callosum.computer_page_")
+                        || name.starts_with("callosum.computer_approval_")
                 })
             })
             .cloned()
@@ -317,6 +336,8 @@ async fn phone_management_catalog_is_derived_from_current_authority_not_the_prof
                 json!({"name":"callosum.phone_introduce","kind":"mutation"}),
                 json!({"name":"callosum.phone_unpair","kind":"mutation"}),
                 json!({"name":"callosum.phone_leave","kind":"mutation"}),
+                json!({"name":DELIVER,"kind":"mutation"}),
+                json!({"name":READY,"kind":"query"}),
             ]
         } else {
             Vec::new()
@@ -347,6 +368,10 @@ async fn phone_management_subscribe_cannot_use_an_explicit_profile_or_a_unary_op
 
     let mut peer = phone_fixture(Some(DeviceClass::Phone), true, Some("production"), true).await;
     for (id, op) in (1..).zip([READ, RENAME, INTRODUCE, UNPAIR, LEAVE]) {
+        subscribe_page(&peer, id, op, b"{}").await;
+        page_watch_refused(&mut peer, id, "fed_not_exposed").await;
+    }
+    for (id, op) in [(12, DELIVER), (13, READY)] {
         subscribe_page(&peer, id, op, b"{}").await;
         page_watch_refused(&mut peer, id, "fed_not_exposed").await;
     }

@@ -6,6 +6,7 @@ pub mod account_deletion;
 pub mod approval_key;
 pub mod approval_notices;
 pub mod approval_wire;
+mod computer_added;
 pub mod device_approval;
 pub mod device_record;
 pub mod json;
@@ -13,6 +14,7 @@ pub mod message;
 pub mod policy;
 
 pub use approval_notices::*;
+pub use computer_added::*;
 pub use device_record::*;
 pub use json::{canonical_bytes, canonical_string, parse as parse_json, to_nfc, JsonError};
 pub use message::*;

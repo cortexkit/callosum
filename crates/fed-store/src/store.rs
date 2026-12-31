@@ -91,6 +91,7 @@ mod computer_approvals;
 pub use computer_approvals::{
     ApprovalAcceptance, ApprovalDevice, ApprovalDeviceClass, ApprovalPhoneProof, ApprovalReason,
     ApprovalSource, ApprovalState, ComputerApproval, ComputerApprovalRow, SaveApproval,
+    SaveStatement,
 };
 
 #[path = "store/phone_management.rs"]

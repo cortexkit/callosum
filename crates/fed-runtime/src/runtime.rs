@@ -2899,6 +2899,7 @@ mod authority;
 mod away;
 
 mod catalog;
+pub(crate) mod computer_approval;
 pub(crate) mod declared_operations;
 pub(crate) mod federated;
 mod sharing;

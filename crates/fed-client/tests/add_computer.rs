@@ -6,7 +6,9 @@ use cortexkit_fed_client::approvals::{
         AddClient, AddView, ApprovalContext, ApproveAfterReceipt, Approver, CancellationContext,
         Failure, Network, Refusal, RefusalKind, Reply, Target,
     },
+    computer_statements,
     removal_other::{AccountFeature, RemovalClient},
+    ApprovalError,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use fed_core::{
@@ -92,6 +94,48 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
         .filter_map(|line| line.split_once(':'))
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.trim())
+}
+
+#[tokio::test]
+async fn computer_statements_reads_opaque_bundles_and_the_longer_retry() {
+    let stub = Stub::new().await;
+    let carrier = json!({
+        "request_id":"01MB6QCN9D4VMZDV001MA0JXH9", "from_device_id":"a2".repeat(32),
+        "statement":URL_SAFE_NO_PAD.encode(b"opaque JSON bytes"),"created_at_ms":"1798743414085",
+    });
+    let mut bad = carrier.clone();
+    bad["statement"] = json!("YQ==");
+    let body = json!({"statements":[bad, carrier]}).to_string();
+    let (result, request, payload) = stub
+        .answer(
+            200,
+            "Content-Type: application/json\r\n",
+            &body,
+            computer_statements::fetch(&stub.config, TEST_ONLY_BEARER),
+        )
+        .await;
+    assert_eq!(
+        request.lines().next(),
+        Some("GET /v1/device/statements HTTP/1.1")
+    );
+    assert_eq!(
+        header(&request, "authorization"),
+        Some("Bearer synthetic-feature-probe-bearer")
+    );
+    assert!(payload.is_empty());
+    assert_eq!(result.unwrap(), vec![b"opaque JSON bytes".to_vec()]);
+
+    let (result, _, _) = stub
+        .answer(
+            429,
+            "Retry-After: 80\r\n",
+            r#"{"error":"rate_limited","retry_after_s":60}"#,
+            computer_statements::fetch(&stub.config, TEST_ONLY_BEARER),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(ApprovalError::Refused(refused)) if refused.retry_after_s == Some(80))
+    );
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {

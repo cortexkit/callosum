@@ -114,10 +114,23 @@ fn paired_phone(rig: &Rig, phone: PublicKey) -> u64 {
         .unwrap()
         .roster_version;
     roster_cli_set_class(&rig.fixture.path, phone, version, None, "phone").unwrap();
-    rig.store()
+    let generation = rig
+        .store()
         .remote_pair_verified_generation(phone, "phone")
         .unwrap()
-        .unwrap()
+        .unwrap();
+    set_phone_key(rig, phone, generation, 7);
+    generation
+}
+
+fn set_phone_key(rig: &Rig, phone: PublicKey, generation: u64, byte: u8) {
+    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    let secret = p256::SecretKey::from_slice(&[byte; 32]).unwrap();
+    let public = secret.public_key().to_encoded_point(false);
+    let id = super::super::consent_key::pairing_id(rig.store().incarnation(), generation);
+    rig.sql("INSERT INTO consent_keys (peer_pubkey_hex, pairing_id, public_key, registered_ms)
+             VALUES (?1, ?2, ?3, 1) ON CONFLICT(peer_pubkey_hex, pairing_id) DO UPDATE SET public_key = excluded.public_key",
+             &[&phone.to_hex(), &id, &public.as_bytes()]);
 }
 
 fn statement(
@@ -207,6 +220,8 @@ fn acceptance_and_time_are_independent_across_restart_and_clock_rollback() {
         introduced[peer.as_bytes()].kind,
         introduce::IntroducerKind::Approval
     );
+    assert!(!introduced[peer.as_bytes()].waiting_there);
+    assert!(!rig.store().computer_approval_waiting_there(peer).unwrap());
     assert!(rig.store().introduced_machine_unproven(peer).unwrap());
     assert_eq!(
         rig.store()
@@ -226,10 +241,11 @@ fn acceptance_and_time_are_independent_across_restart_and_clock_rollback() {
 #[test]
 fn statements_wait_for_the_computer_in_the_list_and_a_mark_requires_a_person() {
     let (peer, phone) = (key(0x45), key(0x46));
-    let rig = Rig::new(&[]);
+    let mut rig = Rig::new(&[]);
     list(&rig, &[(phone, "ios", LATER)]);
     let generation = paired_phone(&rig, phone);
-    let pending = statement(&rig, 2, peer, phone, generation);
+    let mut pending = statement(&rig, 2, peer, phone, generation);
+    pending.effective_after_ms = DELAY;
     let now = now_unix_ms();
     let restricted = statement(&rig, 20, peer, phone, generation);
     assert!(
@@ -242,7 +258,7 @@ fn statements_wait_for_the_computer_in_the_list_and_a_mark_requires_a_person() {
     .unwrap();
     save(&rig, &pending, now);
     let rows = rig.store().computer_approval_state(pending.id).unwrap();
-    assert_eq!(rows[0].expires_ms, now + 7 * DAY_MS);
+    assert_eq!(rows[0].expires_ms, now + DELAY + 7 * DAY_MS);
     evaluate(&rig, now);
     assert_eq!(
         state(&rig, 2),
@@ -269,13 +285,69 @@ fn statements_wait_for_the_computer_in_the_list_and_a_mark_requires_a_person() {
         .store()
         .computer_approval_answer(pending.id, peer, true, || now + 1)
         .unwrap());
-    evaluate(&rig, now + 1);
+    set_phone_key(&rig, phone, generation, 8);
+    reopen(&mut rig);
+    evaluate(&rig, now + DELAY - 1);
+    assert_eq!(state(&rig, 2), ApprovalState::Waiting(ApprovalReason::Time));
+    assert!(!rig.paired(peer));
+    evaluate(&rig, now + DELAY);
     assert_eq!(state(&rig, 2), ApprovalState::Granted);
     assert!(rig.paired(peer));
     assert_eq!(
         rig.store().introduced_computers().unwrap()[peer.as_bytes()].kind,
         introduce::IntroducerKind::Phone
     );
+    assert!(rig.store().introduced_computers().unwrap()[peer.as_bytes()].waiting_there);
+    assert!(rig.store().computer_approval_waiting_there(peer).unwrap());
+    assert_eq!(
+        rig.store()
+            .introduced_machine_check(peer, Some(machine(0x44).as_str()), now + DELAY)
+            .unwrap(),
+        IntroducedMachine::Proven
+    );
+    assert!(!rig.store().computer_approval_waiting_there(peer).unwrap());
+
+    let other = key(0x56);
+    let revoked = statement(&rig, 21, other, phone, generation);
+    save(&rig, &revoked, now + DELAY + 1);
+    rig.sql(
+        "DELETE FROM consent_keys WHERE peer_pubkey_hex = ?1",
+        &[&phone.to_hex()],
+    );
+    evaluate(&rig, now + DELAY + 1);
+    assert_eq!(
+        state(&rig, 21),
+        ApprovalState::Refused(ApprovalReason::Ended)
+    );
+}
+
+#[test]
+fn a_statement_after_cancellation_cannot_grant_a_later_enrollment() {
+    let (peer, phone) = (key(0x55), key(0x56));
+    let rig = Rig::new(&[]);
+    let generation = paired_phone(&rig, phone);
+    let late = statement(&rig, 13, peer, phone, generation);
+    let now = now_unix_ms();
+    assert_eq!(
+        rig.store()
+            .computer_approvals_cancel_request(&late.account_binding, REQUEST, || now)
+            .unwrap(),
+        0
+    );
+    save(&rig, &late, now + 1);
+    list(&rig, &[(phone, "ios", LATER)]);
+    evaluate(&rig, now + 1);
+    assert_eq!(
+        state(&rig, 13),
+        ApprovalState::Waiting(ApprovalReason::Account)
+    );
+    list(&rig, &[(phone, "ios", LATER), (peer, "macos", LATER)]);
+    evaluate(&rig, now + 2);
+    assert_eq!(
+        state(&rig, 13),
+        ApprovalState::Refused(ApprovalReason::Changed)
+    );
+    assert!(!rig.paired(peer));
 }
 
 #[test]
@@ -590,11 +662,18 @@ fn cancellation_and_retention_keep_repeats_from_resetting_the_decision() {
     let second = approval(&rig, 12, peer, 0x55);
     save(&rig, &second, now);
     assert_eq!(rig.store().computer_approval_cancel(second.id).unwrap(), 1);
+    let mut another_request = approval(&rig, 14, key(0x56), 0x56);
+    another_request.request = Some(LATER.into());
+    save(&rig, &another_request, now);
     assert_eq!(
         rig.store()
-            .computer_approvals_cancel_enrollment(REQUEST)
+            .computer_approvals_cancel_request(&pending.account_binding, REQUEST, || now)
             .unwrap(),
         1
+    );
+    assert_eq!(
+        state(&rig, 14),
+        ApprovalState::Waiting(ApprovalReason::Account)
     );
     evaluate(&rig, now + DELAY);
     for a in [&pending, &second] {

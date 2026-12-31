@@ -66,7 +66,12 @@ where
 {
     // Authentication must precede cursor mutation and typed payload parsing.
     verify_signed_payload(pin, &raw.key_id, &raw.payload, &raw.sig_hex)?;
-    let server_seq = signed_server_seq(&raw.payload)?;
+    let computer_added = raw.payload["type"] == "computer_added";
+    let server_seq = match signed_server_seq(&raw.payload) {
+        Ok(seq) => seq,
+        Err(_) if computer_added => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let is_snapshot = raw.payload.get("type").and_then(Value::as_str) == Some("registry_snapshot");
     match state.observe_server_frame(server_seq, is_snapshot, bytes) {
         CursorAction::Process => {}
@@ -120,6 +125,7 @@ where
         // Like the join notice above: without a receipt the service sends the
         // notice again on every new session, so ending this one would keep the
         // device off the account until its program is updated.
+        (Err(_), _) if computer_added => Ok(None),
         (Err(error), Some(notice)) => {
             notice.warn(&error);
             Ok(None)

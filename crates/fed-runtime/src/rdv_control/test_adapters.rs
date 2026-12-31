@@ -63,10 +63,7 @@ pub(super) async fn run_control_session_with_health(
     candidate_updates: &mut watch::Receiver<CandidateSet>,
     _healthy_since: &mut Option<Instant>,
 ) -> Result<(), ControlError> {
-    let host = CallosumControl {
-        shared: &shared,
-        runtime: &runtime,
-    };
+    let host = CallosumControl::new(&shared, &runtime);
     client(&shared, config, &host)
         .run_once(relay_requests, Some(candidate_updates))
         .await
@@ -91,7 +88,7 @@ where
     W::Error: fmt::Display,
     E: fmt::Display,
 {
-    let host = CallosumControl { shared, runtime };
+    let host = CallosumControl::new(shared, runtime);
     probes::run_authenticated_control_session(
         ws,
         &client(shared, config, &host),
@@ -118,10 +115,7 @@ where
     W: Sink<Message> + Unpin,
     W::Error: fmt::Display,
 {
-    let host = CallosumControl {
-        shared: context.shared,
-        runtime: context.runtime,
-    };
+    let host = CallosumControl::new(context.shared, context.runtime);
     let client = client(context.shared, context.config, &host);
     let credential = control_credential(context.credential.clone());
     probes::handle_server_message(
@@ -153,10 +147,7 @@ where
     W::Error: fmt::Display,
     E: fmt::Display,
 {
-    let host = CallosumControl {
-        shared: context.shared,
-        runtime: context.runtime,
-    };
+    let host = CallosumControl::new(context.shared, context.runtime);
     let client = client(context.shared, context.config, &host);
     let credential = control_credential(context.credential.clone());
     probes::process_control_message(
@@ -186,7 +177,7 @@ where
     W: Sink<Message> + Unpin,
     W::Error: fmt::Display,
 {
-    let host = CallosumControl { shared, runtime };
+    let host = CallosumControl::new(shared, runtime);
     probes::handle_signed_payload(
         ws,
         &host,
@@ -209,7 +200,7 @@ where
     W: Sink<Message> + Unpin,
     W::Error: fmt::Display,
 {
-    probes::retry_pending_candidates(ws, &CallosumControl { shared, runtime }, state).await
+    probes::retry_pending_candidates(ws, &CallosumControl::new(shared, runtime), state).await
 }
 
 pub(super) async fn flush_pending_candidates<W>(
@@ -223,7 +214,7 @@ where
     W: Sink<Message> + Unpin,
     W::Error: fmt::Display,
 {
-    probes::flush_pending_candidates(ws, &CallosumControl { shared, runtime }, state, peer).await
+    probes::flush_pending_candidates(ws, &CallosumControl::new(shared, runtime), state, peer).await
 }
 
 pub(super) async fn drain_ack_outbox<W>(

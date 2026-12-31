@@ -1310,7 +1310,7 @@ challenge after the refused upgrade is sufficient.
 
   | frame kind | participates |
   | --- | --- |
-  | every `signed` payload (`registry_snapshot`, `registry_delta`, `tombstone`, `connect_offer`, `connect_accepted`, `device_joined`, `device_joined_receipt`, `resync_required`, `epoch_push`, `device_approval_pending`, `device_approval_resolved`, `device_removal_pending`, `device_removal_resolved`, `device_merge_pending`, `device_merge_resolved`, `account_deletion_pending`, `account_deletion_resolved`) | yes |
+  | every `signed` payload (`registry_snapshot`, `registry_delta`, `tombstone`, `connect_offer`, `connect_accepted`, `device_joined`, `device_joined_receipt`, `resync_required`, `epoch_push`, `device_approval_pending`, `device_approval_resolved`, `device_removal_pending`, `device_removal_resolved`, `device_merge_pending`, `device_merge_resolved`, `account_deletion_pending`, `account_deletion_resolved`, `computer_added`) | yes |
   | `relay_grant` (plain, unsigned) | yes |
   | `refusal` (plain, unsigned) | yes |
   | `hello_challenge`, `relay_challenge`, `relay_ready` | no (connection-scoped handshake frames) |
@@ -1805,7 +1805,7 @@ valid and the frame is in sequence, but the payload isn't one of the shapes belo
 frame, consumes its `server_seq`, sends no receipt and keeps the session. The
 service sends the notice again on each new session, so ending the session would
 keep the device off the account, and a newer version of the device's program can
-still read it. This applies to these notices and to those of §5.8 only, because
+still read it. This applies to these notices and to those of §5.8 and §5.9, because
 they decide nothing about access. Any other signed payload that can't be read ends
 the session.
 
@@ -1992,6 +1992,37 @@ device without the capability receives none of these frames; it is told
 through the other channels, and its absence never holds a deletion. A notice
 only informs: it never cancels or approves anything. Cancelling is a separate
 request to the deletion routes.
+
+### 5.9 Computer addition notices
+
+Devices that announce `computer-added-v1` through §3.5 receive a signed notice
+when a new computer is approved and again if that permission is cancelled.
+It uses the same pinned account key, signed envelope, and `server_seq` as the
+other notices. If the signature is valid but the shape isn't understood, the
+client sets the notice aside without closing the connection or acknowledging it.
+
+| `type` | Exact members, including `type` |
+|---|---|
+| `computer_added` | `{type,notice_id,server_seq,add}` |
+| `computer_added_ack` | `{type,seq,notice_id}` |
+
+`add` has `request_id`, `account`, `device_id`, `name`, `platform`, `network`,
+`state`, `approved_at_ms`, `works_at_ms`, and `approved_by: {device_id,name}`.
+`state` is `waiting`, `ready`, `joined`, `cancelled`, or `expired`. Ids and
+decimal times have the same forms as in the other approval notices. The
+service keeps the latest notice for a request until the device acknowledges it.
+
+On connection and when it gets this notice, a computer fetches
+`GET /v1/device/statements` with its device token. The result is
+`{"statements":[{"request_id","from_device_id","statement","created_at_ms"}]}`
+with at most 50 entries; `statement` is unpadded base64url of the opaque
+statement bundle. The bundle proves who approved, not `from_device_id` or the
+notice. A `cancelled` notice ends still-waiting approvals for that request
+before it is acknowledged. It doesn't undo an existing pairing. Other notices
+are acknowledged without waiting for the statement fetch. If the read fails or
+the computer has not stored the statement for that request yet, it tries again
+after 5 seconds, 30 seconds, 2 minutes and 10 minutes (or later if asked by the
+service). A cancellation or a closed control connection ends the retries.
 
 ## 6. Signaling
 

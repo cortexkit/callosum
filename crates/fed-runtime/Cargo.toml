@@ -16,6 +16,7 @@ default = []
 fault-hooks = ["fed-core/profile-limit-fixtures", "fed-base/fault-hooks", "fed-store/fault-hooks"]
 
 [dependencies]
+cortexkit-add-computer = { path = "../add-computer", features = ["verify"] }
 cortexkit-fed-client = { path = "../fed-client", features = ["daemon-host"] }
 fed-base = { path = "../fed-base" }
 fed-store = { path = "../fed-store" }

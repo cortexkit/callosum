@@ -54,7 +54,8 @@ fn an_accepted_introduction_pairs_only_on_the_commit() {
         IntroducedBy {
             kind: IntroducerKind::Computer,
             fingerprint: a.fingerprint(),
-            name: Some("computer 0a".into())
+            name: Some("computer 0a".into()),
+            waiting_there: false,
         }
     );
     assert_eq!(

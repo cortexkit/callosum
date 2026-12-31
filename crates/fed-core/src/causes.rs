@@ -99,6 +99,11 @@ define_causes! {
         };
     computer_lists_failed() => UPDATE,
         "Two paired computers couldn't exchange the lists of what they offer each other, so something of the other computer can be missing here.";
+    computer_waiting_for_continue(target: Value) => PERMISSION,
+        "Somebody has to press ‘Continue’ on the computer before it can connect.",
+        [StaticValueSpec::thing("target", "computer")], |cause| {
+            cause.with_value("target", target)
+        };
     computer_needs_permission(target: Value) => PERMISSION,
         "The target computer doesn't let this computer add devices of that kind.",
         [

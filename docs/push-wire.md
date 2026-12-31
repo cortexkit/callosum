@@ -3565,12 +3565,50 @@ nothing about another copy of the effect.
 | `callosum.computer_page_watch` | watch | `{}` |
 | `callosum.phone_rename` | mutate | `{"name":"Studio"}` |
 | `callosum.phone_introduce` | mutate | `{"left":"<fingerprint>","right":"<fingerprint>"}` |
+| `callosum.computer_approval_deliver` | mutate | `{"statements":"<JSON array as text>"}` |
+| `callosum.computer_approval_ready` | query | `{}` |
 | `callosum.phone_unpair` | mutate | `{"fingerprint":"<fingerprint>","pairing_id":"<id>"}` with optional `approval` |
 | `callosum.phone_leave` | mutate | `{"pairing_id":"<id>"}` |
 
 [`test-vectors/computer-page-v1/`](../test-vectors/computer-page-v1/) contains
 recorded requests and outcomes, including the first watch notice, approval
 bytes, and readback after a lost unpair reply.
+
+### A phone tells this computer about an addition
+
+`callosum.computer_approval_ready` returns `{"ready":true}` or
+`{"ready":false,"reason":"no_approval_key"}`. The other false reasons are
+`app_only` (this computer takes access changes only from its own app) and
+`pairing` (this pairing cannot authorize an addition). This is separate from
+`callosum.consent_key_status`; that reply is unchanged.
+
+`callosum.computer_approval_deliver` takes the array of signed statements as a
+JSON string, in the form of [the phone's statement](add-computer-wire.md#5-the-statement-of-a-phone).
+Only a current phone on its own verified session may call it, without any
+operation list. The signed statement has to name that phone as approver and
+match this computer and its current pairing with the phone. A statement that
+cannot be checked for this recipient is refused as `fed_bad_request`.
+
+- `{"state":"granted"}`: this computer has accepted the pairing.
+- `{"state":"waiting","reason":"time","works_at_ms":1798744014085}`: it
+  cannot work here before this Unix time in milliseconds. Other waiting reasons
+  are `account` (the computer isn't in this computer's account list yet) and
+  `person` (somebody needs to answer here); they omit `works_at_ms`.
+- `{"state":"refused","reason":"expired"}`: this decision will not grant.
+  The other reasons are `ended`, `removed`, `changed`, and
+  `machine_already_paired`.
+
+The same statement again reads the current answer without starting the wait
+over. This computer reads copies carried by the account service the same way;
+the carrier's identity does not authorize an addition.
+
+The local device inventory (`callosum.devices_read` and its watch) omits
+`adding` unless there are waiting additions to show. It is an array of
+`{"name","state":"waiting","reason","allowed_by"}` with `works_at_ms` for
+`time`. A computer added this way has `introduced_by.kind` set to `phone` or
+`approval`; an ordinary introduction keeps its existing fields. The optional
+`waiting_there: true` says that an approved computer has not connected yet:
+someone has to press **Continue** on that computer.
 
 ### Page snapshot and watch
 
@@ -5194,6 +5232,8 @@ caller. A local call answers `fed_bad_request`, as an unknown method does.
 | --- | --- | --- |
 | `callosum.consent_key_register` | None | Peers only: a roster phone whose current session has the release-build mark (fed-wire.md §3.6.1), without an exposure entry (§8.3). A phone with an Android proof also sends the key's certificates in `chain`; no other phone may |
 | `callosum.consent_key_status` | None | Peers only: a current app pairing, or a phone that may call `callosum.consent_key_register` |
+| `callosum.computer_approval_deliver` | None | A current verified phone, on its own session only; never forwarded or re-exported |
+| `callosum.computer_approval_ready` | None | A current verified phone, on its own session only; never forwarded or re-exported |
 | `callosum.consent_key_remove` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over the device's own session; never forwarded or re-exported |
 | `callosum.tap_key_register` | None | Peers only: the same caller rule as `callosum.consent_key_status`. An Android phone also sends the key's certificates in `chain`; no other device may ([A second key that signs without asking](#a-second-key-that-signs-without-asking)) |
 | `callosum.tap_key_status` | None | Peers only: the same caller rule as `callosum.consent_key_status` |

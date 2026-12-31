@@ -27,6 +27,8 @@
 
 /// Single-attempt wire calls for the host's own workflow for adding a computer.
 pub mod add_computer;
+/// Statements carried by the account service for paired computers.
+pub mod computer_statements;
 mod error;
 mod http;
 mod other_removal;

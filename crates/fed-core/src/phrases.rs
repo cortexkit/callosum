@@ -189,6 +189,18 @@ pub static PHRASES: &[Phrase] = &[
             Spec::choice("class", &["phone", "app"]), Spec::new("device", ValueType::Name), Spec::new("key", ValueType::Name),
             Spec::new("computers", ValueType::Names),
         ]),
+    Phrase::new("computer_approval_delay_notice", "sentence",
+        "Notice that the target computer was added by the named device from another network, and when it starts to work here.")
+        .with_values(&[Spec::new("target", ValueType::Name), Spec::new("device", ValueType::Name), Spec::new("at", ValueType::Time)]),
+    Phrase::new("computer_approval_grant_notice", "sentence",
+        "Notice that the target computer works with this computer now, allowed on the named device.")
+        .with_values(&[Spec::new("target", ValueType::Name), Spec::new("device", ValueType::Name)]),
+    Phrase::new("pair_approved_computer", "sentence",
+        "Asked when a phone allowed a computer that was declined or unpaired here before. Yes pairs with target, the computer's name, whose displayed short fingerprint is key. Introducer is the phone's name. Here says whether local_computer, this computer's name, is supplied.")
+        .with_values(&[
+            Spec::choice("here", &["named", "this_computer"]), Spec::new("local_computer", ValueType::Name).optional(),
+            Spec::new("target", ValueType::Name), Spec::new("key", ValueType::Name), Spec::new("introducer", ValueType::Name),
+        ]),
     Phrase::new("pair_introduced_computer", "sentence",
         "Asked on receiving a request from a computer that vouches for another one. Yes pairs with target, the new computer's name, whose displayed short key fingerprint is key. Introducer is the name of the computer vouching for it. Here says whether local_computer, this computer's name, is supplied.")
         .with_values(&[

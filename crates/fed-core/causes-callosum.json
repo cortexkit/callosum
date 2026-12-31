@@ -198,6 +198,18 @@
       ]
     },
     {
+      "code": "computer_waiting_for_continue",
+      "group": "permission",
+      "about": "Somebody has to press ‘Continue’ on the computer before it can connect.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
       "code": "connection_lost",
       "group": "connection",
       "about": "The connection ended before the answer came. The work may have happened.",
@@ -1031,6 +1043,40 @@
       ]
     },
     {
+      "code": "computer_approval_delay_notice",
+      "as": "sentence",
+      "about": "Notice that the target computer was added by the named device from another network, and when it starts to work here.",
+      "values": [
+        {
+          "name": "at",
+          "type": "time"
+        },
+        {
+          "name": "device",
+          "type": "name"
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "computer_approval_grant_notice",
+      "as": "sentence",
+      "about": "Notice that the target computer works with this computer now, allowed on the named device.",
+      "values": [
+        {
+          "name": "device",
+          "type": "name"
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
       "code": "confirm_pairing_with_other_computer",
       "as": "sentence",
       "about": "Asked while pairing a device to another computer. Yes pairs the named device with the named target computer if the device shows the digits. Platform selects the display name of the device's operating system; key is its short fingerprint. Class says whether standard access is for a phone or desktop app, and whether sign-ins and keys need a confirmation on the target or may already be allowed there.",
@@ -1271,6 +1317,38 @@
       "code": "keep_work_in_new_account",
       "as": "sentence",
       "about": "Asked when a computer moves to a different account. Yes keeps its work and permissions for the new account."
+    },
+    {
+      "code": "pair_approved_computer",
+      "as": "sentence",
+      "about": "Asked when a phone allowed a computer that was declined or unpaired here before. Yes pairs with target, the computer's name, whose displayed short fingerprint is key. Introducer is the phone's name. Here says whether local_computer, this computer's name, is supplied.",
+      "values": [
+        {
+          "name": "here",
+          "type": "choice",
+          "options": [
+            "named",
+            "this_computer"
+          ]
+        },
+        {
+          "name": "introducer",
+          "type": "name"
+        },
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "local_computer",
+          "type": "name",
+          "optional": true
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
     },
     {
       "code": "pair_computer",

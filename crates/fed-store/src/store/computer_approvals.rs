@@ -172,6 +172,11 @@ pub enum SaveApproval {
     Invalid,
 }
 
+pub enum SaveStatement {
+    Saved(SaveApproval),
+    Refused(ApprovalReason),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalAcceptance {
     Accepted,
@@ -364,7 +369,8 @@ fn same_content(saved: &[Saved], approval: &ComputerApproval) -> bool {
                 && r.account_binding == approval.account_binding
                 && r.request == approval.request
                 && r.approver == approval.approver
-                && r.row.allowed_by == approval.approver_name
+                && (matches!(approval.source, ApprovalSource::Statement { .. })
+                    || r.row.allowed_by == approval.approver_name)
                 && r.approver_class == approval.approver_class
                 && r.source == approval.source
                 && r.delay_ms == approval.effective_after_ms
@@ -405,10 +411,44 @@ fn phone_can_approve(
     phone_allowed: &impl Fn() -> Option<bool>,
 ) -> rusqlite::Result<bool> {
     let allowed = phone_allowed().ok_or(rusqlite::Error::InvalidQuery)?;
-    Ok(allowed
-        && super::remote_pair::verified_generation(conn, phone, "phone")? == Some(generation)
-        && !introduce::held_after_restore(conn, &phone.to_hex())?
-        && !cpair::device_pairing_ended_by_rejoin(conn, phone)?)
+    Ok(allowed && statement_key(conn, phone, generation)?.is_some_and(|(_, key)| key.is_some()))
+}
+
+type StatementKey = (String, Option<[u8; 65]>);
+
+fn statement_key(
+    conn: &rusqlite::Connection,
+    phone: PublicKey,
+    generation: u64,
+) -> rusqlite::Result<Option<StatementKey>> {
+    let Some(pairing) = phone_statement_pairing(conn, phone, generation)? else {
+        return Ok(None);
+    };
+    let key = super::consent_key::strong_phone_key_conn(conn, &phone.to_hex(), &pairing)?;
+    Ok(Some((pairing, key)))
+}
+
+fn phone_statement_pairing(
+    conn: &rusqlite::Connection,
+    phone: PublicKey,
+    generation: u64,
+) -> rusqlite::Result<Option<String>> {
+    let hex = phone.to_hex();
+    if super::remote_pair::verified_generation(conn, phone, "phone")? != Some(generation)
+        || introduce::held_after_restore(conn, &hex)?
+        || cpair::device_pairing_ended_by_rejoin(conn, phone)?
+    {
+        return Ok(None);
+    }
+    let incarnation: String = conn.query_row(
+        "SELECT incarnation FROM fed_identity WHERE id = 0",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(Some(super::consent_key::pairing_id(
+        &incarnation,
+        generation,
+    )))
 }
 
 fn save_rows_tx(
@@ -527,9 +567,44 @@ fn save_rows_tx(
                 saved.row.state = state;
             }
         }
+        if matches!(approval.source, ApprovalSource::Statement { .. })
+            && matches!(saved.row.state, ApprovalState::Waiting(_))
+            && effective > now
+        {
+            keep_statement_notice(tx, &saved, false)?;
+        }
         result.push(saved.row);
     }
     Ok((SaveApproval::Stored(result), true))
+}
+
+fn keep_statement_notice(
+    tx: &rusqlite::Connection,
+    saved: &Saved,
+    granted: bool,
+) -> rusqlite::Result<()> {
+    let row = &saved.row;
+    let name = paired_devices::computer_display_name(row.device, &row.name);
+    let allowed_by = paired_devices::computer_display_name(saved.approver, &row.allowed_by);
+    let title = if granted {
+        format!("{name} works with this computer now, allowed on {allowed_by}.")
+    } else {
+        let time = fed_core::time::card_time_utc(&row.effective_ms.to_string());
+        format!("{name} was added from another network by {allowed_by}. It starts to work here at {time}.")
+    };
+    let id = hex::encode(row.id);
+    let key = format!("computer-approval:{id}:{}", row.device.fingerprint());
+    let mut notice = serde_json::json!({"severity": "attention", "key": key,
+        "client_id": format!("{key}:{}", if granted { "granted" } else { "waiting" })});
+    if title.chars().count() > 120 {
+        let short: String = title.chars().take(119).collect();
+        notice["title"] = serde_json::json!(format!("{}…", short.trim_end()));
+        notice["body"] = serde_json::json!(title);
+    } else {
+        notice["title"] = serde_json::json!(title);
+    }
+    super::waiting_notices::keep_notice_tx(tx, &notice)?;
+    Ok(())
 }
 
 fn load(conn: &rusqlite::Connection, id: &str, hex: &str) -> rusqlite::Result<Option<Saved>> {
@@ -913,6 +988,80 @@ fn audit_grant_tx(
 }
 
 impl FedStore {
+    /// An eligible pairing and its current person-approval key, if registered.
+    pub fn computer_approval_statement_key(
+        &self,
+        phone: PublicKey,
+        generation: u64,
+    ) -> Result<Option<StatementKey>, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let result = statement_key(&tx, phone, generation)?;
+            tx.commit()?;
+            Ok(result)
+        })
+    }
+
+    /// Confirm the account and verification key under the write lock. Only an
+    /// existing approval may be repeated after the statement's acceptance window.
+    pub fn computer_approval_save_statement(
+        &self,
+        own: PublicKey,
+        approval: &ComputerApproval,
+        key: &[u8; 65],
+        clock: impl Fn() -> u64,
+        within_window: impl FnOnce(u64) -> bool,
+        phone_allowed: impl Fn() -> Option<bool>,
+    ) -> Result<SaveStatement, StoreError> {
+        let ApprovalSource::Statement {
+            approver_generation,
+        } = approval.source
+        else {
+            return Ok(SaveStatement::Saved(SaveApproval::Invalid));
+        };
+        let (result, changed) = with_maybe_write_transaction(self, |tx| {
+            if super::enrollment::account_binding(tx)?.as_ref() != Some(&approval.account_binding) {
+                return Ok((
+                    (SaveStatement::Refused(ApprovalReason::Changed), false),
+                    false,
+                ));
+            }
+            if statement_key(tx, approval.approver, approver_generation)?
+                .and_then(|(_, registered)| registered)
+                .as_ref()
+                != Some(key)
+            {
+                return Ok((
+                    (SaveStatement::Refused(ApprovalReason::Ended), false),
+                    false,
+                ));
+            }
+            let now = clock();
+            let known: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM computer_approvals WHERE approval_id = ?1
+                    AND (state = 'waiting' OR ended_ms > ?2))",
+                rusqlite::params![
+                    hex::encode(approval.id),
+                    sql_integer(now.saturating_sub(RETAIN_MS))?
+                ],
+                |row| row.get(0),
+            )?;
+            if !known && !within_window(now) {
+                return Ok((
+                    (SaveStatement::Refused(ApprovalReason::Expired), false),
+                    false,
+                ));
+            }
+            let (result, changed) = save_rows_tx(tx, approval, own, now, &phone_allowed)?;
+            Ok(((SaveStatement::Saved(result), changed), changed))
+        })?;
+        if changed {
+            self.management_signals.introductions_changed();
+            self.management_signals.notice_waits();
+        }
+        Ok(result)
+    }
+
     /// Save a verified approval as one decision. Repeats cannot reset its clock,
     /// clear a mark, or revive a row that has ended.
     pub fn computer_approval_save(
@@ -974,8 +1123,36 @@ impl FedStore {
         self.cancel_approvals("approval_id = ?1", &hex::encode(id))
     }
 
-    pub fn computer_approvals_cancel_enrollment(&self, id: &str) -> Result<usize, StoreError> {
-        self.cancel_approvals("(request = ?1 OR enrollment_id = ?1)", id)
+    /// Cancel only rows for this request, not others for the same enrollment.
+    /// The service only cancels before the computer joins. A statement that
+    /// arrives later cannot grant: the signed device list will never contain
+    /// that enrollment. A computer already in the account cannot use this cancellation.
+    pub fn computer_approvals_cancel_request(
+        &self,
+        account_binding: &str,
+        request: &str,
+        clock: impl Fn() -> u64,
+    ) -> Result<usize, StoreError> {
+        if !ulid(request) {
+            return Err(StoreError::Backend(
+                "invalid computer addition request id".into(),
+            ));
+        }
+        let changed = with_maybe_write_transaction(self, |tx| {
+            if super::enrollment::account_binding(tx)?.as_deref() != Some(account_binding) {
+                return Ok((0, false));
+            }
+            let changed = tx.execute(
+                "UPDATE computer_approvals SET state = 'refused', reason = 'cancelled', ended_ms = ?3
+                 WHERE account_binding = ?1 AND request = ?2 AND state = 'waiting'",
+                rusqlite::params![account_binding, request, sql_integer(clock())?],
+            )?;
+            Ok((changed, changed != 0))
+        })?;
+        if changed != 0 {
+            self.management_signals.introductions_changed();
+        }
+        Ok(changed)
     }
 
     fn cancel_approvals(&self, condition: &str, id: &str) -> Result<usize, StoreError> {
@@ -1039,6 +1216,30 @@ impl FedStore {
         Ok(changed)
     }
 
+    pub fn computer_approval_question(
+        &self,
+        id: [u8; 16],
+        device: PublicKey,
+        now: u64,
+    ) -> Result<Option<introduce::IntroductionQuestion>, StoreError> {
+        self.store.with_conn(|conn| {
+            let Some(saved) = load(conn, &hex::encode(id), &device.to_hex())? else {
+                return Ok(None);
+            };
+            Ok(
+                (saved.row.state == ApprovalState::Waiting(ApprovalReason::Person)
+                    && !saved.person_said_yes
+                    && now < saved.row.expires_ms)
+                    .then_some(introduce::IntroductionQuestion {
+                        device,
+                        device_name: saved.row.name,
+                        introducer: saved.approver,
+                        introducer_name: saved.row.allowed_by,
+                    }),
+            )
+        })
+    }
+
     pub fn computer_approval_state(
         &self,
         id: [u8; 16],
@@ -1050,6 +1251,17 @@ impl FedStore {
             .query_map([hex::encode(id)], display_row)?
             .collect()
         })
+    }
+
+    pub fn computer_approval_has_request(
+        &self,
+        binding: &str,
+        request: &str,
+    ) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM computer_approvals WHERE account_binding = ?1 AND request = ?2)",
+            [binding, request], |row| row.get(0),
+        ))
     }
 
     pub fn computer_approvals_waiting(&self) -> Result<Vec<ComputerApprovalRow>, StoreError> {
@@ -1172,6 +1384,9 @@ impl FedStore {
                         )?;
                         if granted {
                             audit_grant_tx(tx, &saved, replace, now)?;
+                            if matches!(saved.source, ApprovalSource::Statement { .. }) {
+                                keep_statement_notice(tx, &saved, true)?;
+                            }
                             // A replacement may have waited for a journal fsync.
                             // Check again before committing either trust change.
                             let before_commit = clock();
@@ -1214,6 +1429,7 @@ impl FedStore {
                 self.management_signals.introductions_changed();
                 self.management_signals.pairing_changed();
                 self.management_signals.join_ack_outbox_changed();
+                self.management_signals.notice_waits();
                 self.management_signals.notify_device_configuration();
                 // This only compacts evidence for a grant that has committed.
                 let _ = pairing_roster_repair(&mut journal, self.data_dir(), &hex, clock());

@@ -1823,6 +1823,19 @@ where
     W::Error: fmt::Display,
 {
     match payload {
+        SignedPayload::ComputerAdded(ref added) => {
+            let notice_id = added.notice_id.clone();
+            if host.notice(state.qr_binding.as_deref(), payload).await? {
+                send_client_message(
+                    ws,
+                    &ClientMessage::ComputerAddedAck(fed_core::rdv::ComputerAddedAck {
+                        seq: state.next_seq()?,
+                        notice_id,
+                    }),
+                )
+                .await?;
+            }
+        }
         notice @ (SignedPayload::DeviceApprovalPending(_)
         | SignedPayload::DeviceApprovalResolved(_)
         | SignedPayload::DeviceRemovalPending(_)

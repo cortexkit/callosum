@@ -1378,6 +1378,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "bytes",
+ "cortexkit-add-computer",
  "cortexkit-approval-statement",
  "cortexkit-bus-client",
  "cortexkit-causes",
