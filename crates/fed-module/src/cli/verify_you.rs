@@ -25,6 +25,7 @@ const ASKING: &[&str] = &[
     crate::HUB_SET_OPERATION,
     crate::runtime::hub_leave::LEAVE,
     crate::PAIRING_COMPUTER_CONFIRM_OPERATION,
+    crate::runtime::computer_add::CONFIRM,
     crate::PAIRING_QR_CONFIRM_OPERATION,
     crate::REMOTE_PAIRING_CONFIRM_OPERATION,
     crate::REMOTE_PAIRING_PERMISSION_SET_OPERATION,
@@ -62,6 +63,7 @@ fn may_ask(args: &[OsString]) -> bool {
         | ("expose", "add")
         | ("roster", "set-class")
         | ("devices", "approve" | "removal-cancel")
+        | ("computer-add", "confirm")
         | ("join", "accept-new-key") => true,
         ("remote-pair", "allow") => word(3) != "--off",
         ("remote-pair", "set-profile") => args.iter().any(|arg| arg == "--profile"),

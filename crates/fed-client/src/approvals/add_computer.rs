@@ -134,12 +134,10 @@ impl<T> Reply<T> {
     }
 }
 
-/// The computer's current account and approval generation, from the host's own state.
+/// The computer's account and device identity, from the host's own state.
 pub struct Approver<'a> {
     pub account: &'a str,
-    pub lifecycle_generation: u64,
     pub device_id: &'a str,
-    pub generation: u64,
 }
 
 /// The computer description from the authenticated exchange, and the decision about its network.
@@ -176,6 +174,38 @@ pub struct ApproveAfterReceipt<'a> {
     pub request_id: &'a str,
     pub challenge_id: &'a str,
     pub signature_hex: &'a str,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedAction<'a> {
+    challenge_id: &'a str,
+    signature: &'a str,
+}
+
+impl SignedAction<'_> {
+    fn is_valid(&self) -> bool {
+        valid_id(self.challenge_id)
+            && self.signature.len() == 128
+            && self
+                .signature
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+}
+
+impl ApproveAfterReceipt<'_> {
+    /// Encode the request once, so the daemon can persist exactly what it will send.
+    pub fn body(&self) -> Result<Vec<u8>, Failure> {
+        let body = SignedAction {
+            challenge_id: self.challenge_id,
+            signature: self.signature_hex,
+        };
+        if !valid_id(self.request_id) || !body.is_valid() {
+            return Err(Failure::NotSent);
+        }
+        serde_json::to_vec(&body).map_err(|_| Failure::NotSent)
+    }
 }
 
 /// A checked challenge is the only input to this module's signing operation.
@@ -340,14 +370,36 @@ impl AddClient {
         context: &ApprovalContext<'_>,
         now_ms: u64,
     ) -> Reply<CheckedChallenge> {
+        if context.m0.is_empty() || context.m0.len() > SMALL_MESSAGE {
+            return Reply::no_reply();
+        }
+        self.approval_challenge_for_digest(
+            bearer,
+            approver,
+            context.request_id,
+            Sha256::digest(context.m0).into(),
+            &context.target,
+            now_ms,
+        )
+        .await
+    }
+
+    /// Renew a challenge after the checked receipt, without retaining any exchange messages.
+    pub async fn approval_challenge_for_digest(
+        &self,
+        bearer: &str,
+        approver: &Approver<'_>,
+        request_id: &str,
+        m0_sha256: [u8; 32],
+        target: &Target<'_>,
+        now_ms: u64,
+    ) -> Reply<CheckedChallenge> {
         #[derive(Serialize)]
         struct Body<'a> {
             action: Action,
             #[serde(flatten)]
             target: &'a Target<'a>,
         }
-
-        let target = &context.target;
         let fingerprint = (|| {
             Ok::<_, Error>(
                 PairApprovalFingerprint::new(
@@ -361,14 +413,11 @@ impl AddClient {
         let Ok(fingerprint) = fingerprint else {
             return Reply::no_reply();
         };
-        if context.m0.is_empty() || context.m0.len() > SMALL_MESSAGE {
-            return Reply::no_reply();
-        }
-        let m0_sha256 = hex::encode(Sha256::digest(context.m0));
+        let m0_sha256 = hex::encode(m0_sha256);
         let expected = Expected {
             action: Action::Approve,
             approver,
-            request_id: context.request_id,
+            request_id,
             name: target.name,
             platform: target.platform,
             network: target.network,
@@ -452,14 +501,20 @@ impl AddClient {
 
     /// Submit the same signature on retry. A computer never sends a statement hash.
     pub async fn approve(&self, bearer: &str, proof: ApproveAfterReceipt<'_>) -> Reply<AddView> {
-        self.submit(
-            bearer,
-            proof.request_id,
-            "approve",
-            proof.challenge_id,
-            proof.signature_hex,
-        )
-        .await
+        let Ok(body) = proof.body() else {
+            return Reply::no_reply();
+        };
+        self.approve_body(bearer, proof.request_id, &body).await
+    }
+
+    /// Send the exact bytes recorded after the new computer's durable receipt.
+    pub async fn approve_body(
+        &self,
+        bearer: &str,
+        request_id: &str,
+        body: &[u8],
+    ) -> Reply<AddView> {
+        self.submit(bearer, request_id, "approve", body).await
     }
 
     pub async fn cancel(
@@ -469,8 +524,13 @@ impl AddClient {
         challenge_id: &str,
         signature_hex: &str,
     ) -> Reply<AddView> {
-        self.submit(bearer, request_id, "cancel", challenge_id, signature_hex)
-            .await
+        let Ok(body) = serde_json::to_vec(&SignedAction {
+            challenge_id,
+            signature: signature_hex,
+        }) else {
+            return Reply::no_reply();
+        };
+        self.submit(bearer, request_id, "cancel", &body).await
     }
 
     async fn submit(
@@ -478,21 +538,12 @@ impl AddClient {
         bearer: &str,
         request_id: &str,
         action: &str,
-        challenge_id: &str,
-        signature: &str,
+        body: &[u8],
     ) -> Reply<AddView> {
-        #[derive(Serialize)]
-        struct Body<'a> {
-            challenge_id: &'a str,
-            signature: &'a str,
-        }
-
         if !valid_id(request_id)
-            || !valid_id(challenge_id)
-            || signature.len() != 128
-            || !signature
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || body.len() > 200
+            || !serde_json::from_slice::<SignedAction<'_>>(body)
+                .is_ok_and(|fields| fields.is_valid())
         {
             return Reply::no_reply();
         }
@@ -502,10 +553,8 @@ impl AddClient {
                 &format!("{PATH}/{request_id}/{action}"),
                 bearer,
             )
-            .json(&Body {
-                challenge_id,
-                signature,
-            });
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.to_vec());
         self.json(request).await.and_then(|reply: AddResult| {
             let add = reply.add;
             let claims = decode_device_token_claims(bearer).map_err(|_| Failure::InvalidReply)?;
@@ -608,14 +657,12 @@ impl Expected<'_> {
     fn check(&self, wire: ActionChallenge, now_ms: u64) -> Result<CheckedChallenge, Failure> {
         if wire.action != self.action
             || wire.account != self.approver.account
-            || wire.lifecycle_generation != self.approver.lifecycle_generation.to_string()
             || wire.request_id != self.request_id
             || wire.name != self.name
             || wire.platform != self.platform
             || wire.network != self.network
             || wire.wait_ms != self.network.wait_ms().to_string()
             || wire.approver_device_id != self.approver.device_id
-            || wire.approver_generation != self.approver.generation.to_string()
             || wire.actor_key_id != "-"
         {
             return Err(Failure::InvalidReply);
@@ -636,10 +683,12 @@ impl Expected<'_> {
     }
 
     fn build(&self, wire: &ActionChallenge) -> Result<Transcript, Error> {
+        // A computer doesn't register an approval key and doesn't know these generations.
+        // The service binds the signature to its own state by checking them on submission.
         Ok(AddComputerTranscript {
             action: self.action,
             account: self.approver.account.parse()?,
-            lifecycle_generation: Decimal::try_from(self.approver.lifecycle_generation)?,
+            lifecycle_generation: wire.lifecycle_generation.parse::<Decimal>()?,
             request_id: self.request_id.parse()?,
             m0_sha256: self.bound_hash(self.m0_sha256, &wire.m0_sha256)?,
             target_approval_fingerprint: self.bound_hash(
@@ -649,11 +698,7 @@ impl Expected<'_> {
             metadata_sha256: self.metadata()?.sha256_hex().parse()?,
             network: self.network,
             approver_device_id: self.approver.device_id.parse::<X25519PublicKey>()?,
-            approver_generation: self
-                .approver
-                .generation
-                .to_string()
-                .parse::<PositiveDecimal>()?,
+            approver_generation: wire.approver_generation.parse::<PositiveDecimal>()?,
             challenge: Challenge {
                 id: wire.challenge_id.parse()?,
                 nonce: wire.nonce.parse()?,

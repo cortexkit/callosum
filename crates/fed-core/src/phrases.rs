@@ -133,6 +133,13 @@ pub static PHRASES: &[Phrase] = &[
     Phrase::new("introduce_two_computers", "sentence",
         "Asked when the person wants two already paired computers to pair with each other. Yes has this computer vouch for them both; left and right are their names." )
         .with_values(&[Spec::new("left", ValueType::Name), Spec::new("right", ValueType::Name)]),
+    Phrase::new("add_computer_to_account", "sentence",
+        "Asked before adding and pairing a computer by code. The name comes from the new computer; others counts the additional pairings. Another network adds a ten-minute wait. Replaces names a pairing that this one ends, when replacement is yes.")
+        .with_values(&[
+            Spec::new("name", ValueType::Name), Spec::new("others", ValueType::Count),
+            Spec::choice("network", &["same", "other"]), Spec::choice("replacement", &["no", "yes"]),
+            Spec::new("replaces", ValueType::Name).optional(),
+        ]),
     Phrase::new("join_computer_to_account", "sentence",
         "Asked when approving a computer's request to join and connect to other devices. Yes gives it both kinds of access. Device is its name and platform is the operating system text as displayed, with known systems shown by their usual names.")
         .with_values(&[Spec::new("device", ValueType::Name), Spec::new("platform", ValueType::Name)]),

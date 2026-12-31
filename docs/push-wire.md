@@ -4328,8 +4328,9 @@ and a closed page counts as one. A row that nobody answers declines by itself wh
 
 **`callosum.computer_add_read`** (query) and **`callosum.computer_add_watch`** (watch) reply
 `{"offered": <boolean>, "adds": [<row>, …]}`, the newest first: what isn't over, and what ended
-within the last hour. Additions that another device of the account approved are listed as
-well, from the step `added` on. The watch sends the reply at once and again after each change.
+within the last hour. Additions that another device of the account approved are listed while
+they're open, and for an hour after this computer saw them end. The watch sends the reply at
+once and again after each change.
 
 ```json
 {
@@ -4360,7 +4361,7 @@ well, from the step `added` on. The watch sends the reply at once and again afte
 | `works_at_ms` | from `approving` on: when it may start. In the past or missing means at once |
 | `can_take_back` | `true` until it has joined. After that it's removed like any computer |
 | `waiting_there` | `true` while it's in the account and has never connected: somebody still has to press "Continue" on it |
-| `computers` | the computers that get connected with it, without this one. In `asking` they are all that this computer can introduce now |
+| `computers` | the computers that get connected with it, without this one or the entry being replaced. In `asking` they are all that this computer can introduce now |
 | `introduction` | `accepted` if that computer lets this one introduce others, `asks_there` if it asks its own person first, missing if it isn't known |
 | `link` | from `added` on: `waiting`, `connected`, `asks_there`, `refused` with `reason`, or `needs_update` if that computer is too old to be introduced |
 | `replaces` | the earlier entry of the same computer that ends with it |
@@ -5084,6 +5085,12 @@ it.
 | `callosum.unpair` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.start_anew` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.pairing_computer_open` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.computer_add_open` | Direct caller (Alfonso on this computer, `ck`) | Never federated |
+| `callosum.computer_add_confirm` | Direct caller (Alfonso on this computer, `ck`) | Never federated |
+| `callosum.computer_add_decline` | Direct caller (Alfonso on this computer, `ck`) | Never federated |
+| `callosum.computer_add_read` | Direct caller (Alfonso on this computer, `ck`) | Never federated |
+| `callosum.computer_add_watch` | Direct caller (Alfonso on this computer, `ck`) | Never federated |
+| `callosum.computer_add_take_back` | Direct caller (Alfonso on this computer, `ck`) | Never federated |
 | `callosum.pairing_computer_watch` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.pairing_computer_confirm` | Direct caller (`ck` terminal app, desktop app, `ck` commands); `app` only on a stamped trusted-app route | Never federated |
 | `callosum.remote_pairing_open` | Direct caller | Never federated |

@@ -432,9 +432,7 @@ async fn replay(stub: &Stub, steps: &[Value], stand_in: bool) {
                 .unwrap();
                 let approver = Approver {
                     account: text(&claims, "account_id"),
-                    lifecycle_generation: 1,
                     device_id: text(&claims, "x25519_pubkey_hex"),
-                    generation: 1,
                 };
                 let (result, payload) = if request["action"] == "approve" {
                     let context = ApprovalContext {
@@ -686,9 +684,7 @@ async fn approval_requires_the_exchanges_own_bindings() {
     let request = &row["request"]["body"];
     let approver = Approver {
         account: text(challenge, "account"),
-        lifecycle_generation: 1,
         device_id: text(challenge, "approver_device_id"),
-        generation: 1,
     };
     let m0 = bytes(take, "m0");
     let mut context = ApprovalContext {
@@ -713,6 +709,43 @@ async fn approval_requires_the_exchanges_own_bindings() {
         )
         .await;
     assert!(good.0.result.is_ok());
+    let mut later = challenge.clone();
+    later["lifecycle_generation"] = json!("14");
+    later["approver_generation"] = json!("29");
+    let mut parts = text(challenge, "transcript").split('|').collect::<Vec<_>>();
+    parts[3] = "14";
+    parts[11] = "29";
+    later["transcript"] = json!(parts.join("|"));
+    let (reply, _, _) = stub
+        .answer(
+            200,
+            "",
+            &later.to_string(),
+            stub.client
+                .approval_challenge(case.bearer, &approver, &context, DATE_MS),
+        )
+        .await;
+    assert!(reply.result.is_ok());
+    for (field, invalid, index) in [
+        ("lifecycle_generation", "014", 3),
+        ("approver_generation", "0", 11),
+    ] {
+        let mut malformed = later.clone();
+        let mut parts = parts.clone();
+        parts[index] = invalid;
+        malformed[field] = json!(invalid);
+        malformed["transcript"] = json!(parts.join("|"));
+        let (reply, _, _) = stub
+            .answer(
+                200,
+                "",
+                &malformed.to_string(),
+                stub.client
+                    .approval_challenge(case.bearer, &approver, &context, DATE_MS),
+            )
+            .await;
+        assert_eq!(reply.result.unwrap_err(), Failure::InvalidReply, "{field}");
+    }
     for (field, different) in [
         ("account", json!("01K00000000000000000000000")),
         ("request_id", json!("01K00000000000000000000000")),

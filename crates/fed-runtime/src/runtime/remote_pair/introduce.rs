@@ -486,6 +486,19 @@ fn missing_links(
 }
 
 impl RemotePairHub {
+    /// A current pairing's report that it already has a link to the other computer.
+    pub(crate) fn reports_link(&self, pair: [(PublicKey, u64); 2]) -> bool {
+        let live = self.introductions.lock();
+        let says = |(from, generation), (to, _)| {
+            live.links
+                .get(&from)
+                .filter(|report| report.generation == generation)
+                .map(|report| report.computers.contains(&fingerprint_bytes(to)))
+        };
+        let reports = [says(pair[0], pair[1]), says(pair[1], pair[0])];
+        !reports.contains(&Some(false)) && reports.contains(&Some(true))
+    }
+
     /// Start the task that keeps introductions going. `draining` resolves when
     /// the service is about to stop this module.
     pub fn start_introductions(

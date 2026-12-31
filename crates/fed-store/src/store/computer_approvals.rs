@@ -912,6 +912,19 @@ fn audit_grant_tx(
     Ok(())
 }
 
+pub(super) fn cancel_add_request_tx(
+    tx: &rusqlite::Transaction<'_>,
+    request: &str,
+    binding: &str,
+    now: u64,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE computer_approvals SET state = 'refused', reason = 'cancelled', ended_ms = ?3
+         WHERE (request = ?1 OR enrollment_id = ?1) AND account_binding = ?2 AND state = 'waiting'",
+        rusqlite::params![request, binding, sql_integer(now)?],
+    )
+}
+
 impl FedStore {
     /// Save a verified approval as one decision. Repeats cannot reset its clock,
     /// clear a mark, or revive a row that has ended.

@@ -269,6 +269,12 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.device_names", "reserved:cingulate"),
         ("callosum.account_read", "any local caller"),
         ("callosum.account_devices_read", "direct caller"),
+        ("callosum.computer_add_open", "direct caller"),
+        ("callosum.computer_add_confirm", "direct caller"),
+        ("callosum.computer_add_decline", "direct caller"),
+        ("callosum.computer_add_read", "direct caller"),
+        ("callosum.computer_add_watch", "direct caller"),
+        ("callosum.computer_add_take_back", "direct caller"),
         (
             "callosum.fleet_keybook_read",
             "nonce-verified `fleet-guard/v1` module, reserved:cingulate or reserved:entorhinal",
@@ -530,6 +536,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 // The ceremony operations each authorize the caller first
                 // (computer_pairing::open, watch, confirm and cancel).
                 || body.contains("computer_pairing::authorize(")
+                || body.contains("computer_add_surface::authorize(")
                 || body.contains("computer_pairing::open(")
                 || body.contains("computer_pairing::watch(")
                 || body.contains("computer_pairing::confirm(")
@@ -651,6 +658,12 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "PAIRING_CANDIDATES_WATCH_OPERATION" => "callosum.pairing_candidates_watch",
                 "UNPAIR_OPERATION" => "callosum.unpair",
                 "PAIRING_COMPUTER_OPEN_OPERATION" => "callosum.pairing_computer_open",
+                "computer_add::OPEN" => "callosum.computer_add_open",
+                "computer_add::CONFIRM" => "callosum.computer_add_confirm",
+                "computer_add::DECLINE" => "callosum.computer_add_decline",
+                "computer_add::READ" => "callosum.computer_add_read",
+                "computer_add::WATCH" => "callosum.computer_add_watch",
+                "computer_add::TAKE_BACK" => "callosum.computer_add_take_back",
                 "PAIRING_COMPUTER_WATCH_OPERATION" => "callosum.pairing_computer_watch",
                 "PAIRING_COMPUTER_CONFIRM_OPERATION" => "callosum.pairing_computer_confirm",
                 "PAIRING_CANCEL_OPERATION" => "callosum.pairing_cancel",
