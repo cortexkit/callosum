@@ -2,6 +2,7 @@ use super::{
     device_configuration::{StoredPolicyReport, StoredPolicyStatus},
     *,
 };
+use crate::remote_pair_runtime::OwnAppReport;
 use fed_core::causes::{self, Cause, Causes, MAX_CAUSES};
 use std::borrow::Cow;
 use subc_protocol::session::HealthStatus;
@@ -10,6 +11,7 @@ type SessionContact = (
     Option<u64>,
     Arc<AtomicU64>,
     Option<fed_core::frame::LetsYouAdd>,
+    Option<Arc<OwnAppReport>>,
 );
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -312,6 +314,7 @@ impl PeerHealthEntry {
             last_seen_unix_ms: Arc::new(AtomicU64::new(0)),
             pairing_counter: None,
             lets_us_add: None,
+            our_app: None,
             deadline_unix_ms: None,
         }
     }
@@ -685,6 +688,7 @@ impl HealthState {
                 }
                 entry.transport_fault = None;
                 entry.lets_us_add = None;
+                entry.our_app = None;
             } else if !entry.unpaired_there && !entry.tunnel.forgets_faults() {
                 entry.transport_fault = Some(session_end_label(reason));
             }
@@ -740,6 +744,17 @@ impl HealthState {
                 || Arc::new(AtomicU64::new(0)),
                 |entry| entry.last_seen_unix_ms,
             )
+    }
+
+    pub(super) fn own_app_for_pairing(
+        &self,
+        peer_key: PublicKey,
+        generation: u64,
+    ) -> Arc<OwnAppReport> {
+        self.peer_entry(peer_key)
+            .filter(|entry| entry.pairing_counter == Some(generation))
+            .and_then(|entry| entry.our_app)
+            .unwrap_or_default()
     }
 
     /// Use the peer's entry, made first if there is none. Both happen under one
@@ -857,7 +872,7 @@ impl HealthState {
             peer_name,
             carrier,
             quantum_safe,
-            (None, observed, None),
+            (None, observed, None, None),
         );
     }
 
@@ -873,14 +888,22 @@ impl HealthState {
         peer_key: PublicKey,
         generation: u64,
         classes: Option<fed_core::frame::LetsYouAdd>,
-    ) {
+        supports_own_app: bool,
+    ) -> Option<Arc<OwnAppReport>> {
+        let our_app = supports_own_app.then(|| self.own_app_for_pairing(peer_key, generation));
         self.set_established_for_pairing(
             peer_key,
             "Studio computer",
             CarrierKind::Tcp,
             true,
-            (Some(generation), Arc::new(AtomicU64::new(0)), classes),
+            (
+                Some(generation),
+                Arc::new(AtomicU64::new(0)),
+                classes,
+                our_app.clone(),
+            ),
         );
+        our_app
     }
 
     #[cfg(test)]
@@ -967,18 +990,20 @@ impl HealthState {
         // Publish the contact cell and its generation with the tunnel state.
         // An older driver's observations cannot populate a new pairing's row.
         let unpaired = tunnel == TunnelState::Unpaired || tunnel.standing() == Standing::Removed;
-        let (pairing_counter, last_seen_unix_ms, lets_us_add) = contact.unwrap_or_else(|| {
-            peers.get(&peer_key).map_or_else(
-                || (None, Arc::new(AtomicU64::new(0)), None),
-                |entry| {
-                    (
-                        entry.pairing_counter,
-                        Arc::clone(&entry.last_seen_unix_ms),
-                        entry.lets_us_add.filter(|_| !unpaired),
-                    )
-                },
-            )
-        });
+        let (pairing_counter, last_seen_unix_ms, lets_us_add, our_app) =
+            contact.unwrap_or_else(|| {
+                peers.get(&peer_key).map_or_else(
+                    || (None, Arc::new(AtomicU64::new(0)), None, None),
+                    |entry| {
+                        (
+                            entry.pairing_counter,
+                            Arc::clone(&entry.last_seen_unix_ms),
+                            entry.lets_us_add.filter(|_| !unpaired),
+                            entry.our_app.clone().filter(|_| !unpaired),
+                        )
+                    },
+                )
+            });
         let poisoned_ledger_epoch = peers
             .get(&peer_key)
             .and_then(|entry| entry.poisoned_ledger_epoch.clone());
@@ -1055,6 +1080,7 @@ impl HealthState {
                 last_seen_unix_ms,
                 pairing_counter,
                 lets_us_add,
+                our_app,
                 deadline_unix_ms,
             },
         );

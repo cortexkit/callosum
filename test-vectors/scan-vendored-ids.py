@@ -4007,17 +4007,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-runtime/src/devices_watch_tests.rs:devices_batch_left_out_vectors_match_production",
     },
     "test-vectors/devices-lets-us-add-v1-pretag/README.md": {
-        "sha256": "860778e700ec23b967a84bd3737c3a3cd8280a04038aeeeda2baa26b93f076c8",
+        "sha256": "5518137ebfec1c452ab1172be700ec3b68b72140c4ea9f4b1fc743376747b46d",
         "source_repo": "callosum (devices-lets-us-add-v1-pretag vectors)",
         "source_path": "test-vectors/devices-lets-us-add-v1-pretag/README.md",
     },
     "test-vectors/devices-lets-us-add-v1-pretag/SHA256SUMS": {
-        "sha256": "2739cd3e99c658effb1781f20aa57a41288bbafead7ac605f997415f6f96dc8b",
+        "sha256": "1a762463e1b5ad7172bcfe4a6c847590a7bd005b09dbf5527b4abfa10d43d889",
         "source_repo": "callosum (devices-lets-us-add-v1-pretag vectors)",
         "source_path": "test-vectors/devices-lets-us-add-v1-pretag/SHA256SUMS",
     },
     "test-vectors/devices-lets-us-add-v1-pretag/cases.json": {
-        "sha256": "0ec48e121d8e5576bace56b89c6d03107de9cf0b2c0c9369a014e06392b93d98",
+        "sha256": "03ee4548051f3bac41b4f1145bdbb68b35e5aadad45612bfbec78285b92d66ce",
         "source_repo": "callosum (production-generated devices-lets-us-add-v1-pretag vectors)",
         "source_path": "crates/fed-runtime/src/devices_watch_tests.rs:devices_lets_us_add_vectors_match_production",
     },

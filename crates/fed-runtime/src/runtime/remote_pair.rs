@@ -32,6 +32,7 @@ pub(crate) mod approval_key;
 mod arbiter;
 #[path = "remote_pair/own_app_key.rs"]
 mod own_app_key;
+pub(crate) use own_app_key::OwnAppReport;
 #[path = "remote_pair/qr_relay.rs"]
 mod qr_relay;
 pub use approval_key::handle_approval_key_confirm;
@@ -111,6 +112,7 @@ pub(crate) struct Control {
     pub approval_key: bool,
     pub rsa_approval_key: bool,
     pub own_app_key: bool,
+    pub our_app: Option<Arc<OwnAppReport>>,
     /// The key that this computer named last for its own Alfonso, also when it was refused.
     /// Held while the key is saved, so that an older one can't end up behind a newer one.
     pub own_app_heard: Arc<tokio::sync::Mutex<Option<String>>>,

@@ -1,13 +1,119 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use fed_core::{
-    approval_key::{OwnAppFrame, OwnAppRefusal},
+    approval_key::{OwnAppFrame, OwnAppOutcome, OwnAppRefusal},
     identity::PublicKey,
 };
 
 use super::{Control, RemotePairHub};
-use crate::{approval_public_key::KeyKind, blocking::run_blocking, store::FedStore};
+use crate::{
+    approval_public_key::{ApprovalKey, KeyKind},
+    blocking::run_blocking,
+    store::FedStore,
+};
+
+#[derive(Clone, serde::Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum OwnAppStatus {
+    Kept { approval_key_fingerprint: String },
+    Refused { approval_key_fingerprint: String },
+    None,
+}
+
+/// A report for Connected Devices, shared across sessions of one pairing.
+#[derive(Default)]
+pub(crate) struct OwnAppReport {
+    offers: tokio::sync::Mutex<Offers>,
+    status: Mutex<Option<OwnAppStatus>>,
+}
+
+#[derive(Default)]
+struct Offers {
+    session: Option<[u8; 32]>,
+    fingerprint: Option<String>,
+    pending: usize,
+}
+
+impl OwnAppReport {
+    pub(crate) fn snapshot(&self) -> Option<OwnAppStatus> {
+        crate::lock_poison::lock(&self.status).clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn offer_for_tests(&self, session: [u8; 32], fingerprint: Option<String>) {
+        let mut offers = self.offers.lock().await;
+        self.offered(&mut offers, session, fingerprint);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn answer_for_tests(&self, session: [u8; 32], answer: OwnAppOutcome) {
+        let mut offers = self.offers.lock().await;
+        self.answered(&mut offers, session, answer);
+    }
+
+    fn offered(&self, offers: &mut Offers, session: [u8; 32], fingerprint: Option<String>) {
+        if offers.session != Some(session) {
+            offers.session = Some(session);
+            offers.pending = 0;
+        }
+        offers.pending += 1;
+        offers.fingerprint = fingerprint;
+        *crate::lock_poison::lock(&self.status) = None;
+    }
+
+    fn answered(&self, offers: &mut Offers, session: [u8; 32], answer: OwnAppOutcome) {
+        if offers.session != Some(session) {
+            return;
+        }
+        // Answers are ordered, but a permission grant can also produce an
+        // extra answer for the key the other computer last heard.
+        offers.pending = offers.pending.saturating_sub(1);
+        if offers.pending != 0 {
+            return;
+        }
+        let status = match (answer, offers.fingerprint.clone()) {
+            (OwnAppOutcome::Kept, Some(approval_key_fingerprint)) => Some(OwnAppStatus::Kept {
+                approval_key_fingerprint,
+            }),
+            (OwnAppOutcome::Refused(_), Some(approval_key_fingerprint)) => {
+                Some(OwnAppStatus::Refused {
+                    approval_key_fingerprint,
+                })
+            }
+            (OwnAppOutcome::None, None) => Some(OwnAppStatus::None),
+            _ => None,
+        };
+        *crate::lock_poison::lock(&self.status) = status;
+    }
+}
+
+async fn send_offer(control: &Control, key: Option<ApprovalKey>) -> bool {
+    let report = control.our_app.as_ref();
+    // Keep an immediate reply from overtaking the update for its offer.
+    let mut offers = match report {
+        Some(report) => Some(report.offers.lock().await),
+        None => None,
+    };
+    let frame = OwnAppFrame::Key(key.as_ref().map(|key| STANDARD.encode(key.as_bytes())));
+    if !control
+        .send_header(frame.header().to_string().into_bytes())
+        .await
+    {
+        return false;
+    }
+    if let (Some(report), Some(offers)) = (report, offers.as_deref_mut()) {
+        report.offered(
+            offers,
+            control.session,
+            key.as_ref().map(ApprovalKey::fingerprint),
+        );
+    }
+    true
+}
 
 pub(super) async fn announce(store: Arc<FedStore>, control: Control) {
     let mut snapshot = loop {
@@ -29,12 +135,8 @@ pub(super) async fn announce(store: Arc<FedStore>, control: Control) {
         let present = snapshot
             .current
             .take()
-            .filter(|key| control.rsa_approval_key || key.kind() != KeyKind::Rsa2048)
-            .map(|key| STANDARD.encode(key.as_bytes()));
-        if !control
-            .send_header(OwnAppFrame::Key(present).header().to_string().into_bytes())
-            .await
-        {
+            .filter(|key| control.rsa_approval_key || key.kind() != KeyKind::Rsa2048);
+        if !send_offer(&control, present).await {
             break;
         }
         tokio::select! {
@@ -44,7 +146,7 @@ pub(super) async fn announce(store: Arc<FedStore>, control: Control) {
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     // A missed withdrawal could leave the old key counting.
                     // Forget it before a new session announces the current key.
-                    control.send_header(OwnAppFrame::Key(None).header().to_string().into_bytes()).await;
+                    send_offer(&control, None).await;
                     break;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
@@ -64,8 +166,17 @@ impl RemotePairHub {
         {
             return false;
         }
-        let OwnAppFrame::Key(key) = frame else {
-            return true;
+        let key = match frame {
+            OwnAppFrame::Key(key) => key,
+            OwnAppFrame::Result(answer) => {
+                if let Some(report) = &control.our_app {
+                    let mut offers = report.offers.lock().await;
+                    if !control.ended.is_cancelled() {
+                        report.answered(&mut offers, control.session, answer);
+                    }
+                }
+                return true;
+            }
         };
         let mut heard = control.own_app_heard.lock().await;
         heard.clone_from(&key);
