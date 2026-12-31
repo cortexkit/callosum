@@ -134,9 +134,10 @@ pub static PHRASES: &[Phrase] = &[
         "Asked when the person wants two already paired computers to pair with each other. Yes has this computer vouch for them both; left and right are their names." )
         .with_values(&[Spec::new("left", ValueType::Name), Spec::new("right", ValueType::Name)]),
     Phrase::new("add_computer_to_account", "sentence",
-        "Asked before adding and pairing a computer by code. The name comes from the new computer; others counts the additional pairings. Another network adds a ten-minute wait. Replaces names a pairing that this one ends, when replacement is yes.")
+        "Asked before adding and pairing a computer by code. Name is the new computer. Scope says if it works with just this computer or more; others counts the additional computers when scope is more. Another network adds a ten-minute wait. Replaces names a pairing that this one ends, when replacement is yes.")
         .with_values(&[
-            Spec::new("name", ValueType::Name), Spec::new("others", ValueType::Count),
+            Spec::new("name", ValueType::Name), Spec::new("others", ValueType::Count).optional(),
+            Spec::choice("scope", &["this_only", "more"]),
             Spec::choice("network", &["same", "other"]), Spec::choice("replacement", &["no", "yes"]),
             Spec::new("replaces", ValueType::Name).optional(),
         ]),

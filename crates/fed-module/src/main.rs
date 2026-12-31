@@ -3249,7 +3249,7 @@ impl ModuleHandler for FedModuleHandler {
                     computer_add::OPEN | computer_add::CONFIRM
                 ) && !allow_widening
                 {
-                    finish!(operation, fed_module::settings::app_only_refusal());
+                    finish!(operation, computer_add::app_only());
                 }
                 computer_add_surface::handle_value(
                     self.state.computer_add.get(),

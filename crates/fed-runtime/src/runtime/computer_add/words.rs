@@ -228,13 +228,24 @@ pub(super) fn question(review: &Review) -> Question {
         let other = review.network.kind == NetworkKind::Other;
         let number = review.computers.len();
         let new = &names[0];
-        let mut english = format!("Add \"{new}\" to your account? It may use your sign-ins and saved keys and works with this computer and {number} others.");
+        let mut english = format!(
+            "Add \"{new}\"? It can use your sign-ins and keys, and works with this computer"
+        );
+        match number {
+            0 => {}
+            1 => english.push_str(" and one other"),
+            n => english.push_str(&format!(" and {n} others")),
+        }
+        english.push('.');
         if other {
             english.push_str(" It isn't on your network, so it starts in ten minutes.");
         }
         let mut values = vec![
             ("name", Word::name(new)),
-            ("others", Word::count(number as u64)),
+            (
+                "scope",
+                Word::choice(if number == 0 { "this_only" } else { "more" }),
+            ),
             (
                 "network",
                 Word::choice(if other { "other" } else { "same" }),
@@ -244,6 +255,9 @@ pub(super) fn question(review: &Review) -> Question {
                 Word::choice(if replaced.is_some() { "yes" } else { "no" }),
             ),
         ];
+        if number != 0 {
+            values.push(("others", Word::count(number as u64)));
+        }
         if let Some(old) = names.get(1) {
             english.push_str(&format!(" It replaces \"{old}\"."));
             values.push(("replaces", Word::name(old)));

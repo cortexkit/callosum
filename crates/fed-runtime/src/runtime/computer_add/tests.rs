@@ -58,7 +58,20 @@ pub(crate) fn question_samples(name: &str) -> Vec<Question> {
     });
     let other = words::question(&review);
     assert!(other.english().chars().count() <= 200);
-    vec![same, other]
+    let computer = |byte: &str| Computer {
+        paired: exchange::PairedComputer {
+            device_key: byte.repeat(32),
+            machine_id: byte.repeat(16),
+            name: "Another computer".into(),
+        },
+        generation: 1,
+        introduction: None,
+    };
+    review.computers.push(computer("22"));
+    let one = words::question(&review);
+    review.computers.push(computer("33"));
+    let several = words::question(&review);
+    vec![same, other, one, several]
 }
 
 struct Script {
@@ -430,6 +443,7 @@ fn input(network: NetworkKind) -> ConfirmParams {
 #[tokio::test]
 async fn retries_really_use_the_same_messages_and_restart_replays_the_same_signed_approval() {
     let rig = Rig::start(true).await;
+    let log_mark = crate::rdv_control::install_test_logger();
     rig.script
         .lock()
         .unwrap()
@@ -448,6 +462,7 @@ async fn retries_really_use_the_same_messages_and_restart_replays_the_same_signe
         .await;
     assert_eq!(error.err().unwrap().reason(), "changed");
     let script = rig.script.clone();
+    let (observed, question) = tokio::sync::oneshot::channel();
     let deciding = test_result(
         first
             .confirm(
@@ -457,6 +472,9 @@ async fn retries_really_use_the_same_messages_and_restart_replays_the_same_signe
                     assert!(question.english().contains("ten minutes"));
                     assert!(question.words().is_some());
                     assert!(!script.lock().unwrap().messages.contains_key(&3));
+                    observed
+                        .send(json!({"message": question.english(), "words": question.words()}))
+                        .unwrap();
                     Ok(())
                 },
             )
@@ -521,6 +539,13 @@ async fn retries_really_use_the_same_messages_and_restart_replays_the_same_signe
     let taken_back = test_result(second.take_back(REQUEST).await);
     let mut failed = asking.clone();
     failed.fail("interrupted");
+    let events = format!("{:?}", crate::rdv_control::test_records_since(log_mark));
+    for private in [rig.code.as_str(), "North Studio", ACCOUNT] {
+        assert!(
+            !events.contains(private),
+            "an addition logged private input"
+        );
+    }
     check_vectors(
         [
             &asking,
@@ -531,6 +556,7 @@ async fn retries_really_use_the_same_messages_and_restart_replays_the_same_signe
             &failed,
         ],
         added,
+        question.await.unwrap(),
     );
     second.stop.cancel();
 }
@@ -538,6 +564,7 @@ async fn retries_really_use_the_same_messages_and_restart_replays_the_same_signe
 fn check_vectors(
     [asking, deciding, approving, taking_back, taken_back, failed]: [&Row; 6],
     added: Value,
+    question: Value,
 ) {
     fn normalize(mut value: Value) -> Value {
         match &mut value {
@@ -608,15 +635,15 @@ fn check_vectors(
         let error = normalize(json!({"error": {"code":code,"message":message,"detail":detail}}));
         json!({"reason":reason,"exit":if reason == "not_connected" {4}else{3},"stdout":format!("{error}\n"),"response":error})
     }).collect::<Vec<_>>();
-    let samples = json!({"operations": operations, "refusals": refusals,
+    let samples = json!({"operations": operations, "refusals": refusals, "question": question,
         "steps": [normalize(value(asking)), normalize(value(deciding)), normalize(value(approving)),
             added["adds"][0], normalize(value(taking_back)), normalize(value(taken_back)), normalize(value(failed))]});
     let output = format!("{}\n", serde_json::to_string_pretty(&samples).unwrap());
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     if let Some(path) = std::env::var_os("COMPUTER_ADD_VECTOR_OUTPUT") {
-        std::fs::write(path, output).unwrap();
+        std::fs::write(workspace.join(path), output).unwrap();
     } else {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/computer-add-ops-v1-pretag/cases.json");
+        let path = workspace.join("test-vectors/computer-add-ops-v1-pretag/cases.json");
         assert_eq!(output, std::fs::read_to_string(path).unwrap());
     }
 }

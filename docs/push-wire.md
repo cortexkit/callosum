@@ -4316,7 +4316,9 @@ computer. In the steps `deciding` and `approving` it's refused as `busy`.
 `computers`, in any order. If something differs by now, it's refused as `changed` with the
 new row in `detail.add`, and nobody is asked. Otherwise the daemon asks once, with the kind
 `enrollment`:
-`Add "<name>" to your account? It may use your sign-ins and saved keys and works with this computer and <n> others.`
+`Add "<name>"? It can use your sign-ins and keys, and works with this computer and <n> others.`
+With no others it ends the first sentence about access after `this computer`; with one it says
+`and one other`.
 From another network it adds `It isn't on your network, so it starts in ten minutes.`, and with
 `replaces` `It replaces "<old name>".` That one yes covers the account, this computer and the
 others; no signature asks again. The reply is the row in the step `deciding` or a later one, as

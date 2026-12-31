@@ -42,6 +42,10 @@ pub const TAKE_BACK: &str = "callosum.computer_add_take_back";
 pub const CAPABILITY: &str = "computer-add/v1";
 pub const OPERATIONS: [&str; 6] = [OPEN, CONFIRM, DECLINE, READ, WATCH, TAKE_BACK];
 
+pub fn app_only() -> HandlerOutcome {
+    crate::sharing::app_only()
+}
+
 const OPEN_TIMEOUT: Duration = Duration::from_secs(40);
 const RECEIPT_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(2);

@@ -838,7 +838,7 @@
     {
       "code": "add_computer_to_account",
       "as": "sentence",
-      "about": "Asked before adding and pairing a computer by code. The name comes from the new computer; others counts the additional pairings. Another network adds a ten-minute wait. Replaces names a pairing that this one ends, when replacement is yes.",
+      "about": "Asked before adding and pairing a computer by code. Name is the new computer. Scope says if it works with just this computer or more; others counts the additional computers when scope is more. Another network adds a ten-minute wait. Replaces names a pairing that this one ends, when replacement is yes.",
       "values": [
         {
           "name": "name",
@@ -854,7 +854,8 @@
         },
         {
           "name": "others",
-          "type": "count"
+          "type": "count",
+          "optional": true
         },
         {
           "name": "replacement",
@@ -868,6 +869,14 @@
           "name": "replaces",
           "type": "name",
           "optional": true
+        },
+        {
+          "name": "scope",
+          "type": "choice",
+          "options": [
+            "this_only",
+            "more"
+          ]
         }
       ]
     },

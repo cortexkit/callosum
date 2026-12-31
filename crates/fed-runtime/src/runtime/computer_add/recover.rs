@@ -419,6 +419,8 @@ impl Hub {
     pub(super) async fn take_back(&self, request: &str) -> Result<Row> {
         let enrolled = self.enrolled()?;
         let mut live = self.serial.lock().await;
+        self.current(&enrolled.binding)?;
+        live.select(&enrolled.binding);
         let mut journal = self.find(&enrolled, request).ok();
         if let Some(row) = journal
             .as_ref()
