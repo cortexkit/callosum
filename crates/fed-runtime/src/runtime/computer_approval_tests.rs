@@ -61,6 +61,15 @@ impl Setup {
                 ("account_signing_key", json!(pin)),
             ])
             .unwrap();
+        store
+            .record_public_key(
+                fixture.shared.keypair.public(),
+                fixture.shared.keypair.cloud_signing_public_hex(),
+            )
+            .unwrap();
+        store
+            .qr_select_credential(Some(&db.with_file_name("credential.json")), NOW)
+            .unwrap();
         let binding = store.qr_account_binding().unwrap().unwrap();
         store
             .rdv_apply_authoritative_registry_snapshot_bound(
@@ -369,7 +378,9 @@ async fn computer_approval_vectors_match_handlers() {
         rusqlite::params![key, NOW as i64],
     )
     .unwrap();
-    cases.push(make("waiting for a person", &bundle, read(&bundle, NOW)));
+    let person = read(&bundle, NOW);
+    assert_eq!(person, json!({"state":"waiting","reason":"person"}));
+    cases.push(make("waiting for a person", &bundle, person));
     assert!(shared
         .store
         .computer_approval_answer([1; 16], device(17).public(), true, || NOW)
