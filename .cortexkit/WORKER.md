@@ -107,7 +107,7 @@ needs no question. Everything under "Ask first" does.
   pairing, trust, the vault gates.
 - **This computer's live state:** `~/.config/cortexkit`, the live store, the
   running daemon, anything under `/Volumes`.
-- **Tracked files under `.cortexkit/`:** never commit one other than this file.
+- **Tracked files under `.cortexkit/`:** commit only this file and, when your brief asks for a note, `release-notes/`.
 
 ## Source size
 
