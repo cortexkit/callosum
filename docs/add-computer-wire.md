@@ -116,7 +116,8 @@ carries the same bytes.
   used up without success within an hour, or thirty within a day, N makes no new one
   before the time is over, and says so.
 - P counts a run before it sends `m1`. It makes one run for each input of the person,
-  never a repeat by itself, and doesn't accept the same digits for the same `run` again.
+  never a repeat by itself, and never a second run for the same `run`, whatever was typed.
+  It stores `run` for that, and nothing that comes from the code.
   After ten runs without a valid `m2` within an hour, or thirty within a day, P refuses
   further ones before the time is over.
 
