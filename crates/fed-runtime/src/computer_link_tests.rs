@@ -473,7 +473,6 @@ async fn clock_bounds_waits_and_resumes_daily_or_after_approval() {
         (Outcome::AlreadyLinked, DAY + spread()),
         (Outcome::Linked, DAY + spread()),
         (Outcome::FormerHalfInUse, DAY + spread()),
-        (Outcome::VaultNotFound, DAY + spread()),
         (Outcome::Terminal, DAY + spread()),
         (Outcome::Mismatch, DAY + spread()),
         (Outcome::RemovalPending, HOUR),
@@ -497,7 +496,12 @@ async fn clock_bounds_waits_and_resumes_daily_or_after_approval() {
         .enumerate()
     {
         let now = Instant::now();
-        wait(retry.schedule(Outcome::Offline, spread), &mut watch).await;
+        let outcome = if step % 2 == 0 {
+            Outcome::VaultNotFound
+        } else {
+            Outcome::Offline
+        };
+        wait(retry.schedule(outcome, spread), &mut watch).await;
         assert_eq!(
             now.elapsed(),
             Duration::from_secs(seconds),
@@ -520,7 +524,7 @@ async fn clock_bounds_waits_and_resumes_daily_or_after_approval() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn session_asks_again_the_next_day_and_after_the_vault_was_updated() {
+async fn session_asks_again_the_next_day_and_soon_after_the_vault_knew_no_right() {
     let (_approval, mut watcher) = watch::channel(Some(true));
     let now = Instant::now();
     let calls = Cell::new(0);
@@ -546,7 +550,8 @@ async fn session_asks_again_the_next_day_and_after_the_vault_was_updated() {
                     Err(Outcome::VaultNotFound)
                 }
                 4 => {
-                    assert_eq!(now.elapsed(), 2 * (DAY + HOUR) + MIN_RETRY);
+                    // The second step of the growing wait: the expired challenge took the first.
+                    assert_eq!(now.elapsed(), DAY + HOUR + 3 * MIN_RETRY);
                     Err(Outcome::Fenced)
                 }
                 _ => panic!("asked for an account that has changed"),
@@ -557,4 +562,30 @@ async fn session_asks_again_the_next_day_and_after_the_vault_was_updated() {
     )
     .await;
     assert_eq!(calls.get(), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_in_that_was_read_too_early_is_read_again() {
+    let (enrollment, mut enrollments) = watch::channel(());
+    let (_pairing, mut pairing) = watch::channel(());
+    let start = Instant::now();
+    let looks = Cell::new(0);
+    // The join announces the sign-in at 100 s and deletes its request a moment later.
+    let look = || {
+        looks.set(looks.get() + 1);
+        std::future::ready(if start.elapsed() > Duration::from_secs(101) {
+            Ok("account")
+        } else {
+            Err("not_signed_in")
+        })
+    };
+    let join = async {
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        enrollment.send_replace(());
+    };
+    let (account, ()) = tokio::join!(signed_in(look, &mut enrollments, &mut pairing), join);
+    assert_eq!(account, "account");
+    assert_eq!(start.elapsed(), Duration::from_secs(100) + MIN_RETRY);
+    // At 0, 5, 15, 35 and 75 s, at the announcement, and 5 s after it.
+    assert_eq!(looks.get(), 7);
 }

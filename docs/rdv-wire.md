@@ -999,6 +999,10 @@ of spread, it asks the account service whether the two current entries are
 linked. It uses a vault token scoped to `cortexkit-computer-link` and signs a
 fixed `ck-computer-link-v1|` statement only if the service asks to move the link.
 It does not ask while the computer is leaving or held as a copy or replacement.
+The vault keeps a caller's declared rights as they were when the route was opened,
+so each request for this token uses a new route. If the vault answers `not_found`,
+Connected Devices asks again after five seconds, then at growing intervals of at
+most an hour.
 
 **Removal.** Removal lists combine both rosters, are ordered by
 `(created_at_ms,removal_id)`, return 50 per page, and use an opaque cursor bound

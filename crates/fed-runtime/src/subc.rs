@@ -3081,6 +3081,22 @@ pub trait LocalManagementCall: Send + Sync {
             .await
             .map_err(LocalManagementCallError::untyped)
     }
+
+    /// Like [`Self::call_management_with_error`], but on a route that is opened for this
+    /// call and closed after it.
+    ///
+    /// The vault takes a module's declared rights from the opening of a route and keeps
+    /// them as they were while the route lives. A call that was refused for a missing
+    /// right can therefore only succeed later on a new route.
+    async fn call_management_on_new_route(
+        &self,
+        module_id: &str,
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, LocalManagementCallError> {
+        self.call_management_with_error(module_id, body, deadline)
+            .await
+    }
 }
 
 #[path = "management_call_error.rs"]
@@ -3519,6 +3535,45 @@ impl LocalManagementCall for ConsumerDispatchShared {
             .call(target, identity, body, opts)
             .await
             .map_err(LocalManagementCallError::from)
+    }
+
+    async fn call_management_on_new_route(
+        &self,
+        module_id: &str,
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, LocalManagementCallError> {
+        let Some(consumer) = self.consumer() else {
+            return Err(LocalManagementCallError::untyped(CONSUMER_NOT_CONNECTED));
+        };
+        let target = RouteTarget::ManagementSurface {
+            module_id: module_id.to_string(),
+        };
+        // A session name of its own, so that closing the route leaves the shared one alone.
+        let identity = BindIdentity::new(
+            own_key_bind_identity().harness,
+            "callosum-single-call".to_string(),
+        );
+        // An abandoned earlier call can have left its route open.
+        let close = || {
+            consumer.close_route(
+                target.clone(),
+                identity.clone(),
+                CloseRouteOptions::default(),
+            )
+        };
+        close().await;
+        let opts = CallOptions {
+            timeout: deadline,
+            route_retry_deadline: deadline,
+            ..CallOptions::default()
+        };
+        let answer = consumer
+            .call(target.clone(), identity.clone(), body, opts)
+            .await
+            .map_err(LocalManagementCallError::from);
+        close().await;
+        answer
     }
 }
 
@@ -5661,6 +5716,59 @@ pub(crate) mod tests {
             matches!(outcome, DispatchOutcome::Response { .. }),
             "{outcome:?}"
         );
+    }
+
+    /// The vault takes this module's rights from the opening of the route, so a call that
+    /// was refused must not be asked again on the same one.
+    #[tokio::test]
+    async fn each_call_on_a_new_route_opens_and_closes_its_own() {
+        use scripted_daemon::{reply, FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
+        let (dispatch, mut daemon) =
+            scripted_daemon::start_with_manual_route_opens("single-call-route").await;
+        for channel in [FIRST_ROUTE_CHANNEL, FIRST_ROUTE_CHANNEL + 1] {
+            let mut call = Box::pin(dispatch.call_management_on_new_route(
+                VAULT_MODULE_ID,
+                b"{}".to_vec(),
+                Duration::from_secs(30),
+            ));
+            let open = tokio::select! {
+                frame = daemon.next_of(FrameType::Request) => frame,
+                answer = &mut call => panic!("no route was opened: {answer:?}"),
+            };
+            assert_eq!(open.header.channel, 0);
+            let body: serde_json::Value = serde_json::from_slice(&open.body).unwrap();
+            assert_eq!(body["op"], "route.open");
+            assert_eq!(body["identity"]["harness"], "callosum-self");
+            daemon.send(reply(
+                FrameType::Response,
+                0,
+                0,
+                open.header.corr,
+                serde_json::to_vec(&subc_control::ClientControlResponse::RouteOpen {
+                    route_channel: channel,
+                    route_epoch: ROUTE_EPOCH,
+                    request_window: None,
+                    watch_window: None,
+                })
+                .unwrap(),
+            ));
+            let request = tokio::select! {
+                frame = daemon.next_of(FrameType::Request) => frame,
+                answer = &mut call => panic!("the call was not sent: {answer:?}"),
+            };
+            assert_eq!(request.header.channel, channel);
+            daemon.send(reply(
+                FrameType::Response,
+                channel,
+                ROUTE_EPOCH,
+                request.header.corr,
+                b"{}".to_vec(),
+            ));
+            let answer = timeout(Duration::from_secs(30), call).await.unwrap();
+            assert_eq!(answer.unwrap(), b"{}");
+            let closed = daemon.next_of(FrameType::Goodbye).await;
+            assert_eq!(closed.header.channel, channel);
+        }
     }
 
     #[tokio::test]
