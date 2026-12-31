@@ -39,6 +39,7 @@ const SEAMS: &[&str] = &[
     "ScriptedCatalogResult",
     "DispatchTestHooks",
     "CK_CALLOSUM_TEST_",
+    "computer_approval_test_clock",
     "CORTEXKIT_DOCTOR_CONFORMANCE",
     "CORTEXKIT_DOCTOR_TEST_PRESENCE",
     "test_preparation_count",

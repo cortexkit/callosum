@@ -23,6 +23,22 @@ pub const ASK_OPERATION: &str = "callosum.introduce_ask";
 
 /// The store and the sessions are looked through at least this often.
 const PASS_INTERVAL: Duration = Duration::from_secs(60);
+
+#[cfg(feature = "fault-hooks")]
+fn computer_approval_test_clock() -> Option<(u64, Duration)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static OFFSET: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::var_os("CK_CALLOSUM_TEST_COMPUTER_APPROVAL_CLOCK")?;
+    let offset = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let prior = OFFSET.fetch_max(offset, Ordering::Relaxed);
+    // Recheck the file while an approval is waiting; other timers still use
+    // real time and keep their usual cadence.
+    Some((offset.max(prior), Duration::from_millis(100)))
+}
 /// The pause after a frame that couldn't be queued.
 const SEND_RETRY: Duration = Duration::from_secs(2);
 /// The pause before a question that nobody could be asked is tried again, if
@@ -641,14 +657,26 @@ impl RemotePairHub {
             let now = fed_core::time::now_ms();
             let mut next_approval = None;
             if let Some(runtime) = runtime {
+                #[cfg(feature = "fault-hooks")]
+                let test_clock = computer_approval_test_clock();
+                #[cfg(not(feature = "fault-hooks"))]
+                let test_clock: Option<(u64, Duration)> = None;
+                let (offset, poll) = test_clock.unwrap_or((0, PASS_INTERVAL));
+                let approval_now = || fed_core::time::now_ms().saturating_add(offset);
                 // A failed row stays waiting and is retried on the next pass.
-                if runtime.evaluate_computer_approvals().is_err() {
+                let evaluated = if test_clock.is_some() {
+                    runtime.evaluate_computer_approvals_at(approval_now)
+                } else {
+                    runtime.evaluate_computer_approvals()
+                };
+                if evaluated.is_err() {
                     tracing::error!(target: "runtime", "could not evaluate saved computer approvals");
                 }
                 next_approval = store
-                    .computer_approvals_next_effective_ms(now)
+                    .computer_approvals_next_effective_ms(approval_now())
                     .ok()
-                    .flatten();
+                    .flatten()
+                    .map(|at| (at, offset, poll));
             }
             store.introductions_sweep(now)?;
             Ok::<_, cortexkit_store::StoreError>((
@@ -742,9 +770,9 @@ impl RemotePairHub {
                     .clamp(Duration::from_millis(100), PASS_INTERVAL)
             })
         };
-        next_approval.map_or(introductions, |at| {
-            introductions.min(Duration::from_millis(
-                at.saturating_sub(fed_core::time::now_ms()),
+        next_approval.map_or(introductions, |(at, offset, poll)| {
+            introductions.min(poll).min(Duration::from_millis(
+                at.saturating_sub(fed_core::time::now_ms().saturating_add(offset)),
             ))
         })
     }

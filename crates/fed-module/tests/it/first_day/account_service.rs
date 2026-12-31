@@ -9,6 +9,9 @@
 //! another one; there is no relay; and the account's key has no certificate, so
 //! a program with a built-in root key can't join here.
 
+#[path = "account_service/adds.rs"]
+mod adds;
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -50,20 +53,20 @@ use tokio_tungstenite::{
     },
 };
 
-pub(super) const ACCOUNT: &str = "01K0000000000000000000F0D1";
+pub(crate) const ACCOUNT: &str = "01K0000000000000000000F0D1";
 /// What a person's browser sign-in gives the phone.
-pub(super) const ACCOUNT_TOKEN: &str = "first-day-sign-in";
+pub(crate) const ACCOUNT_TOKEN: &str = "first-day-sign-in";
 const ACCOUNT_KEY_ID: &str = "f1a5da00f1a5da00";
 const DAY_MS: u64 = 86_400_000;
 
 /// The running service. Its journal is printed if the test fails.
-pub(super) struct AccountService {
+pub(crate) struct AccountService {
     service: Arc<Service>,
     task: JoinHandle<()>,
 }
 
 impl AccountService {
-    pub(super) async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("the account service's stand-in needs a loopback port");
@@ -99,17 +102,17 @@ impl AccountService {
     }
 
     /// The value of the setting `/cloud/service_url`.
-    pub(super) fn control_url(&self) -> String {
+    pub(crate) fn control_url(&self) -> String {
         format!("ws://{}/v1/ws", self.service.address)
     }
 
     /// The same service for ordinary requests.
-    pub(super) fn base_url(&self) -> String {
+    pub(crate) fn base_url(&self) -> String {
         format!("http://{}", self.service.address)
     }
 
     /// Whether the device with this X25519 key holds an authenticated connection.
-    pub(super) fn is_connected(&self, key: &str) -> bool {
+    pub(crate) fn is_connected(&self, key: &str) -> bool {
         self.service
             .account()
             .members
@@ -158,23 +161,54 @@ impl AccountService {
             capabilities,
             push_seal: Some(text("push_seal_pubkey_hex")),
         };
+        self.service
+            .account()
+            .pair_challenge(machine, member, None)
+            .unwrap()
+    }
+
+    /// `POST /v1/device/pair`: check both signatures and the Connected Devices
+    /// X25519 proof before registering the computer.
+    pub(super) fn pair(
+        &self,
+        challenge_id: &str,
+        machine_sig: &str,
+        device_proofs: &Value,
+    ) -> Result<Value, String> {
+        self.service
+            .account()
+            .pair(challenge_id, machine_sig, device_proofs, None)
+    }
+}
+
+impl Account {
+    fn pair_challenge(
+        &mut self,
+        machine: &str,
+        member: NewMember,
+        addon: Option<(String, String)>,
+    ) -> Result<Value, String> {
         let metadata = PairMetadata::new(
             &member.name,
             &member.platform,
             member.push_seal.as_deref(),
             member.capabilities.clone(),
         )
-        .expect("the service accepts this computer's material");
+        .map_err(|error| error.to_string())?;
         let fingerprint = PairApprovalFingerprint::new(
-            machine.parse().expect("the machine key is a usable key"),
-            member.x25519.parse().expect("a usable X25519 key"),
-            member.ed25519.parse().expect("a usable Ed25519 key"),
+            machine.parse().map_err(|_| "invalid machine key")?,
+            member.x25519.parse().map_err(|_| "invalid X25519 key")?,
+            member.ed25519.parse().map_err(|_| "invalid Ed25519 key")?,
         )
-        .expect("the two halves have separate keys");
+        .map_err(|error| error.to_string())?;
         let server = DeviceKeypair::generate().unwrap();
-        let mut account = self.service.account();
-        let (challenge_id, flow_id) = (account.id(), account.id());
-        let (nonce, expires) = (nonce_text(), (now_ms() + 300_000).to_string());
+        let challenge_id = self.id();
+        let flow_id = addon
+            .as_ref()
+            .map(|(request, _)| request.clone())
+            .unwrap_or_else(|| self.id());
+        let expires_at_ms = now_ms() + 300_000;
+        let (nonce, expires) = (nonce_text(), expires_at_ms.to_string());
         let mut reply = json!({
             "challenge_id": challenge_id,
             "account": ACCOUNT,
@@ -201,36 +235,46 @@ impl AccountService {
         let line = proof.build(PairProofTag::Machine);
         let (_, body) = line.as_str().split_once('|').unwrap();
         reply["transcript_body"] = json!(body);
-        account.pair_challenges.insert(
+        self.pair_challenges.insert(
             challenge_id,
             PairChallenge {
                 server,
                 proof,
                 machine: machine.to_owned(),
                 member,
+                addon,
+                expires_at_ms,
             },
         );
-        reply
+        Ok(reply)
     }
 
     /// `POST /v1/device/pair`: register the computer if all three proofs hold.
     /// The first computer of an account is active at once.
-    pub(super) fn pair(
-        &self,
+    fn pair(
+        &mut self,
         challenge_id: &str,
         machine_sig: &str,
         device_proofs: &Value,
+        authorization: Option<&str>,
     ) -> Result<Value, String> {
-        let mut account = self.service.account();
         let PairChallenge {
             server,
             proof,
             machine,
             member,
-        } = account
+            addon,
+            expires_at_ms,
+        } = self
             .pair_challenges
             .remove(challenge_id)
             .ok_or("the pair challenge is unknown or was used before")?;
+        if expires_at_ms <= now_ms() {
+            return Err("the pair challenge is expired".into());
+        }
+        if authorization != addon.as_ref().map(|(_, token)| token.as_str()) {
+            return Err("the pair challenge's authorization is wrong".into());
+        }
         let proven = |proof: &str| device_proofs[proof].as_str().unwrap_or_default();
         if !signed_line(&proof.build(PairProofTag::Machine), &machine, machine_sig) {
             return Err("the vault's signature over the pair line is wrong".into());
@@ -249,7 +293,15 @@ impl AccountService {
             return Err("Connected Devices' X25519 proof over the pair line is wrong".into());
         }
         let now = now_ms();
-        let (enrollment_id, machine_id) = (account.id(), account.id());
+        if let Some((request, token)) = &addon {
+            self.adds.join(request, token)?;
+        }
+        let (enrollment_id, machine_id) = (
+            addon
+                .map(|(request, _)| request)
+                .unwrap_or_else(|| self.id()),
+            self.id(),
+        );
         let view = json!({
             "enrollment_id": enrollment_id,
             "account": ACCOUNT,
@@ -273,14 +325,16 @@ impl AccountService {
             "projection_failure": null,
         });
         let token = format!("first-day-enrollment.{}", nonce_text());
-        account.pair = Some(Pair {
+        self.pairs.insert(
             enrollment_id,
-            view: view.clone(),
-            token: token.clone(),
-            member,
-            collecting: HashMap::new(),
-            collected: None,
-        });
+            Pair {
+                view: view.clone(),
+                token: token.clone(),
+                member,
+                collecting: HashMap::new(),
+                collected: None,
+            },
+        );
         Ok(json!({
             "status": "active",
             "enrollment": view,
@@ -322,8 +376,9 @@ struct Account {
     members: Vec<Member>,
     enroll_challenges: HashMap<String, EnrollChallenge>,
     pair_challenges: HashMap<String, PairChallenge>,
-    /// The one computer that joined together with its account machine key.
-    pair: Option<Pair>,
+    pairs: HashMap<String, Pair>,
+    adds: adds::Adds,
+    observed_listeners: HashMap<String, String>,
 }
 
 impl Account {
@@ -353,10 +408,11 @@ struct PairChallenge {
     proof: PairProof,
     machine: String,
     member: NewMember,
+    addon: Option<(String, String)>,
+    expires_at_ms: u64,
 }
 
 struct Pair {
-    enrollment_id: String,
     view: Value,
     /// The bearer of the Connected Devices half.
     token: String,
@@ -626,7 +682,11 @@ impl Service {
             name: new.name,
             platform: new.platform,
             capabilities: new.capabilities,
-            candidates: Vec::new(),
+            candidates: account
+                .observed_listeners
+                .get(&new.x25519)
+                .map(|address| vec![observed_candidate(address, 1)])
+                .unwrap_or_default(),
             last_seen_ms: now.into(),
             online: false,
             reenrolled_after_tombstone: false,
@@ -692,14 +752,24 @@ impl Service {
         }
         let mut stream = BufReader::new(stream);
         let request = HttpRequest::read(&mut stream).await?;
-        let (status, reply) = self.answer(&request);
+        let (status, reply) = self.answer_http(&request).await;
+        self.wait_to_answer(&request, status).await;
         self.note(match reply["error"].as_str() {
             Some(error) => format!("{} {} -> {status} {error}", request.method, request.path),
             None => format!("{} {} -> {status}", request.method, request.path),
         });
-        let reply = reply.to_string();
+        let features = if self.account().adds.offered() {
+            "CK-Account-Features: add-computer\r\n"
+        } else {
+            ""
+        };
+        let reply = if status == 204 {
+            String::new()
+        } else {
+            reply.to_string()
+        };
         let answer = format!(
-            "HTTP/1.1 {status} Stand-In\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            "HTTP/1.1 {status} Stand-In\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n{features}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
             reply.len()
         );
         stream
@@ -719,8 +789,12 @@ impl Service {
             );
             return refusal(503, "account_key_unavailable");
         }
-        let path: Vec<_> = request.path.trim_start_matches('/').split('/').collect();
+        let (path, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
+        let path: Vec<_> = path.trim_start_matches('/').split('/').collect();
         let mut account = self.account();
+        if let Some(reply) = self.answer_add(&mut account, request, &path, query) {
+            return reply;
+        }
         match (request.method.as_str(), path.as_slice()) {
             ("POST", ["v1", "device", "enroll", "challenge"]) => {
                 self.enroll_challenge(&mut account, request)
@@ -844,11 +918,7 @@ impl Service {
         step: (&str, &[&str]),
     ) -> (u16, Value) {
         let challenge_id = account.id();
-        let Some(pair) = account
-            .pair
-            .as_mut()
-            .filter(|pair| pair.enrollment_id == id)
-        else {
+        let Some(pair) = account.pairs.get_mut(id) else {
             return refusal(404, "enrollment_not_found");
         };
         if request.bearer() != Some(pair.token.as_str()) {
@@ -911,7 +981,7 @@ impl Service {
                 }
                 let member = pair.member.clone();
                 let reply = self.admit(account, member, id.to_owned());
-                if let Some(pair) = &mut account.pair {
+                if let Some(pair) = account.pairs.get_mut(id) {
                     pair.collected = Some(reply.clone());
                     pair.view["installation_acknowledged"] = json!(true);
                 }
@@ -1067,12 +1137,14 @@ impl Service {
                     self.send_join(member, index);
                 }
             }
+            account.adds.greet(self, member);
         }
         self.announce(account, key, RegistryChange::Online);
     }
 
     fn receive(&self, key: &str, message: ClientMessage) {
         let mut account = self.account();
+        let observed = account.observed_listeners.get(key).cloned();
         let Some(member) = account
             .members
             .iter_mut()
@@ -1084,6 +1156,12 @@ impl Service {
             ClientMessage::CandidateUpdate(update) => {
                 member.generation += 1;
                 member.row.candidates = candidates(&update, member.generation);
+                if let Some(address) = observed {
+                    member
+                        .row
+                        .candidates
+                        .push(observed_candidate(&address, member.generation));
+                }
                 self.announce(&mut account, key, RegistryChange::Updated);
             }
             ClientMessage::DeviceJoinedAck(ack) => {
@@ -1102,6 +1180,9 @@ impl Service {
             }
             ClientMessage::ConnectRequest(request) => {
                 self.refuse(member, "connect_request", &request.seq);
+            }
+            ClientMessage::ComputerAddedAck(ack) => {
+                account.adds.acknowledge(key, &ack);
             }
             other => self.note(format!(
                 "{} sent a message that the stand-in ignores: {other:?}",
@@ -1127,6 +1208,18 @@ impl Service {
             "message": "the stand-in has no relay",
         });
         let _ = session.outgoing.send(canonical_json(&frame).unwrap());
+    }
+}
+
+fn observed_candidate(address: &str, generation: u64) -> Candidate {
+    let now = now_ms();
+    Candidate {
+        kind: CandidateKind::Public,
+        provenance: CandidateProvenance::Observed,
+        addr: Some(address.to_owned()),
+        generation: generation.into(),
+        observed_at_ms: now.into(),
+        expires_at_ms: (now + DAY_MS).into(),
     }
 }
 
