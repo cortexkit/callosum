@@ -301,6 +301,7 @@ fn questions_name_the_device_and_only_what_is_new() {
         phone,
         app,
         computer,
+        one_app: false,
     };
     let none = may(false, false, false);
     for (before, after, expected) in [

@@ -288,6 +288,10 @@ fn export_table_rows(
         spec.name == "peer_sharing" && !table_has_column(conn, "peer_sharing", "approval_kind")?;
     let computer_missing = spec.name == "remote_pair_permissions"
         && !table_has_column(conn, "remote_pair_permissions", "computer")?;
+    let one_app_missing = spec.name == "remote_pair_permissions"
+        && !table_has_column(conn, "remote_pair_permissions", "one_app")?;
+    let one_app_without_hold_missing = spec.name == "remote_pair_permissions"
+        && !table_has_column(conn, "remote_pair_permissions", "one_app_without_hold")?;
     let mut attest_missing = Vec::new();
     if spec.name == "roster" {
         for column in ["attest_public_key", "attest_counter", "build_class"] {
@@ -308,6 +312,8 @@ fn export_table_rows(
                 "'snapshot'"
             } else if (gone_missing && *column == "gone_from_account")
                 || (computer_missing && *column == "computer")
+                || (one_app_missing && *column == "one_app")
+                || (one_app_without_hold_missing && *column == "one_app_without_hold")
             {
                 "0"
             } else if (roster_unbound && *column == "peer_machine_id")
@@ -603,8 +609,10 @@ fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
                     && column == "approval_kind"
                     && document.schema_version < 67)
                     || (spec.name == "remote_pair_permissions"
-                        && column == "computer"
-                        && document.schema_version < INTRODUCTIONS_SCHEMA)
+                        && ((column == "computer"
+                            && document.schema_version < INTRODUCTIONS_SCHEMA)
+                            || (matches!(column, "one_app" | "one_app_without_hold")
+                                && document.schema_version < COMPUTER_APPROVALS_SCHEMA)))
                     || spec.name == "roster"
                         && matches!(
                             column,
@@ -923,11 +931,14 @@ fn prepared_trust_rows(
                             TrustSqlValue::Null if *column == "gone_from_account" => {
                                 Ok(rusqlite::types::Value::Integer(0))
                             }
-                            // Nobody said yes to words that name computers
-                            // before this column existed.
+                            // Older documents grant neither introduction nor
+                            // one-app permission by default.
                             TrustSqlValue::Null
                                 if spec.name == "remote_pair_permissions"
-                                    && *column == "computer" =>
+                                    && matches!(
+                                        *column,
+                                        "computer" | "one_app" | "one_app_without_hold"
+                                    ) =>
                             {
                                 Ok(rusqlite::types::Value::Integer(0))
                             }

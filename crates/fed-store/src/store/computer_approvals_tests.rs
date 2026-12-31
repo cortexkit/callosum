@@ -854,41 +854,106 @@ fn cancellation_and_retention_keep_repeats_from_resetting_the_decision() {
 }
 
 #[test]
-fn accepted_exchange_can_answer_an_introduction_without_another_question() {
-    use fed_core::introduce::{State, Waiting};
-    let (peer, introducer) = (key(0x56), key(0x57));
+fn companion_acceptance_matches_the_current_signed_enrollment() {
+    let peer = key(0x56);
     let rig = Rig::new(&[]);
-    list(
-        &rig,
-        &[(peer, "macos", REQUEST), (introducer, "macos", LATER)],
-    );
-    let generation = rig.pair_by_code(introducer, &machine(0x57), PairingAllows::default());
-    let received = ReceivedId {
-        introducer,
-        generation,
-        id: [0x05; 16],
+    let own = rig.own();
+    let store = rig.store();
+    let binding = store.qr_account_binding().unwrap().unwrap();
+    let current = |request, seq| {
+        store
+            .rdv_apply_authoritative_registry_snapshot_retaining(
+                &[
+                    (own, &[][..], None, None, false),
+                    (peer, &[][..], None, None, false),
+                ],
+                seq,
+                &[],
+                &[],
+                Some(&binding),
+                &[],
+                Some(own),
+                Some(request),
+                None,
+                &Default::default(),
+            )
+            .unwrap();
     };
     let mut pending = approval(&rig, 13, peer, 0x56);
     pending.source = ApprovalSource::ExchangeNew;
     pending.approver = peer;
+    pending.request = Some(REQUEST.into());
+    current(REQUEST, 1);
+    assert_eq!(store.companion_acceptance(own).unwrap(), None);
     let now = now_unix_ms();
-    save(&rig, &pending, now);
+    assert!(matches!(save(&rig, &pending, now), SaveApproval::Stored(_)));
+    assert_eq!(store.companion_acceptance(own).unwrap(), Some(false));
     assert_eq!(
-        rig.open(received, peer, &machine(0x56)),
-        State::Waiting(Waiting::Account)
-    );
-    assert_eq!(
-        rig.store()
-            .computer_approval_accept(pending.id, || now)
-            .unwrap(),
+        store.computer_approval_accept(pending.id, || now).unwrap(),
         ApprovalAcceptance::Accepted
     );
-    assert_eq!(
-        rig.store().introductions_evaluate(now).unwrap(),
-        vec![(received, State::Accepted)]
-    );
-    assert_eq!(rig.commit(received).state, State::Paired);
-    assert!(rig.paired(peer));
+    assert_eq!(store.companion_acceptance(own).unwrap(), Some(true));
+    current(LATER, 2);
+    assert_eq!(store.companion_acceptance(own).unwrap(), None);
+}
+
+#[test]
+fn accepted_exchange_can_answer_an_introduction_without_another_question() {
+    use fed_core::introduce::{State, Waiting};
+    for evaluation_first in [false, true] {
+        let (peer, introducer) = (key(0x56), key(0x57));
+        let rig = Rig::new(&[]);
+        list(
+            &rig,
+            &[(peer, "macos", REQUEST), (introducer, "macos", LATER)],
+        );
+        let generation = rig.pair_by_code(introducer, &machine(0x57), PairingAllows::default());
+        let received = ReceivedId {
+            introducer,
+            generation,
+            id: [0x05; 16],
+        };
+        let mut pending = approval(&rig, 13, peer, 0x56);
+        pending.source = ApprovalSource::ExchangeNew;
+        pending.approver = peer;
+        let now = now_unix_ms();
+        save(&rig, &pending, now);
+        assert_eq!(
+            rig.open(received, peer, &machine(0x56)),
+            State::Waiting(Waiting::Account)
+        );
+        assert_eq!(
+            rig.store()
+                .computer_approval_accept(pending.id, || now)
+                .unwrap(),
+            ApprovalAcceptance::Accepted
+        );
+        assert_eq!(
+            rig.store().introductions_evaluate(now).unwrap(),
+            vec![(received, State::Accepted)]
+        );
+        if evaluation_first {
+            evaluate(&rig, now);
+        }
+        assert_eq!(rig.commit(received).state, State::Paired);
+        if !evaluation_first {
+            evaluate(&rig, now);
+        }
+        assert!(rig.paired(peer));
+        let (_, permission) = rig.store().remote_pair_permission(peer).unwrap().unwrap();
+        assert!(permission.app && permission.one_app);
+        assert!(!permission.phone && !permission.computer);
+        assert!(rig
+            .store()
+            .store
+            .with_conn(|conn| {
+                conn.query_row(
+        "SELECT one_app_without_hold FROM remote_pair_permissions WHERE peer_pubkey_hex = ?1",
+        [peer.to_hex()], |row| row.get::<_, bool>(0),
+    )
+            })
+            .unwrap());
+    }
 }
 
 #[test]

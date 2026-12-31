@@ -584,6 +584,58 @@ async fn replay(stub: &Stub, steps: &[Value], stand_in: bool) {
 }
 
 #[tokio::test]
+async fn companion_uses_the_hosts_device_token_and_closed_service_shape() {
+    use cortexkit_fed_client::approvals::add_computer::Platform;
+    let stub = Stub::new().await;
+    let device = "bc8a298d0aa534f658f2f372a135e3eafa68521e2e6d202eba4f6716b91f1139";
+    let ed25519 = "54005241fe9c9712019eb9f93e9d2d5a51f9104e280eb98bc95057ad21c8ab53";
+    let request = serde_json::json!({"x25519_pubkey_hex": device, "ed25519_pubkey_hex": ed25519, "platform": "macos"});
+    for (status, body) in [
+        (
+            200,
+            r#"{"companion_authorization":"ck-companion-v1.test-authorization","expires_at_ms":"1924952700000"}"#,
+        ),
+        (403, r#"{"error":"companion_not_allowed"}"#),
+        (
+            200,
+            r#"{"companion_authorization":"not-a-companion-authorization","expires_at_ms":"1924952700000"}"#,
+        ),
+    ] {
+        let (reply, head, payload) = stub
+            .answer(
+                status,
+                "",
+                body,
+                stub.client.companion(
+                    TEST_ONLY_BEARER,
+                    hex::decode(device).unwrap().try_into().unwrap(),
+                    hex::decode(ed25519).unwrap().try_into().unwrap(),
+                    Platform::Macos,
+                ),
+            )
+            .await;
+        assert!(head.starts_with("POST /v1/device/companion HTTP/1.1\r\n"));
+        assert_eq!(
+            header(&head, "authorization").unwrap(),
+            format!("Bearer {TEST_ONLY_BEARER}")
+        );
+        assert_eq!(serde_json::from_slice::<Value>(&payload).unwrap(), request);
+        match reply.result {
+            Ok(value) => assert_eq!(
+                serde_json::to_value(value).unwrap(),
+                serde_json::from_str::<Value>(body).unwrap()
+            ),
+            Err(Failure::Refused(refused)) => {
+                assert_eq!(status, 403);
+                assert_eq!(refused.kind, RefusalKind::CompanionNotAllowed);
+            }
+            Err(Failure::InvalidReply) => assert!(body.contains("not-a-companion-authorization")),
+            Err(error) => panic!("unexpected companion refusal: {error:?}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn recorded_approving_computer_calls_and_refusals() {
     let stub = Stub::new().await;
     let runs: Value = serde_json::from_str(WHOLE).unwrap();

@@ -348,6 +348,65 @@ mod tests {
         assert_eq!(read()["account_name"], Value::Null);
     }
 
+    #[tokio::test]
+    async fn devices_read_reports_one_app_beside_confirm_classes() {
+        use crate::roster::DeviceClass;
+        use crate::runtime::qr_pairing_tests::Fixture;
+        let f = Fixture::new();
+        let peer = f.phone;
+        let fixture = super::fixture::InventoryFixture::with_store(
+            "one-app",
+            peer,
+            Arc::clone(&f.store),
+            Arc::clone(&f.local),
+        );
+        roster_device(&f, &fixture, peer, DeviceClass::Computer);
+        let (generation, mut before) = f.store.remote_pair_permission(peer).unwrap().unwrap();
+        let mut cases = Vec::new();
+        for one_app in [false, true] {
+            let after = crate::store::RemotePairPermission {
+                app: true,
+                one_app,
+                ..before
+            };
+            assert!(f
+                .store
+                .remote_pair_permission_set(peer, generation, before, after)
+                .unwrap());
+            before = after;
+            let reply = response_value(
+                handle_value(
+                    Some(&fixture.runtime),
+                    Some(&subc_protocol::Principal::Direct),
+                    &json!({"method": DEVICES_READ_OPERATION, "params": {}}),
+                    None,
+                    Some(vec![]),
+                )
+                .await,
+            );
+            let permission = &device_row(&reply, peer)["remote_pairing"];
+            assert_eq!(permission["confirm_classes"], json!(["app"]));
+            assert_eq!(
+                permission.get("one_app"),
+                one_app.then_some(&Value::Bool(true))
+            );
+            cases.push(
+                json!({"name": if one_app { "own Alfonso" } else { "desktop apps" },
+                "remote_pairing": permission}),
+            );
+        }
+        let output = serde_json::to_string_pretty(&json!({"cases": cases})).unwrap() + "\n";
+        if let Some(path) = std::env::var_os("WRITE_OWN_ALFONSO_DEVICES_VECTORS") {
+            std::fs::write(path, output).unwrap();
+        } else {
+            let path = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../test-vectors/own-alfonso-v1-pretag/devices.json"
+            );
+            assert_eq!(output, std::fs::read_to_string(path).unwrap());
+        }
+    }
+
     use super::fixture::InventoryFixture;
     use crate::roster::{DeviceClass, LocalTrust, RosterEntry};
     use fed_core::identity::PublicKey;

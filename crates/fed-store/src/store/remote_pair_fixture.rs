@@ -57,7 +57,8 @@ pub fn unassigned_app_attempt(
             RemotePairPermission {
                 phone: false,
                 app: true,
-                computer: false
+                computer: false,
+                one_app: false,
             },
         )
         .unwrap());

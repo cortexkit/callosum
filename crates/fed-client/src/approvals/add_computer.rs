@@ -75,6 +75,7 @@ pub enum RefusalKind {
     AccountDeleted,
     AccountNotActive,
     DeviceApprovalRequired,
+    CompanionNotAllowed,
     AddConflict,
     EnrollLimit,
     KeyLimit,
@@ -212,12 +213,56 @@ pub struct AddClient {
     control_url: String,
 }
 
+/// A short-lived bearer authorization, kept out of debug output.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompanionAuthorization {
+    pub companion_authorization: String,
+    pub expires_at_ms: String,
+}
+
 impl AddClient {
     pub fn new(config: &RendezvousConfig) -> Result<Self, ApprovalError> {
         device_route_url(&config.control_url, PATH).ok_or(ApprovalError::InvalidControlUrl)?;
         Ok(Self {
             client: single_attempt_client()?,
             control_url: config.control_url.clone(),
+        })
+    }
+
+    pub async fn companion(
+        &self,
+        bearer: &str,
+        device_key: [u8; 32],
+        ed25519_key: [u8; 32],
+        platform: Platform,
+    ) -> Reply<CompanionAuthorization> {
+        #[derive(Serialize)]
+        struct Body {
+            x25519_pubkey_hex: String,
+            ed25519_pubkey_hex: String,
+            platform: Platform,
+        }
+        self.json::<CompanionAuthorization>(
+            self.request(Method::POST, "/v1/device/companion", bearer)
+                .json(&Body {
+                    x25519_pubkey_hex: hex::encode(device_key),
+                    ed25519_pubkey_hex: hex::encode(ed25519_key),
+                    platform,
+                }),
+        )
+        .await
+        .and_then(|authorization| {
+            if authorization
+                .companion_authorization
+                .starts_with("ck-companion-v1.")
+                && authorization.companion_authorization.len() > "ck-companion-v1.".len()
+                && wire::decimal(&authorization.expires_at_ms).is_some_and(|time| time != 0)
+            {
+                Ok(authorization)
+            } else {
+                Err(Failure::InvalidReply)
+            }
         })
     }
 

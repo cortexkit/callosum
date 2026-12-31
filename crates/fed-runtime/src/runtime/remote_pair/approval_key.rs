@@ -42,6 +42,7 @@ struct Params {
     approval_key: String,
     confirm: Option<String>,
     window_id: Option<i64>,
+    added: Option<bool>,
 }
 
 pub(super) fn decode_key(encoded: &str) -> Option<ApprovalKey> {
@@ -127,17 +128,17 @@ pub(crate) fn remote_approval_question(name: &str) -> trust_confirmation::Questi
 
 pub async fn handle_approval_key_confirm(
     hub: Option<&Arc<RemotePairHub>>,
-    app_route: Option<CancellationToken>,
+    (app_route, allow_widening): (Option<CancellationToken>, bool),
     params: &serde_json::Value,
     handle: Option<&ModuleHandle>,
     ctx: &RequestCtx,
 ) -> HandlerOutcome {
     let route = ctx.route_handle();
-    confirm(
+    confirm_with_access(
         hub,
         app_route,
         params,
-        (route.channel, route.epoch),
+        ((route.channel, route.epoch), allow_widening),
         |summary| async move {
             let Some(handle) = handle else {
                 return Err(OperatorConfirmError::OperationInvalid);
@@ -152,6 +153,7 @@ pub async fn handle_approval_key_confirm(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn confirm<F, Fut>(
     hub: Option<&Arc<RemotePairHub>>,
     app_route: Option<CancellationToken>,
@@ -164,8 +166,32 @@ where
     F: FnOnce(trust_confirmation::Question) -> Fut,
     Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
 {
+    confirm_with_access(hub, app_route, params, (route, true), prompt, ended).await
+}
+
+pub(super) async fn confirm_with_access<F, Fut>(
+    hub: Option<&Arc<RemotePairHub>>,
+    app_route: Option<CancellationToken>,
+    params: &serde_json::Value,
+    (route, allow_widening): ((u16, u32), bool),
+    prompt: F,
+    ended: impl std::future::Future<Output = ()>,
+) -> HandlerOutcome
+where
+    F: FnOnce(trust_confirmation::Question) -> Fut,
+    Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
+{
+    let added = params.get("added");
+    if added.is_some_and(|value| {
+        value.as_bool() != Some(true)
+            || params.get("window_id").is_some()
+            || params.get("confirm").is_some()
+    }) {
+        return bad_request();
+    }
     let app_route = match trust_confirmation::trusted_desktop_route(app_route) {
         Ok(route) => route,
+        Err(_) if added.is_some() => return trust_confirmation::stale(),
         Err(refusal) => return refusal,
     };
     // The person's yes comes either from a typed confirmation or from a
@@ -192,7 +218,29 @@ where
         Ok(key) => key,
         Err(refusal) => return refusal,
     };
-    let Some(hub) = hub else { return not_paired() };
+    let Some(hub) = hub else {
+        return if params.added.is_some() {
+            trust_confirmation::stale()
+        } else {
+            not_paired()
+        };
+    };
+    let added = if params.added.is_some() {
+        let Some(covered) = kept_yes::added(
+            &hub.store,
+            &AppRoute::new(route, app_route.clone()),
+            allow_widening,
+            device,
+            &params.computer,
+        )
+        .await
+        else {
+            return trust_confirmation::stale();
+        };
+        Some(covered)
+    } else {
+        None
+    };
     let kept = match params.window_id {
         None => None,
         Some(window_id) => {
@@ -215,6 +263,12 @@ where
         Ok(target) => target,
         Err(outcome) => return outcome,
     };
+    if added.as_ref().is_some_and(|covered| {
+        let pairing = covered.pairing;
+        pairing.computer != control.key || pairing.generation != control.generation
+    }) {
+        return trust_confirmation::stale();
+    }
     if key.kind() == KeyKind::Rsa2048 && !control.rsa_approval_key {
         return unsupported_key_type();
     }
@@ -264,7 +318,7 @@ where
         let answer = tokio::select! { biased;
             () = control.ended.cancelled() => return Err(unreachable()),
             answer = async {
-                if typed.is_some() || kept.is_some() { Ok(()) } else { prompt(summary.clone()).await }
+                if typed.is_some() || kept.is_some() || added.is_some() { Ok(()) } else { prompt(summary.clone()).await }
             } => answer,
         };
         trust_confirmation::authorize(answer, &summary, binding, typed.as_ref())?;
@@ -275,7 +329,16 @@ where
             .await,
             Ok(Ok(true))
         ) {
-            return Err(not_enrolled());
+            return Err(if added.is_some() {
+                trust_confirmation::stale()
+            } else {
+                not_enrolled()
+            });
+        }
+        if let Some(covered) = &added {
+            if !covered.still_current(&hub.store).await {
+                return Err(trust_confirmation::stale());
+            }
         }
         if !hub.current_computer(&control).await {
             return Err(unreachable());
@@ -295,8 +358,17 @@ where
     if let Some(request) = kept.as_ref().filter(|_| !queued) {
         hub.store.kept_yeses.give_back(request);
     }
-    hub.audit_approval(&control, device, &result, started, kept.is_some())
-        .await;
+    hub.audit_approval(
+        &control,
+        device,
+        &result,
+        started,
+        kept.is_some() || added.is_some(),
+    )
+    .await;
+    if let Some(covered) = added.filter(|_| matches!(&result, Ok(Outcome::Stored { .. }))) {
+        covered.remember();
+    }
     match result {
         Ok(Outcome::Stored {
             state,

@@ -959,6 +959,7 @@ fn write_grant_tx(
                 machine_id: machine_id.clone(),
                 pins,
                 person_said_yes: saved.person_said_yes,
+                one_app_without_hold: Some(true),
                 introducer: saved.approver,
                 introducer_pairing_id: generation
                     .map(|generation| pairing_id_for_approval(tx, generation))
@@ -1109,6 +1110,25 @@ impl FedStore {
             self.management_signals.notice_waits();
         }
         Ok(result)
+    }
+
+    /// `None` if the current enrollment wasn't made with a kept exchange;
+    /// otherwise whether the person here pressed Continue for that exchange.
+    pub fn companion_acceptance(&self, own: PublicKey) -> Result<Option<bool>, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let Some(enrollment_id) = super::pairing::own_enrollment_on_bound_list(&tx, own)?
+            else {
+                return Ok(None);
+            };
+            tx.query_row(
+                "SELECT MAX(a.accepted_ms IS NOT NULL) FROM computer_approvals a
+                 JOIN qr_account_snapshot s ON s.id = 1 AND s.binding = a.account_binding
+                 WHERE a.source = 'exchange_new' AND a.request = ?1 AND a.state <> 'refused'",
+                [&enrollment_id],
+                |row| row.get(0),
+            )
+        })
     }
 
     /// Save a verified approval as one decision. Repeats cannot reset its clock,

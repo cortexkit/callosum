@@ -1,0 +1,76 @@
+{
+  "cases": [
+    {
+      "method": "callosum.companion_authorize",
+      "name": "ordinary enrollment",
+      "params": {
+        "device_key": "bc8a298d0aa534f658f2f372a135e3eafa68521e2e6d202eba4f6716b91f1139",
+        "ed25519_key": "54005241fe9c9712019eb9f93e9d2d5a51f9104e280eb98bc95057ad21c8ab53"
+      },
+      "reply": {
+        "code": "not_added_by_code",
+        "detail": {
+          "causes": [
+            {
+              "code": "companion_not_added_by_code",
+              "group": "sign_in"
+            }
+          ]
+        },
+        "message": "this computer wasn't added with a code"
+      }
+    },
+    {
+      "method": "callosum.companion_authorize",
+      "name": "Continue has not been pressed",
+      "params": {
+        "device_key": "bc8a298d0aa534f658f2f372a135e3eafa68521e2e6d202eba4f6716b91f1139",
+        "ed25519_key": "54005241fe9c9712019eb9f93e9d2d5a51f9104e280eb98bc95057ad21c8ab53"
+      },
+      "reply": {
+        "code": "not_accepted",
+        "detail": {
+          "causes": [
+            {
+              "code": "companion_not_accepted",
+              "group": "wait"
+            }
+          ]
+        },
+        "message": "press Continue to finish adding this computer"
+      }
+    },
+    {
+      "method": "callosum.companion_authorize",
+      "name": "the account can't add Alfonso without approval",
+      "params": {
+        "device_key": "bc8a298d0aa534f658f2f372a135e3eafa68521e2e6d202eba4f6716b91f1139",
+        "ed25519_key": "54005241fe9c9712019eb9f93e9d2d5a51f9104e280eb98bc95057ad21c8ab53"
+      },
+      "reply": {
+        "code": "companion_not_allowed",
+        "detail": {
+          "causes": [
+            {
+              "code": "companion_not_allowed",
+              "group": "sign_in"
+            }
+          ]
+        },
+        "message": "sign in to Alfonso as usual"
+      }
+    },
+    {
+      "method": "callosum.companion_authorize",
+      "name": "a short-lived enrollment authorization",
+      "params": {
+        "device_key": "bc8a298d0aa534f658f2f372a135e3eafa68521e2e6d202eba4f6716b91f1139",
+        "ed25519_key": "54005241fe9c9712019eb9f93e9d2d5a51f9104e280eb98bc95057ad21c8ab53"
+      },
+      "reply": {
+        "companion_authorization": "ck-companion-v1.example-not-a-bearer",
+        "expires_at_ms": "1924952700000"
+      }
+    }
+  ]
+}

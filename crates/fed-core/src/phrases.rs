@@ -192,13 +192,13 @@ pub static PHRASES: &[Phrase] = &[
             Spec::new("computers", ValueType::Names),
         ]),
     Phrase::new("pair_approved_computer", "sentence",
-        "Asked when a phone allowed a computer that was declined or unpaired here before. Yes pairs with target, the computer's name, whose displayed short fingerprint is key. Introducer is the phone's name. Here says whether local_computer, this computer's name, is supplied.")
+        "Asked when a phone allowed a computer that was declined or unpaired here before. Yes pairs with target, the computer's name, whose displayed short fingerprint is key, and also lets it bring its own Alfonso. Introducer is the phone's name. Here says whether local_computer, this computer's name, is supplied.")
         .with_values(&[
             Spec::choice("here", &["named", "this_computer"]), Spec::new("local_computer", ValueType::Name).optional(),
             Spec::new("target", ValueType::Name), Spec::new("key", ValueType::Name), Spec::new("introducer", ValueType::Name),
         ]),
-    Phrase::new("pair_introduced_computer", "sentence",
-        "Asked on receiving a request from a computer that vouches for another one. Yes pairs with target, the new computer's name, whose displayed short key fingerprint is key. Introducer is the name of the computer vouching for it. Here says whether local_computer, this computer's name, is supplied.")
+    Phrase::new("pair_introduced_computer_with_alfonso", "sentence",
+        "Asked on receiving a request from a computer that vouches for another one. Yes pairs with target and also lets it bring its own Alfonso. Key is the target's displayed short key fingerprint. Introducer vouches for it. Here says whether local_computer, this computer's name, is supplied.")
         .with_values(&[
             Spec::choice("here", &["named", "this_computer"]), Spec::new("local_computer", ValueType::Name).optional(),
             Spec::new("target", ValueType::Name), Spec::new("key", ValueType::Name), Spec::new("introducer", ValueType::Name),

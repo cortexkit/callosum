@@ -339,7 +339,7 @@ fn question_text_for(
             "vouches for it"
         };
         let english = format!(
-            "Pair {own} with \"{}\" (key {key})? \"{}\" {verb}. It shares like a computer you pair by hand.",
+            "Pair {own} with \"{}\" (key {key})? \"{}\" {verb}. It shares like a computer you pair by hand. It may bring its own Alfonso.",
             names[1],
             names[2],
         );
@@ -358,7 +358,7 @@ fn question_text_for(
         let code = if approval {
             "pair_approved_computer"
         } else {
-            "pair_introduced_computer"
+            "pair_introduced_computer_with_alfonso"
         };
         crate::trust_confirmation::Question::new(code, english, values)
     })
@@ -1390,11 +1390,14 @@ pub(crate) fn question_samples(long: &str) -> Vec<crate::trust_confirmation::Que
         introducer_name: "Office".into(),
     };
     let unnamed = question_text(None, &introduction);
+    let unnamed_approved = question_text_for(None, &introduction, true);
     introduction.device_name = long.into();
     introduction.introducer_name = long.into();
     vec![
         unnamed,
+        unnamed_approved,
         question_text(Some(long), &introduction),
+        question_text_for(Some(long), &introduction, true),
         introduce_question("Studio", "Office"),
         introduce_question("Studio", long),
     ]

@@ -846,6 +846,7 @@ struct Received {
     machine_id: String,
     pins: Option<Pins>,
     person_said_yes: bool,
+    one_app_without_hold: Option<bool>,
     state: State,
 }
 
@@ -876,6 +877,7 @@ fn received_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Received> {
             None
         },
         person_said_yes: row.get(9)?,
+        one_app_without_hold: None,
         state: state_columns(row, 10)?.ok_or(rusqlite::Error::InvalidQuery)?,
     })
 }
@@ -1060,14 +1062,19 @@ fn decide_tx(tx: &rusqlite::Transaction<'_>, row: &mut Received) -> rusqlite::Re
         IntroductionApproval::Waiting => return Ok(State::Waiting(Waiting::Account)),
         IntroductionApproval::None => false,
     };
-    let allowed = approved
-        || super::remote_pair::permission_conn(tx, &row.at.introducer.to_hex(), row.at.generation)?
-            .computer;
+    let permission =
+        super::remote_pair::permission_conn(tx, &row.at.introducer.to_hex(), row.at.generation)?;
+    let allowed = approved || permission.computer;
     // A person may have unpaired the computer after the restored store was saved, and the mark of
     // that is missing here. That holds for every computer while the journal of unpairings can't
     // be read, whether or not the older store knows it.
     let ask = marked(tx, &hex) || held_after_restore(tx, &hex)? || hold_needs_journal(tx)?;
     Ok(if row.person_said_yes || (allowed && !ask) {
+        row.one_app_without_hold = if approved || row.person_said_yes {
+            Some(true)
+        } else {
+            permission.app.then_some(false)
+        };
         State::Accepted
     } else if row.state == State::Accepted {
         // The permission that this acceptance rested on is gone.
@@ -1086,6 +1093,7 @@ pub(super) struct ApprovedComputerGrant {
     pub machine_id: MachineId,
     pub pins: Pins,
     pub person_said_yes: bool,
+    pub one_app_without_hold: Option<bool>,
     pub introducer: PublicKey,
     pub introducer_pairing_id: String,
     pub introduction_id: [u8; 16],
@@ -1139,6 +1147,9 @@ pub(super) fn write_approved_computer_tx(
         "UPDATE roster SET device_class = 'computer' WHERE peer_pubkey_hex = ?1",
         [&hex],
     )?;
+    if let Some(without_hold) = grant.one_app_without_hold {
+        super::remote_pair::grant_one_app_tx(tx, &hex, without_hold)?;
+    }
     sharing::enable_paired_automatic_shares_tx(tx, &hex)?;
     for (module, share) in switched_off {
         tx.execute(
@@ -1490,6 +1501,7 @@ impl FedStore {
                     machine_id,
                     pins,
                     person_said_yes: row.person_said_yes,
+                    one_app_without_hold: row.one_app_without_hold,
                     introducer: at.introducer,
                     introducer_pairing_id: pairing_id(self.incarnation(), at.generation),
                     introduction_id: at.id,

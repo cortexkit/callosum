@@ -383,6 +383,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.pairing_cancel", "direct caller"),
         ("callosum.remote_pairing_open", "direct caller"),
         ("callosum.approval_key_confirm", "trusted desktop route"),
+        ("callosum.companion_authorize", "trusted desktop route"),
         (
             "callosum.local_approval_key_register",
             "trusted desktop route",
@@ -510,6 +511,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
             let names_shared_caller = body.contains("caller.as_ref()")
                 || body.contains("caller.clone()")
                 || ((pattern == "fed_module::APPROVAL_KEY_CONFIRM_OPERATION"
+                    || pattern == "fed_runtime::COMPANION_AUTHORIZE_OPERATION"
                     || pattern.starts_with("fed_module::tap_key::LOCAL_REGISTER|")
                     || pattern.starts_with("fed_module::local_approval_key::REGISTER|"))
                     && body.contains("app_route,"));
@@ -543,6 +545,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("remote_pairing::handle(")
                 || body.contains("remote_pairing_batch::handle(")
                 || body.contains("remote_pair_runtime::handle_approval_key_confirm(")
+                || body.contains("companion::handle(")
                 // Admits only this module itself, before it reads the params.
                 || body.contains("introduce::handle_ask(")
                 || body.contains("introduction_question::handle(")
@@ -669,6 +672,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "PAIRING_CANCEL_OPERATION" => "callosum.pairing_cancel",
                 "REMOTE_PAIRING_OPEN_OPERATION" => "callosum.remote_pairing_open",
                 "fed_module::APPROVAL_KEY_CONFIRM_OPERATION" => "callosum.approval_key_confirm",
+                "fed_runtime::COMPANION_AUTHORIZE_OPERATION" => "callosum.companion_authorize",
                 "fed_module::local_approval_key::REGISTER" => {
                     "callosum.local_approval_key_register"
                 }

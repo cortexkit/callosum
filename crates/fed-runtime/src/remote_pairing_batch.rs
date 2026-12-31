@@ -129,7 +129,7 @@ fn stamped(
 pub async fn handle(
     hub: Option<&Arc<RemotePairHub>>,
     principal: Option<&Principal>,
-    app_route: Option<CancellationToken>,
+    (app_route, allow_widening): (Option<CancellationToken>, bool),
     op: &str,
     body: &[u8],
     handle: Option<&ModuleHandle>,
@@ -139,8 +139,16 @@ pub async fn handle(
     let trusted = app_route
         .as_ref()
         .is_some_and(|route| !route.is_cancelled());
+    let has_added = || {
+        op == BATCH_OPEN
+            && matches!(params::<BatchOpenParams>(body), Ok(BatchOpenParams::LocalApp(app)) if app.added.is_some())
+    };
     if !direct && !trusted {
-        return error(DENIED);
+        return if has_added() {
+            trust_confirmation::stale()
+        } else {
+            error(DENIED)
+        };
     }
     macro_rules! read {
         () => {
@@ -151,16 +159,23 @@ pub async fn handle(
         };
     }
     let Some(hub) = hub else {
-        return error("fed_not_paired");
+        return if has_added() {
+            trust_confirmation::stale()
+        } else {
+            error("fed_not_paired")
+        };
     };
     match op {
         BATCH_OPEN => {
             let route = ctx.route_handle();
+            let params: BatchOpenParams = read!();
+            let added = matches!(&params, BatchOpenParams::LocalApp(app) if app.added.is_some());
+            let enabled = LOCAL_APP_ENABLED && (!added || allow_widening);
             open(
                 hub,
                 app_route.map(|ended| AppRoute::new((route.channel, route.epoch), ended)),
-                read!(),
-                LOCAL_APP_ENABLED,
+                params,
+                enabled,
                 |summary| async move {
                     let Some(handle) = handle else {
                         return Err(OperatorConfirmError::OperationInvalid);
@@ -255,7 +270,23 @@ where
 {
     let route_ended = app_route.as_ref().map(|route| route.ended().clone());
     let mut kept = None;
+    let mut added = None;
     let (route_ended, typed) = match &params {
+        BatchOpenParams::LocalApp(app) if app.added.is_some() => {
+            let Some((computer, route)) = app.computer.zip(app_route.as_ref()) else {
+                return trust_confirmation::stale();
+            };
+            let Ok(device) = fed_core::identity::PublicKey::try_from_bytes(app.device_key.0) else {
+                return trust_confirmation::stale();
+            };
+            let Some(covered) =
+                kept_yes::added(&hub.store, route, enabled, device, &hex::encode(computer.0)).await
+            else {
+                return trust_confirmation::stale();
+            };
+            added = Some(covered);
+            (route_ended, None)
+        }
         BatchOpenParams::LocalApp(app) => match stamped(enabled, route_ended) {
             Ok(ended) => {
                 if let Some((window_id, route)) = app.window_id.zip(app_route) {
@@ -286,12 +317,27 @@ where
             (None, typed)
         }
     };
-    let only = kept.as_ref().map(|(_, computer)| *computer);
+    let only = added
+        .as_ref()
+        .map(|covered| covered.pairing.computer)
+        .or_else(|| kept.as_ref().map(|(_, computer)| *computer));
     let selection = match hub.select_batch(&params, route_ended, only).await {
         Ok(selection) => selection,
-        Err(_) if typed.is_some() => return trust_confirmation::stale(),
+        Err(_) if typed.is_some() || added.is_some() => return trust_confirmation::stale(),
         Err(code) => return error(code),
     };
+    if let Some(covered) = &added {
+        if !covered.still_current(&hub.store).await {
+            return trust_confirmation::stale();
+        }
+        match selection.first_target() {
+            None => return not_connected(),
+            Some((computer, generation))
+                if computer == covered.pairing.computer
+                    && generation == covered.pairing.generation => {}
+            Some(_) => return trust_confirmation::stale(),
+        }
+    }
     let summary = selection.summary();
     let paired = matches!(params, BatchOpenParams::PairedDevice(_));
     let binding = paired.then(|| selection.typed_binding());
@@ -302,7 +348,7 @@ where
         return trust_confirmation::stale();
     }
     tokio::pin!(ended);
-    let review = if kept.is_some() {
+    let review = if kept.is_some() || added.is_some() {
         // Nobody is asked, so no text has to fit.
         None
     } else if summary.english().chars().count() > MAX_PROMPT_CHARS {
@@ -335,7 +381,7 @@ where
             Some((request, computer, tokio::time::Instant::now()))
         }
     };
-    let asks = typed.is_none() && kept.is_none();
+    let asks = typed.is_none() && kept.is_none() && added.is_none();
     let batch = match hub.begin_batch(selection, asks || review.is_some()) {
         Ok(batch) => batch,
         Err(code) => {
@@ -358,6 +404,9 @@ where
         () = batch.prompt_ended.cancelled() => Err(None),
         answer = async { if asks { prompt(summary.clone()).await } else { Ok(()) } } => answer.map_err(Some),
     };
+    if let Some(covered) = added.filter(|_| answer.is_ok()) {
+        covered.remember();
+    }
     if let (Err(Some(refusal)), Some(binding)) = (&answer, binding) {
         if crate::cpair_runtime::presence_unavailable_is_platform_absence(refusal) {
             hub.answer_batch(&batch, false).await;

@@ -175,10 +175,14 @@ pair_device_with_listed_computers = Give { $class ->
     [phone] Each still has to confirm sign-ins and keys.
    *[app] Each may still have to confirm sign-ins and keys.
     }
-pair_introduced_computer = Pair { $here ->
+pair_approved_computer = Pair { $here ->
     [named] "{ $local_computer }"
    *[this_computer] this computer
-    } with "{ $target }" (key { $key })? "{ $introducer }" vouches for it. It shares like a computer you pair by hand.
+    } with "{ $target }" (key { $key })? "{ $introducer }" allowed it. It shares like a computer you pair by hand. It may bring its own Alfonso.
+pair_introduced_computer_with_alfonso = Pair { $here ->
+    [named] "{ $local_computer }"
+   *[this_computer] this computer
+    } with "{ $target }" (key { $key })? "{ $introducer }" vouches for it. It shares like a computer you pair by hand. It may bring its own Alfonso.
 pair_qr_device = Pair "{ $device }" (key { $key }) as { $class ->
     [app] an app
     [sim] a simulated phone

@@ -880,6 +880,11 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
+                    name: fed_runtime::COMPANION_AUTHORIZE_OPERATION.into(),
+                    description: Some("Asks the account to enroll this computer's Alfonso without another confirmation; trusted desktop only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: fed_module::local_approval_key::REGISTER.into(),
                     description: Some("Registers the trusted desktop's approval key on this computer after operator confirmation.".into()),
                     kind: ManagementOperationKind::Mutate,
@@ -3328,7 +3333,7 @@ impl ModuleHandler for FedModuleHandler {
                 fed_module::remote_pairing_batch::handle(
                     hub.as_ref(),
                     caller.as_ref(),
-                    app_route,
+                    (app_route, allow_widening),
                     &request.method,
                     &body,
                     self.state.module_handle.get(),
@@ -3371,10 +3376,25 @@ impl ModuleHandler for FedModuleHandler {
                     });
                 fed_module::remote_pair_runtime::handle_approval_key_confirm(
                     hub.as_ref(),
-                    app_route,
+                    (app_route, allow_widening),
                     &request.value["params"],
                     self.state.module_handle.get(),
                     &ctx,
+                )
+                .await
+            }
+            fed_runtime::COMPANION_AUTHORIZE_OPERATION => {
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .ok()
+                    .and_then(|runtime| runtime.clone());
+                fed_runtime::runtime::companion::handle(
+                    runtime.as_deref(),
+                    app_route,
+                    &request.value["params"],
+                    ctx.cancelled(),
                 )
                 .await
             }
