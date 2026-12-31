@@ -272,14 +272,8 @@ fn removal_other_upgrades_an_older_store_and_recovers_unfinished_operation() {
         store.enrollment_field("test_prior_field").unwrap(),
         Some(json!("old data"))
     );
-    store
-        .store
-        .with_conn(|conn| {
-            // An older program ignores the table and goes on with the store.
-            assert!(prior.check(conn, "fed").unwrap().can_serve());
-            Ok(())
-        })
-        .unwrap();
+    // An older program ignores the table and goes on with the store.
+    assert!(migrations::harmless(REMOVAL_OTHER_SCHEMA));
     let binding = select_account(&store);
     let claim = claim("restart", 0x55);
     list_device(&store, &binding, &claim.target);

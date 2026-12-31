@@ -2959,6 +2959,12 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
 
 pub(super) const CHAIN: MarkedChain<'static> = MarkedChain::new(MIGRATIONS, HARMLESS);
 
+/// Whether a program from before the given step can go on after it.
+#[cfg(test)]
+pub(super) fn harmless(version: u32) -> bool {
+    HARMLESS.iter().any(|step| step.version == version)
+}
+
 /// The chain of a program from before the given step.
 #[cfg(test)]
 pub(super) fn chain_before(version: u32) -> MarkedChain<'static> {

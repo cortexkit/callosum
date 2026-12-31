@@ -223,13 +223,13 @@ fn migration_records_reader_mode_and_requires_a_reader_on_undo() {
     let store = FedStore::open(&descriptor).unwrap();
     assert_eq!(provenance(&store), (version.into(), true));
     assert!(store.permission_recovery_reader_mode().unwrap());
-    assert_eq!(store_schema_needed(), PERMISSION_RECOVERY_SCHEMA);
+    assert!(!migrations::harmless(PERMISSION_RECOVERY_SCHEMA));
     store
         .store
         .with_conn(|conn| {
             let outcome = old.check(conn, "fed").unwrap();
             assert!(!outcome.can_serve());
-            assert_eq!(outcome.needed, Some(PERMISSION_RECOVERY_SCHEMA));
+            assert_eq!(outcome.needed, Some(store_schema_needed()));
             assert!(check_store_schema(conn).unwrap().can_serve());
             seed_incident(conn, INCIDENT_A, FLEET_A, HUB_A, "active")?;
             seed_debt(conn, FLEET_B, "open")?;

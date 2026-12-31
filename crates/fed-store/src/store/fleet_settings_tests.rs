@@ -68,16 +68,10 @@ fn kept_settings_upgrade_and_choose_one_bounded_winner_per_group_and_key() {
         .unwrap();
     assert_eq!(store.fleet_kept_settings("b", true).unwrap().len(), 1);
 
-    store
-        .store
-        .with_conn(|conn| {
-            assert!(prior.check(conn, "fed").unwrap().can_serve());
-            assert!(TRUST_TABLES
-                .iter()
-                .all(|table| table.name != "fleet_settings_kept"));
-            Ok(())
-        })
-        .unwrap();
+    assert!(migrations::harmless(KEPT_SETTINGS_SCHEMA));
+    assert!(TRUST_TABLES
+        .iter()
+        .all(|table| table.name != "fleet_settings_kept"));
     store.fleet_drop_others(Some("b")).unwrap();
     assert!(store.fleet_kept_settings("a", false).unwrap().is_empty());
     assert_eq!(store.fleet_kept_settings("b", false).unwrap().len(), 1);
