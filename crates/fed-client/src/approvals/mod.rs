@@ -25,6 +25,8 @@
 //! [`ApprovalClient::prepare_own_removal`] previews taking this device off the account, for an
 //! app's "Sign out". It needs no card and no device token, and works without an approval key.
 
+/// Single-attempt wire calls for the host's own workflow for adding a computer.
+pub mod add_computer;
 mod error;
 mod http;
 mod other_removal;
