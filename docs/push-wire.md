@@ -2907,7 +2907,8 @@ the old files before opening the new store. If the correct identity comes
 back before the saved files are committed, the restart puts the old files back.
 At each start with no hub choice, Connected Devices reads the store in the newest kept
 folder. If that store made its own computer the hub, this computer becomes its own hub
-again, under the checks of the first standalone bootstrap and without a question.
+again, without a question and under the same checks as when a computer first becomes
+its own hub.
 After an automatic restart, the command waits for the module to come back and
 for the service to answer its first `approver.take_over`, which checks whether
 the approval list belongs to the new identity. The command then calls the service's
