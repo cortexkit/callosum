@@ -6069,7 +6069,8 @@ It never repeats the change by itself.
 | `fed_hub_confirmation_required` | the automatic choice isn't covered, including `after_pairing` for another computer while detached |
 | `hub_move_unavailable` | target-aware admission is unavailable: "Update Agents and Projects before changing the main computer." Nobody was asked or admitted. In reader-only mode, an unresolved null binding can also prevent another selection |
 | `hub_choice_changed` | the choice or role revision changed; or on rejoin the target's current session or announcement is missing, unsuitable or changed. `detail.fingerprint`, if present, is the effective main computer, so it names this computer while detached |
-| `join_archived_agents_present` | Agents and Projects refused a cross-fleet admission: "Restore the archived Fonsos on this computer before joining another group." |
+| `join_archived_agents_present` | Agents and Projects refused a cross-fleet admission because Fonsos are archived on this computer. The message names up to five when available and asks for them to be restored here; without names it says "Restore the archived Fonsos on this computer before joining another group." There is no `detail`. |
+| `join_agent_archived_in_fleet` | Agents and Projects refused a cross-fleet admission because Fonsos of this computer are archived in the group being joined. The message names up to five when available and asks for them to be restored there first; there is no `detail`. |
 | `agent_move_open` | a Fonso is moving; wait until it has arrived |
 | `backfill_incomplete` | this computer hasn't received everything from the present hub yet |
 | `hub_move_held` | Agents and Projects holds another change; its refusal can carry `detail.hold_until_ms`, also for `clear`. A `clear` that can't settle an earlier key or notification, would leave a binding unresolved, or gets a persistent admission is refused locally without detail |

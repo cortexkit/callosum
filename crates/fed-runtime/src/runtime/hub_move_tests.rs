@@ -209,14 +209,12 @@ impl PinnedHolds for Arc<Holds> {
         match reply {
             Ok(body) => request.decode_success(&body),
             Err(error) => Err(match error.code {
-                Some(code) => ProviderError::Refused {
-                    code,
-                    hold_until_ms: error
-                        .detail
-                        .as_ref()
-                        .and_then(|detail| detail["hold_until_ms"].as_i64()),
-                    retry_after_ms: None,
-                },
+                Some(code) => ProviderError::from(subc_client_rs::CallError::Module(
+                    serde_json::from_value(
+                        json!({"code": code, "message": "private", "detail": error.detail}),
+                    )
+                    .unwrap(),
+                )),
                 None => ProviderError::Unclear(None),
             }),
         }
@@ -2638,6 +2636,34 @@ async fn hub_move_targeted_settles_only_when_delivery_and_capability_allow_it() 
         "a definite refusal needs no cancellation",
     );
     assert!(rig.store().hub_move_pending().unwrap().is_none());
+
+    for (code, detail, expected) in [
+        ("join_archived_agents_present", json!({"agents": [{"name": "linnet"}]}), "Restore the archived Fonso linnet on this computer before joining another group."),
+        ("join_archived_agents_present", json!({"agents": [{"name": "linnet"}, {"name": "wren"}]}), "Restore these archived Fonsos on this computer before joining another group: linnet and wren."),
+        ("join_archived_agents_present", json!({"agents": [{"name": "a"}, {"name": "b"}, {"name": "c"}, {"name": "d"}, {"name": "e"}, {"name": "f"}, {"name": "g"}, {"name": "h"}]}), "Restore these archived Fonsos on this computer before joining another group: a, b, c, d, e and 3 more."),
+        ("join_agent_archived_in_fleet", json!({"agents": [{"name": "linnet"}]}), "A Fonso of this computer is archived in the group you want to join: linnet. Restore it there first."),
+        ("join_agent_archived_in_fleet", json!({"agents": [{"name": "linnet"}, {"name": "wren"}]}), "These Fonsos of this computer are archived in the group you want to join: linnet and wren. Restore them there first."),
+    ] {
+        rig.holds.calls.lock().unwrap().clear();
+        rig.holds.script(move || Err(refusal(Some(code), detail)));
+        assert_plain(rig.yes_targeted(rig.to_peer()).await, code, expected);
+        rig.holds.assert_calls(&["hub.admit_move"], "the refusal settles its key");
+        assert!(rig.store().hub_move_pending().unwrap().is_none());
+        assert_eq!(rig.choice(), before);
+    }
+
+    rig.holds.calls.lock().unwrap().clear();
+    rig.holds
+        .script(|| Err(refusal(Some("join_agent_archived_in_fleet"), Value::Null)));
+    assert_plain(
+        rig.yes_targeted(rig.to_peer()).await,
+        "join_agent_archived_in_fleet",
+        "A Fonso of this computer is archived in the group you want to join. Restore it there first.",
+    );
+    rig.holds
+        .assert_calls(&["hub.admit_move"], "the refusal settles its key");
+    assert!(rig.store().hub_move_pending().unwrap().is_none());
+    assert_eq!(rig.choice(), before);
 
     let machine = "bc".repeat(16);
     rig.bind_peer_machine(&machine);
