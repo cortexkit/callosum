@@ -1046,12 +1046,12 @@ reach each other directly. Applies after restart.
 
 ### `/audit/max_records`
 
-Default: `500000`; range: `1000` to `100000000`. The number of call records at which old
+Default: `500000`; range: `1000` to `100000000`. The number of audit records at which old
 entries start being pruned. Applies without restarting.
 
 ### `/devices/calls_at_once`
 
-Default: `64`. The maximum number of simultaneous calls per device connection.
+Default: `64`. How many requests of one device connection can run at the same time.
 
 ### `/devices/live_watches`
 
@@ -1059,16 +1059,16 @@ Default: `16`. The maximum number of live watches per device connection.
 
 ### `/devices/max_message_mb`
 
-Default: `16`. The maximum call or reply size in megabytes (1,048,576 bytes each).
+Default: `16`. The maximum size of a request or a reply in megabytes (1,048,576 bytes each).
 
 ### `/devices/call_time_limit_minutes`
 
-Default: `5`. The time limit in minutes for a call without a shorter deadline.
+Default: `5`. The time limit in minutes for a request that sets no shorter one.
 
 ### `/devices/reconnect_grace_seconds`
 
-Default: `90`. Seconds a device has to resume its connection before waiting
-calls fail.
+Default: `90`. Seconds a device has to resume a lost connection before
+waiting requests fail.
 
 ### `/devices/change_records_keep_hours`
 
