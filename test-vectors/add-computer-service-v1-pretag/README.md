@@ -1,8 +1,8 @@
 # Add-computer service recordings for an approving computer
 
 These are excerpts of the CortexKit account service's `whole-way.json` and
-`rendezvous.json` recordings at cortexkit-cloud commit `1dde61cc`, which includes
-the cancellation run using a computer's signing key. Both services ran with
+`rendezvous.json` recordings of 31 December 2026, including the cancellation run
+with a computer's signing key. Both services ran with
 synthetic test accounts. The README in the source recording bundle identifies
 all names, keys, addresses and accounts as invented. The retained connecting
 IPs are all in documentation ranges. `Pine Lake` is a fixture location label.
