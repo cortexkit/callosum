@@ -282,7 +282,12 @@ fn start_anew_saves_both_waiting_states_and_boots_an_ordinary_empty_store() {
     let ordinary = Fixture::new();
     drop(ordinary.start());
     let ordinary_schema = schema(&ordinary.db());
-    for (with_other, companion_only) in [(false, false), (true, false), (false, true)] {
+    for (with_other, companion_only, with_put_aside) in [
+        (false, false, false),
+        (true, false, false),
+        (true, false, true),
+        (false, true, false),
+    ] {
         let f = Fixture::new();
         let store = f.plant_old_store();
         if companion_only {
@@ -294,11 +299,21 @@ fn start_anew_saves_both_waiting_states_and_boots_an_ordinary_empty_store() {
             let other = DeviceKeypair::generate().unwrap().secret_bytes().unwrap();
             f.vault.put(IDENTITY, &other, None, true).unwrap()
         });
+        if with_put_aside {
+            let old = f.old_key.secret_bytes().unwrap();
+            f.vault.put("identity.before-3", &old, None, true).unwrap();
+        }
         let result = SecretSource::load_vault(store.clone(), f.vault.clone());
-        assert!(matches!(
-            (with_other, result),
-            (false, Err(StartupError::IdentityMissing)) | (true, Err(StartupError::OtherIdentity))
-        ));
+        match (with_other, result) {
+            (false, Err(StartupError::IdentityMissing)) => {}
+            (true, Err(StartupError::OtherIdentity { put_aside })) => {
+                assert_eq!(
+                    put_aside.as_deref(),
+                    with_put_aside.then_some("identity.before-3")
+                );
+            }
+            _ => panic!("unexpected startup outcome"),
+        }
         // Even a matching marker is not a permit to move files under an open store.
         assert!(matches!(
             cortexkit_store::acquire_store_lease(&f.descriptor()),

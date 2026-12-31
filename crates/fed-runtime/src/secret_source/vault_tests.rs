@@ -19,6 +19,9 @@ struct FakeState {
     crash_after_put: bool,
     fail_get: bool,
     fail_pending_read: bool,
+    fail_get_for: Option<&'static str>,
+    fail_next_list: bool,
+    fail_list_after_identity_read: bool,
     /// Somebody else writes the item right after the next read of it.
     write_after_get: bool,
 }
@@ -47,14 +50,22 @@ impl Vault for FakeVault {
         if self.misattested.load(Ordering::SeqCst) {
             return Err(VaultError::Absent);
         }
-        Ok(self.state.lock().unwrap().items.keys().cloned().collect())
+        let mut state = self.state.lock().unwrap();
+        if std::mem::take(&mut state.fail_next_list) {
+            return Err(VaultError::Unavailable);
+        }
+        Ok(state.items.keys().cloned().collect())
     }
     fn get(&self, name: &str) -> Result<Item, VaultError> {
         let mut state = self.state.lock().unwrap();
         if std::mem::take(&mut state.fail_get)
             || (name == vault::PENDING && std::mem::take(&mut state.fail_pending_read))
+            || state.fail_get_for == Some(name)
         {
             return Err(VaultError::Unavailable);
+        }
+        if name == IDENTITY && state.fail_list_after_identity_read {
+            state.fail_next_list = true;
         }
         let item = state
             .items
@@ -742,27 +753,101 @@ async fn vault_unavailable_start_waits_reports_safe_health_then_recovers() {
 async fn a_start_waits_until_this_computers_own_identity_is_back() {
     const MISSING: &str = "This computer's identity isn't in the Credential Vault any more, so no device can connect. Put the vault's data from before back. If you don't have it, run ck callosum start-anew.";
     const ANOTHER: &str = "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back. If you don't have it, run ck callosum start-anew.";
+    const PUT_ASIDE: &str = "This computer's own identity was put aside in the Credential Vault, so no device can connect. Run ck auth module-secret put-back --module callosum --name identity.before-3, then ck module restart callosum.";
+    const MISSING_CODE: &str = "identity_missing";
+    const ANOTHER_CODE: &str = "identity_of_another_computer";
     let original = DeviceKeypair::generate().unwrap();
     let own = original.secret_bytes().unwrap().to_vec();
     let mut other_ed25519 = own.clone();
     other_ed25519[33] ^= 1;
     let another = DeviceKeypair::generate().unwrap().secret_bytes().unwrap();
-    for (found, code, sentence) in [
-        (None, "identity_missing", MISSING),
-        (Some(vec![0]), "identity_missing", MISSING),
+    for (case, found, code, sentence) in [
+        ("missing", None, MISSING_CODE, MISSING),
+        ("unreadable", Some(&[0][..]), MISSING_CODE, MISSING),
+        ("foreign", Some(another.as_slice()), ANOTHER_CODE, ANOTHER),
         (
-            Some(another.to_vec()),
-            "identity_of_another_computer",
+            "other companion",
+            Some(other_ed25519.as_slice()),
+            ANOTHER_CODE,
             ANOTHER,
         ),
-        (Some(other_ed25519), "identity_of_another_computer", ANOTHER),
+        (
+            "put aside",
+            Some(another.as_slice()),
+            ANOTHER_CODE,
+            PUT_ASIDE,
+        ),
+        (
+            "wrong names",
+            Some(another.as_slice()),
+            ANOTHER_CODE,
+            ANOTHER,
+        ),
+        (
+            "older than eight",
+            Some(another.as_slice()),
+            ANOTHER_CODE,
+            ANOTHER,
+        ),
+        (
+            "list error",
+            Some(another.as_slice()),
+            ANOTHER_CODE,
+            ANOTHER,
+        ),
+        (
+            "read error",
+            Some(another.as_slice()),
+            ANOTHER_CODE,
+            ANOTHER,
+        ),
     ] {
         let h = Harness::new();
         h.store
             .record_public_key(original.public(), original.cloud_signing_public_hex())
             .unwrap();
         if let Some(found) = found {
-            h.vault.insert(IDENTITY, found, true);
+            h.vault.insert(IDENTITY, found.to_vec(), true);
+        }
+        match case {
+            "put aside" => {
+                h.vault.insert("identity.before-2", own.clone(), true);
+                h.vault.insert("identity.before-3", own.clone(), true);
+                h.vault
+                    .insert("identity.before-9", other_ed25519.clone(), true);
+                h.vault.insert("identity.before-10", vec![0], true);
+                h.vault.insert("identity.before-11", another.to_vec(), true);
+            }
+            "wrong names" => {
+                for name in [
+                    "identity.before-x",
+                    "identity.before-0",
+                    "identity.before-+42",
+                    "identity.before-03",
+                ] {
+                    h.vault.insert(name, own.clone(), true);
+                }
+            }
+            "older than eight" => {
+                h.vault.insert("identity.before-3", own.clone(), true);
+                for version in 4..=11 {
+                    h.vault.insert(
+                        &format!("identity.before-{version}"),
+                        another.to_vec(),
+                        true,
+                    );
+                }
+            }
+            "list error" => {
+                h.vault.insert("identity.before-3", own.clone(), true);
+                h.vault.state.lock().unwrap().fail_list_after_identity_read = true;
+            }
+            "read error" => {
+                h.vault.insert("identity.before-3", own.clone(), true);
+                h.vault.insert("identity.before-4", another.to_vec(), true);
+                h.vault.state.lock().unwrap().fail_get_for = Some("identity.before-4");
+            }
+            _ => {}
         }
         let there = h.vault.state.lock().unwrap().items.clone();
         let health = Arc::new(crate::runtime::HealthState::default());
@@ -774,16 +859,22 @@ async fn a_start_waits_until_this_computers_own_identity_is_back() {
         ));
         // Long enough for several looks.
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-        assert!(!start.is_finished(), "{code}");
-        let (status, summary, metrics, _) = health.report_async().await;
+        assert!(!start.is_finished(), "{case}");
+        let (status, summary, metrics, causes) = health.report_async().await;
         assert_eq!(status, subc_protocol::session::HealthStatus::Failing);
-        assert_eq!(summary.as_deref(), Some(sentence));
-        assert_eq!(metrics["identity_error"], code);
+        assert_eq!(summary.as_deref(), Some(sentence), "{case}");
+        assert_eq!(metrics["identity_error"], code, "{case}");
+        let expected_cause = match case {
+            "put aside" => fed_core::causes::identity_put_aside("identity.before-3"),
+            _ if code == MISSING_CODE => fed_core::causes::identity_missing(),
+            _ => fed_core::causes::identity_of_another_computer(),
+        };
+        assert_eq!(causes.unwrap().as_slice(), &[expected_cause], "{case}");
         assert!(!health.identity_ready(), "no operation is served");
         {
             let state = h.vault.state.lock().unwrap();
-            assert!(state.puts.is_empty(), "{code}");
-            assert!(state.items == there, "{code}");
+            assert!(state.puts.is_empty(), "{case}");
+            assert!(state.items == there, "{case}");
         }
         assert_eq!(
             h.store.recorded_public_identity().unwrap(),
@@ -793,7 +884,7 @@ async fn a_start_waits_until_this_computers_own_identity_is_back() {
         h.vault.insert(IDENTITY, own.clone(), true);
         let source = tokio::time::timeout(std::time::Duration::from_secs(30), start)
             .await
-            .unwrap_or_else(|_| panic!("{code}: the start doesn't go on"))
+            .unwrap_or_else(|_| panic!("{case}: the start doesn't go on"))
             .unwrap()
             .unwrap();
         assert_eq!(source.keypair().public(), original.public());
@@ -1007,7 +1098,10 @@ fn vault_identity_that_differs_from_the_recorded_one_refuses_without_changes() {
         replacement[changed_byte] ^= 1;
         h.vault.insert(IDENTITY, replacement.to_vec(), true);
         assert!(
-            matches!(h.start(), Err(StartupError::OtherIdentity)),
+            matches!(
+                h.start(),
+                Err(StartupError::OtherIdentity { put_aside: None })
+            ),
             "{changed}"
         );
         assert!(h.vault.state.lock().unwrap().puts.is_empty());

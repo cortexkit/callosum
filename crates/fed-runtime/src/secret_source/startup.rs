@@ -5,9 +5,11 @@ use super::vault::{
     TRANSITION,
 };
 use super::*;
+use cortexkit_claustrum_client::Secret;
 
 /// How long a start waits before it looks again whether this computer's identity is back.
 const IDENTITY_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_PUT_ASIDE_CHECKS: usize = 8;
 
 #[derive(Debug)]
 pub enum StartupError {
@@ -17,7 +19,9 @@ pub enum StartupError {
     /// would be a stranger to them, so none is created.
     IdentityMissing,
     /// The vault has an identity, but not the one that other devices know this computer by.
-    OtherIdentity,
+    OtherIdentity {
+        put_aside: Option<String>,
+    },
     Invalid(String),
 }
 impl From<String> for StartupError {
@@ -123,7 +127,7 @@ impl SecretSource {
             result => result?,
         };
         let keypair = match stored {
-            Some(bytes) => match DeviceKeypair::from_secret_bytes(&bytes) {
+            Some(bytes) => match DeviceKeypair::from_secret_bytes(Secret::new(bytes).expose()) {
                 Ok(keypair) => keypair,
                 Err(_) if recorded.is_recorded() => return Err(StartupError::IdentityMissing),
                 Err(_) => return Err("invalid identity vault payload".into()),
@@ -132,7 +136,9 @@ impl SecretSource {
             None => create_identity(&backend)?,
         };
         if !recorded.matches(&keypair) {
-            return Err(StartupError::OtherIdentity);
+            return Err(StartupError::OtherIdentity {
+                put_aside: find_put_aside_identity(vault.as_ref(), &recorded),
+            });
         }
 
         let mut source = Self::from_keypair(Arc::new(keypair), store);
@@ -181,6 +187,33 @@ impl SecretSource {
             .map_err(|e| e.to_string())?;
         Ok(source)
     }
+}
+
+fn find_put_aside_identity(vault: &dyn Vault, recorded: &RecordedIdentity) -> Option<String> {
+    // The active identity already differs from the store's. Looking for a saved
+    // one only adds a recovery hint, so a failed read leaves the mismatch unchanged.
+    let mut candidates: Vec<_> = vault
+        .list()
+        .ok()?
+        .into_iter()
+        .filter_map(|name| {
+            let suffix = name.strip_prefix("identity.before-")?;
+            if !matches!(suffix.as_bytes().first(), Some(b'1'..=b'9')) {
+                return None;
+            }
+            Some((suffix.parse::<u64>().ok()?, name))
+        })
+        .collect();
+    candidates.sort_unstable_by_key(|(number, _)| std::cmp::Reverse(*number));
+    for (_, name) in candidates.into_iter().take(MAX_PUT_ASIDE_CHECKS) {
+        let bytes = Secret::new(vault.get(&name).ok()?.bytes);
+        if DeviceKeypair::from_secret_bytes(bytes.expose())
+            .is_ok_and(|keypair| recorded.matches(&keypair))
+        {
+            return Some(name);
+        }
+    }
+    None
 }
 
 /// The vault must return the new identity before anything uses it: a computer
@@ -272,10 +305,15 @@ pub async fn wait_for_identity_observed<Fut: std::future::Future<Output = Result
                 // The module connection keeps serving health until restart.
                 return std::future::pending().await;
             }
-            Err(error @ (StartupError::IdentityMissing | StartupError::OtherIdentity)) => {
+            Err(error @ (StartupError::IdentityMissing | StartupError::OtherIdentity { .. })) => {
                 let missing = matches!(error, StartupError::IdentityMissing);
                 if missing {
                     health.set_identity_missing();
+                } else if let StartupError::OtherIdentity {
+                    put_aside: Some(name),
+                } = error
+                {
+                    health.set_identity_put_aside(name);
                 } else {
                     health.set_identity_of_another_computer();
                 }

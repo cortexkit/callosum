@@ -285,6 +285,17 @@
       "about": "The vault's data is from another computer, so no paired device can connect. Put this computer's own vault data back. If you don't have it, run ck callosum start-anew."
     },
     {
+      "code": "identity_put_aside",
+      "group": "settings",
+      "about": "This computer's own identity was put aside in the Credential Vault. Put it back with ck auth module-secret put-back --module callosum --name <name>, then run ck module restart callosum.",
+      "values": [
+        {
+          "name": "name",
+          "type": "name"
+        }
+      ]
+    },
+    {
       "code": "identity_waiting",
       "group": "wait",
       "about": "The vault hasn't answered yet, so this computer's key isn't loaded and no device can connect."

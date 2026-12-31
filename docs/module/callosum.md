@@ -380,6 +380,11 @@ from the saved folder back. Restore the old vault, or put back the right item
 with `ck auth module-secret put-back --module callosum --name identity.before-<n>`
 if the vault set it aside. You may need to sign in again.
 
+If you undo an update after running `ck callosum start-anew`, the old files can
+come back without the identity they need. If Connected Devices names a saved
+identity, run `ck auth module-secret put-back --module callosum --name identity.before-<n>`
+with the name it shows, then run `ck module restart callosum`.
+
 ### You find an old computer that was replaced
 
 You brought a computer's data back onto a new one, and now the old one turns up
