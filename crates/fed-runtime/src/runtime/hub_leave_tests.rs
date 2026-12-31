@@ -313,6 +313,7 @@ fn provider_refusal(code: &str) -> ProviderError {
         code: code.into(),
         hold_until_ms: None,
         retry_after_ms: None,
+        archived_names: None,
     }
 }
 
