@@ -112,6 +112,21 @@
       "about": "The two devices computed different codes. Somebody may have got in between. Nothing was paired."
     },
     {
+      "code": "companion_not_accepted",
+      "group": "wait",
+      "about": "Continue on this computer to finish adding it to the account before signing in to Alfonso."
+    },
+    {
+      "code": "companion_not_added_by_code",
+      "group": "sign_in",
+      "about": "This computer wasn't added with a code. Sign in to Alfonso as usual."
+    },
+    {
+      "code": "companion_not_allowed",
+      "group": "sign_in",
+      "about": "The account couldn't add this computer's Alfonso without approval. Sign in to Alfonso as usual."
+    },
+    {
       "code": "computer_away",
       "group": "connection",
       "about": "The computer can't be reached. Whether it's off, asleep or offline can't be known from here.",
@@ -1514,6 +1529,38 @@
       "code": "pair_introduced_computer",
       "as": "sentence",
       "about": "Asked on receiving a request from a computer that vouches for another one. Yes pairs with target, the new computer's name, whose displayed short key fingerprint is key. Introducer is the name of the computer vouching for it. Here says whether local_computer, this computer's name, is supplied.",
+      "values": [
+        {
+          "name": "here",
+          "type": "choice",
+          "options": [
+            "named",
+            "this_computer"
+          ]
+        },
+        {
+          "name": "introducer",
+          "type": "name"
+        },
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "local_computer",
+          "type": "name",
+          "optional": true
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "pair_introduced_computer_with_alfonso",
+      "as": "sentence",
+      "about": "Asked on receiving a request from a computer that vouches for another one. Yes pairs with target and also lets it bring its own Alfonso. Key is the target's displayed short key fingerprint. Introducer vouches for it. Here says whether local_computer, this computer's name, is supplied.",
       "values": [
         {
           "name": "here",

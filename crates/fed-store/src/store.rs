@@ -589,6 +589,8 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
             "phone",
             "app",
             "computer",
+            "one_app",
+            "one_app_without_hold",
         ],
         order_by: "peer_pubkey_hex",
     },

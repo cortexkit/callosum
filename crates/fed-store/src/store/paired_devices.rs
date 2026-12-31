@@ -9,6 +9,8 @@ pub(in crate::store) fn undo_paired_device_schema_fixture(
     conn.execute_batch(
         "DROP TRIGGER computer_approvals_roster_delete;
          DROP TABLE computer_approvals;
+         ALTER TABLE remote_pair_permissions DROP COLUMN one_app_without_hold;
+         ALTER TABLE remote_pair_permissions DROP COLUMN one_app;
          DROP TRIGGER own_app_keys_permission_update;
          DROP TRIGGER own_app_keys_permission_delete;
          DROP TRIGGER own_app_keys_account_departure;

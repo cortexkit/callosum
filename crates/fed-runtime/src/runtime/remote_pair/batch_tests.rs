@@ -140,6 +140,8 @@ async fn remote_pair_audit_request_id_is_retained_only_with_its_batch() {
         device_key: b::LowerHex(*rig.device.public().as_bytes()),
         request_id: b::LowerHex([8; 16]),
         window_id: None,
+        added: None,
+        computer: None,
     });
     let route = CancellationToken::new();
     let select = || rig.hub.select_batch(&params, Some(route.clone()), None);
@@ -1091,6 +1093,8 @@ async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
         device_key: b::LowerHex(*d.control.key.as_bytes()),
         request_id: b::LowerHex([9; 16]),
         window_id: None,
+        added: None,
+        computer: None,
     });
     let route = AppRoute::new((7, 3), CancellationToken::new());
     for (enabled, stamp) in [(false, Some(route.clone())), (true, None)] {
@@ -1217,6 +1221,8 @@ async fn remote_pair_batch_largest_review_passes_protocol_validation() {
         device_key: b::LowerHex(*device_key.as_bytes()),
         request_id: b::LowerHex([9; 16]),
         window_id: None,
+        added: None,
+        computer: None,
     });
     let selection = rig
         .hub
@@ -1284,7 +1290,7 @@ mod review_requests {
             let result = remote_pairing_batch::handle(
                 Some(&self.hub),
                 Some(&Principal::Direct),
-                None,
+                (None, false),
                 BATCH_OPEN,
                 &body,
                 self.handle.get(),

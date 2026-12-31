@@ -4192,6 +4192,55 @@ applies. It also applies where the system has no prompt (`confirmed_with:
 app's grant carries `"vault_hold": "none_first_app_allowed_by_pairing"` in its
 detail.
 
+#### Each computer's own Alfonso after adding by code
+
+When two computers pair through the add-computer exchange or a phone's
+statement, each lets the other add its own Alfonso. A computer that accepts
+an introduction also gives this permission if a person answered the question
+here, or if it accepted on the word of an introducer that may add apps here.
+The introduction question that gives the permission says, “It may bring its
+own Alfonso.” Pairing by six digits doesn't give this permission.
+
+`callosum.devices_read` shows the permission as `remote_pairing.one_app: true`,
+beside the usual `confirm_classes` containing `app`; other replies omit it.
+The computer can vouch for the app's approval key as usual but can add only
+one app at a time here. The same app can pair again. A different app is refused
+with `not_allowed` until the first is no longer paired here. Turning `app` on by
+hand replaces the narrow permission with permission for apps in general;
+turning it off removes both. The permission ends with the computer's pairing.
+An app added on the exchange, a phone's statement or a locally answered
+introduction starts without the vault hold. Automatic introductions that only
+rest on the introducer's permission don't lift it. An unconfirmed pairing after
+a restore can't use this permission.
+
+`callosum.companion_authorize` (mutate) takes exactly `{device_key, ed25519_key}`,
+the app's two public keys as 64 hex digits each. Only a live route stamped
+`operator_app: alfonso-desktop` may call it. If this computer joined through the
+exchange and the person pressed Continue, Connected Devices asks the account
+service to authorize the app. It asks nobody and replies with
+`{companion_authorization, expires_at_ms}`; the expiry is a decimal string in
+Unix milliseconds. The app uses that short-lived authorization to enroll in
+place of the account token. Connected Devices never saves or logs it. The
+refusals `not_added_by_code` and `companion_not_allowed` mean to sign in to
+Alfonso as usual. `not_accepted` means to finish adding this computer by
+pressing Continue. Other account-service refusals use `fed_companion_refused`
+with a `detail.reason` when the service supplied one.
+
+Once the app is enrolled, it can use `added: true` in the stamped-app form of
+`callosum.remote_pairing_batch_open` and in `callosum.approval_key_confirm`.
+Both take `computer`, the target's full 32-hex fingerprint. In batch open,
+`computer` is allowed only with `added: true`. `added` and `window_id` are
+mutually exclusive, as are `added` and `confirm`. The two operations ask
+nobody if the current pairing gives `one_app`, its caller is the stamped
+Alfonso and names its live account app, and this computer allows the access
+change and isn't Locked. A different app isn't accepted in place of its known
+Alfonso. If the approval doesn't cover the call, it refuses with
+`fed_operator_confirmation_stale`. If that pairing qualifies but the computer
+isn't connected, it refuses with `fed_peer_unreachable` and
+`detail.retryable: true`; wait for `callosum.devices_watch` to show the computer
+connected before retrying. Without `added` or `window_id` the question is as
+before.
+
 #### One question for a computer and Alfonso
 
 Before Alfonso on this computer can work with another computer, three things are
@@ -4609,7 +4658,9 @@ optional `window_id` runs the operation without a question on the person's yes t
 the pairing with B in that window, or refuses with
 `fed_operator_confirmation_stale`: see
 [One question for a computer and Alfonso](#one-question-for-a-computer-and-alfonso).
-Both together are `fed_bad_request`.
+Alternatively, `added: true` runs on the approval that paired this computer with
+B: see [Each computer's own Alfonso after adding by code](#each-computers-own-alfonso-after-adding-by-code).
+Sending more than one of `confirm`, `window_id`, and `added` is `fed_bad_request`.
 
 Before prompting, A refuses an unstamped route (`fed_operator_app_only`), D
 not being a live approved account device (`fed_not_enrolled`), B not being a
@@ -4855,6 +4906,8 @@ not admit a caller as D.
    its only target, whatever else is connected, and starts without a question on
    the person's yes to that pairing: see
    [One question for a computer and Alfonso](#one-question-for-a-computer-and-alfonso).
+   Alternatively, the stamped shape takes `added: true` with `computer` as its
+   sole target: see [Each computer's own Alfonso after adding by code](#each-computers-own-alfonso-after-adding-by-code).
    Neither shape takes a class, target list or prompt text.
    The question names only the computers that take part. Before it, show the
    person which ones don't: the paired computers that aren't connected, and
@@ -5087,7 +5140,7 @@ it.
 | `callosum.pairing_computer_watch` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.pairing_computer_confirm` | Direct caller (`ck` terminal app, desktop app, `ck` commands); `app` only on a stamped trusted-app route | Never federated |
 | `callosum.remote_pairing_open` | Direct caller | Never federated |
-| `callosum.remote_pairing_batch_open` | Direct caller or stamped trusted app; stamped trusted app only for `{device_key, request_id, window_id?}` | Never federated |
+| `callosum.remote_pairing_batch_open` | Direct caller or stamped trusted app; only the stamped app can use `device_key` | Never federated |
 | `callosum.remote_pairing_batch_watch` | Direct caller or stamped trusted app | Never federated |
 | `callosum.remote_pairing_batch_cancel` | Direct caller or stamped trusted app | Never federated |
 | `callosum.remote_pairing_offer_watch` | Stamped trusted app with a batch capability | Owned phone/app peer session only; see fed-wire §3.10 |
@@ -5102,6 +5155,7 @@ it.
 | `callosum.introduce_ask` | `reserved:callosum` | Never federated |
 | `callosum.introduce_confirm_local` | `reserved:callosum` | Never federated |
 | `callosum.approval_key_confirm` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
+| `callosum.companion_authorize` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.local_approval_key_register` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.vault_approval_key_register` | `reserved:claustrum` | Never federated |
 | `callosum.vault_approval_key_remove` | `reserved:claustrum` | Never federated |

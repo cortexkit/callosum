@@ -112,6 +112,7 @@ fn question_phrases_render_the_same_english() {
         "pair_computer_replacing_with_alfonso_and_add_computers",
         "pair_device_with_computers",
         "pair_introduced_computer",
+        "pair_introduced_computer_with_alfonso",
         "pair_qr_device",
         "record_phone_release_build",
         "remove_account_device",

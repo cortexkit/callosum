@@ -268,6 +268,7 @@ fn refusal_kind(status: u16, code: String) -> RefusalKind {
         "account_deleted" => AccountDeleted,
         "account_not_active" => AccountNotActive,
         "device_approval_required" => DeviceApprovalRequired,
+        "companion_not_allowed" if status == 403 => CompanionNotAllowed,
         "add_conflict" => AddConflict,
         "enroll_limit" => EnrollLimit,
         "key_limit" => KeyLimit,

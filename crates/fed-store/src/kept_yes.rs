@@ -187,6 +187,7 @@ impl KeptYes {
 pub struct KeptYeses {
     yeses: Mutex<HashMap<i64, KeptYes>>,
     levels: OnceLock<Arc<dyn SafetyLevels>>,
+    added_app: tokio::sync::Mutex<Option<PublicKey>>,
 }
 
 impl KeptYeses {
@@ -347,4 +348,80 @@ pub async fn covered(store: &Arc<FedStore>, request: &Request) -> Option<Covered
         return None;
     }
     Some(covered)
+}
+
+/// A kept confirmation from the approval of a computer, rather than a code
+/// window. The same app can use it again while it remains enrolled and the
+/// computer's pairing keeps the one-app permission.
+pub struct Added<'a> {
+    pub pairing: Covered,
+    app: PublicKey,
+    route: CancellationToken,
+    slot: tokio::sync::MutexGuard<'a, Option<PublicKey>>,
+}
+
+impl Added<'_> {
+    /// Once the app starts a batch or its key is accepted, keep its identity
+    /// for the next computer. A refusal before either doesn't name our app.
+    pub fn remember(mut self) {
+        *self.slot = Some(self.app);
+    }
+
+    /// The pairing and account list can change while the operation finds the
+    /// target's control session. Check them again before using that session.
+    pub async fn still_current(&self, store: &Arc<FedStore>) -> bool {
+        if self.route.is_cancelled() {
+            return false;
+        }
+        let reader = Arc::clone(store);
+        let Covered {
+            computer,
+            generation,
+        } = self.pairing;
+        let app = self.app;
+        let previous = *self.slot;
+        let target = run_blocking("pairing of an added computer", move || {
+            reader.added_app_target(&computer.fingerprint(), app, previous)
+        })
+        .await;
+        matches!(target, Ok(Ok(Some((key, current)))) if key == computer && current == generation)
+            && !self.route.is_cancelled()
+    }
+}
+
+pub async fn added<'a>(
+    store: &'a Arc<FedStore>,
+    route: &AppRoute,
+    allow_widening: bool,
+    app: PublicKey,
+    fingerprint: &str,
+) -> Option<Added<'a>> {
+    if !route.live() || !allow_widening {
+        return None;
+    }
+    let previous_app = store.kept_yeses.added_app.lock().await;
+    if !route.live() || store.kept_yeses.locked().await {
+        return None;
+    }
+    let previous = *previous_app;
+    let reader = Arc::clone(store);
+    let fingerprint = fingerprint.to_owned();
+    let (computer, generation) = run_blocking("pairing of an added computer", move || {
+        reader.added_app_target(&fingerprint, app, previous)
+    })
+    .await
+    .ok()?
+    .ok()??;
+    if !route.live() {
+        return None;
+    }
+    Some(Added {
+        pairing: Covered {
+            computer,
+            generation,
+        },
+        app,
+        route: route.ended().clone(),
+        slot: previous_app,
+    })
 }

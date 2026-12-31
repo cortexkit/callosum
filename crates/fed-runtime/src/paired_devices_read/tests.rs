@@ -353,7 +353,8 @@ fn allow_app_vouches(fixture: &Fixture, computer: PublicKey) -> u64 {
             crate::store::RemotePairPermission {
                 phone: false,
                 app: true,
-                computer: false
+                computer: false,
+                one_app: false,
             },
         )
         .unwrap());

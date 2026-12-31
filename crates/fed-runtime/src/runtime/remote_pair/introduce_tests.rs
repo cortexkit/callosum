@@ -865,7 +865,7 @@ async fn only_this_module_may_raise_the_question_and_its_text_comes_from_the_sto
     assert_eq!(
         *shown.lock().unwrap(),
         format!(
-            "Pair this computer with \"computer {}\" (key {} {})? \"computer {}\" vouches for it. It shares like a computer you pair by hand.",
+            "Pair this computer with \"computer {}\" (key {} {})? \"computer {}\" vouches for it. It shares like a computer you pair by hand. It may bring its own Alfonso.",
             &c.key().to_hex()[..2],
             &fingerprint[..4],
             &fingerprint[4..8],
@@ -899,11 +899,12 @@ fn the_question_fits_and_names_this_computer() {
         introducer: key(0x22),
         introducer_name: "studio".into(),
     };
-    let text = question_text(Some("server"), &question);
+    let text = question_text(Some("server"), &question, true);
     let text = text.english();
     assert!(text.chars().count() <= crate::trust_confirmation::MAX_PROMPT_CHARS);
     assert!(text.starts_with("Pair \"server\" with \"l"), "{text}");
     assert!(text.contains("\"studio\" vouches for it."), "{text}");
+    assert!(text.ends_with("It may bring its own Alfonso."));
 }
 
 #[test]

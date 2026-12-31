@@ -86,6 +86,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::PAIRING_COMPUTER_CONFIRM_OPERATION,
     crate::REMOTE_PAIRING_OPEN_OPERATION,
     crate::APPROVAL_KEY_CONFIRM_OPERATION,
+    crate::COMPANION_AUTHORIZE_OPERATION,
     crate::local_approval_key::REGISTER,
     crate::local_approval_key::STATUS,
     crate::local_approval_key::STANDING,

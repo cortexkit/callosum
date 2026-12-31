@@ -215,12 +215,25 @@ wire_object!(Verdict, "Verdict" {
     transcript_hash: TranscriptHash,
 });
 
-wire_object!(LocalAppOpenParams, "LocalAppOpenParams" {
+wire_object!(LocalAppOpenParams, "LocalAppOpenParams", validate {
     device_key: Key,
     request_id: RequestId,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     window_id: Option<i64>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    added: Option<bool>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    computer: Option<Fingerprint>,
 });
+
+impl LocalAppOpenParams {
+    fn validate(&self) -> Result<(), &'static str> {
+        match (self.added, self.computer, self.window_id) {
+            (None, None, _) | (Some(true), Some(_), None) => Ok(()),
+            _ => Err("added requires a computer instead of window_id"),
+        }
+    }
+}
 
 wire_object!(PairedDeviceOpenParams, "PairedDeviceOpenParams" {
     device: Fingerprint,

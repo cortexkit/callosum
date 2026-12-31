@@ -81,6 +81,12 @@ define_causes! {
         "What was scanned isn't a pairing code.";
     codes_differ() => PERMISSION,
         "The two devices computed different codes. Somebody may have got in between. Nothing was paired.";
+    companion_not_accepted() => WAIT,
+        "Continue on this computer to finish adding it to the account before signing in to Alfonso.";
+    companion_not_added_by_code() => SIGN_IN,
+        "This computer wasn't added with a code. Sign in to Alfonso as usual.";
+    companion_not_allowed() => SIGN_IN,
+        "The account couldn't add this computer's Alfonso without approval. Sign in to Alfonso as usual.";
     computer_away(target: Value, since: Option<u64>) => CONNECTION,
         "The computer can't be reached. Whether it's off, asleep or offline can't be known from here.",
         [

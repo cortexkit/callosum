@@ -237,7 +237,7 @@ where
         (Ok(Ok(Some(question))), Some(withdrawn)) => {
             let name =
                 crate::devices_read::resolve_account_name(Some(Arc::clone(&hub.store)), own).await;
-            let summary = question_text(name.as_deref(), &question);
+            let summary = question_text(name.as_deref(), &question, true);
             // Ends with this block, however the question ends.
             let _asked = hub
                 .presence
@@ -263,6 +263,7 @@ where
 fn question_text(
     own: Option<&str>,
     question: &crate::store::IntroductionQuestion,
+    one_app: bool,
 ) -> crate::trust_confirmation::Question {
     use cortexkit_causes::Value as Word;
     let own = own.map_or_else(|| "this computer".to_owned(), |name| format!("\"{name}\""));
@@ -280,8 +281,16 @@ fn question_text(
             names[0].clone()
         };
         let key = format!("{} {}", &fingerprint[..4], &fingerprint[4..8]);
+        let (phrase, app) = if one_app {
+            (
+                "pair_introduced_computer_with_alfonso",
+                " It may bring its own Alfonso.",
+            )
+        } else {
+            ("pair_introduced_computer", "")
+        };
         let english = format!(
-            "Pair {own} with \"{}\" (key {key})? \"{}\" vouches for it. It shares like a computer you pair by hand.",
+            "Pair {own} with \"{}\" (key {key})? \"{}\" vouches for it. It shares like a computer you pair by hand.{app}",
             names[1],
             names[2],
         );
@@ -297,7 +306,7 @@ fn question_text(
         if quoted {
             values.push(("local_computer", Word::name(&names[0])));
         }
-        crate::trust_confirmation::Question::new("pair_introduced_computer", english, values)
+        crate::trust_confirmation::Question::new(phrase, english, values)
     })
 }
 
@@ -1278,12 +1287,13 @@ pub(crate) fn question_samples(long: &str) -> Vec<crate::trust_confirmation::Que
             .public(),
         introducer_name: "Office".into(),
     };
-    let unnamed = question_text(None, &introduction);
+    let unnamed = question_text(None, &introduction, false);
     introduction.device_name = long.into();
     introduction.introducer_name = long.into();
     vec![
         unnamed,
-        question_text(Some(long), &introduction),
+        question_text(Some(long), &introduction, false),
+        question_text(Some(long), &introduction, true),
         introduce_question("Studio", "Office"),
         introduce_question("Studio", long),
     ]

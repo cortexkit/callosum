@@ -306,6 +306,7 @@ fn consent_key_voucher_permission_is_live_and_withdrawal_and_restart_are_atomic(
                 phone: false,
                 app,
                 computer: false,
+                one_app: false,
             },
         )
     };
@@ -990,6 +991,7 @@ fn consent_key_of_an_app_that_left_approves_no_shared_permission() {
             phone: false,
             app: true,
             computer: false,
+            one_app: false,
         };
         assert!(store
             .remote_pair_permission_set(voucher, generation, expected, allowed)
@@ -1469,6 +1471,7 @@ fn allow_vouching(store: &FedStore, computer: PublicKey) {
         phone: false,
         app: true,
         computer: false,
+        one_app: false,
     };
     assert!(store
         .remote_pair_permission_set(computer, generation, expected, allowed)
@@ -2578,6 +2581,7 @@ fn a_second_key_counts_only_while_its_first_key_does() {
             phone: false,
             app: is_allowed,
             computer: false,
+            one_app: false,
         };
         assert!(store
             .remote_pair_permission_set(voucher, generation, expected, next)

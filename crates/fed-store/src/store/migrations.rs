@@ -2838,9 +2838,15 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         version: FLEET_SEEN_SIGNER_SCHEMA,
         statements: "ALTER TABLE fleet_containers_seen ADD COLUMN signer_fingerprint TEXT;",
     },
+    // Not harmless: an older program would read the one-app permission as
+    // permission to add any number of apps. Undo must restore the earlier store.
     Migration {
         version: COMPUTER_APPROVALS_SCHEMA,
         statements: "
+            ALTER TABLE remote_pair_permissions ADD COLUMN one_app INTEGER NOT NULL DEFAULT 0
+                CHECK (one_app IN (0, 1) AND (one_app = 0 OR app = 1));
+            ALTER TABLE remote_pair_permissions ADD COLUMN one_app_without_hold INTEGER NOT NULL DEFAULT 0
+                CHECK (one_app_without_hold IN (0, 1) AND (one_app_without_hold = 0 OR one_app = 1));
             ALTER TABLE introduced_computers ADD COLUMN introducer_kind TEXT NOT NULL DEFAULT 'computer'
                 CHECK (introducer_kind IN ('computer', 'phone', 'approval'));
             CREATE TABLE computer_approvals (
@@ -2935,10 +2941,6 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
     HarmlessStep {
         version: FLEET_SEEN_SIGNER_SCHEMA,
         because: "Older programs name the columns they write and never change which container a row describes. If they insert a row, the signer is unknown until a newer program sees the signed container. The column explains status and changes no permission decision.",
-    },
-    HarmlessStep {
-        version: COMPUTER_APPROVALS_SCHEMA,
-        because: "Older programs ignore the approvals, so a computer that waits for one stays unpaired until a newer program runs again. The trigger ends an approval when an older program ends a pairing that it depends on. One that the account took back meanwhile can't be used, because its computer never joins. Their introductions get the column's default, which is what they are.",
     },
 ];
 

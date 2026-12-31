@@ -2919,6 +2919,7 @@ pub(crate) use declared_operations::{DeclarationFence, DeclarationGrants, Sessio
 pub use sharing::SharingRegistry;
 
 mod compaction;
+pub mod companion;
 use compaction::*;
 
 mod cpair_dial;

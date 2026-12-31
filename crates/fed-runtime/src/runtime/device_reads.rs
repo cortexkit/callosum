@@ -341,6 +341,9 @@ impl RendezvousRuntime {
                         "confirm_classes": metadata.confirm_classes,
                         "confirmed_devices": metadata.confirmed_devices,
                     });
+                    if metadata.one_app {
+                        device["remote_pairing"]["one_app"] = serde_json::json!(true);
+                    }
                 }
                 if metadata.vault_held {
                     device["vault_held"] = serde_json::json!(true);

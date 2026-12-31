@@ -195,6 +195,12 @@ pub static PHRASES: &[Phrase] = &[
             Spec::choice("here", &["named", "this_computer"]), Spec::new("local_computer", ValueType::Name).optional(),
             Spec::new("target", ValueType::Name), Spec::new("key", ValueType::Name), Spec::new("introducer", ValueType::Name),
         ]),
+    Phrase::new("pair_introduced_computer_with_alfonso", "sentence",
+        "Asked on receiving a request from a computer that vouches for another one. Yes pairs with target and also lets it bring its own Alfonso. Key is the target's displayed short key fingerprint. Introducer vouches for it. Here says whether local_computer, this computer's name, is supplied.")
+        .with_values(&[
+            Spec::choice("here", &["named", "this_computer"]), Spec::new("local_computer", ValueType::Name).optional(),
+            Spec::new("target", ValueType::Name), Spec::new("key", ValueType::Name), Spec::new("introducer", ValueType::Name),
+        ]),
     Phrase::new("pair_qr_device", "sentence",
         "Asked before pairing a device by QR code. Yes pairs device, its name, with the displayed short fingerprint key. Class says what kind of device it is; access says whether it gets standard access, access through a named group, or no operations. Group is the name of the group when used. Proof describes the app's release verification; approves says whether the device can also use sign-ins and keys and confirm things here.")
         .with_values(&[

@@ -178,6 +178,10 @@ pair_introduced_computer = Pair { $here ->
     [named] "{ $local_computer }"
    *[this_computer] this computer
     } with "{ $target }" (key { $key })? "{ $introducer }" vouches for it. It shares like a computer you pair by hand.
+pair_introduced_computer_with_alfonso = Pair { $here ->
+    [named] "{ $local_computer }"
+   *[this_computer] this computer
+    } with "{ $target }" (key { $key })? "{ $introducer }" vouches for it. It shares like a computer you pair by hand. It may bring its own Alfonso.
 pair_qr_device = Pair "{ $device }" (key { $key }) as { $class ->
     [app] an app
     [sim] a simulated phone
