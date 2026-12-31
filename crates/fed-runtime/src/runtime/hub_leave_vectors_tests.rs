@@ -253,11 +253,7 @@ async fn preflight_cases(cases: &mut Cases) {
         );
     }
     for (name, method, reply) in [
-        (
-            "bus_not_linked_to_remote",
-            "ckbus.hub_status",
-            json!({"linked": false, "generation": "1"}),
-        ),
+        ("bus_not_linked_to_remote", "ckbus.hub_status", no_link()),
         (
             "remote_pin_disagrees_with_bus",
             "ckbus.hub_status",
@@ -266,7 +262,7 @@ async fn preflight_cases(cases: &mut Cases) {
         (
             "remote_generation_disagrees_with_bus",
             "ckbus.hub_status",
-            json!({"linked": true, "generation": "2", "hub": {"id": REMOTE}}),
+            hub_link(REMOTE, "2"),
         ),
         (
             "remote_pin_disagrees_with_preview",
@@ -705,7 +701,8 @@ async fn finalization_cases(cases: &mut Cases) {
             "Private first line.\nPrivate second line.",
         ),
     ] {
-        let status = json!({"linked":false,"generation":"007","hub_setup_error":text});
+        let mut status = no_link();
+        status["hub_setup_error"] = json!(text);
         for _ in 0..retries {
             services.script("ckbus.hub_status", Ok(status.clone()));
         }

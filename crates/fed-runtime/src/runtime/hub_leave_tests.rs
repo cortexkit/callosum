@@ -236,7 +236,9 @@ impl PinnedHolds
             match method {
                 "ckbus.own_hub_read" => json!({"own_hub":{"hub_id":OWN,"generation":"007"}}),
                 "ckbus.hub_status" => {
-                    json!({"linked":true,"generation":services.generation.to_string(),"hub":{"id":REMOTE},"unrelated":1})
+                    let mut status = hub_link(REMOTE, services.generation);
+                    status["unrelated"] = json!(1);
+                    status
                 }
                 "hub.leave_preview" => {
                     json!({"result":{"hub_id":REMOTE,"installed_hub_id":OWN,"join_id":*services.join_id.lock().unwrap(),"fleet_id":FLEET}})
@@ -321,7 +323,16 @@ fn own_hub(generation: Value) -> Value {
 }
 
 fn own_linked() -> Value {
-    json!({"linked":true,"generation":"007","hub":{"id":OWN}})
+    hub_link(OWN, "007")
+}
+
+/// `ckbus.hub_status` as ck-bus sends it: id and generation are members of `hub`.
+fn hub_link(id: &str, generation: impl ToString) -> Value {
+    json!({"linked":true,"state":"ok","hub":{"id":id,"generation":generation.to_string()}})
+}
+
+fn no_link() -> Value {
+    json!({"linked":false,"state":"unreachable","hub":null})
 }
 
 fn script_finalize_bus(services: &Services, own: Value, status: Option<Value>) {
@@ -826,11 +837,7 @@ async fn hub_leave_commits_atomically_and_waits_for_the_own_link() {
     let hello_revision = store.hub_hello_revision().unwrap();
     let rotations = rig.f.shared.health.own_record_sessions().generation();
     let mut hub_changes = store.management_signals.subscribe_hub();
-    script_finalize_bus(
-        &services,
-        own_hub(json!("007")),
-        Some(json!({"linked":false,"generation":"007"})),
-    );
+    script_finalize_bus(&services, own_hub(json!("007")), Some(no_link()));
     services.script("ckbus.hub_status", Ok(own_linked()));
     services.script(
         "hub.leave_finalize",
@@ -1010,7 +1017,10 @@ async fn hub_leave_finalization_retries_the_saved_reservation_until_the_save_lan
     );
     for _ in 0..2 {
         services.script("ckbus.own_hub_read", Ok(own_hub(Value::Null)));
-        services.script("ckbus.hub_status", Ok(json!({"linked":true,"generation":services.generation.to_string(),"hub":{"id":REMOTE}})));
+        services.script(
+            "ckbus.hub_status",
+            Ok(hub_link(REMOTE, services.generation)),
+        );
     }
     crate::blocking::fault::arm_panic("save main computer leave finalization");
     // Keep the successful post-commit provider reply independent of the failing save.
@@ -1245,17 +1255,11 @@ async fn hub_leave_checks_the_complete_proof_before_asking() {
     let rig = joined("leave-proof");
     let services = Services::new(&rig);
     for (method, reply) in [
+        ("ckbus.hub_status", no_link()),
+        ("ckbus.hub_status", hub_link(OWN, services.generation)),
         (
             "ckbus.hub_status",
-            json!({"linked":false,"generation":services.generation.to_string()}),
-        ),
-        (
-            "ckbus.hub_status",
-            json!({"linked":true,"hub":{"id":OWN},"generation":services.generation.to_string()}),
-        ),
-        (
-            "ckbus.hub_status",
-            json!({"linked":true,"hub":{"id":REMOTE},"generation":format!("0{}", services.generation)}),
+            hub_link(REMOTE, format!("0{}", services.generation)),
         ),
         (
             "hub.leave_preview",
