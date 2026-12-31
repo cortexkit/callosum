@@ -531,7 +531,15 @@ impl RemotePairHub {
         .map_err(|_| "fed_not_ready")?
         .map_err(|_| "fed_not_ready")?;
         if !self.current_computer(&control).await {
-            return Err("fed_not_paired");
+            // The session can end while the store is read, for a reconnect say.
+            // That says nothing about the pairing, and the caller can try again.
+            return Err(
+                if control.ended.is_cancelled() || control.handle.is_closed() {
+                    "fed_target_unavailable"
+                } else {
+                    "fed_not_paired"
+                },
+            );
         }
         let device = checked
             .filter(|device| device.key != control.key)
