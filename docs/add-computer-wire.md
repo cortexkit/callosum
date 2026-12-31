@@ -95,7 +95,7 @@ before it: `m0, m1` for `m2`; `m0, m1, m2` for `m3`; `m0, m1, m2, m3` for `m4`.
 5. After the person's decision P sends `m3`.
 6. N stores an approval durably as waiting, which gives nobody access, and sends `m4`.
 7. Only after a valid `m4` with `stored: true` does P approve N at the service and hand out
-   statements (§5). Without one, P approves nothing.
+   statements (§5). Without one, P sends no approval and no statement to anybody.
 
 P takes `m4` only within 60 seconds after it sent `m3`, and not after a restart. Otherwise
 it ends the request at the service. It approves at the service while the request lives, and
@@ -229,5 +229,24 @@ The statement is canonical JSON (RFC 8785) with exactly these members:
   delivers it on its own session, and the service keeps it for computers that are away.
   The receiver checks the signature over the exact text before it parses it, and refuses
   a text that isn't its own canonical form. Who delivered it doesn't matter.
+
+**One signature for the account and the computers.** A key that asks the person for every
+single use can't sign twice after one check. If a phone has one key for the account and
+for its computers, it may sign this line instead of the two texts:
+
+`ck-phone-device-add-both-v1|<A>|<S>`
+
+`A` is the SHA-256 of the transcript of the account's approval (the account service's
+`ck-phone-device-add-v1`), `S` that of the statement's exact text, each as 64 lowercase
+hex characters. The line is signed like a statement.
+
+- The entry in the array then has a third member, `"approval_sha256":"<A>"`. A receiver
+  makes `S` from the text that it got and checks the signature over the line. With this
+  member it accepts no signature over the text alone, and without it none over the line.
+- The account service gets the same signature with `S` and makes `A` itself. Its contract
+  has the form.
+- The phone knows both texts when it shows the question. It may sign at the person's check,
+  before `m3` goes out, but it sends the signature to nobody before a valid `m4` with
+  `stored: true`. Without that it forgets it.
 
 What a computer checks before a statement counts is part of Connected Devices' contract.
