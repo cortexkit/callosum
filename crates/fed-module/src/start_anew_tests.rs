@@ -421,6 +421,59 @@ fn a_computer_that_was_its_own_hub_is_it_again_after_starting_anew() {
 }
 
 #[test]
+fn a_computer_that_relearned_its_old_identity_restores_its_own_hub() {
+    for (old_was_self, chosen_old, old_is_paired) in [
+        (true, true, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let f = Fixture::new();
+        let old = f.plant_old_store();
+        let previous = f.old_key.public();
+        let previous_fp = previous.fingerprint();
+        let other_fp = f.peer.public().fingerprint();
+        old.hub_set(
+            Some(if old_was_self {
+                &previous_fp
+            } else {
+                &other_fp
+            }),
+            &previous_fp,
+            None,
+        )
+        .unwrap();
+        approve(&f.target(old)).unwrap();
+        assert_eq!(f.restart(|| Ok(())).unwrap(), Resume::Ready);
+        let store = f.start();
+        let own = SecretSource::load_vault(store.clone(), f.vault.clone())
+            .unwrap()
+            .keypair()
+            .public();
+        let inherited = if chosen_old { &previous_fp } else { &other_fp };
+        store.hub_set(Some(inherited), &other_fp, None).unwrap();
+        if old_is_paired {
+            let db = rusqlite::Connection::open(f.db()).unwrap();
+            db.execute(
+                "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class)
+                 VALUES (?1, 'local_verified', 1, 0, 'computer')", [previous.to_hex()],
+            ).unwrap();
+        }
+        let before = store.hub_read().unwrap().unwrap().choice;
+        let restore = old_was_self && chosen_old && !old_is_paired;
+        assert_eq!(keep_own_hub(&f.db(), &store, own).unwrap(), restore);
+        let after = store.hub_read().unwrap().unwrap().choice;
+        if restore {
+            assert_eq!(after.fingerprint, Some(own.fingerprint()));
+            assert_eq!(after.set_by, own.fingerprint());
+            assert_eq!(after.generation, before.generation + 1);
+        } else {
+            assert_eq!(after, before);
+        }
+    }
+}
+
+#[test]
 fn the_latest_kept_folder_is_found_by_day_and_number() {
     let f = Fixture::new();
     assert_eq!(latest_kept_folder(&f.dir).unwrap(), None);
@@ -1135,7 +1188,7 @@ async fn start_anew_samples_match_production() {
         if let Some(kept_in) = body.get_mut("kept_in") {
             let folder = PathBuf::from(kept_in.as_str().unwrap());
             assert_eq!(folder.parent(), Some(f.dir.as_path()));
-            assert!(valid_folder_name(
+            assert!(valid_kept_folder_name(
                 folder.file_name().unwrap().to_str().unwrap()
             ));
             *kept_in = "/home/ada/.local/share/cortexkit/callosum/before-2027-01-04".into();

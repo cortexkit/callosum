@@ -5839,9 +5839,9 @@ Otherwise, if it can't bootstrap, it returns `fed_hub_confirmation_required`
 without writing. `only_if_lone` is valid
 only as `true` with exactly `self: true`; all other uses return `fed_bad_request`.
 
-Right after a pairing, `{"fingerprint":"<32 hex>","after_pairing":true}` joins the
+Right after a pairing, `{"fingerprint":"<32 hex>","after_pairing":true}` can join the
 other computer without a question, because the person has just confirmed the
-pairing. It goes through only if all of this is true:
+pairing. For a first join, all of this must be true:
 
 - A person confirmed the pairing with exactly this computer here, by the code
   that both computers showed, less than five minutes ago. A computer that came
@@ -5855,8 +5855,19 @@ pairing. It goes through only if all of this is true:
 - This computer's safety level is known and isn't Locked. At Locked only the
   Alfonso app may change the hub, and the question is what checks that.
 
-Callosum can't tell whether this computer has a Fonso, project or workspace of its
-own. A caller sends `after_pairing` only if it has checked that there is none.
+For a first join, Callosum can't tell whether this computer has a Fonso, project or
+workspace of its own. A caller sends `after_pairing` only if it has checked that there is none.
+
+The same request can recover a main computer that started anew with a different
+fingerprint. The current choice must name neither this computer nor a verified
+paired computer here, and the same recent pairing and safety checks apply. The
+newly paired computer must announce itself as its own hub in a live hello, without
+being detached, and both choices must have the same `spki_sha256` pin. The move
+requires the ordinary admission from Agents and Projects and retains that pin.
+Connected Devices also tries this move on its own when the hello arrives and
+retries a temporary refusal while the pairing is still recent. When the computers
+agree again, the old unpaired choice and the conflict clear. With no matching pin
+or no recent pairing, a person must still choose.
 
 `{"self":true,"after_pairing":true}` steps back to this computer. It goes through
 only if this computer has just joined the other one in this way, that is, with

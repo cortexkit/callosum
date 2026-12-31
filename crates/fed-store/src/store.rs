@@ -109,7 +109,12 @@ pub use device_access::{DeviceAccessChoices, DeviceAccessEdit, DeviceAccessWrite
 
 #[path = "store/hub.rs"]
 mod hub;
-pub use hub::{hub_cli_chosen_fingerprint, hub_cli_has_paired_computer, kept_store_was_own_hub};
+pub use hub::{
+    hub_cli_chosen_fingerprint, hub_cli_has_paired_computer, kept_store_own_hub,
+    kept_store_was_own_hub,
+};
+mod kept_store;
+pub use kept_store::{kept_enrollment_name, latest_kept_folder, valid_kept_folder_name};
 
 #[path = "store/hub_leave.rs"]
 mod hub_leave;

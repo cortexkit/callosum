@@ -102,6 +102,7 @@ pub struct HubMovePlan {
     target: Target,
     targeted: bool,
     after_pairing: Option<AfterPairingChoice>,
+    restored_hub: Option<HubAnnouncement>,
     confirmed: bool,
     account_move: Option<String>,
 }
@@ -186,7 +187,11 @@ impl HubMovePlan {
         self
     }
 
-    fn pairing_still_covers(&self, conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    fn pairing_still_covers(
+        &self,
+        conn: &rusqlite::Connection,
+        restored_hub: Option<&HubAnnouncement>,
+    ) -> rusqlite::Result<bool> {
         if self.after_pairing.is_none() {
             return Ok(true);
         }
@@ -197,6 +202,7 @@ impl HubMovePlan {
             &self.own.fingerprint(),
             self.wanted.peer(),
             fed_core::time::now_ms(),
+            restored_hub,
         )? == AfterPairingChoice::Chosen)
     }
 
@@ -533,6 +539,7 @@ impl FedStore {
             peer.map_or(HubMoveTarget::Own, HubMoveTarget::Peer),
             false,
             false,
+            None,
         )
     }
 
@@ -541,7 +548,7 @@ impl FedStore {
         own: PublicKey,
         wanted: HubMoveTarget,
     ) -> Result<HubMovePlan, StoreError> {
-        self.plan_move(own, wanted, true, false)
+        self.plan_move(own, wanted, true, false, None)
     }
 
     pub fn hub_after_pairing_move_plan(
@@ -549,7 +556,23 @@ impl FedStore {
         own: PublicKey,
         wanted: HubMoveTarget,
     ) -> Result<HubMovePlan, StoreError> {
-        self.plan_move(own, wanted, true, true)
+        self.plan_move(own, wanted, true, true, None)
+    }
+
+    pub fn hub_restored_after_pairing_move_plan(
+        &self,
+        own: PublicKey,
+        peer: PublicKey,
+        targeted: bool,
+        announcement: HubAnnouncement,
+    ) -> Result<HubMovePlan, StoreError> {
+        self.plan_move(
+            own,
+            HubMoveTarget::Peer(peer),
+            targeted,
+            true,
+            Some(announcement),
+        )
     }
 
     fn plan_move(
@@ -558,6 +581,7 @@ impl FedStore {
         wanted: HubMoveTarget,
         targeted: bool,
         after_pairing: bool,
+        restored_hub: Option<HubAnnouncement>,
     ) -> Result<HubMovePlan, StoreError> {
         self.store.with_conn(|conn| {
             let snapshot = conn.unchecked_transaction()?;
@@ -569,6 +593,7 @@ impl FedStore {
                     &own.fingerprint(),
                     wanted.peer(),
                     fed_core::time::now_ms(),
+                    restored_hub.as_ref(),
                 )?),
                 _ => None,
             };
@@ -579,6 +604,7 @@ impl FedStore {
                 target: target(&snapshot, own, wanted, targeted, self.incarnation())?,
                 targeted,
                 after_pairing,
+                restored_hub,
                 confirmed: false,
                 account_move: None,
             })
@@ -595,12 +621,12 @@ impl FedStore {
         self.hub_move_begin_checked(plan, request_key, |_, _| false)
     }
 
-    /// A rejoin must still have the session that supplied the choice when asking for admission.
+    /// A rejoin or hub recovery must still have the session that supplied the choice.
     pub fn hub_move_begin_checked(
         &self,
         plan: &HubMovePlan,
         request_key: &str,
-        rejoin_session_current: impl FnOnce(PublicKey, Option<i64>) -> bool,
+        hub_session_current: impl FnOnce(PublicKey, Option<i64>) -> bool,
     ) -> Result<HubMoveWrite, StoreError> {
         self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -610,11 +636,11 @@ impl FedStore {
             if let Some(overtaken) = plan.overtaken(&tx, self.incarnation())? {
                 return Ok(overtaken);
             }
-            if !plan.pairing_still_covers(&tx)? {
+            if !plan.pairing_still_covers(&tx, plan.restored_hub.as_ref())? {
                 return Ok(HubMoveWrite::ConfirmationRequired);
             }
-            if let Some(peer) = plan.wanted.peer().filter(|_| plan.is_rejoin()) {
-                if !rejoin_session_current(peer, plan.target.pairing) {
+            if let Some(peer) = plan.wanted.peer().filter(|_| plan.is_rejoin() || plan.restored_hub.is_some()) {
+                if !hub_session_current(peer, plan.target.pairing) {
                     return Ok(HubMoveWrite::ChoiceChanged(plan.role.fingerprint().map(str::to_owned)));
                 }
             }
@@ -687,7 +713,8 @@ impl FedStore {
             if let Some(overtaken) = plan.overtaken(&tx, self.incarnation())? {
                 return Ok(overtaken);
             }
-            if !plan.pairing_still_covers(&tx)? {
+            let restoring = plan.restored_hub.is_some();
+            if !restoring && !plan.pairing_still_covers(&tx, None)? {
                 return Ok(HubMoveWrite::ConfirmationRequired);
             }
             let recovery = move_recovery(&tx)?;
@@ -718,11 +745,14 @@ impl FedStore {
             }
             let rejoin = plan.is_rejoin();
             let remote = plan.wanted.peer()
-                .filter(|_| rejoin || matches!(hold, HubMoveHold::Persistent))
+                .filter(|_| rejoin || restoring || matches!(hold, HubMoveHold::Persistent))
                 .and_then(|peer| lock_remote_hub(peer, plan.target.pairing))
                 .filter(|(_, hub)| hub.choice.kind == "computer"
                     && hub.choice.fingerprint.as_deref() == wanted.as_deref());
             let remote_hub = remote.as_ref().map(|(_, hub)| hub);
+            if restoring && (remote_hub.is_none() || !plan.pairing_still_covers(&tx, remote_hub)?) {
+                return Ok(HubMoveWrite::ConfirmationRequired);
+            }
             let exact = match (hold, plan.wanted) {
                 // Only a pin for the choice revalidated in this transaction is usable.
                 (HubMoveHold::Persistent, HubMoveTarget::Own) => old.as_ref().filter(|hub| hub.choice.fingerprint.as_deref() == Some(&own))
@@ -739,12 +769,14 @@ impl FedStore {
                 };
                 hub::adopt_rejoined(&tx, old.as_ref(), remote_hub, can_write)?
             } else {
-                hub::choose_if(&tx, old, wanted.as_deref(), &own, can_write)?
+                let matched_pin = if restoring { remote_hub.and_then(|hub| hub.pin.clone()) } else { None };
+                hub::choose_with_pin_if(&tx, old, wanted.as_deref(), &own, matched_pin, can_write)?
             };
             if !wrote {
                 return Ok(HubMoveWrite::HoldEnded);
             }
-            if plan.after_pairing.is_some() {
+            // Only a first join can be undone by the simultaneous-pairing step back.
+            if plan.after_pairing.is_some() && !restoring {
                 hub::mark_after_pairing(&tx)?;
             } else if plan.confirmed && !rejoin {
                 hub::end_outbound_suppression(&tx)?;

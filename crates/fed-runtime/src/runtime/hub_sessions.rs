@@ -129,6 +129,20 @@ impl HubSessions {
             })
     }
 
+    /// Only a live session that names its own TLS hub can identify a recovered hub.
+    pub(super) fn own_hub_announcements(&self) -> Vec<(PublicKey, Arc<PeerHubAnnouncement>)> {
+        let Ok(sessions) = self.sessions.lock() else {
+            return Vec::new();
+        };
+        sessions
+            .iter()
+            .filter(|(peer, session)| {
+                !session.handle.is_closed() && session.announcement.own_pin(**peer).is_some()
+            })
+            .map(|(&peer, session)| (peer, Arc::clone(&session.announcement)))
+            .collect()
+    }
+
     /// Begin the immediate SQLite transaction and read the current pairing
     /// before taking this guard. Keep it through the write and commit (which
     /// may also take the hello revision lock). Never await or open another
