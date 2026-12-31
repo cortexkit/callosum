@@ -149,10 +149,12 @@ impl HubSessions {
         };
         sessions
             .iter()
-            .filter(|(peer, session)| {
-                !session.handle.is_closed() && session.announcement.own_pin(**peer).is_some()
+            .filter(|(_, session)| !session.handle.is_closed())
+            .filter_map(|(&peer, session)| {
+                let announcement = session.announcement.as_ref()?;
+                announcement.own_pin(peer)?;
+                Some((peer, Arc::clone(announcement)))
             })
-            .map(|(&peer, session)| (peer, Arc::clone(&session.announcement)))
             .collect()
     }
 
