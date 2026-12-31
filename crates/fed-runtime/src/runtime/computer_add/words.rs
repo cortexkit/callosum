@@ -104,39 +104,12 @@ pub(super) fn sentence(reason: &str) -> &'static str {
 }
 
 pub(super) fn causes(reason: &str) -> Causes {
-    Causes::from(causes::computer_add_unfinished(match reason {
-        "code_unreadable"
-        | "wrong_code"
-        | "too_many_codes"
-        | "no_answer"
-        | "update_here"
-        | "update_there"
-        | "in_other_account"
-        | "this_computer"
-        | "not_enrolled"
-        | "not_offered"
-        | "not_connected"
-        | "busy"
-        | "changed"
-        | "over"
-        | "already_joined"
-        | "declined"
-        | "not_stored"
-        | "interrupted"
-        | "ended"
-        | "add_not_found"
-        | "enroll_limit"
-        | "key_limit"
-        | "account_deletion_pending"
-        | "approval_unavailable"
-        | "add_limit"
-        | "rate_limited"
-        | "challenge_limit"
-        | "enrolled_elsewhere"
-        | "enroll_conflict"
-        | "key_retired" => reason,
-        _ => "service_refused",
-    }))
+    let choice = if causes::COMPUTER_ADD_UNFINISHED_REASONS.contains(&reason) {
+        reason
+    } else {
+        "service_refused"
+    };
+    Causes::from(causes::computer_add_unfinished(choice))
 }
 
 pub(super) fn exchange_error(error: exchange::Error) -> Refused {
