@@ -92,6 +92,9 @@ struct Script {
     ended: bool,
     challenge_error: Option<(u16, &'static str)>,
     offered: Option<bool>,
+    cancel_gate: Option<Arc<tokio::sync::Notify>>,
+    cancel_calls: usize,
+    list_calls: usize,
 }
 
 impl Script {
@@ -121,6 +124,9 @@ impl Script {
                 ended: false,
                 challenge_error: None,
                 offered: Some(true),
+                cancel_gate: None,
+                cancel_calls: 0,
+                list_calls: 0,
             },
             code,
         )
@@ -189,10 +195,13 @@ impl Script {
                     None => (503, "", json!({"error":"approval_unavailable"})),
                 });
             }
-            "GET /v1/device/adds" => (
-                "list",
-                json!({"adds": self.approved.iter().collect::<Vec<_>>()}),
-            ),
+            "GET /v1/device/adds" => {
+                self.list_calls += 1;
+                (
+                    "list",
+                    json!({"adds": self.approved.iter().collect::<Vec<_>>()}),
+                )
+            }
             "POST /v1/device/adds/take" if input["find"] == "4711" => (
                 "take",
                 json!({
@@ -314,6 +323,16 @@ async fn reply(stream: TcpStream, script: Arc<StdMutex<Script>>) {
     }
     let mut body = vec![0; size];
     io.read_exact(&mut body).await.unwrap();
+    if route.starts_with("POST /v1/device/adds/request/cancel ") {
+        let gate = {
+            let mut script = script.lock().unwrap();
+            script.cancel_calls += 1;
+            script.cancel_gate.clone()
+        };
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+    }
     let answer = script.lock().unwrap().reply(&route, &body);
     let Some((status, headers, json)) = answer else {
         return;
@@ -428,6 +447,18 @@ impl Rig {
 
     fn saved(&self, hub: &Hub) -> Option<(ComputerAddJournal, Saved)> {
         hub.find(&test_result(hub.enrolled()), REQUEST).ok()
+    }
+
+    fn offer_from_another_device(&self) {
+        let another = DeviceKeypair::generate().unwrap().public().to_hex();
+        let mut script = self.script.lock().unwrap();
+        let now = now_ms().to_string();
+        script.approved = Some(json!({
+            "request_id": REQUEST, "account": ACCOUNT, "device_id": script.about.device_key,
+            "name": script.about.name, "platform": "macos", "network": "same", "state": "ready",
+            "approved_at_ms": now, "works_at_ms": now,
+            "approved_by": { "device_id": another, "name": "Other computer" },
+        }));
     }
 }
 
@@ -949,17 +980,7 @@ async fn restart_while_deciding_declines_instead_of_granting() {
 #[tokio::test]
 async fn take_back_another_devices_addition_only_before_joining() {
     let rig = Rig::start(false).await;
-    let another = DeviceKeypair::generate().unwrap().public().to_hex();
-    {
-        let mut script = rig.script.lock().unwrap();
-        let now = now_ms().to_string();
-        script.approved = Some(json!({
-            "request_id": REQUEST, "account": ACCOUNT, "device_id": script.about.device_key,
-            "name": script.about.name, "platform": "macos", "network": "same", "state": "ready",
-            "approved_at_ms": now, "works_at_ms": now,
-            "approved_by": { "device_id": another, "name": "Other computer" },
-        }));
-    }
+    rig.offer_from_another_device();
     let set_state =
         |state: &str| rig.script.lock().unwrap().approved.as_mut().unwrap()["state"] = json!(state);
     let first = rig.hub();
@@ -985,4 +1006,56 @@ async fn take_back_another_devices_addition_only_before_joining() {
     let second = rig.hub();
     assert_eq!(test_result(second.read().await)["adds"], json!([]));
     second.stop.cancel();
+}
+
+#[tokio::test]
+async fn read_returns_while_the_account_is_not_answering_take_back() {
+    let rig = Rig::start(false).await;
+    rig.offer_from_another_device();
+    let hub = rig.hub();
+    assert_eq!(test_result(hub.read().await)["adds"][0]["step"], "added");
+    hub.serial.lock().await.remote_checked = None;
+    let unblock = Arc::new(tokio::sync::Notify::new());
+    rig.script.lock().unwrap().cancel_gate = Some(unblock.clone());
+    let worker = hub.clone();
+    let mut take_back = tokio::spawn(async move { worker.take_back(REQUEST).await });
+    wait_for(|| rig.script.lock().unwrap().cancel_calls != 0).await;
+    let page = tokio::time::timeout(GUARD, async {
+        tokio::select! {
+            biased;
+            _ = &mut take_back => panic!("the read did not return before the stalled take-back"),
+            page = hub.read() => test_result(page),
+        }
+    })
+    .await
+    .expect("read must not hang behind take-back");
+    assert_eq!(page["adds"][0]["step"], "taking_back");
+    unblock.notify_one();
+    assert!(test_result(take_back.await.unwrap()).step == Step::TakenBack);
+    hub.stop.cancel();
+}
+
+#[tokio::test]
+async fn service_view_polls_slowly_until_it_sees_an_open_addition() {
+    async fn advance(by: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(by).await;
+        tokio::time::resume();
+    }
+
+    let rig = Rig::start(false).await;
+    let hub = rig.hub();
+    assert_eq!(test_result(hub.read().await)["adds"], json!([]));
+    assert_eq!(rig.script.lock().unwrap().list_calls, 1);
+    rig.offer_from_another_device();
+    advance(POLL).await;
+    assert_eq!(test_result(hub.read().await)["adds"], json!([]));
+    assert_eq!(rig.script.lock().unwrap().list_calls, 1);
+    advance(SLOW_POLL).await;
+    assert_eq!(test_result(hub.read().await)["adds"][0]["step"], "added");
+    assert_eq!(rig.script.lock().unwrap().list_calls, 2);
+    advance(POLL).await;
+    assert_eq!(test_result(hub.read().await)["adds"][0]["step"], "added");
+    assert_eq!(rig.script.lock().unwrap().list_calls, 3);
+    hub.stop.cancel();
 }

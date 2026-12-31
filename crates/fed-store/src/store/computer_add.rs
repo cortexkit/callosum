@@ -2,6 +2,7 @@ use super::*;
 
 const HOUR_MS: u64 = 3_600_000;
 const DAY_MS: u64 = 24 * HOUR_MS;
+const RUN_RETENTION_MS: u64 = 30 * DAY_MS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ComputerAddAttempt {
@@ -43,7 +44,12 @@ fn retry_after(conn: &rusqlite::Connection, now: u64) -> rusqlite::Result<Option
 fn save_journal_tx(
     tx: &rusqlite::Transaction<'_>,
     entry: &ComputerAddJournal,
+    now: u64,
 ) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM computer_add_journal WHERE ended_ms <= ?1",
+        [sql_integer(now)? - sql_integer(HOUR_MS)?],
+    )?;
     let changed = tx.execute(
         "INSERT INTO computer_add_journal (request, account_binding, opened_ms, ended_ms, row, approval_body)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(request) DO UPDATE SET
@@ -64,22 +70,26 @@ impl FedStore {
     }
 
     /// Reserve the public run before the first message can go out. A successful answer
-    /// stops counting towards the guess limits but never permits another use of the run.
+    /// stops counting towards the guess limits. A spent run outlives its request.
     pub fn computer_add_reserve_attempt(
         &self,
         run: [u8; 32],
         now: u64,
     ) -> Result<ComputerAddAttempt, StoreError> {
         with_maybe_write_transaction(self, |tx| {
+            let pruned = tx.execute(
+                "DELETE FROM computer_add_runs WHERE tried_ms < ?1",
+                [sql_integer(now)? - sql_integer(RUN_RETENTION_MS)?],
+            )? != 0;
             if tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM computer_add_runs WHERE run = ?1)",
                 [&run[..]],
                 |row| row.get::<_, bool>(0),
             )? {
-                return Ok((ComputerAddAttempt::Repeated, false));
+                return Ok((ComputerAddAttempt::Repeated, pruned));
             }
             if let Some(retry_after_s) = retry_after(tx, now)? {
-                return Ok((ComputerAddAttempt::Limited { retry_after_s }, false));
+                return Ok((ComputerAddAttempt::Limited { retry_after_s }, pruned));
             }
             tx.execute(
                 "INSERT INTO computer_add_runs (run, tried_ms) VALUES (?1, ?2)",
@@ -104,16 +114,14 @@ impl FedStore {
         account_binding: &str,
         now: u64,
     ) -> Result<Vec<ComputerAddJournal>, StoreError> {
-        with_maybe_write_transaction(self, |tx| {
+        self.store.with_conn(|conn| {
             let cutoff = sql_integer(now)? - sql_integer(HOUR_MS)?;
-            let pruned = tx.execute(
-                "DELETE FROM computer_add_journal WHERE ended_ms <= ?1",
-                [cutoff],
-            )?;
-            let rows = tx.prepare_cached(
+            let mut rows = conn.prepare_cached(
                 "SELECT request, opened_ms, ended_ms, row, approval_body FROM computer_add_journal
-                 WHERE account_binding = ?1 ORDER BY opened_ms DESC, request DESC",
-            )?.query_map([account_binding], |row| {
+                 WHERE account_binding = ?1 AND (ended_ms IS NULL OR ended_ms > ?2)
+                 ORDER BY opened_ms DESC, request DESC",
+            )?;
+            let rows = rows.query_map(rusqlite::params![account_binding, cutoff], |row| {
                 Ok(ComputerAddJournal {
                     request: row.get(0)?,
                     account_binding: account_binding.to_owned(),
@@ -122,8 +130,8 @@ impl FedStore {
                     row: row.get(3)?,
                     approval_body: row.get(4)?,
                 })
-            })?.collect::<rusqlite::Result<_>>()?;
-            Ok((rows, pruned != 0))
+            })?;
+            rows.collect()
         })
     }
 
@@ -131,7 +139,7 @@ impl FedStore {
     /// for display and to finish an outstanding decline or take-back.
     pub fn computer_add_save_journal(&self, entry: &ComputerAddJournal) -> Result<(), StoreError> {
         with_maybe_write_transaction(self, |tx| {
-            save_journal_tx(tx, entry)?;
+            save_journal_tx(tx, entry, now_unix_ms())?;
             Ok(((), true))
         })
     }
@@ -149,7 +157,7 @@ impl FedStore {
                 &entry.account_binding,
                 now,
             )?;
-            save_journal_tx(tx, entry)?;
+            save_journal_tx(tx, entry, now)?;
             Ok((ended, true))
         })?;
         if ended != 0 {
@@ -256,5 +264,45 @@ mod tests {
                 .unwrap(),
             Reserved
         );
+        let cutoff = start + RUN_RETENTION_MS;
+        assert_eq!(
+            fixture
+                .store
+                .computer_add_reserve_attempt([0; 32], cutoff)
+                .unwrap(),
+            Repeated
+        );
+        assert_eq!(
+            fixture
+                .store
+                .computer_add_reserve_attempt([0; 32], cutoff + 1)
+                .unwrap(),
+            Reserved
+        );
+        let expired: i64 = fixture
+            .store
+            .store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM computer_add_runs WHERE tried_ms <= ?1",
+                    [sql_integer(start)?],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(expired, 0);
+    }
+
+    #[test]
+    fn computer_add_journal_read_does_not_take_a_write_lock() {
+        let fixture = crate::fixture::Fixture::new();
+        let writer = rusqlite::Connection::open(&fixture.path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let rows = fixture
+            .store
+            .computer_add_journal("test account", now_unix_ms())
+            .unwrap();
+        assert!(rows.is_empty());
+        writer.execute_batch("ROLLBACK").unwrap();
     }
 }

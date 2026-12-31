@@ -5,33 +5,110 @@ use fed_store::store::{
 
 use super::{approve::fixed_hex, *};
 
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Followup {
+    Idle,
+    Waiting,
+    Ready,
+}
+
+pub(super) fn followup(journal: &[(ComputerAddJournal, Saved)]) -> Followup {
+    journal
+        .iter()
+        .map(|(entry, saved)| match saved.work {
+            Work::Exchange | Work::Decline | Work::Approve(_) | Work::TakeBack(_) => {
+                Followup::Ready
+            }
+            Work::Introduce(_) => Followup::Waiting,
+            Work::Linked(_) if entry.ended_ms.is_none() => Followup::Waiting,
+            _ => Followup::Idle,
+        })
+        .max()
+        .unwrap_or(Followup::Idle)
+}
+
 impl Hub {
     pub(super) async fn recover(self: Arc<Self>) {
+        let mut account = self.secrets.enrollment_changes();
+        let mut work = Followup::Idle;
+        let mut backoff = POLL;
         loop {
-            tokio::select! {
+            let result = tokio::select! {
                 biased;
                 _ = self.stop.cancelled() => return,
-                _ = self.recover_once() => {},
-            }
+                result = self.recover_once() => result,
+            };
+            let failed = match result {
+                Ok((remaining, failed)) => {
+                    work = remaining;
+                    failed
+                }
+                Err(_) => true,
+            };
+            let interval = if work == Followup::Waiting {
+                SLOW_POLL
+            } else {
+                POLL
+            };
+            backoff = if failed {
+                (backoff.max(interval) * 2).min(MAX_BACKOFF)
+            } else {
+                interval
+            };
+            let wait = async {
+                match (work, failed) {
+                    (Followup::Idle, _) => std::future::pending::<()>().await,
+                    (_, true) => tokio::time::sleep(backoff).await,
+                    (Followup::Waiting, false) => tokio::time::sleep(SLOW_POLL).await,
+                    (Followup::Ready, false) => tokio::time::sleep(POLL).await,
+                }
+            };
             tokio::select! {
                 _ = self.stop.cancelled() => return,
-                _ = tokio::time::sleep(POLL) => {},
+                _ = self.recovery_wake.notified() => {},
+                result = account.changed() => {
+                    if result.is_err() { return }
+                    backoff = POLL;
+                    self.changed.notify_waiters();
+                },
+                _ = wait => {},
             }
         }
     }
 
-    async fn recover_once(&self) -> Result<()> {
+    async fn recover_once(&self) -> Result<(Followup, bool)> {
         let enrolled = match self.enrolled() {
             Ok(enrolled) => enrolled,
             Err(error) if error.reason() == "not_enrolled" => {
                 let mut live = self.serial.lock().await;
                 live.forget_pending();
                 *live = Live::default();
-                return Ok(());
+                return Ok((Followup::Idle, false));
             }
-            Err(error) => return Err(error),
+            Err(_) => {
+                let Some(binding) = self.store().qr_account_binding().map_err(|_| failure())?
+                else {
+                    return Ok((Followup::Idle, true));
+                };
+                let journal = self.journal_by_binding(&binding)?;
+                return Ok((followup(&journal), true));
+            }
         };
-        let client = self.client()?;
+        let journal = self.journal(&enrolled)?;
+        {
+            let mut live = self.serial.lock().await;
+            self.current(&enrolled.binding)?;
+            live.select(&enrolled.binding);
+            live.codes
+                .retain(|_, request| journal.iter().any(|(entry, _)| &entry.request == request));
+        }
+        if followup(&journal) == Followup::Idle {
+            return Ok((Followup::Idle, false));
+        }
+        let _work = self.work.lock().await;
+        self.current(&enrolled.binding)?;
         let journal = self.journal(&enrolled)?;
         let needs_list = journal.iter().any(|(entry, saved)| match &saved.work {
             Work::Approve(approved) | Work::Introduce(approved) | Work::Linked(approved) => {
@@ -41,7 +118,10 @@ impl Hub {
             _ => false,
         });
         let adds = if needs_list {
-            client.list(&enrolled.bearer).await.result.ok()
+            match self.client() {
+                Ok(client) => client.list(&enrolled.bearer).await.result.ok(),
+                Err(_) => None,
+            }
         } else {
             None
         };
@@ -49,8 +129,10 @@ impl Hub {
             let mut live = self.serial.lock().await;
             self.current(&enrolled.binding)?;
             live.select(&enrolled.binding);
-            live.observe(adds.clone());
+            live.observe_list(adds.clone());
+            live.remote_checked = Some(tokio::time::Instant::now());
         }
+        let mut failed = needs_list && adds.is_none();
         for (entry, _) in journal {
             let mut live = self.serial.lock().await;
             self.current(&enrolled.binding)?;
@@ -99,14 +181,12 @@ impl Hub {
                     self.send_approval(&enrolled, &mut entry, &mut saved, approved, cloud, checked)
                         .await
                 }
-                Work::TakeBack(_) => self
-                    .cancel_at_service(&enrolled, &mut entry, &mut saved, cloud)
-                    .await
-                    .map(|joined| {
-                        if entry.ended_ms.is_some() {
-                            live.end_observation(&entry.request, joined);
-                        }
-                    }),
+                Work::TakeBack(_) => {
+                    drop(live);
+                    self.cancel_at_service(&enrolled, &mut entry, &mut saved, cloud)
+                        .await
+                        .map(drop)
+                }
                 Work::Introduce(approved) | Work::Linked(approved) => {
                     self.update_add(&mut entry, &mut saved, cloud, &approved)?;
                     if matches!(saved.work, Work::Introduce(_)) {
@@ -117,15 +197,13 @@ impl Hub {
                 Work::Done => Ok(()),
             };
             // A failed pass must not prevent other requests from being recovered.
-            if result.is_err() {
-                continue;
-            }
+            failed |= result.is_err();
         }
         let mut live = self.serial.lock().await;
         let active = self.journal(&enrolled)?;
         live.codes
             .retain(|_, request| active.iter().any(|(entry, _)| &entry.request == request));
-        Ok(())
+        Ok((followup(&active), failed))
     }
 
     pub(super) async fn decline_at_service(
@@ -134,11 +212,18 @@ impl Hub {
         entry: &mut ComputerAddJournal,
         saved: &mut Saved,
     ) -> Result<()> {
+        drop(
+            self.lock_at_step(enrolled, &entry.request, InFlight::Decline)
+                .await?,
+        );
         let result = self
             .client()?
             .decline(&enrolled.bearer, &entry.request)
             .await
             .result;
+        let _live = self
+            .lock_at_step(enrolled, &entry.request, InFlight::Decline)
+            .await?;
         match result {
             Ok(())
             | Err(cloud::Failure::Refused(cloud::Refusal {
@@ -168,28 +253,29 @@ impl Hub {
         let mut add = None;
         if approved.review.about.member.is_none() {
             if entry.approval_body.is_none() {
-                let challenge = match checked.filter(|checked| checked.expires_at_ms() > now_ms()) {
-                    Some(checked) => checked,
-                    None => match self
-                        .challenge(
+                let result = match checked.filter(|checked| checked.expires_at_ms() > now_ms()) {
+                    Some(checked) => Ok(Some(checked)),
+                    None => {
+                        self.challenge(
                             enrolled,
                             &entry.request,
                             approved.m0_sha256,
                             &approved.review,
                         )
                         .await
-                    {
-                        Ok(Some(challenge)) => challenge,
-                        Err(error)
-                            if matches!(error.reason(), "add_not_found" | "add_conflict") =>
-                        {
-                            return self.stop_exchange(entry, saved, error.reason());
-                        }
-                        Err(error) => return Err(error),
-                        Ok(None) => return Err(failure()),
-                    },
+                    }
                 };
-                self.current(&entry.account_binding)?;
+                let _live = self
+                    .lock_at_step(enrolled, &entry.request, InFlight::Approve)
+                    .await?;
+                let challenge = match result {
+                    Ok(Some(challenge)) => challenge,
+                    Err(error) if matches!(error.reason(), "add_not_found" | "add_conflict") => {
+                        return self.stop_exchange(entry, saved, error.reason());
+                    }
+                    Err(error) => return Err(error),
+                    Ok(None) => return Err(failure()),
+                };
                 let signature = challenge
                     .sign(now_ms(), self.runtime.shared.keypair.as_ref())
                     .map_err(words::cloud_error)?;
@@ -204,11 +290,19 @@ impl Hub {
                 );
                 self.save(entry, saved)?;
             }
+            drop(
+                self.lock_at_step(enrolled, &entry.request, InFlight::Approve)
+                    .await?,
+            );
             let body = entry.approval_body.as_deref().ok_or_else(failure)?;
             let response = self
                 .client()?
                 .approve_body(&enrolled.bearer, &entry.request, body)
                 .await;
+            drop(
+                self.lock_at_step(enrolled, &entry.request, InFlight::Approve)
+                    .await?,
+            );
             let belongs = |add: &cloud::AddView| {
                 add.device_id == approved.review.about.device_key
                     && add.platform == view::platform(approved.review.about.platform)
@@ -226,14 +320,16 @@ impl Hub {
                         }) && !matches!(rejection.kind, cloud::RefusalKind::NotOffered) =>
                     {
                         // Read the outcome after the refusal, not from before this delivery.
-                        let Ok(adds) = self.client()?.list(&enrolled.bearer).await.result else {
-                            return Ok(());
-                        };
+                        let listed = self.client()?.list(&enrolled.bearer).await.result;
+                        let _live = self
+                            .lock_at_step(enrolled, &entry.request, InFlight::Approve)
+                            .await?;
+                        let adds = listed.map_err(words::cloud_error)?;
                         if let Some(found) =
                             adds.into_iter().find(|add| add.request_id == entry.request)
                         {
                             if !belongs(&found) {
-                                return Ok(());
+                                return Err(failure());
                             }
                             add = Some(found);
                         } else {
@@ -250,11 +346,14 @@ impl Hub {
                             return self.stop_exchange(entry, saved, error.reason());
                         }
                     }
-                    _ => return Ok(()),
+                    Err(error) => return Err(words::cloud_error(error)),
+                    Ok(_) => return Err(failure()),
                 }
             }
         }
-        let current = self.current(&entry.account_binding)?;
+        let _live = self
+            .lock_at_step(enrolled, &entry.request, InFlight::Approve)
+            .await?;
         if matches!(
             add.as_ref().map(|add| add.state),
             Some(cloud::AddState::Cancelled | cloud::AddState::Expired)
@@ -285,7 +384,7 @@ impl Hub {
         let approval = ComputerApproval {
             id: approved.id,
             run: approved.run,
-            account_binding: current.binding,
+            account_binding: enrolled.binding.clone(),
             request: Some(entry.request.clone()),
             approver: own,
             approver_class: ApprovalDeviceClass::Computer,
@@ -421,19 +520,22 @@ impl Hub {
     }
 
     pub(super) async fn take_back(&self, request: &str) -> Result<Row> {
+        let _work = self.work.lock().await;
         let enrolled = self.enrolled()?;
-        let mut live = self.serial.lock().await;
-        self.current(&enrolled.binding)?;
-        live.select(&enrolled.binding);
-        let mut journal = self.find(&enrolled, request).ok();
-        if let Some(row) = journal
-            .as_ref()
-            .and_then(|(_, saved)| saved.row.as_ref())
-            .filter(|row| row.step == Step::TakenBack)
-        {
-            return Ok(row.clone());
-        }
-        let cached = live.remote.get(request).map(|seen| seen.add.clone());
+        let cached = {
+            let mut live = self.serial.lock().await;
+            self.current(&enrolled.binding)?;
+            live.select(&enrolled.binding);
+            if let Some(row) = self
+                .find(&enrolled, request)
+                .ok()
+                .and_then(|(_, saved)| saved.row)
+                .filter(|row| row.step == Step::TakenBack)
+            {
+                return Ok(row);
+            }
+            live.remote.get(request).map(|seen| seen.add.clone())
+        };
         let listed = self
             .client()?
             .list(&enrolled.bearer)
@@ -441,6 +543,9 @@ impl Hub {
             .result
             .ok()
             .and_then(|adds| adds.into_iter().find(|add| add.request_id == request));
+        let mut live = self.serial.lock().await;
+        self.current(&enrolled.binding)?;
+        let mut journal = self.find(&enrolled, request).ok();
         let add = listed.as_ref().or(cached.as_ref());
         if add.is_some_and(|add| add.state == cloud::AddState::Joined) {
             return Err(refused("already_joined"));
@@ -509,14 +614,21 @@ impl Hub {
             .computer_add_take_back_journal(&entry, now_ms())
             .map_err(|_| failure())?;
         self.changed.notify_waiters();
-        let joined = self
+        self.recovery_wake.notify_one();
+        drop(live);
+        let answer = self
             .cancel_at_service(&enrolled, &mut entry, &mut saved, add)
-            .await?;
-        if entry.ended_ms.is_some() {
-            live.end_observation(request, joined);
-        }
-        if joined {
+            .await;
+        self.current(&enrolled.binding)?;
+        if matches!(answer, Ok(true)) {
             return Err(refused("already_joined"));
+        }
+        if let Err(error) = answer {
+            if matches!(error.reason(), "changed" | "over") {
+                return Err(error);
+            }
+            // The local take-back is durable even if the request didn't reach the service.
+            return self.find(&enrolled, request)?.1.row.ok_or_else(failure);
         }
         saved.row.ok_or_else(failure)
     }
@@ -560,35 +672,43 @@ impl Hub {
                     .cancellation_challenge(&enrolled.bearer, &approver, &context, now_ms())
                     .await
                     .result;
-                let response = match challenge {
-                    Ok(challenge) => {
-                        self.current(&enrolled.binding)?;
-                        let signature = challenge
-                            .sign(now_ms(), self.runtime.shared.keypair.as_ref())
-                            .map_err(words::cloud_error)?;
-                        client
-                            .cancel(&enrolled.bearer, &entry.request, challenge.id(), &signature)
-                            .await
-                            .result
-                            .map(drop)
-                    }
-                    Err(error) => Err(error),
+                let (challenge, signature) = {
+                    let _live = self
+                        .lock_at_step(enrolled, &entry.request, InFlight::TakeBack)
+                        .await?;
+                    let challenge = challenge.map_err(words::cloud_error)?;
+                    let signature = challenge
+                        .sign(now_ms(), self.runtime.shared.keypair.as_ref())
+                        .map_err(words::cloud_error)?;
+                    (challenge, signature)
                 };
+                let response = client
+                    .cancel(&enrolled.bearer, &entry.request, challenge.id(), &signature)
+                    .await
+                    .result;
+                drop(
+                    self.lock_at_step(enrolled, &entry.request, InFlight::TakeBack)
+                        .await?,
+                );
                 match response {
                     Ok(()) => false,
                     Err(cloud::Failure::Refused(cloud::Refusal {
                         kind: cloud::RefusalKind::EnrollmentAlreadyActive,
                         ..
                     })) => true,
-                    _ => return Ok(false),
+                    Err(error) => return Err(words::cloud_error(error)),
                 }
             }
         };
+        let mut live = self
+            .lock_at_step(enrolled, &entry.request, InFlight::TakeBack)
+            .await?;
         if let Some(row) = &mut saved.row {
             row.set_step(if joined { Step::Added } else { Step::TakenBack });
             row.waiting_there = joined;
         }
         self.ended(entry, saved)?;
+        live.end_observation(&entry.request, joined);
         Ok(joined)
     }
 }

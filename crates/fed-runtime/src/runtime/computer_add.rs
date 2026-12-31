@@ -49,6 +49,7 @@ pub fn app_only() -> HandlerOutcome {
 const OPEN_TIMEOUT: Duration = Duration::from_secs(40);
 const RECEIPT_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(2);
+const SLOW_POLL: Duration = Duration::from_secs(15);
 
 #[cfg(test)]
 pub(crate) use tests::question_samples;
@@ -59,9 +60,11 @@ pub struct Hub {
     clients: Option<(cloud::AddClient, RemovalClient)>,
     code_key: [u8; 32],
     opening: Mutex<()>,
+    work: Mutex<()>,
     refreshing: Mutex<()>,
     serial: Mutex<Live>,
     changed: tokio::sync::Notify,
+    recovery_wake: tokio::sync::Notify,
     stop: CancellationToken,
 }
 
@@ -154,9 +157,11 @@ impl Hub {
             stop,
             code_key: rand::random(),
             opening: Mutex::default(),
+            work: Mutex::default(),
             refreshing: Mutex::default(),
             serial: Mutex::default(),
             changed: tokio::sync::Notify::new(),
+            recovery_wake: tokio::sync::Notify::new(),
         });
         tokio::spawn(Arc::clone(&hub).recover());
         hub
@@ -221,6 +226,33 @@ impl Hub {
         Ok(enrolled)
     }
 
+    /// Network results may only affect the account and step that sent the request.
+    async fn lock_at_step(
+        &self,
+        enrolled: &Enrolled,
+        request: &str,
+        step: InFlight,
+    ) -> Result<tokio::sync::MutexGuard<'_, Live>> {
+        let live = self.serial.lock().await;
+        self.current(&enrolled.binding)?;
+        if !step.matches(&self.find(enrolled, request)?.1.work) {
+            return Err(refused("over"));
+        }
+        Ok(live)
+    }
+
+    fn check_open_slot(&self, enrolled: &Enrolled) -> Result<()> {
+        if self.journal(enrolled)?.iter().any(|(_, saved)| {
+            saved
+                .row
+                .as_ref()
+                .is_some_and(|row| matches!(row.step, Step::Deciding | Step::Approving))
+        }) {
+            return Err(refused("busy"));
+        }
+        Ok(())
+    }
+
     async fn offered(&self, enrolled: &Enrolled) -> Result<bool> {
         let (_, client) = self
             .clients
@@ -234,8 +266,12 @@ impl Hub {
     }
 
     fn journal(&self, enrolled: &Enrolled) -> Result<Vec<(ComputerAddJournal, Saved)>> {
+        self.journal_by_binding(&enrolled.binding)
+    }
+
+    fn journal_by_binding(&self, binding: &str) -> Result<Vec<(ComputerAddJournal, Saved)>> {
         self.store()
-            .computer_add_journal(&enrolled.binding, now_ms())
+            .computer_add_journal(binding, now_ms())
             .map_err(|_| failure())?
             .into_iter()
             .map(|entry| {
@@ -322,17 +358,15 @@ impl Hub {
         }) {
             return Ok(row);
         }
-        if self.journal(&enrolled)?.iter().any(|(_, saved)| {
-            saved
-                .row
-                .as_ref()
-                .is_some_and(|row| matches!(row.step, Step::Deciding | Step::Approving))
-        }) {
-            return Err(refused("busy"));
-        }
+        self.check_open_slot(&enrolled)?;
+        drop(live);
         let start = tokio::time::Instant::now();
         let deadline = start + OPEN_TIMEOUT;
-        if !until(deadline, self.offered(&enrolled)).await? {
+        let offered = until(deadline, self.offered(&enrolled)).await;
+        let mut live = self.serial.lock().await;
+        self.current(&enrolled.binding)?;
+        self.check_open_slot(&enrolled)?;
+        if !offered? {
             return Err(refused("not_offered"));
         }
         if let Some(after) = self
@@ -346,6 +380,7 @@ impl Hub {
             let (mut entry, mut saved) = self.find(&enrolled, &old.request)?;
             self.stop_exchange(&mut entry, &mut saved, "declined")?;
             live.forget_pending();
+            self.recovery_wake.notify_one();
             Some((entry, saved))
         } else {
             None
@@ -354,12 +389,14 @@ impl Hub {
         live.feature_checked = Some(tokio::time::Instant::now());
         drop(live);
         if let Some((mut entry, mut saved)) = retired {
-            let _ = tokio::time::timeout_at(
-                deadline,
-                self.decline_at_service(&enrolled, &mut entry, &mut saved),
-            )
+            let _ = tokio::time::timeout_at(deadline, async {
+                let _work = self.work.lock().await;
+                self.decline_at_service(&enrolled, &mut entry, &mut saved)
+                    .await
+            })
             .await;
         }
+        self.current(&enrolled.binding)?;
         let client = self.client()?;
         let taken = until(
             deadline,
@@ -385,10 +422,14 @@ impl Hub {
         };
         self.save(&mut entry, &saved)?;
         live.opening_request = Some(entry.request.clone());
+        self.recovery_wake.notify_one();
         drop(live);
         let result = self.asking(&enrolled, entered, taken, deadline).await;
-        let mut live = self.serial.lock().await;
+        let mut live = self
+            .lock_at_step(&enrolled, &entry.request, InFlight::Exchange)
+            .await?;
         live.opening_request = None;
+        self.recovery_wake.notify_one();
         match result {
             Ok((pending, row)) => {
                 saved.row = Some(row.clone());
@@ -456,6 +497,10 @@ impl Hub {
             retry_delivery(|| client.send_message(&enrolled.bearer, &taken.request_id, 1, &m1)),
         )
         .await?;
+        drop(
+            self.lock_at_step(enrolled, &taken.request_id, InFlight::Exchange)
+                .await?,
+        );
         let (m2, read) = self
             .message(enrolled, &taken.request_id, 2, deadline, if_withdrawn)
             .await?;
@@ -504,8 +549,12 @@ impl Hub {
                 deadline,
                 retry_delivery(|| client.read(&enrolled.bearer, request, Some(n - 2), 20)),
             )
-            .await
-            .map_err(|error| {
+            .await;
+            drop(
+                self.lock_at_step(enrolled, request, InFlight::Exchange)
+                    .await?,
+            );
+            let reply = reply.map_err(|error| {
                 if error.reason() == "add_not_found" {
                     refused(if_withdrawn)
                 } else {
@@ -548,6 +597,7 @@ impl Hub {
         match saved.row.as_ref().map(|row| row.step) {
             Some(Step::Asking) => {
                 self.stop_exchange(&mut entry, &mut saved, "declined")?;
+                self.recovery_wake.notify_one();
                 if live
                     .pending
                     .as_ref()

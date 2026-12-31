@@ -2,12 +2,34 @@ use super::*;
 
 const HOUR: u64 = 3_600_000;
 
+fn poll_interval(live: &Live, journal: &[(ComputerAddJournal, Saved)]) -> Duration {
+    if recover::followup(journal) != recover::Followup::Idle
+        || live.remote.values().any(|seen| {
+            matches!(
+                seen.add.state,
+                cloud::AddState::Waiting | cloud::AddState::Ready
+            )
+        })
+    {
+        POLL
+    } else {
+        SLOW_POLL
+    }
+}
+
 pub(super) struct Seen {
     pub add: cloud::AddView,
     pub ended: Option<u64>,
 }
 
 impl Live {
+    pub fn observe_list(&mut self, adds: Vec<cloud::AddView>) {
+        self.remote.retain(|request, seen| {
+            seen.ended.is_some() || adds.iter().any(|add| &add.request_id == request)
+        });
+        self.observe(adds);
+    }
+
     pub fn end_observation(&mut self, request: &str, joined: bool) {
         if let Some(seen) = self.remote.get_mut(request) {
             seen.add.state = if joined {
@@ -216,24 +238,26 @@ impl Hub {
     }
 
     pub(super) async fn read(&self) -> Result<Value> {
-        self.page(true).await
+        self.page(true).await.map(|(page, _)| page)
     }
 
-    async fn page(&self, refresh: bool) -> Result<Value> {
+    async fn page(&self, refresh: bool) -> Result<(Value, Duration)> {
         let enrolled = match self.enrolled() {
             Ok(enrolled) => enrolled,
             Err(error) if error.reason() == "not_enrolled" => {
-                return Ok(json!({"offered": false, "adds": []}))
+                return Ok((json!({"offered": false, "adds": []}), SLOW_POLL))
             }
             Err(error) => return Err(error),
         };
-        if refresh {
+        // A slow approval or take-back must not delay the local snapshot.
+        if refresh && self.work.try_lock().is_ok() {
             self.refresh_view(&enrolled).await?;
         }
         let mut live = self.serial.lock().await;
         self.current(&enrolled.binding)?;
         live.select(&enrolled.binding);
         let mut journal = self.journal(&enrolled)?;
+        let interval = poll_interval(&live, &journal);
         let mut rows = Vec::new();
         let now = now_ms();
         for (request, seen) in &live.remote {
@@ -286,27 +310,33 @@ impl Hub {
             rows.push((entry.opened_ms, row));
         }
         rows.sort_unstable_by(|(a, x), (b, y)| b.cmp(a).then_with(|| y.request.cmp(&x.request)));
-        Ok(
+        Ok((
             json!({"offered": live.offered, "adds": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>()}),
-        )
+            interval,
+        ))
     }
 
     async fn refresh_view(&self, enrolled: &Enrolled) -> Result<()> {
-        let _refreshing = self.refreshing.lock().await;
+        let Ok(_refreshing) = self.refreshing.try_lock() else {
+            return Ok(());
+        };
         let (feature, list, offered) = {
             let mut live = self.serial.lock().await;
             self.current(&enrolled.binding)?;
             live.select(&enrolled.binding);
+            let interval = poll_interval(&live, &self.journal(enrolled)?);
             let feature = live
                 .feature_checked
-                .is_none_or(|last| last.elapsed() >= Duration::from_secs(15));
+                .is_none_or(|last| last.elapsed() >= SLOW_POLL);
             let list = live
                 .remote_checked
-                .is_none_or(|last| last.elapsed() >= POLL);
+                .is_none_or(|last| last.elapsed() >= interval);
             (feature, list, live.offered)
         };
         let checked = if feature {
-            self.offered(enrolled).await.ok()
+            let result = self.offered(enrolled).await;
+            self.current(&enrolled.binding)?;
+            result.ok()
         } else {
             None
         };
@@ -328,7 +358,7 @@ impl Hub {
             live.remote_checked = Some(now);
         }
         if let Some(adds) = adds {
-            live.observe(adds);
+            live.observe_list(adds);
         }
         Ok(())
     }
@@ -337,7 +367,8 @@ impl Hub {
         let mut previous = None;
         loop {
             let changed = self.changed.notified();
-            let row = tokio::select! {
+            let initial = previous.is_none();
+            let (row, interval) = tokio::select! {
                 biased;
                 _ = ctx.cancelled() => return HandlerOutcome::Streamed,
                 outcome = self.page(previous.is_some()) => match outcome { Ok(value) => value, Err(error) => return error.outcome() },
@@ -349,10 +380,13 @@ impl Hub {
                 }
                 previous = Some(row);
             }
+            if initial {
+                continue;
+            }
             tokio::select! {
                 _ = ctx.cancelled() => return HandlerOutcome::Streamed,
                 _ = changed => {},
-                _ = tokio::time::sleep(POLL) => {},
+                _ = tokio::time::sleep(interval) => {},
             }
         }
     }

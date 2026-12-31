@@ -201,6 +201,26 @@ pub(super) enum Work {
     Done,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum InFlight {
+    Exchange,
+    Decline,
+    Approve,
+    TakeBack,
+}
+
+impl InFlight {
+    pub fn matches(self, work: &Work) -> bool {
+        matches!(
+            (self, work),
+            (Self::Exchange, Work::Exchange)
+                | (Self::Decline, Work::Decline)
+                | (Self::Approve, Work::Approve(_))
+                | (Self::TakeBack, Work::TakeBack(_))
+        )
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Approved {
     pub id: [u8; 16],

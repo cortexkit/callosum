@@ -54,6 +54,7 @@ impl Hub {
             _ = canceled.cancelled() => Err(refused("over")),
             result = async {
                 let challenge = self.challenge(&enrolled, &params.request, Sha256::digest(&m0).into(), &review).await?;
+                drop(self.lock_at_step(&enrolled, &params.request, InFlight::Exchange).await?);
                 if now_ms() >= expires { return Err(refused("over")); }
                 ask(words::question(&review)).await.map_err(operator_refusal)?;
                 Ok(challenge)
@@ -187,6 +188,7 @@ impl Hub {
         }
         live.deciding = None;
         self.changed.notify_waiters();
+        self.recovery_wake.notify_one();
     }
 
     async fn receipt(
@@ -206,6 +208,10 @@ impl Hub {
         )
         .await
         .map_err(receipt_error)?;
+        drop(
+            self.lock_at_step(&enrolled, &pending.request, InFlight::Exchange)
+                .await?,
+        );
         let (m4, read) = self
             .message(&enrolled, &pending.request, 4, deadline, "over")
             .await
