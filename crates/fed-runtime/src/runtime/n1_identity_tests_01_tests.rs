@@ -492,6 +492,7 @@
             key_record_seen: seen,
             hub: None,
             hub_detached: false,
+            lets_you_add: None,
         }
     }
     // -----------------------------------------------------------------------

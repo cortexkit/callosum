@@ -625,9 +625,15 @@ where
                     return operator_refusal(refusal);
                 }
             }
-            let store = Arc::clone(&hub.store);
+            let hub_for_write = Arc::clone(hub);
             match run_blocking("remote pairing permission set", move || {
-                store.remote_pair_permission_set(key, generation, expected, permission)
+                let saved = hub_for_write
+                    .store
+                    .remote_pair_permission_set(key, generation, expected, permission)?;
+                if saved && expected != permission {
+                    hub_for_write.pairing_permission_changed(key, generation, permission);
+                }
+                Ok::<_, cortexkit_store::StoreError>(saved)
             })
             .await
             {

@@ -284,6 +284,22 @@ impl OwnRecordSessions {
         }
     }
 
+    pub(crate) fn pairing_permission_changed(
+        &self,
+        peer: PublicKey,
+        generation: u64,
+        permission: crate::store::RemotePairPermission,
+    ) {
+        let classes = super::session_preparation::pairing_classes(permission);
+        if let Some(session) = self.lock().sessions.get(&peer) {
+            if session.hello.pairing_generation == Some(generation)
+                && session.hello.pairing_permission != Some(classes)
+            {
+                session.rotate_if_computer();
+            }
+        }
+    }
+
     /// The announced record gained a kind or changed a kind's key: rotate
     /// every live session whose peer is a computer. Returns how many were
     /// asked to rotate.

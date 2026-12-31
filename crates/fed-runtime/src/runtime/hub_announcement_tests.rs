@@ -1,5 +1,5 @@
 use super::*;
-use fed_core::frame::{HubAnnouncement, HubChoice, HubPin};
+use fed_core::frame::{HubAnnouncement, HubChoice, HubPin, LetsYouAdd};
 use serde_json::{json, Value};
 use std::{
     future::Future,
@@ -191,6 +191,22 @@ async fn emitted_hello_hub_is_computer_only_and_failed_identity_reads_keep_the_a
         if let Some(class) = class {
             node.set_class(remote.public(), class);
         }
+        let store = Arc::clone(&node.shared.store);
+        let remote_key = remote.public();
+        if let Some((generation, expected)) = store.remote_pair_permission(remote_key).unwrap() {
+            assert!(store
+                .remote_pair_permission_set(
+                    remote_key,
+                    generation,
+                    expected,
+                    crate::store::RemotePairPermission {
+                        phone: true,
+                        app: true,
+                        computer: true
+                    }
+                )
+                .unwrap());
+        }
         let own = node.keypair.public().fingerprint();
         node.shared.store.hub_set(Some(&own), &own, None).unwrap();
         node.shared
@@ -215,6 +231,11 @@ async fn emitted_hello_hub_is_computer_only_and_failed_identity_reads_keep_the_a
             .unwrap()
             .announcement;
         assert!(!announce.hub_detached);
+        assert_eq!(
+            announce.lets_you_add.map(LetsYouAdd::classes),
+            (class == Some(DeviceClass::Computer)).then_some(vec!["app", "computer", "phone"]),
+            "outgoing claim for {class:?}",
+        );
         if class == Some(DeviceClass::Computer) {
             assert_eq!(announce.hub, node.shared.store.hub_read().unwrap());
             assert!(announce.hub.unwrap().pin.is_some());
@@ -264,6 +285,94 @@ async fn emitted_hello_hub_is_computer_only_and_failed_identity_reads_keep_the_a
         assert!(announce.hub.is_none(), "detachment announces no hub or pin");
         assert_eq!(announce.hub_detached, class == Some(DeviceClass::Computer));
         assert_eq!(node.shared.store.hub_read().unwrap(), retained);
+
+        if matches!(
+            class,
+            Some(DeviceClass::Computer | DeviceClass::Phone | DeviceClass::App)
+        ) {
+            let attempt = store.hub_hello_attempt(remote_key).unwrap();
+            let (raw, wire, _) = stage_hub_hello(
+                &manager,
+                &remote,
+                &HelloAnnouncement {
+                    lets_you_add: Some(LetsYouAdd {
+                        phone: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                attempt,
+                true,
+                CarrierKind::Tcp,
+            )
+            .await;
+            let prepared =
+                tokio::time::timeout(Duration::from_secs(30), manager.prepare_session(raw))
+                    .await
+                    .unwrap()
+                    .expect("claim never refuses a hello");
+            assert_eq!(
+                prepared
+                    .negotiated
+                    .peer_announcement
+                    .lets_you_add
+                    .map(LetsYouAdd::classes),
+                (class == Some(DeviceClass::Computer)).then_some(vec!["phone"])
+            );
+            drop((prepared, wire));
+        }
+
+        if class == Some(DeviceClass::Computer) {
+            let db = rusqlite::Connection::open(store_path(&node.root)).unwrap();
+            let set_trust = |provenance, resync_required| {
+                assert_eq!(db.execute(
+                    "UPDATE roster SET provenance = ?2, resync_required = ?3 WHERE peer_pubkey_hex = ?1",
+                    rusqlite::params![remote_key.to_hex(), provenance, resync_required],
+                ).unwrap(), 1);
+            };
+            for (provenance, held, expected) in [
+                ("local_verified", true, None),
+                ("org_member", false, None),
+                ("local_verified", false, Some(LetsYouAdd::default())),
+            ] {
+                set_trust(provenance, held);
+                // The session may still have the older computer roster entry.
+                let prepared = manager
+                    .preparation_context()
+                    .local_announcement()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    prepared.announcement.lets_you_add, expected,
+                    "{provenance}, held={held}"
+                );
+            }
+            store
+                .observe_sql_for_test(|ctx| {
+                    use rusqlite::hooks::{AuthAction, Authorization};
+                    if matches!(
+                        ctx.action,
+                        AuthAction::Read {
+                            table_name: "remote_pair_permissions",
+                            ..
+                        }
+                    ) {
+                        Authorization::Deny
+                    } else {
+                        Authorization::Allow
+                    }
+                })
+                .unwrap();
+            let unreadable = manager
+                .preparation_context()
+                .local_announcement()
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(unreadable.announcement.lets_you_add.is_none());
+            assert!(unreadable.announcement.hub_detached);
+        }
         drop(manager);
         node.stop();
     }
@@ -949,6 +1058,225 @@ async fn prepare_hub_hello(
     .await
     .expect("hello exchange hung");
     (prepared.expect("hello must prepare"), b, frame)
+}
+
+async fn connect_permission_peers(
+    sender: &mut ConnectionManager,
+    recipient: &mut ConnectionManager,
+) -> (ActivePeerSession, ActivePeerSession) {
+    let a = Arc::clone(&sender.runtime.shared.keypair);
+    let b = Arc::clone(&recipient.runtime.shared.keypair);
+    let a_key = a.public();
+    let pins = [b.public()];
+    let (mut sa, mut sb) = tokio::io::duplex(1 << 20);
+    let (na, nb) = tokio::join!(respond(&mut sa, a, &pins), initiate(&mut sb, b, a_key));
+    let raw = |manager: &ConnectionManager, stream, noise| RawConnection {
+        stream: Box::new(stream),
+        noise,
+        local_attempt_id: None,
+        source: CandidateSource::StaticProfile,
+        carrier: CarrierKind::Tcp,
+        remote_endpoint: RemoteEndpoint::Unknown,
+        hub_attempt: manager
+            .runtime
+            .shared
+            .store
+            .hub_hello_attempt(manager.peer().public_key)
+            .unwrap(),
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (a, b) = tokio::join!(
+            sender.prepare_session(raw(sender, sa, na.unwrap())),
+            recipient.prepare_session(raw(recipient, sb, nb.unwrap())),
+        );
+        let (a, b) = tokio::join!(
+            sender.activate_prepared_with_recovery(
+                a.unwrap(),
+                ActivationRecovery::Background,
+                None
+            ),
+            recipient.activate_prepared_with_recovery(
+                b.unwrap(),
+                ActivationRecovery::Background,
+                None
+            ),
+        );
+        (a.unwrap(), b.unwrap())
+    })
+    .await
+    .expect("both ordinary sessions activate")
+}
+
+#[tokio::test]
+async fn lets_you_add_permission_change_renews_only_its_peer_and_updates_devices_watch() {
+    use std::future::{pending, ready};
+    use subc_client_rs::HandlerOutcome;
+    use subc_protocol::Principal;
+    let [peer, other] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap());
+    let mut sender = node(
+        "pair-permission-sender",
+        None,
+        &[(peer.public(), None), (other.public(), None)],
+    );
+    let sender_key = sender.keypair.public();
+    let root = temp_root("pair-permission-recipient");
+    drop(open_store(&root));
+    pair(&root, sender_key, None);
+    let mut recipient = Node::start(&root, Arc::new(peer.clone()), &[sender_key]);
+    sender.set_class(peer.public(), DeviceClass::Computer);
+    sender.set_class(other.public(), DeviceClass::Computer);
+    recipient.set_class(sender_key, DeviceClass::Computer);
+    recipient.runtime.publish_roster_entry_startup(
+        sender_key,
+        recipient
+            .shared
+            .store
+            .roster_entry(sender_key)
+            .unwrap()
+            .unwrap(),
+    );
+    let store = &sender.shared.store;
+    let (generation, expected) = store
+        .remote_pair_permission(peer.public())
+        .unwrap()
+        .unwrap();
+    assert!(store
+        .remote_pair_permission_set(
+            peer.public(),
+            generation,
+            expected,
+            crate::store::RemotePairPermission {
+                phone: true,
+                ..Default::default()
+            }
+        )
+        .unwrap());
+    let mut from = sender.manager_for(peer.public());
+    let mut to = recipient.manager_for(sender_key);
+    let mut other_manager = sender.manager_for(other.public());
+    let (a, b) = connect_permission_peers(&mut from, &mut to).await;
+    assert_eq!(
+        b.negotiated
+            .peer_announcement
+            .lets_you_add
+            .map(LetsYouAdd::classes),
+        Some(vec!["phone"]),
+    );
+    let (mut a_slot, mut b_slot) = (None, None);
+    from.install_active_session(&mut a_slot, a);
+    to.install_active_session(&mut b_slot, b);
+    let (prepared, other_wire, _) = prepare_hub_hello(&other_manager, &other, None).await;
+    let opened = other_manager
+        .activate_prepared_with_recovery(prepared, ActivationRecovery::Background, None)
+        .await
+        .unwrap();
+    let mut other_slot = None;
+    other_manager.install_active_session(&mut other_slot, opened);
+
+    let watch_end = CancellationToken::new();
+    let (send, mut notices) = mpsc::unbounded_channel();
+    let watch = tokio::spawn({
+        let runtime = Arc::clone(&recipient.runtime);
+        let ended = watch_end.clone();
+        async move {
+            crate::devices_watch::serve(
+                Some(&runtime),
+                Some(&Principal::Direct),
+                &json!({"method": crate::DEVICES_WATCH_OPERATION, "params": {}}),
+                None,
+                || Some(Vec::new()),
+                move |bytes| ready(send.send(bytes).is_ok()),
+                ended.cancelled_owned(),
+                crate::devices_watch::NOTICE_INTERVAL,
+            )
+            .await
+        }
+    });
+    let notice = |bytes: Vec<u8>| serde_json::from_slice::<Value>(&bytes).unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(30), notices.recv())
+        .await
+        .expect("the watch sends its first notice")
+        .expect("the watch is still open");
+    let first = notice(first);
+    assert_eq!(
+        first["devices"][0]["lets_us_add"],
+        json!(["phone"]),
+        "{first}"
+    );
+
+    let hub = sender.shared.remote_pairing.get().unwrap();
+    let set = async |phone| {
+        let outcome = crate::remote_pairing::serve(Some(hub), Some(&Principal::Direct),
+            &json!({"method": crate::REMOTE_PAIRING_PERMISSION_SET_OPERATION,
+                "params": {"fingerprint": peer.public().fingerprint(), "phone": phone, "app": false}}),
+            false, |_| async { panic!("a no-op or withdrawal does not prompt") }, |_| ready(true), pending(),
+        ).await;
+        assert!(
+            matches!(outcome, HandlerOutcome::Response(_)),
+            "{outcome:?}"
+        );
+    };
+    set(true).await;
+    assert!(tokio::time::timeout(
+        Duration::from_millis(250),
+        a_slot.as_mut().unwrap().notices.recv()
+    )
+    .await
+    .is_err());
+    set(false).await;
+    let notice_a = tokio::time::timeout(
+        Duration::from_secs(30),
+        a_slot.as_mut().unwrap().notices.recv(),
+    )
+    .await;
+    assert!(
+        matches!(notice_a, Ok(Some(SessionNotice::RekeyDue(_)))),
+        "withdrawal renews the affected session"
+    );
+    assert!(other_slot.as_mut().unwrap().notices.try_recv().is_err());
+
+    let a = from.take_active_session(&mut a_slot).unwrap();
+    let b = to.take_active_session(&mut b_slot).unwrap();
+    let _ = a.handle.bye(FED_REKEY_NEEDED_BYE).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let _ = tokio::join!(a.task, b.task);
+    })
+    .await
+    .unwrap();
+    let (a, b) = connect_permission_peers(&mut from, &mut to).await;
+    from.install_active_session(&mut a_slot, a);
+    to.install_active_session(&mut b_slot, b);
+    assert_eq!(
+        recipient.runtime.devices_read().unwrap()["devices"][0]["lets_us_add"],
+        json!([])
+    );
+    let update = tokio::time::timeout(Duration::from_secs(30), notices.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(notice(update)["devices"][0]["lets_us_add"], json!([]));
+    assert!(tokio::time::timeout(
+        crate::devices_watch::NOTICE_INTERVAL + Duration::from_millis(250),
+        notices.recv()
+    )
+    .await
+    .is_err());
+    assert!(other_slot.as_mut().unwrap().notices.try_recv().is_err());
+
+    watch_end.cancel();
+    assert_eq!(watch.await.unwrap(), HandlerOutcome::Streamed);
+    let a = from.take_active_session(&mut a_slot).unwrap();
+    let b = to.take_active_session(&mut b_slot).unwrap();
+    let other_session = other_manager.take_active_session(&mut other_slot).unwrap();
+    drop(other_wire);
+    let _ = a.handle.bye("fed_shutdown").await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let _ = tokio::join!(a.task, b.task, other_session.task);
+    })
+    .await
+    .unwrap();
+    sender.stop();
+    recipient.stop();
 }
 
 fn receive_quay_hello(

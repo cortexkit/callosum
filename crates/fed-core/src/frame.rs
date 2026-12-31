@@ -495,6 +495,7 @@ pub struct HelloHeader {
     pub hub: Option<Value>,
     /// True only when the hello carries the top-level boolean `hub_detached: true`.
     pub hub_detached: bool,
+    pub lets_you_add: Option<LetsYouAdd>,
     /// fed-wire §6 optional `session_kind`, exactly as received (see
     /// `machine_id`); read it through [`HelloHeader::session_kind`].
     pub session_kind: Option<Value>,
@@ -984,6 +985,42 @@ pub struct HelloAnnouncement {
     pub key_record_seen: Option<KeyRecordSeen>,
     pub hub: Option<HubAnnouncement>,
     pub hub_detached: bool,
+    /// What the sender says this peer may add, for display only.
+    pub lets_you_add: Option<LetsYouAdd>,
+}
+
+/// Device classes in the display-only `lets_you_add` announcement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LetsYouAdd {
+    pub app: bool,
+    pub computer: bool,
+    pub phone: bool,
+}
+
+impl LetsYouAdd {
+    pub fn classes(self) -> Vec<&'static str> {
+        [
+            self.app.then_some("app"),
+            self.computer.then_some("computer"),
+            self.phone.then_some("phone"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    fn from_wire(value: &Value) -> Option<Self> {
+        let mut classes = Self::default();
+        for item in value.as_array()? {
+            match item.as_str()? {
+                "app" => classes.app = true,
+                "computer" => classes.computer = true,
+                "phone" => classes.phone = true,
+                _ => {}
+            }
+        }
+        Some(classes)
+    }
 }
 
 /// The inner protocol version this implementation speaks. Production code
@@ -1137,6 +1174,7 @@ impl HelloHeader {
                 _ => None,
             },
             hub_detached: self.hub_detached,
+            lets_you_add: self.lets_you_add,
         })
     }
 
@@ -1369,6 +1407,7 @@ pub fn parse_header_for_session(bytes: &[u8], share_v2: bool) -> Result<FedHeade
             key_record_seen: obj.get("key_record_seen").cloned(),
             hub: obj.get("hub").cloned(),
             hub_detached: obj.get("hub_detached").and_then(Value::as_bool) == Some(true),
+            lets_you_add: obj.get("lets_you_add").and_then(LetsYouAdd::from_wire),
             session_kind: obj.get("session_kind").cloned(),
             bridge_id: obj.get("bridge_id").cloned(),
             link_kem,
@@ -3512,6 +3551,7 @@ mod tests {
             key_record_seen: None,
             hub: None,
             hub_detached: false,
+            lets_you_add: None,
             session_kind: None,
             bridge_id: None,
             link_kem: None,

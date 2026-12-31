@@ -911,6 +911,79 @@ fn pair_in_store(fixture: &InventoryFixture, peer: PublicKey, class: &str) -> i6
     store.roster_ceremony_counter(peer).unwrap().unwrap()
 }
 
+#[tokio::test]
+async fn devices_lets_us_add_vectors_match_production() {
+    use fed_core::frame::LetsYouAdd;
+    let fixture = local_network_fixture();
+    let peer = PublicKey::from_hex(&"42".repeat(32)).unwrap();
+    let counter = pair_in_store(&fixture, peer, "computer")
+        .try_into()
+        .unwrap();
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 2);
+    entry.device_class = Some(DeviceClass::Computer);
+    fixture.runtime.publish_roster_entry_startup(peer, entry);
+    let health = &fixture.shared.health;
+    let announce = |classes| health.set_pairing_announcement_for_tests(peer, counter, classes);
+    let all = Some(LetsYouAdd {
+        app: true,
+        computer: true,
+        phone: true,
+    });
+    let sample = async || {
+        let mut reply = local_network_sample(&devices_read_reply(&fixture).await);
+        reply["devices"][0]["name"] = json!("Studio computer");
+        reply
+    };
+
+    announce(all);
+    let known = sample().await;
+    assert_eq!(
+        known["devices"][0]["lets_us_add"],
+        json!(["app", "computer", "phone"])
+    );
+    health.set_for_peer(peer, "Studio computer", "away");
+    assert_eq!(
+        sample().await["devices"][0]["lets_us_add"],
+        known["devices"][0]["lets_us_add"]
+    );
+    announce(Some(LetsYouAdd::default()));
+    let empty = sample().await;
+    assert_eq!(empty["devices"][0]["lets_us_add"], json!([]));
+    announce(None);
+    let unknown = sample().await;
+    assert!(unknown["devices"][0].get("lets_us_add").is_none());
+
+    announce(all);
+    health.set_for_peer(peer, "Studio computer", "unpaired");
+    assert!(sample().await["devices"][0].get("lets_us_add").is_none());
+    announce(all);
+    let db =
+        rusqlite::Connection::open(fixture.store_root.as_ref().unwrap().join("store.db")).unwrap();
+    db.execute(
+        "UPDATE roster SET ceremony_counter = ceremony_counter + 1 WHERE peer_pubkey_hex = ?1",
+        [peer.to_hex()],
+    )
+    .unwrap();
+    assert!(sample().await["devices"][0].get("lets_us_add").is_none());
+
+    let request = json!({"method": crate::DEVICES_READ_OPERATION, "params": {}});
+    let cases = json!({"cases": [
+        {"name": "known", "request": request, "reply": known},
+        {"name": "empty", "request": request, "reply": empty},
+        {"name": "unknown", "request": request, "reply": unknown},
+    ]});
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&cases).unwrap());
+    if let Some(output) = std::env::var_os("DEVICES_LETS_US_ADD_VECTOR_OUTPUT") {
+        let output = std::path::PathBuf::from(output);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("cases.json"), bytes).unwrap();
+    } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/devices-lets-us-add-v1-pretag/cases.json");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
+    }
+}
+
 /// The published samples of a device's row with and without `app_version`. The
 /// watch sends the same bodies, and one more when only the version changes.
 #[tokio::test]

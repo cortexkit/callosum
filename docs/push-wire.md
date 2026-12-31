@@ -2150,6 +2150,15 @@ member. So an app can name the computers that are left out before it opens a bat
 because the question names only those that take part. A sample is in
 [`devices-batch-left-out-v1`](../test-vectors/devices-batch-left-out-v1/README.md).
 
+`lets_us_add` is on a paired computer's row when its latest ordinary session
+said which devices this computer may add there. It lists `app`, `computer`, and
+`phone` in that order, keeping only the classes the other computer named. `[]`
+means none, and an absent member means unknown. The last known list stays while
+the computer is away, but not after a process restart, the pairing ending or
+being made anew, or a new ordinary session that omits the announcement. Use it
+for display, not as permission to pair; the other computer still checks that
+when asked. See the [samples](../test-vectors/devices-lets-us-add-v1-pretag/README.md).
+
 When `/remote_tools/enabled` is off, calls to tools on paired computers are
 refused locally with `fed_remote_tools_off` and the message "Tools on other
 computers are off on this computer." Nothing is sent to the paired computer,
@@ -2747,8 +2756,9 @@ Each notice is a complete inventory snapshot, byte for byte the reply body
 After that callosum re-reads the inventory once a second and sends a fresh
 snapshot when a device appears or leaves, or when any device's `trust`,
 `tunnel`, `carrier`, `release_build`, `name`, `device_class`, `shares`, `platform`,
-`pairing`, `app_version`, `batch_left_out` or `hub_conflict`, or the top-level `hub`, `unpaired_hub` or `self`, has
-changed since the last notice. When a conflict ends, the next snapshot omits
+`pairing`, `app_version`, `batch_left_out`, `lets_us_add` or `hub_conflict`, or the
+top-level `hub`, `unpaired_hub` or `self`, has changed since the last notice.
+When a conflict ends, the next snapshot omits
 its `hub_conflict` member. When macOS's refusal of the local network appears or
 ends, the next snapshot adds or omits `self.local_network` and its
 `self.local_network_name`, and in the same way `self.identity_in_use_elsewhere`. Changes to only
@@ -7664,6 +7674,7 @@ the test-vector set that publishes them.
 | `introduce-v1.1` | The question of `callosum.remote_pairing_permission_set` says that phones can confirm things here, too. A question about an introduced computer (`callosum.introduce_ask`) doesn't go to devices that the introducing computer added or vouched for. No request or reply changed. |
 | Pairing a device again | A device that another computer pairs again while it's paired here keeps its group and its switches. No member changed. |
 | `devices-batch-left-out-v1` | Added the optional `batch_left_out` to the rows of `callosum.devices_read` and `callosum.devices_watch`: `older_version` or `too_many` for a connected computer that a pairing with all computers leaves out. Absent otherwise. |
+| `devices-lets-us-add-v1` | Added the optional `lets_us_add` to paired computer rows in `callosum.devices_read` and `callosum.devices_watch`: which devices the other computer says this one may add. An empty list means none; omission means unknown. |
 | `devices-identity-in-use-v1` | Added the optional `self.identity_in_use_elsewhere` to `callosum.devices_read` and `callosum.devices_watch`: another computer uses this computer's identity. Absent otherwise. |
 | `devices-computer-returned-v1` | `trust` in `callosum.devices_read` and `callosum.devices_watch` is `suspended` for a computer that has to be paired again because this computer was removed from the account and joined it again. It was `verified` before. No member is new. |
 | `devices-local-network-v1.1` | Added the optional `self.local_network_name` beside `self.local_network`: the name of the macOS app that Callosum runs in, under which the person finds it in the system's settings. Absent for a plain program. |
