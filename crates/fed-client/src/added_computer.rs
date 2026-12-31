@@ -185,7 +185,13 @@ pub async fn save<S: ClientStore>(
     store: Arc<S>,
     proof: Option<PreparedProof>,
 ) -> Result<AddedComputer, SaveError> {
-    let computer = saved_details(stored, local_key);
+    let computer = AddedComputer::from_approval(stored).and_then(|computer| {
+        if computer.key == local_key {
+            Err(SaveError::OwnKey)
+        } else {
+            Ok(computer)
+        }
+    });
     // A prepared key that wasn't included in this approval must not become
     // the session key for it.
     let matches = proof.as_ref().is_some_and(|prepared| {
@@ -213,11 +219,7 @@ pub async fn save<S: ClientStore>(
         }
         let (computer, already_pinned) = checked?;
         if !already_pinned {
-            let key = computer.key;
-            spawn_blocking(move || store.pin_peer(key))
-                .await
-                .map_err(SaveError::Task)?
-                .map_err(SaveError::Store)?;
+            pin(store, computer.key).await?;
         }
         Ok(computer)
     })
@@ -225,23 +227,54 @@ pub async fn save<S: ClientStore>(
     .map_err(SaveError::Task)?
 }
 
-fn saved_details(
-    stored: &StoredApproval,
+/// [`save`] for an app that was closed since the exchange. The service can
+/// accept an approval minutes after the person gave it, so an app keeps
+/// [`AddedComputer::from_approval`] in its own protected storage, together
+/// with the name of the proof's key.
+///
+/// Call only after the account service has accepted that approval, and only
+/// with values kept from a stored receipt. The proof's handle ended with the
+/// app, so first settle the kept key as accepted in the app's own key store:
+/// a session can start as soon as this call has pinned the computer.
+///
+/// It is safe to repeat. A computer that the account has removed since is
+/// refused, as in [`save`].
+pub async fn save_kept<S: ClientStore>(
+    computer: AddedComputer,
     local_key: PublicKey,
+    store: Arc<S>,
 ) -> Result<AddedComputer, SaveError> {
-    let about = stored.about();
-    let key = PublicKey::from_hex(&about.device_key).map_err(|_| SaveError::InvalidKey)?;
-    if key == local_key {
+    if computer.key == local_key {
         return Err(SaveError::OwnKey);
     }
-    let mut machine_id = MachineId::default();
-    hex::decode_to_slice(&about.machine_id, &mut machine_id)
-        .map_err(|_| SaveError::InvalidMachineId)?;
-    Ok(AddedComputer {
-        key,
-        name: about.name.clone(),
-        machine_id,
-    })
+    if !check_pin(&store, computer.key).await? {
+        pin(store, computer.key).await?;
+    }
+    Ok(computer)
+}
+
+impl AddedComputer {
+    /// What the new computer said about itself in the exchange. Keep it only
+    /// from an approval with a stored receipt.
+    pub fn from_approval(stored: &StoredApproval) -> Result<Self, SaveError> {
+        let about = stored.about();
+        let key = PublicKey::from_hex(&about.device_key).map_err(|_| SaveError::InvalidKey)?;
+        let mut machine_id = MachineId::default();
+        hex::decode_to_slice(&about.machine_id, &mut machine_id)
+            .map_err(|_| SaveError::InvalidMachineId)?;
+        Ok(Self {
+            key,
+            name: about.name.clone(),
+            machine_id,
+        })
+    }
+}
+
+async fn pin<S: ClientStore>(store: Arc<S>, key: PublicKey) -> Result<(), SaveError> {
+    spawn_blocking(move || store.pin_peer(key))
+        .await
+        .map_err(SaveError::Task)?
+        .map_err(SaveError::Store)
 }
 
 async fn check_pin<S: ClientStore>(store: &Arc<S>, key: PublicKey) -> Result<bool, SaveError> {

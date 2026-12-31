@@ -17,7 +17,7 @@ use tokio::{
 };
 
 use crate::{
-    added_computer::{prepare_proof, save, AddedComputer, PreparedProof, SaveError},
+    added_computer::{prepare_proof, save, save_kept, AddedComputer, PreparedProof, SaveError},
     proof::{
         AppProof, PairingProof, PairingProofOutcome, ProofChallenge, ProofError, SessionProof,
     },
@@ -418,6 +418,43 @@ async fn saving_refuses_invalid_own_and_removed_keys() {
         Err(SaveError::Removed)
     ));
     assert!(!removed.is_pinned(computer).unwrap());
+}
+
+#[tokio::test]
+async fn a_kept_yes_saves_the_same_pairing_after_a_restart() {
+    let local = key();
+    let computer = key();
+    let (phone, new) = exchange(computer.to_hex());
+    let receipt = stored(phone, new, &approval(local, None));
+    let kept = AddedComputer::from_approval(&receipt).unwrap();
+    assert_eq!(
+        (kept.key, kept.name.as_str(), kept.machine_id),
+        (computer, NAME, MACHINE)
+    );
+
+    let store = MemoryStore::new();
+    assert!(matches!(
+        save_kept(kept.clone(), computer, store.clone()).await,
+        Err(SaveError::OwnKey)
+    ));
+    assert!(store.state.lock().unwrap().pins.is_empty());
+    for _ in 0..2 {
+        let saved = save_kept(kept.clone(), local, store.clone()).await.unwrap();
+        assert_eq!(saved, kept);
+        assert!(store.is_pinned(computer).unwrap());
+    }
+    // The receipt itself still gives the same pairing.
+    assert_eq!(
+        save(&receipt, local, store.clone(), None).await.unwrap(),
+        kept
+    );
+
+    store.state.lock().unwrap().remove_for_good(computer);
+    assert!(matches!(
+        save_kept(kept, local, store.clone()).await,
+        Err(SaveError::Removed)
+    ));
+    assert!(!store.is_pinned(computer).unwrap());
 }
 
 #[tokio::test]
