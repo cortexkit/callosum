@@ -136,6 +136,7 @@ use fed_base::lock_poison;
 pub mod management_watch;
 pub mod notice;
 pub mod pair_join;
+pub use pair_join::new_computer_join;
 pub mod paired_devices_read;
 pub mod pairing_qr;
 pub mod peer_keys;

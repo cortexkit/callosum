@@ -385,6 +385,16 @@ impl FedStore {
         reserve: Option<&str>,
         release: Option<&str>,
     ) -> Result<(), StoreError> {
+        self.publish_join_material_with_result(attempt, reserve, release, false)
+    }
+
+    pub fn publish_join_material_with_result(
+        &self,
+        attempt: serde_json::Value,
+        reserve: Option<&str>,
+        release: Option<&str>,
+        keep_result: bool,
+    ) -> Result<(), StoreError> {
         with_write_transaction(self, |tx| {
             if let Some(public) = release {
                 tx.execute(
@@ -399,13 +409,14 @@ impl FedStore {
                     [public],
                 )?;
             }
-            write_fields(
-                tx,
-                &[
-                    (crate::pair_join::ATTEMPT_FIELD, attempt),
-                    (crate::pair_join::RESULT_FIELD, serde_json::Value::Null),
-                ],
-            )
+            write_fields(tx, &[(crate::pair_join::ATTEMPT_FIELD, attempt)])?;
+            if !keep_result {
+                write_fields(
+                    tx,
+                    &[(crate::pair_join::RESULT_FIELD, serde_json::Value::Null)],
+                )?;
+            }
+            Ok(())
         })
     }
 

@@ -356,6 +356,7 @@ async fn boot_replays_active_enrollment_and_clears_the_wait_before_serving() {
             control_url: "https://rdv.example/".into(),
             push_seal_pubkey_hex: Some(seal.clone()),
             join: false,
+            add_computer_pin: None,
         };
         source
             .write_pending(&serde_json::to_vec(&pending).unwrap())

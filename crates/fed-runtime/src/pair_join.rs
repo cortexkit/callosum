@@ -72,6 +72,9 @@ pub const COPY: &str = "callosum.join_copy";
 pub const CANCEL: &str = "callosum.join_cancel";
 pub const ACCEPT_NEW_KEY: &str = "callosum.join_accept_new_key";
 
+#[path = "new_computer_join.rs"]
+pub mod new_computer_join;
+
 const ACCEPT_NEW_KEY_PROMPT: &str = "Accept the new signing key of your CortexKit account on this computer? Say yes only if CortexKit support asked you to. Otherwise somebody may be pretending to be the account service.";
 
 pub(crate) fn accept_new_key_question() -> confirmation::Question {
@@ -159,6 +162,8 @@ struct Signed {
     account: String,
     machine_ed25519_pubkey_hex: String,
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -242,6 +247,11 @@ fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>,
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefusalReason {
+    NotConfirmed,
+    TooManyCodes,
+    InOtherAccount,
+    AlreadyConnected,
+    Over,
     /// This computer is signed in to an account that still has it.
     AlreadyJoined,
     /// Another join or enrollment is saved here and waits to be approved.
@@ -352,10 +362,7 @@ pub(crate) async fn handle(
             Ok(params) => material(context, params).await,
             Err(refusal) => Err(refusal),
         },
-        PROOFS => match decode::<ProofsParams>(params) {
-            Ok(params) => proofs(context, params).await,
-            Err(refusal) => Err(refusal),
-        },
+        PROOFS => proofs_with_request(context, params).await,
         ADOPT => match decode::<AdoptParams>(params) {
             Ok(params) => adopt(context, params).await,
             Err(refusal) => Err(refusal),
@@ -369,7 +376,13 @@ pub(crate) async fn handle(
             )),
         },
         STATUS => match status_waiting_date(params) {
-            Ok(with_waiting_date) => status(context, with_waiting_date).await,
+            Ok((with_waiting_date, with_new)) => match status(context, with_waiting_date).await {
+                Ok(plain) if with_new => new_computer_join::status(context, plain).await,
+                Err(JoinError::Refused(AlreadyWaiting, ..)) if with_new => {
+                    new_computer_join::status(context, json!({"state": "none"})).await
+                }
+                other => other,
+            },
             Err(refusal) => Err(refusal),
         },
         COPY => decode::<NoParams>(params).map(|_| match context.secrets.device_copy_header() {
@@ -475,12 +488,21 @@ fn decode<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, JoinError>
         .map_err(|error| refused(InvalidRequest, format!("invalid join parameters: {error}")))
 }
 
-fn status_waiting_date(params: Value) -> Result<bool, JoinError> {
-    if params.get("with_waiting_date").is_some() {
-        decode::<StatusParams>(params).map(|params| params.with_waiting_date)
+fn status_waiting_date(params: Value) -> Result<(bool, bool), JoinError> {
+    if params.get("with_new").is_some() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WithNew {
+            with_new: bool,
+            #[serde(default)]
+            with_waiting_date: bool,
+        }
+        decode::<WithNew>(params).map(|p| (p.with_waiting_date, p.with_new))
+    } else if params.get("with_waiting_date").is_some() {
+        decode::<StatusParams>(params).map(|params| (params.with_waiting_date, false))
     } else {
         // Keep the legacy parameter refusals as well as successful replies unchanged.
-        decode::<NoParams>(params).map(|_| false)
+        decode::<NoParams>(params).map(|_| (false, false))
     }
 }
 
@@ -714,6 +736,15 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
     refuse_if_waiting(context).await?;
     leave_former_account(context).await?;
     machine_key(context, &params.machine_key_id).await?;
+    stage_material(context, params, false, None).await
+}
+
+async fn stage_material(
+    context: &Arc<Context>,
+    params: MaterialParams,
+    keep_result: bool,
+    pending_seal: Option<String>,
+) -> Result<Value, JoinError> {
     let context_for_store = Arc::clone(context);
     let push_key = blocking(PushSealStage, "stage join material", move || {
         let context = context_for_store;
@@ -724,10 +755,11 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
         // machine key is the same one.
         let (attempt, newly_staged, missing_stage) = match previous {
             Some(mut attempt)
-                if push
-                    .find_staged(&attempt.push_seal_pubkey_hex)
-                    .map_err(|error| PushSealStage.unavailable(error))?
-                    .is_some() =>
+                if pending_seal.as_deref() != Some(attempt.push_seal_pubkey_hex.as_str())
+                    && push
+                        .find_staged(&attempt.push_seal_pubkey_hex)
+                        .map_err(|error| PushSealStage.unavailable(error))?
+                        .is_some() =>
             {
                 if attempt.machine_key_id != params.machine_key_id {
                     attempt.machine_key_id = params.machine_key_id;
@@ -741,10 +773,13 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
                 // still use it) or is the active or previously active sealing key.
                 // A key staged by a write interrupted before its reservation was
                 // published has none, so it is pruned here.
-                let keep = context
+                let mut keep = context
                     .secrets
                     .uncertain_enrollment_keys()
                     .map_err(|error| LocalStore.unavailable(error))?;
+                // A code does not end an earlier sign-in. Its key is needed
+                // if the new request doesn't reach an account approval.
+                keep.extend(pending_seal);
                 push.prune_abandoned(&keep)
                     .map_err(|error| PushSealStage.unavailable(error))?;
                 let public = push
@@ -763,15 +798,16 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
             }
         };
         // The attempt and its reservation must become durable together, before
-        // the material can be returned. Clear any previously stored join result
-        // in that commit.
+        // the material can be returned. A connection-only exchange does not
+        // replace this computer's membership or clear the result of that join.
         context
             .secrets
             .store()
-            .publish_join_material(
+            .publish_join_material_with_result(
                 json!(attempt),
                 newly_staged.then_some(attempt.push_seal_pubkey_hex.as_str()),
                 missing_stage.as_deref(),
+                keep_result,
             )
             .map_err(|error| LocalStore.unavailable(error))?;
         Ok(attempt.push_seal_pubkey_hex)
@@ -790,9 +826,41 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
     }))
 }
 
-async fn proofs(context: &Arc<Context>, params: ProofsParams) -> Result<Value, JoinError> {
+async fn proofs_with_request(context: &Arc<Context>, mut value: Value) -> Result<Value, JoinError> {
+    let request = match value
+        .as_object_mut()
+        .and_then(|object| object.remove("request"))
+    {
+        Some(Value::String(request)) => Some(request),
+        Some(_) => return Err(refused(InvalidRequest, "invalid add-computer request id")),
+        None => None,
+    };
+    proofs(context, decode::<ProofsParams>(value)?, request).await
+}
+
+async fn proofs(
+    context: &Arc<Context>,
+    params: ProofsParams,
+    request: Option<String>,
+) -> Result<Value, JoinError> {
     let field =
         |error: fed_core::rdv::device_approval::Error| refused(InvalidRequest, error.to_string());
+    if let Some(request) = request.as_ref() {
+        let saved = new_computer_join::saved(context, Some(request.clone()))
+            .await?
+            .filter(|saved| !saved.ended && !saved.material.connect_only)
+            .ok_or_else(|| refused(Ended, "this add-computer approval has ended"))?;
+        if params.account != saved.material.account
+            || params.name != saved.material.name
+            || params.machine_key_id != saved.material.machine_key_id
+            || params.machine_ed25519_pubkey_hex != saved.material.machine_public_key
+        {
+            return Err(refused(
+                Mismatch,
+                "the request is not the one approved for this computer",
+            ));
+        }
+    }
     let context_for_store = Arc::clone(context);
     let mut attempt = blocking(LocalStore, "read join attempt", move || {
         read_attempt(&context_for_store)
@@ -880,6 +948,7 @@ async fn proofs(context: &Arc<Context>, params: ProofsParams) -> Result<Value, J
         account: params.account,
         machine_ed25519_pubkey_hex: params.machine_ed25519_pubkey_hex,
         name: params.name,
+        request,
     });
     let excess = attempt.signed.len().saturating_sub(SIGNED_KEPT);
     attempt.signed.drain(..excess);
@@ -924,6 +993,28 @@ async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, Joi
     .await?;
     let client = client(context);
     let enrollment_id = view.enrollment_id.clone();
+    let exchanged = new_computer_join::saved(context, Some(enrollment_id.clone())).await?;
+    let new_pin = match exchanged {
+        Some(saved) => {
+            if saved.ended || saved.material.connect_only || view.state != "active" {
+                return Err(refused(
+                    Ended,
+                    "there is no active approval for this request",
+                ));
+            }
+            if saved.material.account != view.account
+                || saved.material.name != view.device_name
+                || saved.material.machine_public_key != machine.ed25519_pubkey_hex
+            {
+                return Err(refused(
+                    Mismatch,
+                    "the enrollment does not match the approval for this request",
+                ));
+            }
+            Some(saved.material.pin)
+        }
+        None => None,
+    };
     let push_key = match attempt {
         Some(attempt) => {
             let signed = attempt
@@ -936,6 +1027,7 @@ async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, Joi
             if signed.account != view.account
                 || signed.machine_ed25519_pubkey_hex != machine.ed25519_pubkey_hex
                 || signed.name != view.device_name
+                || signed.request.as_deref() != new_pin.as_ref().map(|_| enrollment_id.as_str())
             {
                 return Err(refused(
                     Mismatch,
@@ -970,6 +1062,7 @@ async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, Joi
             control_url: context.control_url.clone(),
             push_seal_pubkey_hex: Some(push_key),
             join: false,
+            add_computer_pin: new_pin,
         })
         .await;
     let already_saved = match adopted {
@@ -1223,6 +1316,24 @@ async fn status(context: &Arc<Context>, with_waiting_date: bool) -> Result<Value
         ));
     }
     let enrollment_id = saved.enrollment.enrollment_id.clone();
+    // A take-back may arrive after handoff but before the next poll. When a
+    // collection is already running, the service ends the request and the
+    // local approval evaluator prevents its waiting rows from granting trust.
+    if saved.add_computer_pin.is_some()
+        && new_computer_join::saved(context, Some(enrollment_id.clone()))
+            .await?
+            .is_none_or(|approval| approval.ended)
+    {
+        client
+            .discard_ended_add(&enrollment_id)
+            .await
+            .map_err(|error| Enrollment.unavailable(error))?;
+        return Err(refused_enrollment(
+            Ended,
+            "the add-computer approval has ended",
+            &enrollment_id,
+        ));
+    }
     {
         let mut floor = crate::lock_poison::lock(&context.join_poll_floor);
         if floor.as_ref().is_some_and(|floor| {
@@ -1263,6 +1374,25 @@ async fn status(context: &Arc<Context>, with_waiting_date: bool) -> Result<Value
             &enrollment_id,
         )),
         Err(error @ EnrollmentError::AccountKeyMismatch { .. }) => {
+            if saved.add_computer_pin.is_some() {
+                let store = context.secrets.store();
+                let request = enrollment_id.clone();
+                blocking(
+                    LocalStore,
+                    "end the approval with a different account key",
+                    move || {
+                        store
+                            .new_computer_join_end(&request)
+                            .map_err(|_| LocalStore.unavailable("could not end the approval"))
+                    },
+                )
+                .await?;
+                return Err(refused_enrollment(
+                    AccountKeyMismatch,
+                    "the account signing key differs from the one approved for this computer",
+                    &enrollment_id,
+                ));
+            }
             let acceptable = acceptable_key(context, Some(&saved.enrollment.account)).await?;
             Err(refused_enrollment(
                 AccountKeyMismatch,

@@ -327,16 +327,34 @@ pub(crate) fn verify_pairing_attestation_with(
     class: &str,
     verify: impl FnOnce(&[u8], &[u8; 32], &[u8; 32], &str) -> Result<AttestedKey, AttestError>,
 ) -> Result<Option<AttestedKey>, AttestError> {
-    let key = verify(
-        &frame.attestation,
-        &frame.key_id,
-        &pairing_client_data_hash(h),
-        ALFONSO_APP_ID,
-    )?;
+    verify_pairing_attestation_hash(&pairing_client_data_hash(h), frame, class, verify)
+}
+
+fn verify_pairing_attestation_hash(
+    hash: &[u8; 32],
+    frame: &PairingAttestation,
+    class: &str,
+    verify: impl FnOnce(&[u8], &[u8; 32], &[u8; 32], &str) -> Result<AttestedKey, AttestError>,
+) -> Result<Option<AttestedKey>, AttestError> {
+    let key = verify(&frame.attestation, &frame.key_id, hash, ALFONSO_APP_ID)?;
     if key.environment != Environment::Production {
         return Err(AttestError::Aaguid);
     }
     Ok((class == "phone").then_some(key))
+}
+
+pub(crate) fn verify_add_computer_attestation(
+    challenge: ProofChallenge,
+    frame: &PairingAttestation,
+) -> Result<Option<AttestedKey>, AttestError> {
+    verify_pairing_attestation_hash(
+        &challenge.client_data_hash(),
+        frame,
+        "phone",
+        |attestation, key_id, hash, app_id| {
+            verify_attestation(attestation, key_id, hash, app_id, &RootCa::apple()?)
+        },
+    )
 }
 
 fn verify_pairing_attestation(

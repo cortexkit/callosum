@@ -114,6 +114,7 @@ fn approval_pending(device: &DeviceKeypair) -> crate::rdv_pending::PendingEnroll
         control_url: "https://rdv.example/".into(),
         push_seal_pubkey_hex: Some(x),
         join: false,
+        add_computer_pin: None,
     }
 }
 

@@ -224,6 +224,9 @@ pub struct PendingEnrollment {
     /// this member ignores it and finishes the request as a plain enrollment.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub join: bool,
+    /// Account signing key authenticated by the approving device before registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_computer_pin: Option<fed_core::rdv::AccountSigningKeyPin>,
 }
 
 fn present_key<'de, D: serde::Deserializer<'de>>(
@@ -783,6 +786,7 @@ impl EnrollmentClient {
                     control_url: params.control_url,
                     push_seal_pubkey_hex: push_key,
                     join,
+                    add_computer_pin: None,
                 };
                 let outcome = pending_card(&pending, retry, 0)?;
                 self.save_pending(&pending).await?;
@@ -983,6 +987,18 @@ impl EnrollmentClient {
         self.pending().await
     }
 
+    /// Drop only the still-staged handoff for an add request that ended locally.
+    pub async fn discard_ended_add(&self, request: &str) -> Result<(), EnrollmentError> {
+        let _writer = self.reserve_writer().await;
+        if let Some(pending) = self.pending().await? {
+            if pending.enrollment.enrollment_id == request && pending.add_computer_pin.is_some() {
+                self.discard_pending(&pending, Some(TerminalReason::Cancelled))
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Take custody of an enrollment that another program registered for this
     /// computer's keys, and save it as this computer's own pending enrollment;
     /// [`poll`](Self::poll) then collects it as usual. Device approval uses this when
@@ -1005,34 +1021,10 @@ impl EnrollmentClient {
         }
         if let Some(saved) = self.pending().await? {
             if saved.enrollment.enrollment_id != pending.enrollment.enrollment_id {
-                return Err(invalid("a different pending enrollment already exists"));
+                self.check_superseded_enrollment(saved, &pending).await?;
+            } else {
+                return self.repeat_handoff(saved, &pending).await;
             }
-            // A retry of the same handover. The enrollment token may since have been
-            // refreshed, so the saved copy is kept, but only if the retry
-            // describes the same enrollment and staged key.
-            if saved.enrollment.roster != pending.enrollment.roster
-                || saved.enrollment.account != pending.enrollment.account
-                || saved.enrollment.fingerprint != pending.enrollment.fingerprint
-                || saved.enrollment.machine != pending.enrollment.machine
-                || saved.push_seal_pubkey_hex != pending.push_seal_pubkey_hex
-            {
-                return Err(invalid(
-                    "a different enrollment is saved under this enrollment id",
-                ));
-            }
-            self.check_pair_handoff(&pending).await?;
-            // Finish what a crash after the save may have left: the staged key's
-            // submission mark is cleared once a pending record owns the key.
-            if let Some(public) = saved.push_seal_pubkey_hex {
-                let store = self.store.clone();
-                self.storage(move || {
-                    store
-                        .clear_enrollment_submission(&public)
-                        .map_err(EnrollmentError::Store)
-                })
-                .await?;
-            }
-            return Ok(true);
         }
         match (self.push.clone(), pending.push_seal_pubkey_hex.clone()) {
             (Some(push), Some(public)) => {
@@ -1053,6 +1045,78 @@ impl EnrollmentClient {
         self.check_pair_handoff(&pending).await?;
         self.save_pending(&pending).await?;
         Ok(false)
+    }
+
+    async fn repeat_handoff(
+        &self,
+        saved: PendingEnrollment,
+        pending: &PendingEnrollment,
+    ) -> Result<bool, EnrollmentError> {
+        // The token may have been refreshed. Keep the saved copy only if the
+        // retry describes the same enrollment and staged key.
+        if saved.enrollment.roster != pending.enrollment.roster
+            || saved.enrollment.account != pending.enrollment.account
+            || saved.enrollment.fingerprint != pending.enrollment.fingerprint
+            || saved.enrollment.machine != pending.enrollment.machine
+            || saved.push_seal_pubkey_hex != pending.push_seal_pubkey_hex
+            || saved.add_computer_pin != pending.add_computer_pin
+        {
+            return Err(invalid(
+                "a different enrollment is saved under this enrollment id",
+            ));
+        }
+        self.check_pair_handoff(pending).await?;
+        // Finish what a crash after saving may have left.
+        if let Some(public) = saved.push_seal_pubkey_hex {
+            let store = self.store.clone();
+            self.storage(move || {
+                store
+                    .clear_enrollment_submission(&public)
+                    .map_err(EnrollmentError::Store)
+            })
+            .await?;
+        }
+        Ok(true)
+    }
+
+    async fn check_superseded_enrollment(
+        &self,
+        mut saved: PendingEnrollment,
+        pending: &PendingEnrollment,
+    ) -> Result<(), EnrollmentError> {
+        let conflict = || invalid("a different pending enrollment already exists");
+        if pending.add_computer_pin.is_none()
+            || saved.add_computer_pin.is_some()
+            || pending.enrollment.state != "active"
+            || !pending.enrollment.is_computer_pair()
+            || saved.enrollment.state != "pending"
+            || saved.enrollment.account != pending.enrollment.account
+            || saved.enrollment.fingerprint != pending.enrollment.fingerprint
+            || saved.enrollment.roster != pending.enrollment.roster
+            || saved.control_url != pending.control_url
+        {
+            return Err(conflict());
+        }
+        self.owner_matches(&saved)?;
+        // The service cancels a waiting sign-in with the same keys when it
+        // approves the add. Don't replace a local record solely on the caller's say-so.
+        let http = self.http(&saved.control_url)?;
+        match self
+            .read_status(&http, &mut saved, "status changed enrollment identity")
+            .await
+        {
+            Ok(_) if saved.enrollment.state == "cancelled" => Ok(()),
+            Err(error)
+                if matches!(
+                    terminal_poll_refusal_reason(&error),
+                    Some(TerminalReason::NotFound | TerminalReason::Cancelled)
+                ) =>
+            {
+                Ok(())
+            }
+            Ok(_) => Err(conflict()),
+            Err(error) => Err(error),
+        }
     }
 
     async fn check_pair_handoff(&self, pending: &PendingEnrollment) -> Result<(), EnrollmentError> {
@@ -1444,6 +1508,16 @@ impl EnrollmentClient {
                 return Err(invalid(
                     "collect returned another enrollment or an empty device token",
                 ));
+            }
+            if let Some(pin) = &pending.add_computer_pin {
+                if *pin != active.account_signing_key {
+                    self.discard_pending(pending, Some(TerminalReason::Refused))
+                        .await?;
+                    return Err(EnrollmentError::AccountKeyMismatch {
+                        current: pin.key_id.clone(),
+                        presented: active.account_signing_key.key_id,
+                    });
+                }
             }
             return Ok(Poll::Ready(Box::new(active)));
         }

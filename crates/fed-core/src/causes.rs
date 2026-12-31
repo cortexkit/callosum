@@ -45,6 +45,18 @@ define_causes! {
         ], |cause| {
             with_optional(cause, "since", since.map(Value::time))
         };
+    add_computer_already_connected() => SIGN_IN,
+        "This computer is in your account and already works with other computers.";
+    add_computer_in_other_account() => SIGN_IN,
+        "This computer is in an account already. Take it out of that account first.";
+    add_computer_not_confirmed() => PERMISSION,
+        "No code was shown because nobody confirmed on this computer.";
+    add_computer_over() => NOT_FOUND,
+        "This request to add a computer has ended.";
+    add_computer_too_many_codes() => LIMIT,
+        "Too many codes were used up without adding this computer. Try again after the wait.";
+    add_computer_waiting() => WAIT,
+        "An approval to add this computer is still waiting. Finish it before starting another code.";
     address_unusable(address: &str, why: &str) => SETTINGS,
         "Connected Devices can't accept direct connections at the address in its settings. Devices connect through the account meanwhile.",
         [

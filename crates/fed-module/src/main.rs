@@ -740,6 +740,36 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
+                    name: fed_module::new_computer_join::START.to_string(),
+                    description: Some("Starts adding this computer by code; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: fed_module::new_computer_join::CODE.to_string(),
+                    description: Some("Returns this computer's one-use code; direct operator only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: fed_module::new_computer_join::MESSAGE.to_string(),
+                    description: Some("Takes the first answer to this computer's code; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: fed_module::new_computer_join::APPROVAL.to_string(),
+                    description: Some("Stores the decision to add this computer; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: fed_module::new_computer_join::ACCEPT.to_string(),
+                    description: Some("Accepts the decision on this computer; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: fed_module::new_computer_join::STOP.to_string(),
+                    description: Some("Ends this computer's one-use code; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: device_approvals::READ.to_string(),
                     description: Some("Reads pending enrollment and removal approvals from the cloud; direct operator only.".into()),
                     kind: ManagementOperationKind::Query,
@@ -1418,6 +1448,7 @@ async fn run_module(
     }
     if let (Some(config), Some(renewal)) = (profile.rendezvous.as_ref(), renewal.as_ref()) {
         if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
+            let connection_state = Arc::downgrade(&handler_state);
             let context = secret_ops::Context::new(
                 Arc::clone(&secrets),
                 device_key_path.clone(),
@@ -1427,6 +1458,16 @@ async fn run_module(
                 Arc::clone(renewal),
             )?
             .with_vault(Arc::clone(&dispatch) as Arc<dyn fed_module::subc::LocalManagementCall>)
+            .with_new_computer_connections(move |key| {
+                connection_state.upgrade().is_some_and(|state| {
+                    state
+                        .peer_keys
+                        .lock()
+                        .ok()
+                        .and_then(|runtime| runtime.clone())
+                        .is_some_and(|runtime| runtime.peer_connection(key).connected)
+                })
+            })
             .with_signing_keys(
                 handler_state
                     .module_handle
@@ -3542,7 +3583,12 @@ impl ModuleHandler for FedModuleHandler {
             | pair_join::ENROLL
             | pair_join::STATUS
             | pair_join::COPY
-            | pair_join::CANCEL => {
+            | pair_join::CANCEL
+            | fed_module::new_computer_join::CODE
+            | fed_module::new_computer_join::MESSAGE
+            | fed_module::new_computer_join::APPROVAL
+            | fed_module::new_computer_join::ACCEPT
+            | fed_module::new_computer_join::STOP => {
                 secret_ops::handle(
                     self.state.secret_commands.get().cloned(),
                     &request.method,
@@ -3550,6 +3596,24 @@ impl ModuleHandler for FedModuleHandler {
                     request.value,
                 )
                 .await
+            }
+            fed_module::new_computer_join::START => {
+                let route = ctx.route_handle();
+                fed_module::new_computer_join::start(
+                    self.state.secret_commands.get().cloned(),
+                    caller.as_ref(),
+                    &request.value,
+                    |summary| async move {
+                        let Some(handle) = self.state.module_handle.get() else {
+                            return Err(subc_client_rs::OperatorConfirmError::PresenceUnavailable);
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = ctx.cancelled() => Err(subc_client_rs::OperatorConfirmError::OperationInvalid),
+                            answer = handle.ask_operator(summary.enrollment(), &route) => answer.map(drop),
+                        }
+                    },
+                ).await
             }
             secret_ops::REMOVAL_CANCEL => {
                 let route = ctx.route_handle();
@@ -4965,6 +5029,12 @@ mod tests {
             (secret_ops::REMOVE, "mutate"),
             (secret_ops::REMOVAL_CANCEL, "mutate"),
             (secret_ops::WITHDRAW, "mutate"),
+            (fed_module::new_computer_join::START, "mutate"),
+            (fed_module::new_computer_join::CODE, "query"),
+            (fed_module::new_computer_join::MESSAGE, "mutate"),
+            (fed_module::new_computer_join::APPROVAL, "mutate"),
+            (fed_module::new_computer_join::ACCEPT, "mutate"),
+            (fed_module::new_computer_join::STOP, "mutate"),
             (device_approvals::READ, "query"),
             (device_approvals::WATCH, WATCH),
             (device_approvals::ANSWER, "mutate"),

@@ -54,6 +54,8 @@ pub static PHRASES: &[Phrase] = &[
         "The no: wait until one of the person's other computers is on."),
     Phrase::new("what_can_happen", "label",
         "Stands before the risk of the yes."),
+    Phrase::new("show_add_computer_code", "sentence",
+        "Asked before showing a code on a computer that is not known to be fresh. Yes shows a code someone can use to add this computer to an account."),
     Phrase::new("accept_new_account_key", "sentence",
         "Asked when the CortexKit account presents another signing key. Yes trusts that key on this computer; the warning tells the person when it is safe to do so."),
     Phrase::new("allow_alfonso_to_answer_approvals", "sentence",

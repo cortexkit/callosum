@@ -88,10 +88,12 @@ pub use introduce::fixture as introduce_test_support;
 
 #[path = "store/computer_approvals.rs"]
 mod computer_approvals;
+mod new_computer_join;
 pub use computer_approvals::{
     ApprovalAcceptance, ApprovalDevice, ApprovalDeviceClass, ApprovalPhoneProof, ApprovalReason,
     ApprovalSource, ApprovalState, ComputerApproval, ComputerApprovalRow, SaveApproval,
 };
+pub use new_computer_join::{NewComputerGuess, NewComputerJoin, NewComputerJoinSaved};
 
 #[path = "store/phone_management.rs"]
 mod phone_management;
@@ -262,6 +264,7 @@ const KEPT_SETTINGS_SCHEMA: u32 = 127;
 const OWN_APP_KEYS_SCHEMA: u32 = 128;
 const FLEET_SEEN_SIGNER_SCHEMA: u32 = 129;
 const COMPUTER_APPROVALS_SCHEMA: u32 = 130;
+const NEW_COMPUTER_JOIN_SCHEMA: u32 = 131;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
