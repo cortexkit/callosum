@@ -451,10 +451,16 @@ async fn a_kept_yes_saves_the_same_pairing_after_a_restart() {
 
     store.state.lock().unwrap().remove_for_good(computer);
     assert!(matches!(
-        save_kept(kept, local, store.clone()).await,
+        save_kept(kept.clone(), local, store.clone()).await,
         Err(SaveError::Removed)
     ));
-    assert!(!store.is_pinned(computer).unwrap());
+    let removed = MemoryStore::new();
+    removed.state.lock().unwrap().remove_for_good(computer);
+    assert!(matches!(
+        save_kept(kept, local, removed.clone()).await,
+        Err(SaveError::Removed)
+    ));
+    assert!(!removed.is_pinned(computer).unwrap());
 }
 
 #[tokio::test]
