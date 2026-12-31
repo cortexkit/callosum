@@ -104,6 +104,12 @@
             );
         runtime
     }
+    /// Make the peer one that has a runtime only because the account lists it.
+    #[cfg(test)]
+    fn only_listed_by_the_account(runtime: &RendezvousRuntime, peer: PublicKey) {
+        let mut peers = runtime.peers.lock().unwrap();
+        peers.get_mut(&peer).unwrap().origin = PeerOrigin::RendezvousDiscovered;
+    }
     #[cfg(test)]
     fn snapshot_manager_for_test(
         runtime: PeerRuntime,

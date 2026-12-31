@@ -111,12 +111,13 @@
             Arc::clone(&harness.admission),
             control_tx,
         );
+        only_listed_by_the_account(&snapshot_runtime, peer.public_key);
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (manager, active) = snapshot_manager_for_test(
             PeerRuntime {
                 shared,
                 peer,
-                origin: PeerOrigin::StaticProfile,
+                origin: PeerOrigin::RendezvousDiscovered,
                 admission: Arc::clone(&harness.admission),
                 mutating_lane: Arc::clone(&harness.lane),
                 accepted_rx,
@@ -176,12 +177,13 @@
             Arc::clone(&harness.admission),
             control_tx,
         );
+        only_listed_by_the_account(&snapshot_runtime, peer.public_key);
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (manager, active) = snapshot_manager_for_test(
             PeerRuntime {
                 shared,
                 peer,
-                origin: PeerOrigin::StaticProfile,
+                origin: PeerOrigin::RendezvousDiscovered,
                 admission: Arc::clone(&harness.admission),
                 mutating_lane: Arc::clone(&harness.lane),
                 accepted_rx,

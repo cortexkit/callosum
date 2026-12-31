@@ -1647,7 +1647,7 @@ Callosum does this for every snapshot and every `removed` delta, and stores the
 answer with the device's trust, so it holds across restarts and account changes.
 It covers a paired device that this account named last. A device that no account
 has named, or that another account named last, is left alone, and so is one whose
-row didn't fit the caps. The pairing stays: a row under the same enrollment
+row didn't fit the caps. Its open session isn't closed, either. The pairing stays: a row under the same enrollment
 restores the trust, and a new enrollment needs a new pairing (§13a).
 The account backlog quota is 10k rows. Hitting it evicts the oldest acked rows
 first, never unacked tombstones. Unacked tombstones are evicted only by the
