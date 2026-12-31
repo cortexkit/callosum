@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Account, ApproverClass, ApprovingDevice, Membership, PairedComputer, Platform, Proof,
-    Recipient, Statement,
+    Recipient, Statement, StatementEntry,
 };
 use serde_json::{json, Value};
 
@@ -253,8 +253,16 @@ fn ceremony(case: usize) -> (Value, Option<StoredApproval>) {
 }
 
 fn at_two(seed: u8, request: &str) -> (AwaitDecision, Approver, Vec<u8>) {
+    at_two_about(seed, request, &about(false))
+}
+
+fn at_two_about(
+    seed: u8,
+    request: &str,
+    about: &AboutNewComputer,
+) -> (AwaitDecision, Approver, Vec<u8>) {
     let (n, p, _, m1) = open_case(seed, request, CodeKind::Digits);
-    let (n, m2) = n.answer(&m1, &about(false)).unwrap();
+    let (n, m2) = n.answer(&m1, about).unwrap();
     (n, p, m2)
 }
 
@@ -541,7 +549,17 @@ fn statement_cases(
     let sig_second = signed(second.text(), &bob);
     let sig_replaced = signed(replaced.text(), &alice);
     let sig_both = signed(both.text(), &alice);
-    let bundle = crate::write_statements(&[(&second, &sig_second), (&first, &sig_first)]).unwrap();
+    let first_entry = StatementEntry {
+        statement: &first,
+        signature: &sig_first,
+        approval_sha256: None,
+    };
+    let second_entry = StatementEntry {
+        statement: &second,
+        signature: &sig_second,
+        approval_sha256: None,
+    };
+    let bundle = crate::write_statements(&[second_entry, first_entry]).unwrap();
     assert_eq!(
         crate::verify_recipient(&bundle, &left, alice_key.as_bytes())
             .unwrap()
@@ -567,7 +585,7 @@ fn statement_cases(
         Some(Error::NotAllowed)
     );
     assert_eq!(crate::write_statements(&[]).err(), Some(Error::NotAllowed));
-    let duplicate = crate::write_statements(&[(&first, &sig_first), (&first, &sig_first)]).unwrap();
+    let duplicate = crate::write_statements(&[first_entry, first_entry]).unwrap();
     assert_eq!(
         crate::verify_recipient(&duplicate, &left, alice_key.as_bytes()).err(),
         Some(Error::NotAllowed)
@@ -587,7 +605,7 @@ fn statement_cases(
 
     let good = |statement: &Statement, sig: &str| {
         assert_eq!(
-            Statement::verify(statement.text(), sig, alice_key.as_bytes())
+            Statement::verify(statement.text(), sig, alice_key.as_bytes(), None)
                 .unwrap()
                 .claims(),
             statement.claims()
@@ -598,7 +616,7 @@ fn statement_cases(
     let mut bad = |id: &str, bytes: Vec<u8>, signature: Option<String>, error: Error| {
         let signature = signature.unwrap_or_else(|| signed(&bytes, &alice));
         assert_eq!(
-            Statement::verify(&bytes, &signature, alice_key.as_bytes()).err(),
+            Statement::verify(&bytes, &signature, alice_key.as_bytes(), None).err(),
             Some(error),
             "{id}"
         );
@@ -783,7 +801,7 @@ fn statement_cases(
         Error::Signature,
     );
     assert_eq!(
-        Statement::verify(both.text(), &sig_both, &[0; 33]).err(),
+        Statement::verify(both.text(), &sig_both, &[0; 33], None).err(),
         Some(Error::Signature)
     );
     let der = decode(&sig_both).unwrap();
@@ -815,7 +833,12 @@ fn statement_cases(
         Error::Signature,
     );
     assert_eq!(
-        crate::write_statements(&[(&both, &b64(high_s.to_der().as_bytes()))]).err(),
+        crate::write_statements(&[StatementEntry {
+            statement: &both,
+            signature: &b64(high_s.to_der().as_bytes()),
+            approval_sha256: None,
+        }])
+        .err(),
         Some(Error::Signature)
     );
 
@@ -862,9 +885,154 @@ fn statement_cases(
     json!({"test_signing_key_hex":hex::encode(alice.to_bytes()), "other_signing_key_hex":hex::encode(bob.to_bytes()),
         "public_key_sec1_hex":hex::encode(alice_key.as_bytes()), "other_public_key_sec1_hex":hex::encode(bob_key.as_bytes()),
         "without_replaces":good(&both, &sig_both),"with_replaces":good(&replaced, &sig_replaced),"bundle":text(&bundle),
+        "combined":combined_statement_cases(first_entry, second_entry, &alice, bob_key.as_bytes()),
         "bundle_refusals":[{"id":"ambiguous-recipient","bundle":text(&duplicate)}, {"id":"too-many","bundle":text(&too_many)}, {"id":"empty","bundle":"[]"}],
         "verification_refusals":refusals,"builder_refusals":local,
         "clock":clock.map(|(now,ok)| json!({"now_ms":now,"accepted":ok}))})
+}
+
+// The account service recorded this synthetic transcript for a different exchange.
+fn account_approval_transcript() -> &'static str {
+    concat!(
+        "ck-phone-device-add-v1|account.cortexkit.io|01R0TM1Z40N4AJ14CY7P2E4WWH|1|",
+        "01R0TM1Z40N4AJ14CY7P2E4WWX|ce7cdc9424adbe7433c171fa8e2976c385b3de0338b4f56c4509c2ae6e57061f|",
+        "a15a1745c0fd613787a5050242e214a044195753a7fed891d5e0788249b82965|",
+        "a518ff46802f1a7d8ce27c1a2ae9e5a847c438e691db0c22dad101f261c79c7f|other|600000|",
+        "256bd24d99b57f13cc5f6db0fa917e4aa76b5d7d89c8943a627e097d1f537431|1|",
+        "01R0TM1Z40F2TQDBQAM84G2ADV|01R0TM1Z40A3A5SXHA6F0R84N8|",
+        "d79Mp8H87JPo6emHFWpX8mdH63esCz2Xo6Pzr5SpNUw|1925039100000"
+    )
+}
+
+fn combined_statement_cases(
+    first: StatementEntry<'_>,
+    second: StatementEntry<'_>,
+    first_key: &p256::ecdsa::SigningKey,
+    second_key: &[u8],
+) -> Value {
+    let transcript = account_approval_transcript();
+    let approval_sha256: [u8; 32] = Sha256::digest(transcript.as_bytes()).into();
+    let statement = first.statement;
+    let first_text = statement.text();
+    let statement_sha256 = statement.statement_sha256();
+    assert_eq!(
+        statement_sha256,
+        <[u8; 32]>::from(Sha256::digest(first_text))
+    );
+    let line = statement.combined_text(&approval_sha256);
+    assert_eq!(
+        line,
+        format!(
+            "ck-phone-device-add-both-v1|{:x}|{:x}",
+            Sha256::digest(transcript.as_bytes()),
+            Sha256::digest(first_text)
+        )
+    );
+    let signature = signed(line.as_bytes(), first_key);
+    let public = first_key.verifying_key().to_encoded_point(true);
+    let public = public.as_bytes();
+    let recipient = &statement.claims().recipients[0];
+    assert_eq!(
+        Statement::verify(first_text, &signature, public, Some(&approval_sha256))
+            .unwrap()
+            .text(),
+        first_text
+    );
+    let combined_entry = StatementEntry {
+        statement,
+        signature: &signature,
+        approval_sha256: Some(&approval_sha256),
+    };
+    let bundle = crate::write_statements(&[combined_entry]).unwrap();
+    let mixed = crate::write_statements(&[second, combined_entry]).unwrap();
+    for array in [&bundle, &mixed] {
+        assert_eq!(
+            crate::verify_recipient(array, recipient, public)
+                .unwrap()
+                .text(),
+            first_text
+        );
+    }
+    assert_eq!(
+        crate::verify_recipient(&mixed, &second.statement.claims().recipients[0], second_key)
+            .unwrap()
+            .text(),
+        second.statement.text()
+    );
+
+    let changed = text(first_text).replacen("Test Mac", "Other Mac", 1);
+    assert_ne!(changed.as_bytes(), first_text);
+    let mut other_a = approval_sha256;
+    other_a[0] ^= 1;
+    let mut refusals = Vec::new();
+    let mut refuse = |id, wire: Vec<u8>, error| {
+        assert_eq!(
+            crate::verify_recipient(&wire, recipient, public).err(),
+            Some(error),
+            "{id}"
+        );
+        refusals.push(json!({"id":id,"bundle":text(&wire),"error":format!("{error:?}")}));
+    };
+    for (id, input, sig, approval) in [
+        (
+            "text-signature-with-approval",
+            first_text,
+            first.signature,
+            Some(&approval_sha256),
+        ),
+        (
+            "combined-signature-without-approval",
+            first_text,
+            signature.as_str(),
+            None,
+        ),
+        (
+            "other-approval-hash",
+            first_text,
+            signature.as_str(),
+            Some(&other_a),
+        ),
+        (
+            "other-statement-text",
+            changed.as_bytes(),
+            signature.as_str(),
+            Some(&approval_sha256),
+        ),
+    ] {
+        assert_eq!(
+            Statement::verify(input, sig, public, approval).err(),
+            Some(Error::Signature),
+            "{id}"
+        );
+        let mut entry = json!({"statement":text(input),"signature":sig});
+        if let Some(approval) = approval {
+            entry["approval_sha256"] = json!(hex::encode(approval));
+        }
+        refuse(id, encode(&[entry]), Error::NotAllowed);
+    }
+    let valid_entry: [Value; 1] = serde_json::from_slice(&bundle).unwrap();
+    for (id, field, value) in [
+        (
+            "malformed-approval-hash",
+            "approval_sha256",
+            json!(hex::encode_upper(approval_sha256)),
+        ),
+        ("null-approval-hash", "approval_sha256", Value::Null),
+        ("unknown-entry-member", "unknown", json!(true)),
+    ] {
+        let mut entry = valid_entry.clone();
+        entry[0][field] = value;
+        refuse(id, encode(&entry), Error::Malformed);
+    }
+    json!({
+        "approval_transcript": transcript,
+        "approval_sha256": hex::encode(approval_sha256),
+        "statement_sha256": hex::encode(statement_sha256),
+        "combined_text": line,
+        "bundle": text(&bundle),
+        "mixed_bundle": text(&mixed),
+        "refusals": refusals,
+    })
 }
 
 #[test]
@@ -909,6 +1077,64 @@ fn exchanges_refuse_messages_from_other_runs() {
     let (b, b4) = at_four(1, REQUEST);
     assert_eq!(a.read(&b4).err(), Some(Error::Malformed));
     assert_eq!(b.read(&a4).err(), Some(Error::Malformed));
+}
+
+#[test]
+fn prepared_statement_requires_matching_stored_approval() {
+    let base_approval = approval(0);
+    let base_about = about(false);
+    let prepare = |phone: &AwaitPerson| {
+        phone
+            .prepare_statement(&base_approval, vec![recipient(0)], 5, 10)
+            .unwrap()
+    };
+    let store = |new: AwaitDecision, phone: AwaitPerson, approval: &Approval| {
+        let (phone, m3) = phone.approve(approval).unwrap();
+        let Decided::Add(_, new) = new.read(&m3).unwrap() else {
+            panic!("expected approval");
+        };
+        let Receipt::Stored(stored) = phone.read(&new.stored()).unwrap() else {
+            panic!("expected stored approval");
+        };
+        stored
+    };
+    let (new, phone, m2) = at_two(0, REQUEST);
+    let (phone, _) = phone.read(&m2).unwrap();
+    let prepared = prepare(&phone);
+    let prepared_text = prepared.text().to_vec();
+    let account_hash = Sha256::digest(account_approval_transcript()).into();
+    let prepared_line = prepared.combined_text(&account_hash);
+    let prepared_hash = prepared.statement_sha256();
+    let stored = store(new, phone, &base_approval);
+    let promoted = prepared.into_statement(&stored).unwrap();
+    let later = Statement::new(&stored, vec![recipient(0)], 5, 10).unwrap();
+    assert_eq!(promoted.text(), prepared_text);
+    assert_eq!(later.text(), prepared_text);
+    assert_eq!(later.statement_sha256(), prepared_hash);
+    assert_eq!(later.combined_text(&account_hash), prepared_line);
+
+    // The account key ID and computer platform are absent from the statement text.
+    // The receipt must still match them.
+    let mut other_approval = base_approval.clone();
+    other_approval.account.key_id = "other-key".into();
+    let mut other_about = base_about.clone();
+    other_about.platform = Platform::Linux;
+    for (name, seed, request, about, approval) in [
+        ("request", 0, OTHER_REQUEST, &base_about, &base_approval),
+        ("run", 1, REQUEST, &base_about, &base_approval),
+        ("approval", 0, REQUEST, &base_about, &other_approval),
+        ("computer", 0, REQUEST, &other_about, &base_approval),
+    ] {
+        let (_, phone, m2) = at_two(0, REQUEST);
+        let prepared = prepare(&phone.read(&m2).unwrap().0);
+        let (new, phone, m2) = at_two_about(seed, request, about);
+        let (phone, _) = phone.read(&m2).unwrap();
+        assert_eq!(
+            prepared.into_statement(&store(new, phone, approval)).err(),
+            Some(Error::NotAllowed),
+            "{name}"
+        );
+    }
 }
 
 #[test]

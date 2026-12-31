@@ -17,10 +17,20 @@ camera, not provide the QR fragment to `Entered::scanned`. The applications
 enforce lifetimes, durable guess limits and persistence. Check local account
 and pairing bindings before acting on an approval or statement.
 
-A phone uses `Statement::new` after a positive receipt, signs `Statement::text`
-with its hardware key, and uses `write_statements` to encode the signed
-statements. Enable the `verify` feature on recipients to verify the exact text
-with the registered P-256 key. First acceptance also needs a caller-supplied
-time and the local binding checks.
+A phone can use `Statement::new` after a positive receipt and sign
+`Statement::text` with its hardware key. If the account and computers know the
+same key, it can instead sign `combined_text` once, using the SHA-256 of the
+account approval transcript. `AwaitPerson::prepare_statement` makes these
+bytes available before `m3`, so the phone can sign at the person's check. Keep
+the signature on the phone until a valid `m4` with `stored: true` for that same
+approval; discard it if no matching positive receipt arrives.
+
+After the receipt, turn a prepared statement into a `Statement` with
+`PreparedStatement::into_statement`. Send `statement_sha256` with the combined
+signature to the account service. Use `write_statements` to encode the signed
+array, setting `StatementEntry::approval_sha256` only for a combined signature.
+Enable the `verify` feature on recipients to check signatures with the
+registered P-256 key. First acceptance also needs a caller-supplied time and
+the local binding checks.
 
 License: MIT.
