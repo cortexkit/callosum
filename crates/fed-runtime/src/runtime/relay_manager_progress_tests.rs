@@ -981,14 +981,26 @@ mod relay_manager_progress {
             manager.start_relay_dial(ticket).await;
         }
         assert_eq!(manager.relay_pipes.len(), 2);
-        let rows = shared.store.rdv_relay_attempts().unwrap();
-        assert_eq!(rows.len(), 4);
-        assert_eq!(
+        // The start of a dial is recorded in the background, so that a slow
+        // disk doesn't delay the connection.
+        let started = |rows: &[crate::store::RelayAttemptRow]| {
             rows.iter()
                 .filter(|row| row.local_dial_started_at_ms.is_some())
-                .count(),
-            2
-        );
+                .count()
+        };
+        let rows = timeout(HANG_GUARD, async {
+            loop {
+                let rows = shared.store.rdv_relay_attempts().unwrap();
+                if started(&rows) >= 2 {
+                    break rows;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(started(&rows), 2);
         assert!(rows
             .iter()
             .any(|row| row.failure_class.as_deref()
