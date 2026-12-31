@@ -72,7 +72,10 @@ pub use payload::{
 };
 #[cfg(feature = "verify")]
 pub use statement::verify_recipient;
-pub use statement::{write_statements, Recipient, Statement, StatementClaims, StatementComputer};
+pub use statement::{
+    write_statements, PreparedStatement, Recipient, Statement, StatementClaims, StatementComputer,
+    StatementEntry,
+};
 
 /// Why an exchange step, code or statement was refused. Errors never contain
 /// a code, plaintext, key or other input.

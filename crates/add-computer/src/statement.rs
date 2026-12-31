@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
+    exchange::Approved,
     payload::{effective_after, lowercase_hex, pairing_id, ulid, valid_name},
     wire::{check, decode, encode, present, MAX_SAFE},
     ApproverClass, Error, StoredApproval,
@@ -181,22 +183,42 @@ fn signature_bytes(encoded: &str) -> Result<Vec<u8>, Error> {
 struct SignedText<T> {
     statement: T,
     signature: T,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    approval_sha256: Option<String>,
+}
+
+/// A statement and its hardware-generated signature, ready for the service.
+#[derive(Clone, Copy, Debug)]
+pub struct StatementEntry<'a> {
+    /// The acknowledged phone statement.
+    pub statement: &'a Statement,
+    /// Unpadded base64url of a low-S P-256 DER signature.
+    pub signature: &'a str,
+    /// SHA-256 of the account approval transcript for a combined signature;
+    /// omit for a signature over the statement text alone.
+    pub approval_sha256: Option<&'a [u8; 32]>,
 }
 
 /// Write the one to four statements and their hardware-generated signatures
-/// as the array sent to the service. Sign each [`Statement::text`] separately.
-/// Signatures must be unpadded base64url of low-S P-256 DER; the writer checks
-/// their form, not whether they match a particular key.
-pub fn write_statements(entries: &[(&Statement, &str)]) -> Result<Vec<u8>, Error> {
+/// as the array sent to the service. For entries carrying `approval_sha256`,
+/// sign [`Statement::combined_text`]; otherwise sign [`Statement::text`].
+/// The writer checks signature form, not whether the signature verifies.
+pub fn write_statements(entries: &[StatementEntry<'_>]) -> Result<Vec<u8>, Error> {
     check((1..=4).contains(&entries.len()))?;
     let entries = entries
         .iter()
-        .map(|(statement, signature)| {
-            signature_bytes(signature)?;
-            let text = std::str::from_utf8(statement.text()).expect("canonical statement is UTF-8");
+        .map(|entry| {
+            signature_bytes(entry.signature)?;
+            let text =
+                std::str::from_utf8(entry.statement.text()).expect("canonical statement is UTF-8");
             Ok(SignedText {
                 statement: text,
-                signature: *signature,
+                signature: entry.signature,
+                approval_sha256: entry.approval_sha256.map(hex::encode),
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -218,10 +240,23 @@ pub fn verify_recipient(
     check((1..=4).contains(&entries.len()))?;
     let mut matched = None;
     for entry in entries {
+        let approval_sha256 = entry
+            .approval_sha256
+            .as_deref()
+            .map(|hex| {
+                if !lowercase_hex(hex, 64) {
+                    return Err(Error::Malformed);
+                }
+                let mut digest = [0; 32];
+                hex::decode_to_slice(hex, &mut digest).map_err(|_| Error::Malformed)?;
+                Ok(digest)
+            })
+            .transpose()?;
         let statement = match Statement::verify(
             entry.statement.as_bytes(),
             &entry.signature,
             sec1_public_key,
+            approval_sha256.as_ref(),
         ) {
             Ok(statement) => statement,
             Err(Error::Signature) => continue,
@@ -235,8 +270,70 @@ pub fn verify_recipient(
     matched.ok_or(Error::NotAllowed)
 }
 
+fn statement_sha256(text: &[u8]) -> [u8; 32] {
+    Sha256::digest(text).into()
+}
+
+fn combined_text(approval_sha256: &[u8; 32], statement_sha256: &[u8; 32]) -> String {
+    format!(
+        "ck-phone-device-add-both-v1|{}|{}",
+        hex::encode(approval_sha256),
+        hex::encode(statement_sha256)
+    )
+}
+
+/// A statement prepared for signing before `m3`, not for delivery.
+/// Keep its signature on the phone until [`Self::into_statement`] succeeds
+/// with the positive receipt for the same approval. Discard the signature
+/// if no matching positive receipt arrives.
+#[derive(Debug)]
+pub struct PreparedStatement {
+    approved: Approved,
+    statement: Statement,
+}
+
+impl PreparedStatement {
+    pub(crate) fn new(
+        approved: Approved,
+        recipients: Vec<Recipient>,
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> Result<Self, Error> {
+        let statement =
+            Statement::from_approval(&approved, recipients, issued_at_ms, expires_at_ms)?;
+        Ok(Self {
+            approved,
+            statement,
+        })
+    }
+
+    /// Exact canonical UTF-8 bytes for a signature over the statement alone.
+    pub fn text(&self) -> &[u8] {
+        self.statement.text()
+    }
+
+    /// SHA-256 of the exact statement text, sent to the account service for
+    /// a combined signature.
+    pub fn statement_sha256(&self) -> [u8; 32] {
+        self.statement.statement_sha256()
+    }
+
+    /// Exact ASCII line to sign with a key shared by the account and computers.
+    /// Pass the SHA-256 of the account approval transcript.
+    pub fn combined_text(&self, approval_sha256: &[u8; 32]) -> String {
+        self.statement.combined_text(approval_sha256)
+    }
+
+    /// Allow delivery after a positive receipt for these exact inputs. A receipt
+    /// for a different request, run, approval or computer returns `NotAllowed`.
+    pub fn into_statement(self, stored: &StoredApproval) -> Result<Statement, Error> {
+        check(&self.approved == stored.approved())?;
+        Ok(self.statement)
+    }
+}
+
 /// A closed, canonical statement for a subset of the computers approved in one
-/// exchange. Construct on the phone and sign [`Self::text`] with its hardware key.
+/// exchange. Sign [`Self::text`] or [`Self::combined_text`] with the phone's hardware key.
 #[derive(Debug)]
 pub struct Statement {
     claims: StatementClaims,
@@ -249,12 +346,21 @@ impl Statement {
     /// expiry at most seven days after issue. Only approved computers may be named.
     pub fn new(
         stored: &StoredApproval,
+        recipients: Vec<Recipient>,
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> Result<Self, Error> {
+        Self::from_approval(stored.approved(), recipients, issued_at_ms, expires_at_ms)
+    }
+
+    fn from_approval(
+        approved: &Approved,
         mut recipients: Vec<Recipient>,
         issued_at_ms: u64,
         expires_at_ms: u64,
     ) -> Result<Self, Error> {
-        let approval = stored.approval();
-        let about = stored.about();
+        let approval = &approved.approval;
+        let about = &approved.about;
         check(
             approval.approver.class == ApproverClass::Phone && (1..=50).contains(&recipients.len()),
         )?;
@@ -280,13 +386,13 @@ impl Statement {
             enrollment_id: about
                 .member
                 .as_ref()
-                .map_or_else(|| stored.request().into(), |m| m.enrollment_id.clone()),
+                .map_or_else(|| approved.request.clone(), |m| m.enrollment_id.clone()),
             expires_at_ms,
             recipients,
             issued_at_ms,
             replaces: approval.replaces.clone(),
-            request: stored.request().into(),
-            run: hex::encode(stored.run()),
+            request: approved.request.clone(),
+            run: hex::encode(approved.run),
             version: VERSION.into(),
         };
         claims.validate()?;
@@ -296,9 +402,21 @@ impl Statement {
         })
     }
 
-    /// Exact canonical UTF-8 bytes to sign with ECDSA P-256 and SHA-256.
+    /// Exact canonical UTF-8 bytes for a signature over the statement alone.
     pub fn text(&self) -> &[u8] {
         &self.text
+    }
+
+    /// SHA-256 of the exact statement text, sent to the account service for
+    /// a combined signature.
+    pub fn statement_sha256(&self) -> [u8; 32] {
+        statement_sha256(self.text())
+    }
+
+    /// Exact ASCII line to sign with a key shared by the account and computers.
+    /// Pass the SHA-256 of the account approval transcript.
+    pub fn combined_text(&self, approval_sha256: &[u8; 32]) -> String {
+        combined_text(approval_sha256, &self.statement_sha256())
     }
 
     /// The signed claims, including the recipient and membership bindings.
@@ -316,19 +434,29 @@ impl Statement {
     }
 
     /// Check the low-S DER signature with the registered SEC1 P-256 public key
-    /// over these exact bytes, then parse and validate their canonical form.
+    /// over these exact bytes or, if `approval_sha256` is supplied, over the
+    /// combined line only. Then parse and validate the statement's canonical form.
     /// This does not check the clock, the recipient or local account bindings.
     #[cfg(feature = "verify")]
     pub fn verify(
         text: &[u8],
         signature_b64url: &str,
         sec1_public_key: &[u8],
+        approval_sha256: Option<&[u8; 32]>,
     ) -> Result<Self, Error> {
         use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
         let der = signature_bytes(signature_b64url)?;
         let signature = Signature::from_der(&der).map_err(|_| Error::Signature)?;
         let key = VerifyingKey::from_sec1_bytes(sec1_public_key).map_err(|_| Error::Signature)?;
-        key.verify(text, &signature).map_err(|_| Error::Signature)?;
+        let combined;
+        let signed = if let Some(approval_sha256) = approval_sha256 {
+            combined = combined_text(approval_sha256, &statement_sha256(text));
+            combined.as_bytes()
+        } else {
+            text
+        };
+        key.verify(signed, &signature)
+            .map_err(|_| Error::Signature)?;
         let claims: StatementClaims = crate::wire::parse(text, usize::MAX)?;
         claims.validate()?;
         check(encode(&claims) == text)?;

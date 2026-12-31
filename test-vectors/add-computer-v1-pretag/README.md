@@ -16,7 +16,19 @@ also give examples of both build proof forms and a pre-existing enrollment.
 which step stops: for example, a changed `m0` can be syntactically valid but
 the resulting `m1` is refused by the new computer. `statements` includes exact
 canonical statement text, deterministic low-S DER signatures, a mixed-key
-array, and refusals. Only the exact inner statement bytes are signed.
+array, and refusals. The original arrays sign the exact inner statement bytes.
+
+`statements.combined` gives a combined-signature array and an array mixing a
+combined entry with a statement-only entry. It gives the exact account approval
+transcript to hash as `A`, and the statement hash `S` and ASCII line to sign.
+The transcript is a synthetic example recorded by the account service for a
+different exchange: its account, request and `m0` hash do not match those in
+these exchange samples. A real phone builds the transcript from its own
+exchange values. The test signing and verification keys are those listed in
+`statements`: the combined entry uses the first key and the statement-only
+entry in the mixed array uses the other key. The refusal arrays cover the wrong
+signature form for the entry, a changed account hash or statement, and malformed
+or unexpected members.
 
 To replay the samples on Linux:
 

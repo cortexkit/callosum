@@ -31,7 +31,8 @@ use crate::{
     wire::{
         b64, check, decode, encode, fixed, parse, present, version, DECISION_LIMIT, SHORT, VERSION,
     },
-    AboutNewComputer, AnswerError, Approval, Code, Entered, Error, NotStoredReason, Receipt,
+    AboutNewComputer, AnswerError, Approval, Code, Entered, Error, NotStoredReason,
+    PreparedStatement, Receipt, Recipient,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -485,17 +486,46 @@ impl AwaitPerson {
         self.exchange.proof_challenge()
     }
 
-    /// Seal the approval as `m3` once. Consuming this state makes it impossible
-    /// to seal a decline or different approval under the same key. Start the
-    /// 60-second receipt deadline when you send these exact bytes.
-    pub fn approve(self, approval: &Approval) -> Result<(AwaitReceipt, Vec<u8>), Error> {
+    /// Prepare one phone statement per signing key before sending `m3`.
+    /// The phone may sign at the person's check, but must keep the signature
+    /// on the phone until a matching `m4` with `stored: true` is authenticated.
+    /// If there is no such receipt, discard the signature.
+    pub fn prepare_statement(
+        &self,
+        approval: &Approval,
+        recipients: Vec<Recipient>,
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> Result<PreparedStatement, Error> {
+        self.validate_approval(approval)?;
+        PreparedStatement::new(
+            Approved {
+                approval: approval.clone(),
+                about: self.about.clone(),
+                request: self.request.clone(),
+                run: self.run,
+            },
+            recipients,
+            issued_at_ms,
+            expires_at_ms,
+        )
+    }
+
+    fn validate_approval(&self, approval: &Approval) -> Result<(), Error> {
         approval.validate()?;
         check(
             self.about
                 .member
                 .as_ref()
                 .is_none_or(|m| m.account == approval.account.id),
-        )?;
+        )
+    }
+
+    /// Seal the approval as `m3` once. Consuming this state makes it impossible
+    /// to seal a decline or different approval under the same key. Start the
+    /// 60-second receipt deadline when you send these exact bytes.
+    pub fn approve(self, approval: &Approval) -> Result<(AwaitReceipt, Vec<u8>), Error> {
+        self.validate_approval(approval)?;
         let mut exchange = self.exchange;
         let plain = Zeroizing::new(encode(&DecisionOut::Add(approval)));
         check(plain.len() <= DECISION_LIMIT)?;
@@ -542,20 +572,25 @@ impl AwaitReceipt {
     }
 }
 
-#[derive(Debug)]
-struct Approved {
-    approval: Approval,
-    about: AboutNewComputer,
-    request: String,
-    run: [u8; 32],
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Approved {
+    pub(crate) approval: Approval,
+    pub(crate) about: AboutNewComputer,
+    pub(crate) request: String,
+    pub(crate) run: [u8; 32],
 }
 
 /// The exact approval and authenticated computer from a positively acknowledged
-/// exchange. This is the input to [`crate::Statement::new`].
+/// exchange. This is the input to [`crate::Statement::new`] and
+/// [`PreparedStatement::into_statement`].
 #[derive(Debug)]
 pub struct StoredApproval(Box<Approved>);
 
 impl StoredApproval {
+    pub(crate) fn approved(&self) -> &Approved {
+        &self.0
+    }
+
     /// The approval the person gave.
     pub fn approval(&self) -> &Approval {
         &self.0.approval
