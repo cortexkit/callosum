@@ -27,7 +27,9 @@ run_gate operator-test-daemon build_operator_test_daemon || :
 # The update that people get: the last public version makes the store and the settings,
 # and this version goes on with them.
 update_suite=()
-if [[ -n "${CALLOSUM_PREVIOUS_ROOT:-}" ]]; then
+if [[ -n "${CALLOSUM_E2E_ONLY:-}" && " $CALLOSUM_E2E_ONLY " != *" update_from_public "* ]]; then
+    : # Building the last public version takes minutes, and no suite here needs it.
+elif [[ -n "${CALLOSUM_PREVIOUS_ROOT:-}" ]]; then
     export CALLOSUM_PREVIOUS_PROGRAM="$PWD/target/previous/debug/ck-callosum"
     run_gate previous-program cargo build --locked --manifest-path "$CALLOSUM_PREVIOUS_ROOT/Cargo.toml" \
         --target-dir "$PWD/target/previous" -p fed-module --bin ck-callosum || :

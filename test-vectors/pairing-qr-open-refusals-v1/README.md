@@ -1,4 +1,4 @@
-# Why no phone code could be made (pre-tag)
+# Why no phone code could be made
 
 `cases.json` has every reason for which `callosum.pairing_qr_open` refuses a
 correct request from this computer's own programs, with the exact error. The
