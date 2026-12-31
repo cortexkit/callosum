@@ -1275,6 +1275,84 @@ async fn finish_test_active(
     let _ = active.task.await.unwrap();
     let _ = peer.await.unwrap();
 }
+
+pub(crate) fn pairing_sample_hub(
+    runtime: &RendezvousRuntime,
+) -> Arc<crate::cpair_runtime::CpairHub> {
+    runtime.router.cpair()
+}
+
+pub(crate) async fn install_pairing_sample_session(
+    runtime: &RendezvousRuntime,
+    peer: PublicKey,
+) -> impl std::future::Future<Output = ()> + use<> {
+    let health = Arc::clone(&runtime.shared.health);
+    let (active, other_end) = active_tcp_session(20_000).await;
+    let mut slot = None;
+    assert!(health
+        .hub_sessions
+        .install(peer, &mut slot, active, || true)
+        .is_none());
+    async move {
+        let active = health.hub_sessions.take(peer, &mut slot).unwrap();
+        finish_test_active(active, other_end, "sample_finished").await;
+    }
+}
+
+#[tokio::test]
+async fn cpair_replacement_fences_a_prepared_session_trying_to_install_after_commit() {
+    let (root, shared) = catalog_test_shared("cpair-replacement-install-fence", Vec::new());
+    let manager = registry_test_manager(Arc::clone(&shared));
+    let peer = manager.peer().public_key;
+    let admission = Arc::clone(&manager.runtime.admission);
+    let (prepared, remote) = active_tcp_session(20_000).await;
+    let installer_ready = tokio::sync::oneshot::channel();
+    let committed = tokio::sync::oneshot::channel();
+    let writer = tokio::task::spawn_blocking({
+        let shared = Arc::clone(&shared);
+        let root = root.clone();
+        move || {
+            let mut connection = rusqlite::Connection::open(root.join("fence.db")).unwrap();
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let _guard = shared.health.hub_sessions.lock_idle(peer).unwrap();
+            tx.execute_batch("CREATE TABLE committed (id INTEGER)")
+                .unwrap();
+            tx.commit().unwrap();
+            committed.0.send(()).unwrap();
+            let (attempted, ready) = std::sync::mpsc::channel();
+            installer_ready.0.send(attempted).unwrap();
+            ready.recv_timeout(Duration::from_secs(30)).unwrap();
+            let mut revoked = RosterEntry::local(LocalTrust::Revoked, 2);
+            revoked.device_class = Some(DeviceClass::Computer);
+            admission.withdraw_roster_entry(revoked);
+        }
+    });
+    timeout(Duration::from_secs(30), committed.1)
+        .await
+        .unwrap()
+        .unwrap();
+    let attempted = timeout(Duration::from_secs(30), installer_ready.1)
+        .await
+        .unwrap()
+        .unwrap();
+    let installed = tokio::task::spawn_blocking(move || {
+        let mut active = None;
+        attempted.send(()).unwrap();
+        manager.install_active_session(&mut active, prepared);
+        active.is_some()
+    });
+    writer.await.unwrap();
+    assert!(!installed.await.unwrap());
+    assert!(shared.health.hub_sessions.lock_idle(peer).is_some());
+    timeout(Duration::from_secs(30), remote)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(shared);
+    std::fs::remove_dir_all(root).ok();
+}
 #[cfg(test)]
 #[tokio::test]
 async fn active_registry_tracks_ordinary_dormant_tombstone_replacement_and_shutdown_teardown() {

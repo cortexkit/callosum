@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v16";
+const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v17-pretag";
 const UPDATE_ENV: &str = "UPDATE_COMPUTER_PAIRING_VECTORS";
 
 /// A fixed, valid X25519 public key whose 32 bytes all equal `byte`.
@@ -404,6 +404,10 @@ const SAMPLE_NOW_MS: u64 = 4_000_000_000_000;
 /// A hub on `f`'s store, configured with its key and a machine id, that
 /// never dials, so the samples see only what the test publishes.
 fn ceremony_hub(f: &fed_store::fixture::Fixture) -> Arc<CpairHub> {
+    configure_ceremony_hub(f, CpairHub::new(Arc::clone(&f.store)))
+}
+
+fn configure_ceremony_hub(f: &fed_store::fixture::Fixture, hub: Arc<CpairHub>) -> Arc<CpairHub> {
     std::fs::write(
         f.dir.join("profile.json"),
         serde_json::to_vec_pretty(&json!({
@@ -416,7 +420,6 @@ fn ceremony_hub(f: &fed_store::fixture::Fixture) -> Arc<CpairHub> {
     f.store
         .record_machine_id(&subc_protocol::MachineId::from_bytes([0xcc; 16]))
         .unwrap();
-    let hub = CpairHub::new(Arc::clone(&f.store));
     hub.test_hooks
         .no_dial
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1292,6 +1295,160 @@ async fn machine_already_paired_cases() -> Vec<Case> {
     cases
 }
 
+/// A replacement offer is derived from the verified transcript and current sessions.
+async fn replacement_cases() -> Vec<Case> {
+    use crate::runtime::tests::{install_pairing_sample_session, pairing_sample_hub};
+    let f = Fixture::new();
+    synced_registry(&f);
+    let fixture = InventoryFixture::with_store(
+        "pairing-replacement",
+        paired(),
+        Arc::clone(&f.store),
+        Arc::clone(&f.local),
+    );
+    let hub = configure_ceremony_hub(&f, pairing_sample_hub(&fixture.runtime));
+    let own_machine = subc_protocol::MachineId::from_bytes([0xcc; 16]);
+    let machine = subc_protocol::MachineId::from_bytes([0xbb; 16]);
+    let conn = rusqlite::Connection::open(&f.path).unwrap();
+    conn.execute(
+        "UPDATE roster SET peer_machine_id = ?2 WHERE peer_pubkey_hex = ?1",
+        [paired().to_hex(), machine.as_str().into()],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO paired_devices (public_key_hex, name, bind_session) VALUES (?1, 'Earlier box', 'fed-peer-old')", [paired().to_hex()]).unwrap();
+    let mut cases = Vec::new();
+    for take_place in [false, true] {
+        let window = hub.open(available()).unwrap();
+        let id = window.id;
+        let hold = (window.role == fed_core::cpair::Role::Acceptor).then(|| {
+            f.store
+                .cpair_hold(f.local.public(), available(), "hold", SAMPLE_NOW_MS, 10_000)
+                .unwrap()
+                .unwrap();
+            "hold"
+        });
+        assert!(f
+            .store
+            .cpair_take_ownership(id, window.generation, "replacement", hold, SAMPLE_NOW_MS)
+            .unwrap());
+        assert!(f
+            .store
+            .cpair_consume(id, window.generation, "replacement")
+            .unwrap());
+        let mut watching = start_watch(&hub, direct(), watch_request(id));
+        let mut seen = vec![watching.next().await];
+        assert!(seen[0].get("takes_place_of").is_none());
+        let answer = hub.test_offer_answer(id);
+        hub.test_transcript_ids(id, own_machine.clone(), machine.clone());
+        hub.test_publish(
+            id,
+            WatchState::Code {
+                code: "082 917".into(),
+                confirm_by_ms: SAMPLE_NOW_MS + 120_000,
+                also_pairs: vec![],
+            },
+        );
+        let earlier = json!({"name": "Earlier box", "fingerprint": paired().fingerprint()});
+        let shown = watching.next().await;
+        assert_eq!(shown["takes_place_of"], earlier);
+        seen.push(shown);
+        let mut request = confirm_request(id, true);
+        if take_place {
+            request["params"]["take_place_of"] = json!(paired().fingerprint());
+            let disconnect = install_pairing_sample_session(&fixture.runtime, paired()).await;
+            let connected = watching.next().await;
+            assert_eq!(connected["state"], "code");
+            assert!(connected.get("takes_place_of").is_none());
+            seen.push(connected);
+            let refused = outcome_case(
+                "computer_confirm_replacement_connected",
+                &direct(),
+                request.clone(),
+                confirm_outcome(&hub, &direct(), &request).await,
+            );
+            assert!(
+                matches!(refused.error.as_ref(), Some(error) if error.code == "fed_pairing_not_pending")
+            );
+            cases.push(refused);
+            disconnect.await;
+            let disconnected = watching.next().await;
+            assert_eq!(disconnected["state"], "code");
+            assert_eq!(disconnected["takes_place_of"], earlier);
+            seen.push(disconnected);
+            hub.test_publish(
+                id,
+                WatchState::PeerConfirmed {
+                    code: "082 917".into(),
+                    confirm_by_ms: SAMPLE_NOW_MS + 165_000,
+                    also_pairs: vec![],
+                },
+            );
+            let peer_confirmed = watching.next().await;
+            assert_eq!(peer_confirmed["takes_place_of"], earlier);
+            seen.push(peer_confirmed);
+        }
+        let confirmed = confirm_outcome(&hub, &direct(), &request).await;
+        assert!(matches!(confirmed, HandlerOutcome::Response(_)));
+        cases.push(outcome_case(
+            if take_place {
+                "computer_confirm_replacement"
+            } else {
+                "computer_confirm_without_replacement"
+            },
+            &direct(),
+            request,
+            confirmed,
+        ));
+        let old = match answer.await.unwrap() {
+            OperatorAnswer::Replace { old, .. } => Some(old),
+            OperatorAnswer::Match { .. } => None,
+            answer => panic!("unexpected answer: {answer:?}"),
+        };
+        assert_eq!(old, take_place.then(paired));
+        let outcome = f
+            .store
+            .cpair_grant_replacing(
+                id,
+                window.generation,
+                "replacement",
+                available(),
+                &own_machine,
+                &machine,
+                "prompt",
+                false,
+                SAMPLE_NOW_MS,
+                Some((f.local.public(), "Build box")),
+                None,
+                old,
+                |key| fixture.runtime.health().hub_sessions().lock_idle(key),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(
+            matches!(outcome, crate::store::CpairGrantOutcome::Granted),
+            take_place
+        );
+        hub.test_publish_end(id).await;
+        let events = watching.finish(seen).await;
+        let last = events.last().unwrap();
+        if take_place {
+            assert_eq!(last["took_place_of"], earlier);
+        } else {
+            assert_eq!(last["reason"], "machine_already_paired");
+        }
+        cases.push(watch_case(
+            if take_place {
+                "watch_replacement"
+            } else {
+                "watch_without_replacement"
+            },
+            watch_request(id),
+            events,
+        ));
+    }
+    cases
+}
+
 /// A pairing that failed because the other computer has this computer's own machine id.
 async fn copy_of_this_computer_case() -> Case {
     let f = Fixture::new();
@@ -1961,11 +2118,12 @@ async fn generated_cases() -> String {
     cases.push(copy_of_this_computer_case().await);
     cases.push(alfonso_allows_introductions_case().await);
     cases.push(peer_still_paired_case().await);
+    cases.extend(replacement_cases().await);
 
     format!(
         "{}\n",
         serde_json::to_string_pretty(&Document {
-            version: "computer-pairing-ops-v16",
+            version: "computer-pairing-ops-v17-pretag",
             cases,
         })
         .unwrap()
@@ -2074,8 +2232,15 @@ async fn vectors_match_production() {
         "v12 only adds cases to the end of v11"
     );
     let v15 = published("v15");
-    assert_eq!(cases.len(), v15.len() + 1);
-    assert_eq!(cases[..v15.len()], v15[..], "v16 only adds a watch case");
+    let v16 = published("v16");
+    assert_eq!(v16.len(), v15.len() + 1);
+    assert_eq!(v16[..v15.len()], v15[..], "v16 only adds a watch case");
+    assert_eq!(cases.len(), v16.len() + 5);
+    assert_eq!(
+        cases[..v16.len()],
+        v16[..],
+        "v17 only adds replacement cases"
+    );
     assert_eq!(v15.len(), v13.len() + 1);
     // Since version 14 of the samples, the reply of an opened window has one more member.
     let mut like_v13 = cases[..v13.len()].to_vec();
@@ -2539,7 +2704,7 @@ async fn pairing_computer_open_reads_only_the_selected_computer() {
 #[test]
 fn the_question_says_how_many_other_computers_come_along_if_it_fits() {
     let ask = |name: &str, also, others| {
-        question(name, "0123456789abcdef", "482 913", also, others)
+        question(name, "0123456789abcdef", "482 913", also, others, None)
             .english()
             .to_owned()
     };
@@ -2614,7 +2779,7 @@ async fn the_confirmation_counts_the_computers_that_come_along() {
 #[test]
 fn the_question_names_what_a_yes_allows_and_ends_with_the_digits() {
     let ask = |name: &str, also| {
-        question(name, "0123456789abcdef", "482 913", also, 0)
+        question(name, "0123456789abcdef", "482 913", also, 0, None)
             .english()
             .to_owned()
     };

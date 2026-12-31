@@ -339,6 +339,8 @@ struct ConfirmParams {
     #[serde(default)]
     allow_introductions: bool,
     #[serde(default, deserialize_with = "present")]
+    take_place_of: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     app: Option<AppParams>,
 }
 
@@ -530,19 +532,35 @@ where
             )
         }
     };
-    let mut last: Option<WatchState> = None;
+    let mut session_changes = hub.session_changes();
+    let mut last = None;
     loop {
         let state = receiver.borrow_and_update().for_watch();
-        if last.as_ref() != Some(&state) {
-            if !emit(hub.watch_notice(id, &state).await).await {
+        let notice = hub.watch_notice(id, &state).await;
+        if last.as_ref() != Some(&notice) {
+            if !emit(notice.clone()).await {
                 return HandlerOutcome::Streamed;
             }
             if state.is_terminal() {
                 return HandlerOutcome::Streamed;
             }
-            last = Some(state);
+            last = Some(notice);
         }
-        if receiver.changed().await.is_err() {
+        let changed = tokio::select! {
+            change = receiver.changed() => change,
+            () = async {
+                if let Some(changes) = &mut session_changes {
+                    if changes.changed().await.is_ok() {
+                        // Collapse bursts before looking up who currently holds the claimed machine ID.
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        changes.borrow_and_update();
+                        return;
+                    }
+                }
+                std::future::pending().await
+            }, if matches!(state, WatchState::Code { .. } | WatchState::PeerConfirmed { .. }) => Ok(()),
+        };
+        if changed.is_err() {
             // The live window went away without a terminal state on this
             // channel (it never does in practice): report what the store
             // says once, and end.
@@ -552,8 +570,9 @@ where
                     .await
             {
                 let state = receiver.borrow().for_watch();
-                if last.as_ref() != Some(&state) {
-                    emit(hub.watch_notice(id, &state).await).await;
+                let notice = hub.watch_notice(id, &state).await;
+                if last.as_ref() != Some(&notice) {
+                    emit(notice).await;
                 }
             }
             return HandlerOutcome::Streamed;
@@ -597,14 +616,22 @@ fn question(
     code: &str,
     also: AlsoAllows,
     others: usize,
+    old: Option<&str>,
 ) -> crate::trust_confirmation::Question {
-    let whole = question_text(name, fingerprint, code, also, others);
+    let whole = question_text(name, fingerprint, code, also, others, old);
     if whole.english().chars().count() <= crate::trust_confirmation::MAX_PROMPT_CHARS {
         return whole;
     }
-    // Only the name is shortened if the text would exceed the daemon's limit.
-    crate::trust_confirmation::fit_prompt(&[name], |names| {
-        question_text(&names[0], fingerprint, code, also, 0)
+    let names = [name, old.unwrap_or_default()];
+    crate::trust_confirmation::fit_prompt(&names[..if old.is_some() { 2 } else { 1 }], |names| {
+        question_text(
+            &names[0],
+            fingerprint,
+            code,
+            also,
+            0,
+            names.get(1).map(String::as_str),
+        )
     })
 }
 
@@ -613,11 +640,52 @@ fn question_text(
     fingerprint: &str,
     code: &str,
     also: AlsoAllows,
-    others: usize,
+    mut others: usize,
+    old: Option<&str>,
 ) -> crate::trust_confirmation::Question {
     use cortexkit_causes::Value as Word;
     let key = format!("{} {}", &fingerprint[..4], &fingerprint[4..8]);
-    let with = format!("with \"{name}\" (key {key})?");
+    let with = match old {
+        Some(old)
+            if matches!(
+                also,
+                AlsoAllows::AddingDevices
+                    | AlsoAllows::AddingDevicesAndComputers
+                    | AlsoAllows::Alfonso { .. }
+            ) =>
+        {
+            format!("with \"{name}\" (key {key}) instead of \"{old}\"?")
+        }
+        Some(old) => format!("with \"{name}\" (key {key}) and end the pairing with \"{old}\"?"),
+        None => format!("with \"{name}\" (key {key})?"),
+    };
+    let phrase = match (old, also) {
+        (None, _) => "pair_computer",
+        (Some(_), AlsoAllows::AddingDevicesAndComputers) => {
+            "pair_computer_replacing_and_add_devices_and_computers"
+        }
+        (
+            Some(_),
+            AlsoAllows::Alfonso {
+                adds_computers: true,
+                ..
+            },
+        ) => "pair_computer_replacing_with_alfonso_and_add_computers",
+        (Some(_), _) => "pair_computer_replacing",
+    };
+    let compact = old.is_some()
+        && matches!(
+            also,
+            AlsoAllows::AddingDevicesAndComputers
+                | AlsoAllows::Alfonso {
+                    adds_computers: true,
+                    ..
+                }
+        );
+    let names_other_computers = !compact || matches!(also, AlsoAllows::Alfonso { .. });
+    if !names_other_computers {
+        others = 0;
+    }
     let comes_along = match others {
         0 => String::new(),
         1 => format!("\"{name}\" is then also paired with your other computer. "),
@@ -628,6 +696,7 @@ fn question_text(
     let (kind, english) = match also {
         AlsoAllows::Nothing => ("pair_only", format!("Pair this computer {with} {digits}")),
         AlsoAllows::AddingDevices => ("add_devices", format!("Pair this computer {with} It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here. {short_digits}")),
+        AlsoAllows::AddingDevicesAndComputers if compact => ("add_devices_and_computers", format!("Pair {with} It may add computers that share like it, and phones and Alfonso to use sign-ins and keys and confirm here. {short_digits}")),
         AlsoAllows::AddingDevicesAndComputers => ("add_devices_and_computers", format!("Pair {with} It may then add computers that share like it, and phones and Alfonso to use sign-ins and keys and confirm things here. {short_digits}")),
         AlsoAllows::AddingComputers => ("add_computers", format!("Pair this computer {with} It may then add other computers here. They share like one you pair by hand. {short_digits}")),
         AlsoAllows::Alfonso {
@@ -639,7 +708,9 @@ fn question_text(
             } else {
                 ""
             };
-            if adds_computers {
+            if adds_computers && compact {
+                ("alfonso_and_add_computers", format!("Pair {with} Alfonso can use it{and_answer}. It may add computers here sharing like it. {short_digits}"))
+            } else if adds_computers {
                 ("alfonso_and_add_computers", format!("Pair this computer and Alfonso {with} Alfonso can use it{and_answer}. \"{name}\" may add computers here sharing like it. {short_digits}"))
             } else {
                 ("alfonso", format!("Pair this computer and Alfonso {with} Alfonso can then use it{and_answer}. {digits}"))
@@ -650,12 +721,19 @@ fn question_text(
         ("target", Word::name(name)),
         ("key", Word::name(key)),
         ("digits", Word::name(code)),
-        ("access", Word::choice(kind)),
-        (
+    ];
+    if let Some(old) = old {
+        values.push(("old", Word::name(old)));
+    }
+    if !compact {
+        values.push(("access", Word::choice(kind)));
+    }
+    if names_other_computers {
+        values.push((
             "introduces",
             Word::choice(if others == 0 { "none" } else { "some" }),
-        ),
-    ];
+        ));
+    }
     if others != 0 {
         values.push(("others", Word::count(others as u64)));
     }
@@ -669,7 +747,7 @@ fn question_text(
             Word::choice(if answers_confirmations { "yes" } else { "no" }),
         ));
     }
-    crate::trust_confirmation::Question::new("pair_computer", english, values)
+    crate::trust_confirmation::Question::new(phrase, english, values)
 }
 
 fn no_answer_slot(refusal: AnswerSlotError) -> HandlerOutcome {
@@ -692,6 +770,7 @@ pub(crate) fn question_samples(long: &str) -> Vec<crate::trust_confirmation::Que
         ("Studio", Nothing, 1),
         ("Studio", Nothing, 3),
         ("Studio", AddingDevices, 0),
+        ("Studio", AddingDevicesAndComputers, 0),
         (long, AddingDevicesAndComputers, 3),
         ("Studio", AddingComputers, 1),
         (
@@ -727,8 +806,14 @@ pub(crate) fn question_samples(long: &str) -> Vec<crate::trust_confirmation::Que
             0,
         ),
     ]
-    .map(|(name, access, others)| question(name, "ab12cd34ef56", "012 345", access, others))
-    .into()
+    .into_iter()
+    .flat_map(|(name, access, others)| {
+        [
+            question(name, "ab12cd34ef56", "012 345", access, others, None),
+            question(long, "ab12cd34ef56", "012 345", access, others, Some(long)),
+        ]
+    })
+    .collect()
 }
 
 /// What a request said about Alfonso, after [`check_alfonso`] accepted it.
@@ -784,7 +869,7 @@ async fn check_alfonso(
 }
 
 /// `callosum.pairing_computer_confirm {window_id, match, allow_remote_pairing,
-/// allow_introductions, app}` → `{}`. Valid only while the window shows its code. "They match" goes
+/// allow_introductions, take_place_of, app}` → `{}`. Valid only while the window shows its code. "They match" goes
 /// through the daemon's operator confirmation (kind `enrollment`) before it
 /// reaches the session; a refused, broken or timed-out confirmation fails the
 /// attempt.
@@ -809,13 +894,34 @@ where
     }
     let params: ConfirmParams = match params(
         value,
-        "callosum.pairing_computer_confirm requires params {\"window_id\": <integer>, \"match\": <boolean>, \"allow_remote_pairing\": <optional boolean>, \"allow_introductions\": <optional boolean>, \"app\": <optional {\"device_key\": <64 lowercase hex>, \"approval_key\": <optional base64>}>}",
+        "callosum.pairing_computer_confirm requires params {\"window_id\": <integer>, \"match\": <boolean>, \"allow_remote_pairing\": <optional boolean>, \"allow_introductions\": <optional boolean>, \"take_place_of\": <optional 32 lowercase hex>, \"app\": <optional {\"device_key\": <64 lowercase hex>, \"approval_key\": <optional base64>}>}",
     ) {
         Ok(params) => params,
         Err(refusal) => return refusal,
     };
     let Some(hub) = hub else {
         return error("fed_not_ready", "computer pairing is not ready yet");
+    };
+    let old = match params.take_place_of.as_deref() {
+        Some(fingerprint) => {
+            if !params.matched || !is_fingerprint(fingerprint) {
+                return error(
+                    "fed_bad_request",
+                    "take_place_of must be a fingerprint and can only be sent with \"match\": true",
+                );
+            }
+            if let Err(refusal) = hub.waiting_for_answer(params.window_id) {
+                return no_answer_slot(refusal);
+            }
+            match hub.replacement(params.window_id, Some(fingerprint)).await {
+                Ok(old) => old,
+                Err(()) => return error(
+                    "fed_pairing_not_pending",
+                    "the earlier pairing cannot be replaced now; check the current pairing state",
+                ),
+            }
+        }
+        None => None,
     };
     let mut alfonso = None;
     let mut level = None;
@@ -862,7 +968,12 @@ where
         .await
         .ok()
         .and_then(Result::ok)
-        .map_or(0, |others| others.len())
+        .map_or(0, |others| {
+            others
+                .into_iter()
+                .filter(|(key, _)| old.as_ref().is_none_or(|(old, _)| *key != *old))
+                .count()
+        })
     };
     let summary = question(
         &crate::cpair_runtime::display_name(&slot.window),
@@ -881,6 +992,7 @@ where
             },
         },
         others,
+        old.as_ref().map(|(_, shown)| shown.name.as_str()),
     )
     .with_approver_pairing(slot.window.target, {
         let mut may_add = Vec::new();
@@ -901,6 +1013,17 @@ where
         () = slot.ended() => return not_pending(),
         result = operator(summary) => result.map_err(Some),
     };
+    let matched = |confirmed_with| match old {
+        Some((old, _)) => OperatorAnswer::Replace {
+            confirmed_with,
+            allows,
+            old,
+        },
+        None => OperatorAnswer::Match {
+            confirmed_with,
+            allows,
+        },
+    };
     let answer = match approval {
         Ok(()) => {
             // Kept before the session gets the answer, because the session may
@@ -917,16 +1040,10 @@ where
                     },
                 );
             }
-            OperatorAnswer::Match {
-                confirmed_with: "prompt",
-                allows,
-            }
+            matched("prompt")
         }
         Err(Some(refusal)) if presence_unavailable_is_platform_absence(&refusal) => {
-            OperatorAnswer::Match {
-                confirmed_with: "typed",
-                allows,
-            }
+            matched("typed")
         }
         Err(refusal) => {
             // The answer couldn't be collected; the attempt fails.

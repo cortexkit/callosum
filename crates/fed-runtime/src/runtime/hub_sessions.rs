@@ -45,12 +45,13 @@ impl PeerHubAnnouncement {
 
 struct Installed {
     handle: SessionHandle,
-    announcement: Arc<PeerHubAnnouncement>,
+    announcement: Option<Arc<PeerHubAnnouncement>>,
 }
 
 #[derive(Default)]
 pub struct HubSessions {
     sessions: StdMutex<HashMap<PublicKey, Installed>>,
+    changes: watch::Sender<()>,
     pub(super) installed_pin: tokio::sync::Notify,
 }
 
@@ -65,30 +66,39 @@ impl HubSessions {
         peer: PublicKey,
         active: &mut Option<ActivePeerSession>,
         session: ActivePeerSession,
-    ) {
-        let mut sessions = self.sessions.lock();
-        let mut pin_installed = false;
-        if let (Ok(sessions), Some(pairing)) = (&mut sessions, session.hub_pairing) {
+        admitted: impl FnOnce() -> bool,
+    ) -> Option<ActivePeerSession> {
+        let Ok(mut sessions) = self.sessions.lock() else {
+            return Some(session);
+        };
+        if !admitted() {
+            return Some(session);
+        }
+        let announcement = session.hub_pairing.map(|pairing| {
             let hello = &session.negotiated.peer_announcement;
-            let announcement = Arc::new(PeerHubAnnouncement {
+            Arc::new(PeerHubAnnouncement {
                 hub: hello.hub.clone(),
                 detached: hello.hub_detached,
                 pairing,
-            });
-            pin_installed = announcement.own_pin(peer).is_some();
-            sessions.insert(
-                peer,
-                Installed {
-                    handle: session.handle.clone(),
-                    announcement,
-                },
-            );
-        }
+            })
+        });
+        let pin_installed = announcement
+            .as_ref()
+            .is_some_and(|item| item.own_pin(peer).is_some());
+        sessions.insert(
+            peer,
+            Installed {
+                handle: session.handle.clone(),
+                announcement,
+            },
+        );
         *active = Some(session);
         drop(sessions);
+        self.changes.send_replace(());
         if pin_installed {
             self.installed_pin.notify_one();
         }
+        None
     }
 
     pub(super) fn take(
@@ -98,7 +108,9 @@ impl HubSessions {
     ) -> Option<ActivePeerSession> {
         let mut sessions = self.sessions.lock();
         if let Ok(sessions) = &mut sessions {
-            sessions.remove(&peer);
+            if sessions.remove(&peer).is_some() {
+                self.changes.send_replace(());
+            }
         }
         active.take()
     }
@@ -124,8 +136,9 @@ impl HubSessions {
             .ok()?
             .iter()
             .find_map(|(&peer, session)| {
+                let announcement = session.announcement.as_ref()?;
                 (!session.handle.is_closed() && peer.fingerprint() == fingerprint)
-                    .then(|| (peer, Arc::clone(&session.announcement)))
+                    .then(|| (peer, Arc::clone(announcement)))
             })
     }
 
@@ -146,14 +159,34 @@ impl HubSessions {
         })
     }
 
+    /// Like `lock_current`, but guards the absence of an installed live session.
+    /// Dormancy without a session and incompletely prepared connections do not count.
+    pub(crate) fn lock_idle(&self, peer: PublicKey) -> Option<HubSessionGuard<'_>> {
+        let sessions = self.sessions.lock().ok()?;
+        if sessions
+            .get(&peer)
+            .is_some_and(|session| !session.handle.is_closed())
+        {
+            return None;
+        }
+        Some(HubSessionGuard {
+            _sessions: sessions,
+        })
+    }
+
+    pub(crate) fn changes(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
     fn usable(
         sessions: &HashMap<PublicKey, Installed>,
         peer: PublicKey,
         current_pairing: Option<i64>,
     ) -> Option<&Arc<PeerHubAnnouncement>> {
         let installed = sessions.get(&peer)?;
-        (Some(installed.announcement.pairing) == current_pairing && !installed.handle.is_closed())
-            .then_some(&installed.announcement)
+        let announcement = installed.announcement.as_ref()?;
+        (Some(announcement.pairing) == current_pairing && !installed.handle.is_closed())
+            .then_some(announcement)
     }
 }
 

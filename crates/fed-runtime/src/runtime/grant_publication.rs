@@ -22,12 +22,16 @@ impl GrantPublisher {
         let _ = self.0.set(Arc::downgrade(runtime));
     }
 
+    pub(crate) fn runtime(&self) -> Option<Arc<RendezvousRuntime>> {
+        self.0.get().and_then(std::sync::Weak::upgrade)
+    }
+
     pub(crate) async fn publish_granted_peer(
         &self,
         store: &Arc<FedStore>,
         peer: PublicKey,
     ) -> GrantPublication {
-        let runtime = self.0.get().and_then(std::sync::Weak::upgrade);
+        let runtime = self.runtime();
         let published = if let Some(runtime) = runtime.as_ref() {
             let runtime = Arc::clone(runtime);
             runtime.management_signals().notify_device_configuration();
@@ -113,6 +117,21 @@ impl GrantPublisher {
 }
 
 impl RendezvousRuntime {
+    /// Close cached admission before releasing the installed-session fence.
+    /// Normal roster reconciliation still owns removal and its notifications.
+    pub(crate) fn fence_replaced_computer(&self, peer: PublicKey) {
+        self.router.publish_roster_refusal(peer);
+        let admission = crate::lock_poison::lock(&self.peers)
+            .get(&peer)
+            .map(|entry| Arc::clone(&entry.admission));
+        if let Some(admission) = admission {
+            if let Some(mut entry) = admission.roster_entry() {
+                entry.provenance = Provenance::Local(LocalTrust::Revoked);
+                admission.withdraw_roster_entry(entry);
+            }
+        }
+    }
+
     /// Whether a runtime already exists, and whether this grant can use it.
     fn granted_peer_readiness(&self, peer: PublicKey) -> (bool, bool) {
         // A new pairing can replace one that this runtime still has, which is
