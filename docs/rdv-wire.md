@@ -1998,19 +1998,22 @@ request to the deletion routes.
 Devices that announce `computer-added-v1` through §3.5 receive a signed notice
 when a new computer is approved and again if that permission is cancelled.
 It uses the same pinned account key, signed envelope, and `server_seq` as the
-other notices. If the signature is valid but the shape isn't understood, the
-client sets the notice aside without closing the connection or acknowledging it.
+other notices. Unknown members are ignored after signature verification. A
+notice lacking required fields is set aside without closing the connection or
+acknowledging it.
 
 | `type` | Exact members, including `type` |
 |---|---|
-| `computer_added` | `{type,notice_id,server_seq,add}` |
+| `computer_added` | `{type,notice_id,server_seq,add}` (required members) |
 | `computer_added_ack` | `{type,seq,notice_id}` |
 
 `add` has `request_id`, `account`, `device_id`, `name`, `platform`, `network`,
 `state`, `approved_at_ms`, `works_at_ms`, and `approved_by: {device_id,name}`.
-`state` is `waiting`, `ready`, `joined`, `cancelled`, or `expired`. Ids and
-decimal times have the same forms as in the other approval notices. The
-service keeps the latest notice for a request until the device acknowledges it.
+`state` is `waiting`, `ready`, `joined`, `cancelled`, or `expired`. A client
+acknowledges an unknown state without acting on it, and treats an unknown
+network as `other`. Ids and decimal times have the same forms as in the other
+approval notices; `works_at_ms` can't be before `approved_at_ms`. The service
+keeps the latest notice for a request until the device acknowledges it.
 
 On connection and when it gets this notice, a computer fetches
 `GET /v1/device/statements` with its device token. The result is

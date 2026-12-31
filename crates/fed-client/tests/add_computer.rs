@@ -102,6 +102,7 @@ async fn computer_statements_reads_opaque_bundles_and_the_longer_retry() {
     let carrier = json!({
         "request_id":"01MB6QCN9D4VMZDV001MA0JXH9", "from_device_id":"a2".repeat(32),
         "statement":URL_SAFE_NO_PAD.encode(b"opaque JSON bytes"),"created_at_ms":"1798743414085",
+        "future": {"carrier_version": 2},
     });
     let mut bad = carrier.clone();
     bad["statement"] = json!("YQ==");

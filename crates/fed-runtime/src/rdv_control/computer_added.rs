@@ -101,6 +101,9 @@ pub(super) async fn on_notice(
     binding: Option<&str>,
     notice: ComputerAdded,
 ) -> Result<bool, ControlError> {
+    if notice.add.state == ComputerAddedState::Other {
+        return Ok(true);
+    }
     let Some(binding) = binding else {
         return Ok(false);
     };

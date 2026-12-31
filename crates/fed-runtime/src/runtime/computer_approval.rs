@@ -90,9 +90,16 @@ pub(crate) fn ready(
     let reason = match pairing {
         None => "pairing",
         Some(_) if !shared.transient_tombstones.allows(phone) => "pairing",
-        Some(_) if phone_allowed(shared) != Some(true) => "app_only",
-        Some((_, None)) => "no_approval_key",
-        Some((_, Some(_))) => return Ok(json!({"ready": true})),
+        Some((_, key)) => match phone_allowed(shared) {
+            Some(false) => "app_only",
+            Some(true) if key.is_none() => "no_approval_key",
+            Some(true) => return Ok(json!({"ready": true})),
+            None => {
+                return Err(StoreError::Backend(
+                    "computer approval settings are unavailable".into(),
+                ))
+            }
+        },
     };
     Ok(json!({"ready": false, "reason": reason}))
 }

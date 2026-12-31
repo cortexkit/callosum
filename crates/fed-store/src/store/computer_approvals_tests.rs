@@ -259,6 +259,14 @@ fn statements_wait_for_the_computer_in_the_list_and_a_mark_requires_a_person() {
     save(&rig, &pending, now);
     let rows = rig.store().computer_approval_state(pending.id).unwrap();
     assert_eq!(rows[0].expires_ms, now + DELAY + 7 * DAY_MS);
+    let notices = rig.store().waiting_notices().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0]["body"]
+        .as_str()
+        .or_else(|| notices[0]["title"].as_str())
+        .unwrap()
+        .ends_with(". It starts to work here in ten minutes."));
+    let waiting_notice = &notices[0];
     evaluate(&rig, now);
     assert_eq!(
         state(&rig, 2),
@@ -292,6 +300,14 @@ fn statements_wait_for_the_computer_in_the_list_and_a_mark_requires_a_person() {
     assert!(!rig.paired(peer));
     evaluate(&rig, now + DELAY);
     assert_eq!(state(&rig, 2), ApprovalState::Granted);
+    let notices = rig.store().waiting_notices().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["key"], waiting_notice["key"]);
+    assert_ne!(notices[0]["client_id"], waiting_notice["client_id"]);
+    assert!(notices[0]["title"]
+        .as_str()
+        .unwrap()
+        .contains(" works with this computer now, allowed on "));
     assert!(rig.paired(peer));
     assert_eq!(
         rig.store().introduced_computers().unwrap()[peer.as_bytes()].kind,

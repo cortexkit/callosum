@@ -589,8 +589,7 @@ fn keep_statement_notice(
     let title = if granted {
         format!("{name} works with this computer now, allowed on {allowed_by}.")
     } else {
-        let time = fed_core::time::card_time_utc(&row.effective_ms.to_string());
-        format!("{name} was added from another network by {allowed_by}. It starts to work here at {time}.")
+        format!("{name} was added from another network by {allowed_by}. It starts to work here in ten minutes.")
     };
     let id = hex::encode(row.id);
     let key = format!("computer-approval:{id}:{}", row.device.fingerprint());

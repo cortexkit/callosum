@@ -2936,9 +2936,48 @@ async fn computer_added_vectors_authenticate_and_get_receipts_without_a_statemen
     }
 
     let key = AccountSigningKeyPair::from_seed("computer-added-future-shape", [37; 32]);
+    let first: Value =
+        serde_json::from_str(vectors["frames"][0]["frame"].as_str().unwrap()).unwrap();
+    let mut extended = first["payload"].clone();
+    extended["future"] = json!(true);
+    extended["add"]["future"] = json!(["extra"]);
+    extended["add"]["approved_by"]["future"] = json!({"extra": 17});
+    extended["add"]["network"] = json!("future_network");
+    // The local delay is from the statement, not from either time here.
+    extended["add"]["works_at_ms"] = json!("1798743414086");
+    for (server_seq, ack_seq, addition) in
+        [("1000002", "5", "ready"), ("1000003", "6", "future_state")]
+    {
+        extended["server_seq"] = json!(server_seq);
+        extended["add"]["state"] = json!(addition);
+        let (raw, bytes) = signed_raw(&key, extended.clone());
+        let signed = authenticate_signed_payload(
+            &key.pin(),
+            &mut state,
+            raw,
+            &bytes,
+            false,
+            parse_strict_signed_payload,
+        )
+        .unwrap()
+        .unwrap();
+        deliver_payload(
+            &inventory.runtime,
+            &inventory.shared,
+            &mut state,
+            &mut sink,
+            signed.payload,
+        )
+        .await;
+        let ack: Value = serde_json::from_str(sink.sent.pop().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(
+            ack,
+            json!({"type":"computer_added_ack", "seq":ack_seq, "notice_id":extended["notice_id"]})
+        );
+    }
     let (raw, bytes) = signed_raw(
         &key,
-        json!({"type":"computer_added", "server_seq":"1000002", "future": {}}),
+        json!({"type":"computer_added", "server_seq":"1000004", "future": {}}),
     );
     assert!(authenticate_signed_payload(
         &key.pin(),
@@ -2950,7 +2989,7 @@ async fn computer_added_vectors_authenticate_and_get_receipts_without_a_statemen
     )
     .unwrap()
     .is_none());
-    assert_eq!(state.server_cursor.expected_next, Some(1_000_003));
+    assert_eq!(state.server_cursor.expected_next, Some(1_000_005));
 }
 
 #[test]

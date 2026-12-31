@@ -13,7 +13,6 @@ const MAX_ENCODED: usize = MAX_BYTES * 4 / 3;
 const MAX_REPLY: usize = MAX_ROWS * (MAX_ENCODED + 512);
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct CarriedStatement {
     #[serde(rename = "request_id")]
     _request_id: String,

@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 pub const COMPUTER_ADDED_CAPABILITY: &str = "computer-added-v1";
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ComputerAdded {
     pub notice_id: String,
     pub server_seq: DecimalString,
@@ -23,7 +22,6 @@ impl std::fmt::Debug for ComputerAdded {
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ComputerAddedView {
     pub request_id: String,
     pub account: String,
@@ -45,6 +43,8 @@ pub enum ComputerAddedState {
     Joined,
     Cancelled,
     Expired,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,11 +52,11 @@ pub enum ComputerAddedState {
 enum AddedNetwork {
     Same,
     SameProved,
+    #[serde(other)]
     Other,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AddedBy {
     device_id: String,
     name: String,
@@ -82,11 +82,6 @@ impl ComputerAdded {
     pub(crate) fn validate(&self) -> Result<(), MessageError> {
         validate_receipt(&self.notice_id, &self.server_seq)?;
         let add = &self.add;
-        let wait = if add.network == AddedNetwork::Other {
-            600_000
-        } else {
-            0
-        };
         if add.account.parse::<Ulid>().is_err()
             || add.request_id.parse::<Ulid>().is_err()
             || add.device_id.parse::<X25519PublicKey>().is_err()
@@ -96,11 +91,7 @@ impl ComputerAdded {
                 .parse::<X25519PublicKey>()
                 .is_err()
             || PairMetadata::new(&add.name, &add.platform, None, Vec::new()).is_err()
-            || add
-                .works_at_ms
-                .parse_u64()?
-                .checked_sub(add.approved_at_ms.parse_u64()?)
-                != Some(wait)
+            || add.works_at_ms.parse_u64()? < add.approved_at_ms.parse_u64()?
         {
             return Err(MessageError::Validation(
                 "invalid computer addition notice".into(),

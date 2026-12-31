@@ -1043,40 +1043,6 @@
       ]
     },
     {
-      "code": "computer_approval_delay_notice",
-      "as": "sentence",
-      "about": "Notice that the target computer was added by the named device from another network, and when it starts to work here.",
-      "values": [
-        {
-          "name": "at",
-          "type": "time"
-        },
-        {
-          "name": "device",
-          "type": "name"
-        },
-        {
-          "name": "target",
-          "type": "name"
-        }
-      ]
-    },
-    {
-      "code": "computer_approval_grant_notice",
-      "as": "sentence",
-      "about": "Notice that the target computer works with this computer now, allowed on the named device.",
-      "values": [
-        {
-          "name": "device",
-          "type": "name"
-        },
-        {
-          "name": "target",
-          "type": "name"
-        }
-      ]
-    },
-    {
       "code": "confirm_pairing_with_other_computer",
       "as": "sentence",
       "about": "Asked while pairing a device to another computer. Yes pairs the named device with the named target computer if the device shows the digits. Platform selects the display name of the device's operating system; key is its short fingerprint. Class says whether standard access is for a phone or desktop app, and whether sign-ins and keys need a confirmation on the target or may already be allowed there.",
