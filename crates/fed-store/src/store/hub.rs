@@ -36,36 +36,42 @@ pub fn hub_cli_chosen_fingerprint(path: &Path) -> Result<Option<String>, StoreEr
 
 /// Whether a store that isn't in use any more made its own computer the hub.
 pub fn kept_store_was_own_hub(path: &Path) -> Result<bool, StoreError> {
+    Ok(kept_store_own_hub(path)?.is_some())
+}
+
+/// The previous identity, if it served as the hub in the kept store.
+pub fn kept_store_own_hub(path: &Path) -> Result<Option<PublicKey>, StoreError> {
     let conn = pairing_cli::open_daemon_migrated_store_read_only(path)?;
     let snapshot = conn.unchecked_transaction().map_err(hub_cli_read_error)?;
     let Some(chosen) = chosen_fingerprint(&snapshot)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    let has_key = snapshot
+    let key = snapshot
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM fed_identity WHERE id = 0 AND public_key_hex IS NOT NULL)",
+            "SELECT public_key_hex FROM fed_identity WHERE id = 0",
             [],
-            |row| row.get(0),
+            |row| {
+                row.get::<_, Option<String>>(0)?
+                    .map(decode_public_key)
+                    .transpose()
+            },
         )
+        .optional()
         .map_err(hub_cli_read_error)?;
-    Ok(has_key && own_fingerprint(&snapshot).map_err(hub_cli_read_error)? == chosen)
+    Ok(key.flatten().filter(|key| key.fingerprint() == chosen))
+}
+
+fn decode_public_key(hex: String) -> rusqlite::Result<PublicKey> {
+    PublicKey::from_hex(&hex).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })
 }
 
 fn own_fingerprint(conn: &rusqlite::Connection) -> rusqlite::Result<String> {
     conn.query_row(
         "SELECT public_key_hex FROM fed_identity WHERE id = 0",
         [],
-        |row| {
-            let hex: String = row.get(0)?;
-            let key = PublicKey::from_hex(&hex).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })?;
-            Ok(key.fingerprint())
-        },
+        |row| Ok(decode_public_key(row.get(0)?)?.fingerprint()),
     )
 }
 
@@ -173,6 +179,17 @@ pub(super) fn choose_if(
     set_by: &str,
     can_write: impl FnOnce() -> rusqlite::Result<bool>,
 ) -> rusqlite::Result<bool> {
+    choose_with_pin_if(conn, old, fingerprint, set_by, None, can_write)
+}
+
+pub(super) fn choose_with_pin_if(
+    conn: &rusqlite::Connection,
+    old: Option<HubAnnouncement>,
+    fingerprint: Option<&str>,
+    set_by: &str,
+    matched_pin: Option<HubPin>,
+    can_write: impl FnOnce() -> rusqlite::Result<bool>,
+) -> rusqlite::Result<bool> {
     let stored_generation = old.as_ref().map_or(0, |hub| hub.choice.generation);
     let (floor, suppressed): (Option<u64>, bool) = conn.query_row(
         "SELECT generation_floor, outbound_suppressed FROM hub_local_state WHERE singleton = 1",
@@ -200,9 +217,10 @@ pub(super) fn choose_if(
     {
         conn.execute("DELETE FROM hub_joined", [])?;
     }
-    let pin = old
-        .filter(|hub| hub.choice.fingerprint.as_deref() == fingerprint)
-        .and_then(|hub| hub.pin);
+    let pin = matched_pin.or_else(|| {
+        old.filter(|hub| hub.choice.fingerprint.as_deref() == fingerprint)
+            .and_then(|hub| hub.pin)
+    });
     let kind = if fingerprint.is_some() {
         "computer"
     } else {
@@ -297,13 +315,31 @@ fn just_paired_by_person(
     )
 }
 
-/// A pairing can authorize only a first join or a step back from a simultaneous join.
+/// Whether the old fingerprint still names a verified paired computer here.
+fn is_paired_hub(conn: &rusqlite::Connection, fingerprint: &str) -> rusqlite::Result<bool> {
+    let mut statement =
+        conn.prepare_cached("SELECT peer_pubkey_hex FROM roster WHERE device_class = 'computer'")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let hex: String = row.get(0)?;
+        if let Ok(key) = PublicKey::from_hex(&hex) {
+            if key.fingerprint() == fingerprint && may_be_hub(conn, key)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// A pairing can authorize a first join, a step back, or a move to the same TLS hub again.
+/// A recovery uses only the target's own, non-detached announcement from its live pairing.
 pub(super) fn after_pairing_choice(
     conn: &rusqlite::Connection,
     old: Option<&HubAnnouncement>,
     own: &str,
     peer: Option<PublicKey>,
     now: u64,
+    restored_hub: Option<&HubAnnouncement>,
 ) -> rusqlite::Result<AfterPairingChoice> {
     let target = peer.map_or_else(|| own.to_owned(), |peer| peer.fingerprint());
     let Some(choice) = old.map(|hub| &hub.choice) else {
@@ -313,6 +349,21 @@ pub(super) fn after_pairing_choice(
         return Ok(AfterPairingChoice::AlreadySelected);
     }
     let covered = match peer {
+        Some(peer) if restored_hub.is_some() => {
+            let announcement = restored_hub.expect("recovery uses the target's announcement");
+            let old_pin = old.and_then(|hub| hub.pin.as_ref());
+            announcement.choice.kind == "computer"
+                && announcement.choice.fingerprint.as_deref() == Some(&target)
+                && old_pin
+                    .zip(announcement.pin.as_ref())
+                    .is_some_and(|(old, new)| old.spki_sha256 == new.spki_sha256)
+                && may_be_hub(conn, peer)?
+                && just_paired_by_person(conn, &peer.to_hex(), now)?
+                && match choice.fingerprint.as_deref() {
+                    Some(previous) if previous != own => !is_paired_hub(conn, previous)?,
+                    _ => false,
+                }
+        }
         Some(peer) => {
             let (nobody_joined, names_itself): (bool, bool) = conn.query_row(
                 "SELECT NOT EXISTS(SELECT 1 FROM hub_joined),
@@ -687,6 +738,42 @@ impl FedStore {
         self.bootstrap_self(&own.fingerprint(), Some(own))
     }
 
+    /// Replace an inherited choice of this computer's old identity at startup.
+    pub fn hub_restore_own_identity(
+        &self,
+        own: PublicKey,
+        previous: PublicKey,
+    ) -> Result<bool, StoreError> {
+        let changed = self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let own_fp = own.fingerprint();
+            let EffectiveHubChoice::Shared(old) =
+                hub_local::read_effective(&tx, || Ok(own_fp.clone()))?.choice
+            else {
+                return Ok(false);
+            };
+            if old
+                .as_ref()
+                .and_then(|hub| hub.choice.fingerprint.as_deref())
+                != Some(previous.fingerprint().as_str())
+                || own == previous
+                || (roster::roster_entry_conn(&tx, &previous.to_hex())?
+                    .is_some_and(|entry| entry.effective_verified())
+                    && !rendezvous::rdv_is_tombstoned_conn(&tx, &previous.to_hex())?)
+                || rendezvous::rdv_is_tombstoned_conn(&tx, &own.to_hex())?
+            {
+                return Ok(false);
+            }
+            choose(&tx, old, Some(&own_fp), &own_fp)?;
+            self.commit_hub_hello(tx)?;
+            Ok(true)
+        })?;
+        if changed {
+            self.management_signals.hub_changed();
+        }
+        Ok(changed)
+    }
+
     fn bootstrap_self(
         &self,
         own: &str,
@@ -751,7 +838,8 @@ impl FedStore {
     }
 
     /// Choose between this computer and one just paired with, on the strength
-    /// of the person's yes to the pairing. Only two moves are covered:
+    /// of the person's yes to the pairing. The two moves that don't need a
+    /// hub-move admission are:
     ///
     /// - `peer`: this computer still names itself, by its very first choice,
     ///   no other computer has joined it, and the other one has announced that
@@ -771,7 +859,7 @@ impl FedStore {
         let outcome = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let old = read(&tx)?;
-            let check = after_pairing_choice(&tx, old.as_ref(), own, peer, now)?;
+            let check = after_pairing_choice(&tx, old.as_ref(), own, peer, now, None)?;
             if check != AfterPairingChoice::Chosen {
                 return Ok(check);
             }

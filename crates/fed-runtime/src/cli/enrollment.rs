@@ -33,11 +33,23 @@ pub(crate) fn sign_in_account(token: &str) -> Option<String> {
         .map(|auth| auth.account_id)
 }
 
-/// What the system calls this computer.
-pub(crate) async fn host_name() -> Result<String, CliError> {
-    crate::blocking::run_blocking("enrollment hostname", default_enroll_device_name)
-        .await
-        .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?
+pub(crate) async fn enrollment_name(
+    context: &crate::secret_ops::Context,
+    explicit: Option<String>,
+) -> Result<String, CliError> {
+    if let Some(name) = explicit {
+        return Ok(name);
+    }
+    let path = context.store_path.clone();
+    let own = context.secrets.keypair().public();
+    crate::blocking::run_blocking("enrollment name", move || {
+        use cortexkit_fed_client::device_name::checked_device_name;
+        crate::store::kept_enrollment_name(&path, own)
+            .and_then(|name| checked_device_name(&name).ok())
+            .map_or_else(default_enroll_device_name, Ok)
+    })
+    .await
+    .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?
 }
 
 pub(crate) async fn start_or_poll(
@@ -62,10 +74,7 @@ pub(crate) async fn start_or_poll(
             let account = params
                 .account_token
                 .ok_or_else(|| CliError::usage("missing required --account-file"))?;
-            let device_name = match params.device_name {
-                Some(name) => name,
-                None => host_name().await?,
-            };
+            let device_name = enrollment_name(context, params.device_name).await?;
             let auth = enrollment_auth(&account, params.fake_verifier)?;
             context.secrets.clear_boot_recovery();
             client

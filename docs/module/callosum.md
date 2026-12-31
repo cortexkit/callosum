@@ -363,14 +363,17 @@ If the approval list couldn't be started over, the new identity still stays.
 Run `ck config approvers start-anew` to start the list over. You have to pair your
 devices again and allow them before they can approve here.
 
-A computer that was its own main computer stays that, without a question. If it used
-another computer as its main computer, pair the two again, then run
+A computer that was its own main computer stays that, without a question. Computers
+that used it as their main computer can find it again after you unpair its old entry
+and pair it again. If it used another computer as its main computer, pair the two again, then run
 `ck hub join <its name>`.
 
 The command names the `before-<date>` folder that keeps the old files. Once the
 computer starts, sign in with `ck account login --pair`. Pair your computers
 with `ck callosum pair --computer <name>` or your phone with
 `ck callosum pair --qr --class phone`.
+When you join the account without supplying a name, Connected Devices can reuse
+the name from the latest kept folder instead of the name from the operating system.
 
 Your account still lists this computer's old entry. Leave it there: removing it can
 sign this computer out of your account.
