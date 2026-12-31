@@ -4056,7 +4056,7 @@ whether replacement is available. Show the old name before asking if the codes
 match, and tell the person to decline if the new computer is a copy of one still
 in use. The old computer is left out of `also_pairs` while replacement is offered.
 `took_place_of` has the same shape and appears only if the committed grant ended
-that pairing. See [the v17 pairing samples](../test-vectors/computer-pairing-ops-v17-pretag/README.md).
+that pairing. See [the v17 pairing samples](../test-vectors/computer-pairing-ops-v17/README.md).
 
 `reason` is exactly one of `commit_mismatch`, `protocol` (a frame refused
 under §3.8 Strictness, including an equal nonce), `device_changed` (the grant
@@ -6192,12 +6192,17 @@ For a new cancellation, Connected Devices does the following in order:
 2. Reads `ckbus.own_hub_read {}` for `{own_hub:{hub_id,generation}}` or
    `{own_hub:null}`, and `hub.leave_preview {}` for
    `{"result":{"fleet_id":…, "hub_id":…, "installed_hub_id":…, "join_id":…}}`.
+   Agents and Projects may omit `fleet_id` when unknown; `null` isn't valid.
    An own hub ID is 64 lowercase hex characters; its generation is text or
    null. The bus can reply bare or in a `result` envelope. Its `ckbus.hub_status`
-   must report `linked: true`, `hub.id` equal to the selected remote computer's
-   stored pin and the preview's `hub_id`, and `generation` equal to the shared
-   choice's decimal generation. The preview's `installed_hub_id` must match the
-   local bus record. Without that proof, no question is asked.
+   must report `hub.id` equal to the selected remote computer's stored pin and
+   the preview's `hub_id`, and `hub.generation` equal to the shared choice's
+   decimal generation. The named hub may be unreachable (`linked: false`);
+   when a hub object is present, its ID and generation must still be valid.
+   The preview's `installed_hub_id` must match the local bus record. If the
+   selected computer has no usable pin, the bus names no hub or the wrong ID
+   or generation, or either preview ID doesn't match, the call returns
+   `hub_not_ready` without asking a question.
 3. Asks one Verify question, with the verified pairing name, if available,
    even with `/devices/confirm_hub_change` off. It requires a real yes, not a
    confirmation inferred from the Direct app on a platform without a prompt.
@@ -6205,14 +6210,16 @@ For a new cancellation, Connected Devices does the following in order:
    After the person's yes, the work continues even if the caller disconnects.
 4. Settles any earlier move again, saves the intent under a random
    32-lowercase-hex `request_key`, and sends `hub.leave_prepare` with that key
-   and the exact `join_id`, `hub_id`, `installed_hub_id` and `fleet_id` from the
-   confirmed preview. The reply must be `{"result":{"reservation_id":…, "installed_hub_id":…}}`
+   and the exact `join_id`, `hub_id`, `installed_hub_id` and, if present, `fleet_id`
+   from the confirmed preview. If `fleet_id` is absent, prepare omits it and the
+   intent stores an empty string. The reply must be `{"result":{"reservation_id":…, "installed_hub_id":…}}`
    with the same installed ID; `join_id`, `fleet_id` and `reservation_id` are
    32 lowercase hex characters. No prepare is sent without a confirmed save
    of the intent. If the save is uncertain, it re-reads the store to find out
    whether there is an intent to abort.
 5. Proves the hub facts again and compares the saved intent, choice, pairing,
-   pin and verified name (including absence) in the commit. The commit saves
+   pin and verified name (including absence) in the commit. A mismatch after
+   confirmation returns `join_report_changed`. The commit saves
    the detachment and exact reservation without changing the shared choice.
    The detached role uses the local hub generation from `own_hub_read` verbatim,
    falling back to the shared choice's decimal generation only if the local
@@ -6257,7 +6264,7 @@ failures retry only on a new registration of the program or another leave call.
 | `no_join_pending` | No remote choice or no unfinished join to cancel |
 | `hub_move_held` | An earlier change of main computer couldn't be settled or Agents and Projects still holds the change |
 | `hub_record_unreadable` | The bus couldn't read an installed own hub or has none |
-| `hub_not_ready` | Before the intent, a required program or pinned registration isn't ready or didn't answer in time, or Agents and Projects reports that the hubs aren't ready |
+| `hub_not_ready` | Before asking, the choice's pin or the bus or preview hub facts don't prove the choice; or before the intent, a required program or pinned registration isn't ready or didn't answer in time, or Agents and Projects reports that the hubs aren't ready |
 | `fed_target_unavailable` | Before the intent, a required program sent a malformed reply, refused this caller or gave an unrecognized refusal |
 | `fed_store_error` | The store couldn't be read or a write definitely failed; if an intent had been saved, its abort is complete |
 | `join_report_changed` | The confirmed join, hub, choice or verified name no longer matches or can't be proved, or the prepare reply was unusable or lost; if an intent had been saved, its abort is complete |

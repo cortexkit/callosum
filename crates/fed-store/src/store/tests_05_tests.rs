@@ -288,8 +288,9 @@
                 // with the test feature has it.
                 "confirm_pairing",
                 // A pairing by code: the window that this attempt owns, and
-                // the yes of a person here.
-                "cpair_grant_with_device",
+                // the yes of a person here. A yes that names the computer's old
+                // pairing also ends that one, in the same transaction.
+                "cpair_grant_replacing",
                 // A pairing by QR code: a claimed window and the typed words.
                 "grant_window",
                 // An introduction (fed-wire 3.12): stored as accepted for a

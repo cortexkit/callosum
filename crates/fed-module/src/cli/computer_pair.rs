@@ -334,7 +334,18 @@ pub(crate) async fn pair_computer(
                     )
                     .map_err(io)?;
                 }
-                if let Some((old, _)) = &shown {
+                if let Some((old, old_key)) = &shown {
+                    // Two entries of one computer usually have one name, too.
+                    if *old == name {
+                        let short = |key: &str| {
+                            let key: Vec<char> = key.chars().take(8).collect();
+                            key.chunks(4)
+                                .map(String::from_iter)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        };
+                        writeln!(output, "Both entries are called \"{old}\". The new one has the key {}, the earlier one {}.", short(&fingerprint), short(old_key)).map_err(io)?;
+                    }
                     writeln!(output, "\"{old}\" is already paired here and has the same computer ID. If you set that computer up again, this pairing takes its place. If it's a copy of a computer that you still use, answer that the codes don't match.").map_err(io)?;
                 }
                 replacement = shown;

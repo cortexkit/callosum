@@ -276,13 +276,23 @@ async fn preflight_cases(cases: &mut Cases) {
         ),
     ] {
         services.script(method, Ok(reply));
-        refuse(cases, name, CHANGED, run(&rig, &services, no_prompt).await);
+        refuse(
+            cases,
+            name,
+            NOT_READY,
+            run(&rig, &services, no_prompt).await,
+        );
     }
+    let status = json!({"linked":false,"state":"not_set_up","hub":null});
+    services.script("ckbus.hub_status", Ok(status.clone()));
+    let mut captured = run(&rig, &services, no_prompt).await;
+    captured["hub_status_reply"] = status;
+    refuse(cases, "hub_not_ready_before_question", NOT_READY, captured);
     rig.sql("UPDATE hub SET spki_sha256 = NULL, leaf_port = NULL");
     refuse(
         cases,
         "remote_pin_missing",
-        CHANGED,
+        NOT_READY,
         run(&rig, &services, no_prompt).await,
     );
     assert_eq!(store.hub_leave_status().unwrap(), HubLeaveStatus::None);
@@ -826,6 +836,22 @@ async fn finalization_cases(cases: &mut Cases) {
     );
 }
 
+async fn unreachable_target_case(cases: &mut Cases) {
+    let rig = joined("leave-vectors-unreachable-target");
+    publish_bus(&rig, Some(1));
+    let services = Services::new(&rig);
+    let (status, preview) = script_unreachable_target(&services);
+    services.script("ckbus.hub_status", Ok(own_linked()));
+    let mut captured = run(&rig, &services, yes).await;
+    captured["hub_status_reply"] = status;
+    captured["leave_preview_reply"] = preview;
+    assert_eq!(
+        rig.store().hub_leave_status().unwrap(),
+        HubLeaveStatus::Finalized { role_revision: 1 }
+    );
+    record_case(cases, "target_unreachable_without_fleet_id", captured, None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn hub_leave_vectors_production_matches_published_samples() {
     let mut cases = Cases::new();
@@ -834,5 +860,6 @@ async fn hub_leave_vectors_production_matches_published_samples() {
     intent_and_abort_cases(&mut cases).await;
     failed_commit_cases(&mut cases).await;
     finalization_cases(&mut cases).await;
+    unreachable_target_case(&mut cases).await;
     publish_cases("hub-leave-v1", cases);
 }
