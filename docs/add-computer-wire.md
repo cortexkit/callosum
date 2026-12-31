@@ -49,7 +49,7 @@ draft's function. `H` is SHA-512.
 |---|---|
 | `PRS` | the eight ASCII digits, or the 32 bytes |
 | `CI` | `lv_cat("ck-add-computer/v1", kind)`; `kind` is `digits` or `qr` |
-| `sid` | `H(lv_cat("ck-add-computer/v1", run))`; `run` is 32 random bytes |
+| `sid` | `H(lv_cat("ck-add-computer/v1", request, run))`; `request` is the request's id in ASCII, `run` is 32 random bytes |
 | `ADa`, `ADb` | `new`, `approver` |
 
 N computes one share for each kind, with an independent scalar for each. An encoding
@@ -73,7 +73,8 @@ it got, because the keys depend on them.
 | `m3` | P | `sealed` | 32,768 bytes |
 | `m4` | N | `sealed` | 4,096 bytes |
 
-`m0` goes to the service with the request. Another number in `v` means that one of the
+N makes the request's id itself, a canonical ULID, and `m0` goes to the service with the
+request. P gets both from the service. Another number in `v` means that one of the
 two needs an update; it isn't a wrong code.
 
 **Sealing.** `sealed` is ChaCha20-Poly1305 over the plaintext's UTF-8 bytes, with an
@@ -122,8 +123,8 @@ These forms hold here and in the statement:
 - A **pairing id** is 1 to 96 characters of `[A-Za-z0-9:._-]`. It's compared as text.
 - **Keys** are 64 lowercase hex characters. This crate checks the form only; whoever uses a
   key checks that it is a valid point.
-- A **name** is in NFC, has 1 to 64 Unicode scalar values and none of them is a control
-  character.
+- A **name** is in NFC and has 1 to 64 bytes in UTF-8, without control characters and
+  without `|`.
 
 **`m2`, the new computer:**
 
@@ -185,6 +186,7 @@ The statement is canonical JSON (RFC 8785) with exactly these members:
     {"device_key": "<64 hex>", "pairing_id": "<pairing id of the phone there>"}
   ],
   "issued_at_ms": 1798740799000,
+  "request": "01J…",
   "run": "<64 hex>",
   "v": "ck-add-computer/v1"
 }
@@ -193,13 +195,17 @@ The statement is canonical JSON (RFC 8785) with exactly these members:
 - `for` has 1 to 50 entries, in ascending order of `device_key`, without repeats. Each is one
   of the `computers` in `m3`.
 - `replaces`, 64 hex characters, is there only if `m3` has it.
+- `request` is the request's id. The new computer's row in the account's signed device list
+  has it as its `enrollment_id`, so a receiver can tell this membership from a later one.
 - Times are Unix milliseconds. `expires_at_ms` is later than
   `issued_at_ms` by 1 to 604,800,000 (seven days).
 - The phone signs the UTF-8 bytes with ECDSA P-256 and SHA-256, with the approval key that the
   receiving computer has registered for this pairing. If the computers know different keys of
   the phone, it makes one statement for each key, naming only the computers that know it.
   The signature is DER with the lower `s`, as base64url without padding.
-- It travels as `{"statement":"<the exact text>","signature":"<base64url>"}`. The phone
+- It travels as `{"statement":"<the exact text>","signature":"<base64url>"}`, always in a
+  JSON array of 1 to 4 of them, one for each key. A receiver takes the one that names it and
+  is signed with the key that it knows. The phone
   delivers it on its own session, and the service keeps it for computers that are away.
   The receiver checks the signature over the exact text before it parses it, and refuses
   a text that isn't its own canonical form. Who delivered it doesn't matter.
