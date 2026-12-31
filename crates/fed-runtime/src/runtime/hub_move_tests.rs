@@ -3064,7 +3064,9 @@ async fn hub_recovers_from_the_new_identity_hello_without_an_operation() {
             .unwrap();
         let sessions = rig.f.shared.health.hub_sessions();
         let mut slot = None;
-        assert!(sessions.install(peer, &mut slot, session, || true).is_none());
+        assert!(sessions
+            .install(peer, &mut slot, session, || true)
+            .is_none());
         let mut changes = rig.store().management_signals.subscribe_hub();
         tokio::time::timeout(SOON, rig.holds.entered.notified())
             .await
@@ -3120,7 +3122,9 @@ async fn hub_set_after_pairing_restores_a_hub_with_the_active_admission_path() {
         let session = announcing_session(&rig, remote, &pin, 1).await;
         let sessions = rig.f.shared.health.hub_sessions();
         let mut slot = None;
-        assert!(sessions.install(peer, &mut slot, session, || true).is_none());
+        assert!(sessions
+            .install(peer, &mut slot, session, || true)
+            .is_none());
         if targeted {
             rig.holds.script(persistent_hold);
         }
