@@ -1021,13 +1021,13 @@ async fn pair_computer_success_lists_the_automatic_shares() {
 #[tokio::test(start_paused = true)]
 async fn pair_computer_names_the_replacement_and_confirms_its_fingerprint_only_on_yes() {
     let fingerprint = "22".repeat(16);
-    let old = serde_json::json!({"name": "Earlier box", "fingerprint": fingerprint});
-    let warning = "\"Earlier box\" is already paired here and has the same computer ID. If you set that computer up again, this pairing takes its place. If it's a copy of a computer that you still use, answer that the codes don't match.";
-    for (state, matched, replaced) in [
-        ("code", true, true),
-        ("peer_confirmed", true, false),
-        ("code", false, false),
+    let warning = "is already paired here and has the same computer ID. If you set that computer up again, this pairing takes its place. If it's a copy of a computer that you still use, answer that the codes don't match.";
+    for (state, matched, replaced, old_name) in [
+        ("code", true, true, "Earlier box"),
+        ("peer_confirmed", true, false, "Earlier box"),
+        ("code", false, false, "Build box"),
     ] {
+        let old = serde_json::json!({"name": old_name, "fingerprint": fingerprint});
         let mut terminal = if matched {
             serde_json::json!({"state": "paired", "name": "Build box", "confirmed_with": "prompt"})
         } else {
@@ -1059,7 +1059,16 @@ async fn pair_computer_names_the_replacement_and_confirms_its_fingerprint_only_o
             matched
         );
         let output = String::from_utf8(output).unwrap();
-        assert!(output.find(warning).unwrap() < output.find("Do they match?").unwrap());
+        let warning = format!("\"{old_name}\" {warning}");
+        assert!(output.find(&warning).unwrap() < output.find("Do they match?").unwrap());
+        assert_eq!(
+            output.contains("Both entries are called \"Build box\". The new one has the key "),
+            old_name == "Build box"
+        );
+        assert_eq!(
+            output.contains(", the earlier one 2222 2222.\n"),
+            old_name == "Build box"
+        );
         assert_eq!(
             output.contains("The earlier pairing with \"Earlier box\" has ended."),
             replaced
