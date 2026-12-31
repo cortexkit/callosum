@@ -364,7 +364,8 @@ Run `ck config approvers start-anew` to start the list over. You have to pair yo
 devices again and allow them before they can approve here.
 
 A computer that was its own main computer stays that, without a question. If it used
-another computer as its main computer, it joins that one again after you pair the two.
+another computer as its main computer, pair the two again, then run
+`ck hub join <its name>`.
 
 The command names the `before-<date>` folder that keeps the old files. Once the
 computer starts, sign in with `ck account login --pair`. Pair your computers
@@ -1476,7 +1477,7 @@ even a repaired file counts only after a restart. Start with an empty one:
    unpair it first.
 5. If this is your only computer, or it was your main computer, run
    `ck callosum hub set self`. Without it, Agents and Projects can't take new projects.
-   Otherwise join your main computer again with `ck hub join`.
+   Otherwise pair it with your main computer first, then run `ck hub join <its name>`.
 
 Your account and your other devices keep working meanwhile. What you had set for each
 device, and the sharing between your computers, start again with the defaults, so look
