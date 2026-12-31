@@ -3007,6 +3007,7 @@ use fed_core::{session::exchange_hello_announcing, transport::initiate};
 #[cfg(test)]
 use session_preparation::*;
 
+pub mod computer_add;
 mod device_reads;
 pub(crate) mod device_removed;
 mod subscriptions;

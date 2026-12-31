@@ -157,6 +157,17 @@
       "about": "The account couldn't add this computer's Alfonso without approval. Sign in to Alfonso as usual."
     },
     {
+      "code": "computer_add_unfinished",
+      "group": "other",
+      "about": "This computer couldn't finish adding a computer by code. Reason is the step's short refusal or ending code.",
+      "values": [
+        {
+          "name": "reason",
+          "type": "name"
+        }
+      ]
+    },
+    {
       "code": "computer_away",
       "group": "connection",
       "about": "The computer can't be reached. Whether it's off, asleep or offline can't be known from here.",
@@ -880,6 +891,51 @@
       "code": "accept_new_account_key",
       "as": "sentence",
       "about": "Asked when the CortexKit account presents another signing key. Yes trusts that key on this computer; the warning tells the person when it is safe to do so."
+    },
+    {
+      "code": "add_computer_to_account",
+      "as": "sentence",
+      "about": "Asked before adding and pairing a computer by code. Name is the new computer. Scope says if it works with just this computer or more; others counts the additional computers when scope is more. Another network adds a ten-minute wait. Replaces names a pairing that this one ends, when replacement is yes.",
+      "values": [
+        {
+          "name": "name",
+          "type": "name"
+        },
+        {
+          "name": "network",
+          "type": "choice",
+          "options": [
+            "same",
+            "other"
+          ]
+        },
+        {
+          "name": "others",
+          "type": "count",
+          "optional": true
+        },
+        {
+          "name": "replacement",
+          "type": "choice",
+          "options": [
+            "no",
+            "yes"
+          ]
+        },
+        {
+          "name": "replaces",
+          "type": "name",
+          "optional": true
+        },
+        {
+          "name": "scope",
+          "type": "choice",
+          "options": [
+            "this_only",
+            "more"
+          ]
+        }
+      ]
     },
     {
       "code": "allow_alfonso_to_answer_approvals",

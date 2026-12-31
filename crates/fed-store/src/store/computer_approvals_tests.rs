@@ -83,6 +83,59 @@ fn state(rig: &Rig, id: u8) -> ApprovalState {
     rig.store().computer_approval_state([id; 16]).unwrap()[0].state
 }
 
+#[test]
+fn computer_add_introduces_only_the_reviewed_pairing_after_the_ten_minutes() {
+    let new = key(0x44);
+    let named = key(0x22);
+    let not_named = key(0x33);
+    let rig = Rig::new(&[new, named, not_named]);
+    list(
+        &rig,
+        &[
+            (new, "macos", REQUEST),
+            (named, "macos", LATER),
+            (not_named, "macos", LATER),
+        ],
+    );
+    let generation = rig.pair_by_code(named, &machine(0x22), PairingAllows::default());
+    rig.pair_by_code(not_named, &machine(0x33), PairingAllows::default());
+    let selected = [(named, generation)];
+    let now = now_unix_ms();
+    let mut pending = approval(&rig, 1, new, 0x44);
+    pending.effective_after_ms = DELAY;
+    assert!(matches!(save(&rig, &pending, now), SaveApproval::Stored(_)));
+    evaluate(&rig, now + DELAY - 1);
+    let made = || {
+        rig.store()
+            .introductions_made(now + DELAY)
+            .unwrap()
+            .into_iter()
+            .filter(|made| made.left.key == new || made.right.key == new)
+            .collect::<Vec<_>>()
+    };
+    assert!(!rig
+        .store()
+        .computer_add_introduce(pending.id, new, &selected, now + DELAY - 1)
+        .unwrap());
+    assert!(made().is_empty());
+    evaluate(&rig, now + DELAY);
+    assert!(
+        made().is_empty(),
+        "the evaluator must not run the pairing-by-code fanout"
+    );
+    assert_eq!(state(&rig, 1), ApprovalState::Granted);
+    for _ in 0..2 {
+        assert!(rig
+            .store()
+            .computer_add_introduce(pending.id, new, &selected, now + DELAY)
+            .unwrap());
+        let made = made();
+        assert_eq!(made.len(), 1);
+        assert!([made[0].left.key, made[0].right.key].contains(&named));
+        assert!(![made[0].left.key, made[0].right.key].contains(&not_named));
+    }
+}
+
 fn reopen(rig: &mut Rig) {
     // The store refuses to open a live database twice. Drop the old handle first.
     let placeholder = crate::fixture::Fixture::new();

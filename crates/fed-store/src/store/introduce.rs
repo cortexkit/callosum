@@ -513,6 +513,58 @@ pub(super) fn received_device_paired_tx(
 }
 
 impl FedStore {
+    /// Introduce a computer only after the exchange's own grant, and only to the
+    /// exact pairings that were reviewed. Do not start a new introduction on retry.
+    pub fn computer_add_introduce(
+        &self,
+        approval: [u8; 16],
+        new: PublicKey,
+        confirmed: &[(PublicKey, u64)],
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        let (granted, changed) = with_maybe_write_transaction(self, |tx| {
+            let granted: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM computer_approvals WHERE approval_id = ?1
+                 AND device_key = ?2 AND source = 'exchange_approver' AND state = 'granted'
+                 AND account_binding = ?3)",
+                rusqlite::params![
+                    hex::encode(approval),
+                    new.to_hex(),
+                    super::enrollment::account_binding(tx)?
+                ],
+                |row| row.get(0),
+            )?;
+            let Some(left) =
+                working_computer(tx, new)?.filter(|left| granted && left.machine_id.is_some())
+            else {
+                return Ok(((false, false), false));
+            };
+            if tx.execute(
+                "INSERT OR IGNORE INTO computer_add_introduced (approval_id) VALUES (?1)",
+                [hex::encode(approval)],
+            )? == 0
+            {
+                return Ok(((true, false), false));
+            }
+            let mut changed = false;
+            for &(key, generation) in confirmed {
+                let Some(right) = working_computer(tx, key)? else {
+                    continue;
+                };
+                if key == new || right.generation != generation || right.machine_id.is_none() {
+                    continue;
+                }
+                changed |=
+                    make_tx(tx, (new, left.generation), (key, generation), true, now)?.is_some();
+            }
+            Ok(((true, changed), true))
+        })?;
+        if changed {
+            self.management_signals.introductions_changed();
+        }
+        Ok(granted)
+    }
+
     /// The computers that a pairing by code with `new` introduces it to, with
     /// the names they have here.
     pub fn introduction_others(

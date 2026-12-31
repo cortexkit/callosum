@@ -1037,6 +1037,19 @@ fn audit_grant_tx(
     Ok(())
 }
 
+pub(super) fn cancel_add_request_tx(
+    tx: &rusqlite::Transaction<'_>,
+    request: &str,
+    binding: &str,
+    now: u64,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE computer_approvals SET state = 'refused', reason = 'cancelled', ended_ms = ?3
+         WHERE request = ?1 AND account_binding = ?2 AND state = 'waiting'",
+        rusqlite::params![request, binding, sql_integer(now)?],
+    )
+}
+
 impl FedStore {
     /// An eligible pairing and its current person-approval key, if registered.
     pub fn computer_approval_statement_key(
@@ -1220,11 +1233,7 @@ impl FedStore {
             if super::enrollment::account_binding(tx)?.as_deref() != Some(account_binding) {
                 return Ok((0, false));
             }
-            let changed = tx.execute(
-                "UPDATE computer_approvals SET state = 'refused', reason = 'cancelled', ended_ms = ?3
-                 WHERE account_binding = ?1 AND request = ?2 AND state = 'waiting'",
-                rusqlite::params![account_binding, request, sql_integer(clock())?],
-            )?;
+            let changed = cancel_add_request_tx(tx, request, account_binding, clock())?;
             Ok((changed, changed != 0))
         })?;
         if changed != 0 {

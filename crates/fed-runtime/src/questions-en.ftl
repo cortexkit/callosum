@@ -94,6 +94,19 @@ give_group_operation = Give the "{ $group }" group { $grant ->
     }
     }.
 introduce_two_computers = Pair "{ $left }" and "{ $right }" with each other? This computer then vouches for each of them. They share like computers you pair by hand.
+add_computer_to_account = Add "{ $name }"? It can use your sign-ins and keys, and works with this computer{ $scope ->
+        [more] { $others ->
+            [one] { " " }and one other
+           *[other] { " " }and { $others } others
+        }
+       *[this_only] { "" }
+    }.{ $network ->
+        [other] { " " }It isn't on your network, so it starts in ten minutes.
+       *[same] { "" }
+    }{ $replacement ->
+        [yes] { " " }It replaces "{ $replaces }".
+       *[no] { "" }
+    }
 join_computer_to_account = Let the computer "{ $device }" ({ $platform }) join your account and connect to your other devices?
 join_device_to_account = Let "{ $device }" ({ $platform }) join your account?
 keep_account_device = { $request ->

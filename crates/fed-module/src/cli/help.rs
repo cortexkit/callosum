@@ -144,6 +144,12 @@ website.
   --account-key-id <key-label>     Use this label for the account signing key.
   --account-key-pubkey <hex>       Use this account signing public key in hexadecimal."),
         ("withdraw", _) => ("withdraw", "\n\nWithdraw this computer's pending enrollment. Connected Devices must be running."),
+        ("computer-add", "open") => ("computer-add open", "\n\nRead {\"code\": \"…\"} on standard input and prepare the approval question. Never put the code on the command line."),
+        ("computer-add", "confirm") => ("computer-add confirm", "\n\nRead the reviewed request, network and computer fingerprints on standard input and ask once to approve adding it."),
+        ("computer-add", "decline") => ("computer-add decline", "\n\nRead {\"request\": \"…\"} on standard input and decline an open question."),
+        ("computer-add", "read") => ("computer-add read", "\n\nRead {} on standard input and print the additions this computer knows about."),
+        ("computer-add", "take-back") => ("computer-add take-back", "\n\nRead {\"request\": \"…\"} on standard input and take back the approval before the other computer joins."),
+        ("computer-add", _) => ("computer-add", " <open|confirm|decline|read|take-back>\n\nAdd a computer from this one. Commands take JSON on standard input and print JSON on standard output. Exit 3 means refused; 4 means unavailable."),
         ("join", "material") => ("join material", "\n\nRead {\"machine_key_id\"} as JSON on standard input, then stage and print this computer's\npublic keys, platform, sealing key and capabilities for ck account, before it opens the\nsign-in page. Prints one JSON object."),
         ("join", "proofs") => ("join proofs", "\n\nRead a computer join challenge as JSON on standard input and print this computer's two\npossession proofs. Signs only over this computer's own keys and staged material, and only\nbeside the account machine key the material was staged for."),
         ("join", "adopt") => ("join adopt", "\n\nRead a registered computer join as JSON on standard input and save this computer's half\nas its pending enrollment. Accepts only a join its proofs were made for."),
@@ -473,6 +479,7 @@ Everyday commands:
 More commands:
   add-peer      Record an unverified device by public key without granting access.
   audit         Show the latest records of device calls.
+  computer-add  Add another computer to your account by code.
   enroll        Add this computer to your account from saved sign-in files.
   fingerprint   Show this computer's fingerprint.
   join          Used by ck account when it adds this computer to your account.

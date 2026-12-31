@@ -184,7 +184,10 @@ fn runtime() -> Result<tokio::runtime::Runtime, subc_protocol::ErrorBody> {
         .map_err(|error| subc_protocol::ErrorBody::new("fed_target_unavailable", error.to_string()))
 }
 
-fn request_management(method: &str, params: Value) -> Result<Value, subc_protocol::ErrorBody> {
+pub(super) fn request_management(
+    method: &str,
+    params: Value,
+) -> Result<Value, subc_protocol::ErrorBody> {
     runtime()?.block_on(async {
         let consumer = subc_client_rs::SubcConsumer::connect_default(
             subc_client_rs::ConsumerOptions::default(),
@@ -204,7 +207,7 @@ fn request_management(method: &str, params: Value) -> Result<Value, subc_protoco
     })
 }
 
-fn read_input(input: impl Read) -> Result<Value, String> {
+pub(super) fn read_input(input: impl Read) -> Result<Value, String> {
     let mut bytes = Vec::new();
     input
         .take(MAX_INPUT_BYTES + 1)
@@ -226,13 +229,21 @@ fn finish(
     reply: Result<Value, subc_protocol::ErrorBody>,
     output: &mut impl Write,
 ) -> Result<(), CliError> {
+    finish_with(reply, output, |body| join_step_exit_for(&body.code))
+}
+
+pub(super) fn finish_with(
+    reply: Result<Value, subc_protocol::ErrorBody>,
+    output: &mut impl Write,
+    exit_for: impl FnOnce(&subc_protocol::ErrorBody) -> u8,
+) -> Result<(), CliError> {
     let write_failed = |error: std::io::Error| CliError::new(EXIT_UNAVAILABLE, error.to_string());
     match reply {
         Ok(value) => writeln!(output, "{value}")
             .and_then(|_| output.flush())
             .map_err(write_failed),
         Err(body) => {
-            let exit = join_step_exit_for(&body.code);
+            let exit = exit_for(&body);
             let mut error = json!({"code": body.code, "message": body.message});
             if let Some(detail) = &body.detail {
                 error["detail"] = detail.clone();

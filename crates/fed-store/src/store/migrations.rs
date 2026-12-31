@@ -2903,6 +2903,32 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             CREATE TABLE new_computer_guesses (used_ms INTEGER NOT NULL);
         ",
     },
+    Migration {
+        version: COMPUTER_ADD_SCHEMA,
+        statements: "
+            CREATE TABLE computer_add_runs (
+                run BLOB NOT NULL PRIMARY KEY CHECK (length(run) = 32),
+                tried_ms INTEGER NOT NULL,
+                answered INTEGER NOT NULL DEFAULT 0 CHECK (answered IN (0, 1))
+            ) WITHOUT ROWID;
+            CREATE INDEX computer_add_unanswered ON computer_add_runs(tried_ms)
+                WHERE answered = 0;
+            CREATE TABLE computer_add_journal (
+                request TEXT NOT NULL PRIMARY KEY,
+                account_binding TEXT NOT NULL,
+                opened_ms INTEGER NOT NULL,
+                ended_ms INTEGER,
+                row BLOB NOT NULL,
+                approval_body BLOB
+            ) WITHOUT ROWID;
+            CREATE INDEX computer_add_journal_account ON computer_add_journal(account_binding, opened_ms);
+            CREATE INDEX computer_add_journal_end ON computer_add_journal(ended_ms)
+                WHERE ended_ms IS NOT NULL;
+            CREATE TABLE computer_add_introduced (
+                approval_id TEXT NOT NULL PRIMARY KEY CHECK (length(approval_id) = 32)
+            ) WITHOUT ROWID;
+        ",
+    },
 ];
 
 /// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store
@@ -2954,6 +2980,10 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
     HarmlessStep {
         version: NEW_COMPUTER_JOIN_SCHEMA,
         because: "Older programs have no codes for adding this computer, so they need neither the count of guesses nor the request's details, and they ignore the approvals. Nothing here grants trust by itself.",
+    },
+    HarmlessStep {
+        version: COMPUTER_ADD_SCHEMA,
+        because: "Older programs ignore the additions of this computer and neither start nor finish one. A newer program picks an unfinished one up again and asks the account service how it ended. The tables grant no trust.",
     },
 ];
 

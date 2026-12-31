@@ -83,6 +83,11 @@ define_causes! {
         "Connected Devices couldn't check its own state, so nothing is known about it.";
     check_unfinished() => OTHER,
         "A check of Connected Devices' data couldn't be done this time. Nothing is known to be wrong.";
+    computer_add_unfinished(reason: &str) => OTHER,
+        "This computer couldn't finish adding a computer by code. Reason is the step's short refusal or ending code.",
+        [StaticValueSpec::new("reason", ValueType::Name)], |cause| {
+            cause.with_value("reason", Value::name(reason))
+        };
     code_expired() => INPUT,
         "The pairing code is too old, or a newer one has replaced it.";
     code_not_from_account() => NOT_FOUND,

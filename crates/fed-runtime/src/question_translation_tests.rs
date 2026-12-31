@@ -93,6 +93,7 @@ fn question_phrases_render_the_same_english() {
         );
     }
     for code in [
+        "add_computer_to_account",
         "allow_device_actions",
         "allow_device_sign_ins_and_keys",
         "allow_named_computer_to_add_devices",
@@ -190,6 +191,7 @@ fn question_samples(name: &str) -> Vec<Question> {
     cases.extend(remote::confirmer::question_samples(name));
     cases.extend(remote::introduce::question_samples(name));
     cases.extend(runtime::device_access::question_samples(name));
+    cases.extend(runtime::computer_add::question_samples(name));
     cases
 }
 
