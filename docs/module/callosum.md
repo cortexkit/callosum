@@ -352,8 +352,16 @@ data back if you have it. Connected Devices then starts by itself. If you don't
 have it, choose **Start as a new computer** in Alfonso or run
 `ck callosum start-anew` on this computer. If the vault has no identity item,
 Connected Devices asks whether it's you, in the terminal if you're on a server
-without a screen. If the vault still has an identity item, the vault asks before
-putting it aside. This computer gets a new identity; you have to pair your devices again.
+without a screen. In CortexKit 0.25.69 and later, that one yes gives this computer
+a new identity and starts its approval list over. If the vault still has an identity
+item, the vault asks before putting it aside. The approval list can then need a
+separate yes. On a server without a screen, the command can put the vault item
+aside with a yes in the terminal and then ask the combined question. Older
+CortexKit versions don't combine the identity and approval-list questions.
+
+If the approval list couldn't be started over, the new identity still stays.
+Run `ck config approvers start-anew` to start the list over. You have to pair your
+devices again and allow them before they can approve here.
 
 The command names the `before-<date>` folder that keeps the old files. Once the
 computer starts, sign in with `ck account login --pair`. Pair your computers

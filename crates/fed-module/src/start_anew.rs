@@ -602,7 +602,9 @@ impl Gate {
     ) -> HandlerOutcome {
         self.serve_request(caller, value, handle, ctx.cancelled(), || async {
             let handle = handle.ok_or(OperatorConfirmError::OperationInvalid)?;
-            let question = start_anew_question().operation(fed_module::START_ANEW_OPERATION);
+            let question = start_anew_question()
+                .operation(fed_module::START_ANEW_OPERATION)
+                .start_approver_list_anew();
             handle
                 .ask_operator(question, &ctx.route_handle())
                 .await

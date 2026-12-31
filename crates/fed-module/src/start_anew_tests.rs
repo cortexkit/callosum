@@ -723,6 +723,7 @@ async fn start_anew_dispatch_checks_direct_and_blocks_all_other_operations() {
             (direct.channel, direct.epoch)
         );
         assert_eq!(question.operation.as_deref(), Some(op));
+        assert!(question.approver_list.is_none());
         assert_eq!(
             question.summary,
             "Give this computer a new identity in Connected Devices? Every pairing on it ends."
@@ -737,6 +738,119 @@ async fn start_anew_dispatch_checks_direct_and_blocks_all_other_operations() {
     }
     state.registration_teardown.finished.cancel();
     module.shutdown().await;
+}
+
+#[tokio::test]
+async fn start_anew_sends_the_approver_list_member_only_for_its_question_on_a_capable_service() {
+    use fed_runtime::subc::scripted_daemon::{register_module, reply};
+    use serde_json::json;
+    use subc_protocol::approver::LIST_START_ANEW_V1;
+    use subc_transport::{read_frame, write_frame};
+    use tokio::net::TcpStream;
+
+    async fn read(stream: &mut TcpStream) -> Frame {
+        timeout(HANG_GUARD, read_frame(stream))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+
+    const CHANNEL: u16 = 8;
+    const EPOCH: u32 = 3;
+    async fn request(stream: &mut TcpStream, corr: u64, body: Vec<u8>) -> Frame {
+        write_frame(
+            stream,
+            &reply(FrameType::Request, CHANNEL, EPOCH, corr, body),
+        )
+        .await
+        .unwrap();
+        let ask = read(stream).await;
+        assert_eq!((ask.header.ty, ask.header.channel), (FrameType::Request, 0));
+        ask
+    }
+    async fn answer(stream: &mut TcpStream, ask: Frame) -> Frame {
+        let yes = serde_json::to_vec(&json!({"op":"operator.confirm", "outcome":"confirmed",
+            "answered_at":"this_computer", "interactive":true}))
+        .unwrap();
+        write_frame(
+            stream,
+            &reply(FrameType::Response, 0, 0, ask.header.corr, yes),
+        )
+        .await
+        .unwrap();
+        let result = read(stream).await;
+        assert_eq!(result.header.ty, FrameType::Response);
+        result
+    }
+
+    let f = Fixture::new();
+    let handler = crate::tests::test_handler();
+    let state = handler.state.clone();
+    let (handle, serve, mut stream) = register_module(
+        &f.dir,
+        handler,
+        &["operator.confirm"],
+        &[LIST_START_ANEW_V1],
+    )
+    .await;
+    assert!(handle.supports_approver_list_start_anew());
+    assert!(state.module_handle.set(handle).is_ok());
+    let task = tokio::spawn(serve);
+    let bind = json!({
+        "op": "route.bind", "route_channel": CHANNEL, "epoch": EPOCH,
+        "target": {"kind": "management_surface", "module_id": "callosum"},
+        "identity": BindIdentity::new("test", "test"), "principal": Principal::Direct,
+    });
+    write_frame(
+        &mut stream,
+        &reply(
+            FrameType::Request,
+            0,
+            0,
+            1,
+            serde_json::to_vec(&bind).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read(&mut stream).await.header.ty, FrameType::Response);
+
+    let store = f.plant_old_store();
+    crate::replacement_vectors_tests::seed_row(&store, Some("Studio"), 1_798_286_400_000);
+    let id = store.replacement().unwrap().unwrap().id;
+    *state.store.lock().unwrap() = Some(store.clone());
+    let other_operation = fed_module::REPLACEMENT_KEEP_OPERATION;
+    let keep = json!({"method": other_operation, "params": {"id": id}});
+    let ask = request(&mut stream, 2, serde_json::to_vec(&keep).unwrap()).await;
+    let body: serde_json::Value = serde_json::from_slice(&ask.body).unwrap();
+    assert_eq!(body["op"], "operator.confirm");
+    assert_eq!(body["operation"], other_operation);
+    assert!(body.get("approver_list").is_none());
+    answer(&mut stream, ask).await;
+
+    *state.store.lock().unwrap() = None;
+    *state.start_anew.target.lock().unwrap() = Some(Arc::new(f.target(store)));
+    let op = fed_module::START_ANEW_OPERATION;
+    let ask = request(&mut stream, 3, request_body(op)).await;
+    let body: serde_json::Value = serde_json::from_slice(&ask.body).unwrap();
+    assert_eq!(body["op"], "operator.confirm");
+    assert_eq!(body["operation"], op);
+    assert_eq!(body["approver_list"], "start_anew");
+    let summary = body["summary"].as_str().unwrap();
+    let note = "Your devices can't approve here until you allow them again.";
+    let punctuation = usize::from(!summary.ends_with('.'));
+    assert!(summary.chars().count() + punctuation + 1 + note.chars().count() <= 200);
+    let result = answer(&mut stream, ask).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&result.body).unwrap()["state"],
+        "starting_anew"
+    );
+    state.registration_teardown.finished.cancel();
+    write_frame(&mut stream, &reply(FrameType::Goodbye, 0, 0, 0, Vec::new()))
+        .await
+        .unwrap();
+    timeout(HANG_GUARD, task).await.unwrap().unwrap().unwrap();
 }
 
 #[tokio::test]

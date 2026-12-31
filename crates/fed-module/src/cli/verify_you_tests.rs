@@ -158,6 +158,7 @@ const CONFIRMING: &[(&str, &str)] = &[
     ),
     ("keep-as-new", crate::REPLACEMENT_KEEP_OPERATION),
     ("start-anew", crate::START_ANEW_OPERATION),
+    ("start-anew", subc_control::approver::START_ANEW),
     ("share studio aft/tools on", crate::SHARING_SET_OPERATION),
     ("hub set studio", crate::HUB_SET_OPERATION),
     ("hub clear", crate::HUB_SET_OPERATION),
