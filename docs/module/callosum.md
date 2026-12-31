@@ -457,10 +457,12 @@ computer that the notice names at the end.
   them, unpair the phone on that computer, too.
 - **Remove a device from your account.** If you're removing your main computer,
   run `ck hub move <a computer that stays>` first. A computer has two keys in
-  your account, and neither leaves with the other: its account key, and the key
-  of Connected Devices. Phones and Alfonso have only the key of Connected Devices.
-  For a computer, take out the account key first: run `ck account devices list`,
-  then `ck account devices remove <key ID>`.
+  your account: its account key, and the key of Connected Devices. Usually both leave
+  together. Phones and Alfonso have only the key of Connected Devices. If you removed
+  a computer that is gone for good, look at `ck account devices list` afterwards: if
+  its account key is still there, run `ck account devices remove <key ID>`. Keep the
+  key of a computer that you still use, for example after it started as a new
+  computer: without that key it is signed out.
 
   For every device, run `ck callosum devices list` to see the devices in your
   account, as this computer last heard. Then run `ck
