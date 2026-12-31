@@ -1326,6 +1326,128 @@
       ]
     },
     {
+      "code": "pair_computer_replacing",
+      "as": "sentence",
+      "about": "Asked before pairing with target and ending the pairing with old. Key is the target's short fingerprint and digits must match. Access says what else the pairing allows; answers says whether Alfonso can answer confirmations on the target. Introduces says whether the question includes pairing with the person's other computers; others is their count.",
+      "values": [
+        {
+          "name": "access",
+          "type": "choice",
+          "options": [
+            "pair_only",
+            "add_devices",
+            "add_computers",
+            "alfonso"
+          ]
+        },
+        {
+          "name": "answers",
+          "type": "choice",
+          "options": [
+            "no",
+            "yes"
+          ],
+          "optional": true
+        },
+        {
+          "name": "digits",
+          "type": "name"
+        },
+        {
+          "name": "introduces",
+          "type": "choice",
+          "options": [
+            "none",
+            "some"
+          ]
+        },
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "old",
+          "type": "name"
+        },
+        {
+          "name": "others",
+          "type": "count",
+          "optional": true
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "pair_computer_replacing_and_add_devices_and_computers",
+      "as": "sentence",
+      "about": "Asked before pairing with target and ending the pairing with old. Yes also lets the target add computers that share like it, and phones and Alfonso to use sign-ins and keys and confirm here. Key is the target's short fingerprint and digits must match.",
+      "values": [
+        {
+          "name": "digits",
+          "type": "name"
+        },
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "old",
+          "type": "name"
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "pair_computer_replacing_with_alfonso_and_add_computers",
+      "as": "sentence",
+      "about": "Asked before pairing with target and ending the pairing with old. Yes also lets Alfonso use the target and lets the target add computers here sharing like it. Answers says whether Alfonso can answer its confirmations. Key is the target's short fingerprint and digits must match. Introduces says whether the question includes pairing with the person's other computers; others is their count.",
+      "values": [
+        {
+          "name": "answers",
+          "type": "choice",
+          "options": [
+            "no",
+            "yes"
+          ]
+        },
+        {
+          "name": "digits",
+          "type": "name"
+        },
+        {
+          "name": "introduces",
+          "type": "choice",
+          "options": [
+            "none",
+            "some"
+          ]
+        },
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "old",
+          "type": "name"
+        },
+        {
+          "name": "others",
+          "type": "count",
+          "optional": true
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
       "code": "pair_device_with_computers",
       "as": "sentence",
       "about": "Asked before pairing a phone or desktop app to multiple computers. Yes gives the named device standard access. Class says phone or desktop app, key is its short fingerprint, and targets says whether any computers are available. The question mentions sign-ins and keys only if it lists computers. Computers is the ready comma-separated list with quotes and short keys to distinguish duplicate names.",

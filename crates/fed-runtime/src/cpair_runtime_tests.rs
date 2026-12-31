@@ -1337,7 +1337,8 @@ async fn two_computers_pair_end_to_end_over_loopback() {
             computer.wait_status(id, WatchState::is_terminal).await,
             WatchState::Paired {
                 name: name.into(),
-                confirmed_with: "prompt".into()
+                confirmed_with: "prompt".into(),
+                took_place_of: None,
             }
         );
     }
@@ -2383,14 +2384,16 @@ async fn an_unsupported_platform_pairs_with_the_typed_answer() {
         a.wait_status(id_a, WatchState::is_terminal).await,
         WatchState::Paired {
             name: "Computer B".into(),
-            confirmed_with: "typed".into()
+            confirmed_with: "typed".into(),
+            took_place_of: None,
         }
     );
     assert_eq!(
         b.wait_status(id_b, WatchState::is_terminal).await,
         WatchState::Paired {
             name: "Computer A".into(),
-            confirmed_with: "prompt".into()
+            confirmed_with: "prompt".into(),
+            took_place_of: None,
         }
     );
     assert_eq!(
@@ -3081,6 +3084,75 @@ async fn a_computer_with_a_new_key_names_its_old_device_and_pairs_once_that_is_g
     );
     crate::cli::unpair::unpair(&a2.store_path, &b.key().fingerprint()).unwrap();
     pair_computers(&a2, &b).await;
+}
+
+#[tokio::test]
+async fn cpair_replacement_rechecks_a_session_that_arrives_after_the_question() {
+    let (a, b) = pair().await;
+    pair_computers(&a, &b).await;
+    let new = std::iter::from_fn(|| Some(DeviceKeypair::generate().unwrap()))
+        .find(|key| key.public().as_bytes() < b.key().as_bytes())
+        .unwrap();
+    let a2 = Computer::new(new, &[(b.key(), "Computer B")], 0xaa).await;
+    b.observe_account(&[(a2.key(), "Computer A again", "linux")])
+        .await;
+    for late_session in [true, false] {
+        let (id_a, id_b) = to_code(&a2, &b).await;
+        let notice = b.hub.watch_notice(id_b, &b.status(id_b)).await;
+        let notice: serde_json::Value = serde_json::from_slice(&notice).unwrap();
+        assert_eq!(
+            notice["takes_place_of"]["fingerprint"],
+            a.key().fingerprint()
+        );
+        let answer = crate::computer_pairing::confirm(
+            Some(&b.hub),
+            Some(&direct()),
+            &serde_json::json!({"method": "callosum.pairing_computer_confirm", "params": {
+                "window_id": id_b, "match": true, "take_place_of": a.key().fingerprint(),
+            }}),
+            None,
+            |question| {
+                assert!(question
+                    .english()
+                    .contains("and end the pairing with \"Computer A\"?"));
+                async { Ok(()) }
+            },
+            std::future::pending(),
+        )
+        .await;
+        assert!(matches!(
+            answer,
+            subc_client_rs::HandlerOutcome::Response(_)
+        ));
+        let disconnect = if late_session {
+            Some(crate::runtime::tests::install_pairing_sample_session(&b.runtime, a.key()).await)
+        } else {
+            None
+        };
+        assert!(matches!(
+            confirm(&a2, id_a, true).await,
+            subc_client_rs::HandlerOutcome::Response(_)
+        ));
+        let ended = b.wait_status(id_b, WatchState::is_terminal).await;
+        a2.wait_status(id_a, WatchState::is_terminal).await;
+        if let Some(disconnect) = disconnect {
+            assert!(
+                matches!(ended, WatchState::Failed { ref reason, .. } if reason == crate::store::MACHINE_ALREADY_PAIRED)
+            );
+            assert!(b.roster(a.key()).is_some());
+            assert!(b.roster(a2.key()).is_none());
+            disconnect.await;
+            if a2.roster(b.key()).is_some() {
+                crate::cli::unpair::unpair(&a2.store_path, &b.key().fingerprint()).unwrap();
+            }
+        } else {
+            assert!(
+                matches!(ended, WatchState::Paired { took_place_of: Some(old), .. } if old.fingerprint == a.key().fingerprint())
+            );
+            assert!(b.roster(a.key()).is_none());
+            assert!(b.roster(a2.key()).is_some());
+        }
+    }
 }
 
 /// A copy of this computer has its machine id. Neither of the two may save the other, because it

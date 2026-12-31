@@ -169,7 +169,9 @@ async fn leave_state_cases(op: &str, cases: &mut Cases) {
         ),
     ] {
         let session = announcing_session_with(&rig, remote.clone(), &announcement).await;
-        sessions.install(peer, &mut slot, session);
+        assert!(sessions
+            .install(peer, &mut slot, session, || true)
+            .is_none());
         refused(
             cases,
             name,
@@ -185,7 +187,9 @@ async fn leave_state_cases(op: &str, cases: &mut Cases) {
         None,
     ] {
         let session = announcing_session_with(&rig, remote.clone(), &good).await;
-        sessions.install(peer, &mut slot, session);
+        assert!(sessions
+            .install(peer, &mut slot, session, || true)
+            .is_none());
         let next = match new_announcement {
             Some(next) => Some(announcing_session_with(&rig, remote.clone(), &next).await),
             None => None,
@@ -202,7 +206,7 @@ async fn leave_state_cases(op: &str, cases: &mut Cases) {
             selection(&rig, op, to_peer(&rig, op), true, || {
                 sessions.take(peer, &mut slot).unwrap().task.abort();
                 if let Some(next) = next {
-                    sessions.install(peer, &mut slot, next);
+                    assert!(sessions.install(peer, &mut slot, next, || true).is_none());
                 }
             }),
         )
@@ -212,7 +216,9 @@ async fn leave_state_cases(op: &str, cases: &mut Cases) {
         }
     }
     let session = announcing_session_with(&rig, remote, &good).await;
-    sessions.install(peer, &mut slot, session);
+    assert!(sessions
+        .install(peer, &mut slot, session, || true)
+        .is_none());
     rig.holds.script(persistent_hold);
     record_case(
         cases,

@@ -127,6 +127,36 @@ pair_computer = { $access ->
     [alfonso] Only if both computers show the code { $digits }.
    *[add_devices] Only if both show { $digits }.
     }
+pair_computer_replacing = { $access ->
+    [add_devices] Pair this computer with "{ $target }" (key { $key }) instead of "{ $old }"? It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here.
+    [add_computers] Pair this computer with "{ $target }" (key { $key }) and end the pairing with "{ $old }"? It may then add other computers here. They share like one you pair by hand.
+    [alfonso] Pair this computer and Alfonso with "{ $target }" (key { $key }) instead of "{ $old }"? Alfonso can then use it{ $answers ->
+        [yes] { " " }and answer its confirmations
+       *[no] { "" }
+    }.
+   *[pair_only] Pair this computer with "{ $target }" (key { $key }) and end the pairing with "{ $old }"?
+    } { $introduces ->
+    [some] { $others ->
+        [one] "{ $target }" is then also paired with your other computer.
+       *[other] "{ $target }" is then also paired with your { $others } other computers.
+    }{ " " }
+   *[none] { "" }
+    }{ $access ->
+    [pair_only] Only if both computers show the code { $digits }.
+    [alfonso] Only if both computers show the code { $digits }.
+   *[add_devices] Only if both show { $digits }.
+    }
+pair_computer_replacing_and_add_devices_and_computers = Pair with "{ $target }" (key { $key }) instead of "{ $old }"? It may add computers that share like it, and phones and Alfonso to use sign-ins and keys and confirm here. Only if both show { $digits }.
+pair_computer_replacing_with_alfonso_and_add_computers = Pair with "{ $target }" (key { $key }) instead of "{ $old }"? Alfonso can use it{ $answers ->
+    [yes] { " " }and answer its confirmations
+   *[no] { "" }
+    }. It may add computers here sharing like it. { $introduces ->
+    [some] { $others ->
+        [one] "{ $target }" is then also paired with your other computer.
+       *[other] "{ $target }" is then also paired with your { $others } other computers.
+    }{ " " }
+   *[none] { "" }
+    }Only if both show { $digits }.
 pair_device_with_computers = Give { $class ->
     [phone] phone
    *[app] desktop app

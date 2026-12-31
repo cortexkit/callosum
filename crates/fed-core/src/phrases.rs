@@ -157,6 +157,26 @@ pub static PHRASES: &[Phrase] = &[
             Spec::choice("answers", &["no", "yes"]).optional(),
             Spec::choice("introduces", &["none", "some"]), Spec::new("others", ValueType::Count).optional(),
         ]),
+    Phrase::new("pair_computer_replacing", "sentence",
+        "Asked before pairing with target and ending the pairing with old. Key is the target's short fingerprint and digits must match. Access says what else the pairing allows; answers says whether Alfonso can answer confirmations on the target. Introduces says whether the question includes pairing with the person's other computers; others is their count.")
+        .with_values(&[
+            Spec::new("target", ValueType::Name), Spec::new("old", ValueType::Name), Spec::new("key", ValueType::Name), Spec::new("digits", ValueType::Name),
+            Spec::choice("access", &["pair_only", "add_devices", "add_computers", "alfonso"]),
+            Spec::choice("answers", &["no", "yes"]).optional(),
+            Spec::choice("introduces", &["none", "some"]), Spec::new("others", ValueType::Count).optional(),
+        ]),
+    Phrase::new("pair_computer_replacing_and_add_devices_and_computers", "sentence",
+        "Asked before pairing with target and ending the pairing with old. Yes also lets the target add computers that share like it, and phones and Alfonso to use sign-ins and keys and confirm here. Key is the target's short fingerprint and digits must match.")
+        .with_values(&[
+            Spec::new("target", ValueType::Name), Spec::new("old", ValueType::Name), Spec::new("key", ValueType::Name), Spec::new("digits", ValueType::Name),
+        ]),
+    Phrase::new("pair_computer_replacing_with_alfonso_and_add_computers", "sentence",
+        "Asked before pairing with target and ending the pairing with old. Yes also lets Alfonso use the target and lets the target add computers here sharing like it. Answers says whether Alfonso can answer its confirmations. Key is the target's short fingerprint and digits must match. Introduces says whether the question includes pairing with the person's other computers; others is their count.")
+        .with_values(&[
+            Spec::new("target", ValueType::Name), Spec::new("old", ValueType::Name), Spec::new("key", ValueType::Name), Spec::new("digits", ValueType::Name),
+            Spec::choice("answers", &["no", "yes"]),
+            Spec::choice("introduces", &["none", "some"]), Spec::new("others", ValueType::Count).optional(),
+        ]),
     Phrase::new("pair_device_with_computers", "sentence",
         "Asked before pairing a phone or desktop app to multiple computers. Yes gives the named device standard access. Class says phone or desktop app, key is its short fingerprint, and targets says whether any computers are available. The question mentions sign-ins and keys only if it lists computers. Computers is the ready comma-separated list with quotes and short keys to distinguish duplicate names.")
         .with_values(&[

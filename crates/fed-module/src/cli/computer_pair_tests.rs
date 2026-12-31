@@ -1018,6 +1018,65 @@ async fn pair_computer_success_lists_the_automatic_shares() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn pair_computer_names_the_replacement_and_confirms_its_fingerprint_only_on_yes() {
+    let fingerprint = "22".repeat(16);
+    let old = serde_json::json!({"name": "Earlier box", "fingerprint": fingerprint});
+    let warning = "\"Earlier box\" is already paired here and has the same computer ID. If you set that computer up again, this pairing takes its place. If it's a copy of a computer that you still use, answer that the codes don't match.";
+    for (state, matched, replaced) in [
+        ("code", true, true),
+        ("peer_confirmed", true, false),
+        ("code", false, false),
+    ] {
+        let mut terminal = if matched {
+            serde_json::json!({"state": "paired", "name": "Build box", "confirmed_with": "prompt"})
+        } else {
+            serde_json::json!({"state": "declined", "by": "here"})
+        };
+        if replaced {
+            terminal["took_place_of"] = old.clone();
+        }
+        let ops = FakeOps::new(vec![
+            serde_json::json!({"state": state, "code": "082 917", "confirm_by_ms": 1, "takes_place_of": old}),
+            terminal,
+        ]);
+        let (sender, answers) = tokio::sync::mpsc::channel(1);
+        sender
+            .send(if matched { "y\n" } else { "n\n" }.into())
+            .await
+            .unwrap();
+        let mut output = Vec::new();
+        assert_eq!(
+            pair_computer(
+                &ops,
+                "Build box",
+                Some(false),
+                &mut TypedLines::Channel(answers),
+                &mut output
+            )
+            .await
+            .unwrap(),
+            matched
+        );
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.find(warning).unwrap() < output.find("Do they match?").unwrap());
+        assert_eq!(
+            output.contains("The earlier pairing with \"Earlier box\" has ended."),
+            replaced
+        );
+        let calls = ops.calls.lock().unwrap();
+        let (_, answer) = calls
+            .iter()
+            .find(|(method, _)| method == "callosum.pairing_computer_confirm")
+            .unwrap();
+        assert_eq!(answer["match"], matched);
+        assert_eq!(
+            answer["take_place_of"].as_str(),
+            matched.then_some(fingerprint.as_str())
+        );
+    }
+}
+
 #[test]
 fn lookup_device_returns_typed_outcomes_and_resolve_device_keeps_messages() {
     let fp2 = "22".repeat(16);

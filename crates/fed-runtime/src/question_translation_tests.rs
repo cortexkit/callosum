@@ -65,6 +65,18 @@ fn question_phrases_render_the_same_english() {
         if question.english().contains('…') {
             shortened.insert(phrase.code.clone());
         }
+        if phrase.code.starts_with("pair_computer_replacing") {
+            assert!(question.english().chars().count() <= 200, "{rendered}");
+            assert!(rendered.contains("(key ab12 cd34)") && rendered.contains("012 345"));
+            let names: Vec<_> = rendered.split('"').skip(1).step_by(2).take(2).collect();
+            assert_eq!(names.len(), 2, "{rendered}");
+            for name in names {
+                assert!(
+                    name.trim_end_matches('…').chars().count() >= 8,
+                    "{rendered}"
+                );
+            }
+        }
     }
     let fixed = [
         "accept_new_account_key",
@@ -95,6 +107,9 @@ fn question_phrases_render_the_same_english() {
         "keep_account_device",
         "keep_replaced_computer",
         "pair_computer",
+        "pair_computer_replacing",
+        "pair_computer_replacing_and_add_devices_and_computers",
+        "pair_computer_replacing_with_alfonso_and_add_computers",
         "pair_device_with_computers",
         "pair_introduced_computer",
         "pair_qr_device",

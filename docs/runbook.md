@@ -1101,6 +1101,13 @@ an open session that the computer closes because it unpaired the old device.
 
 ### Do this
 
+If you set a computer up again and it still has the same computer ID, try
+`ck callosum pair --computer` first. If it names the earlier pairing before
+asking whether the codes match, answering yes can end that pairing and start a
+new one with the usual defaults. It won't take the place of a connected computer.
+If the earlier device is a different computer you still use, decline instead.
+For other devices, or when replacement isn't offered:
+
 1. Unpair the old device with `ck callosum unpair <name or fingerprint>`
    (add `--yes` without a terminal). Unpairing removes the device from this
    computer's device settings and retires its roster row together. If the
