@@ -778,6 +778,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "wrong-session-04-matched.json": "ca66880bc3d45177fac0fc448bdf1ea5eeb924042c3bf5437deb5c9846ad9cfa",
         }.items()
     },
+    "test-vectors/pairing-qr-open-refusals-v1-pretag/README.md": {
+        "sha256": "82724a110aae6c75ae97756c8d582011a29923c57276d61622cb4dd7864f4afb",
+        "source_repo": "callosum (production-generated pairing-qr-open-refusals-v1 vectors)",
+        "source_path": "test-vectors/pairing-qr-open-refusals-v1-pretag/README.md",
+    },
+    "test-vectors/pairing-qr-open-refusals-v1-pretag/SHA256SUMS": {
+        "sha256": "467aecadf4f19c979e31e0247ab3d50c0656a6534e933d969513074a34086c1c",
+        "source_repo": "callosum (production-generated pairing-qr-open-refusals-v1 vectors)",
+        "source_path": "test-vectors/pairing-qr-open-refusals-v1-pretag/SHA256SUMS",
+    },
+    "test-vectors/pairing-qr-open-refusals-v1-pretag/cases.json": {
+        "sha256": "d8e2910c566b54e635940bd17824abda72d8fafa6e76a10aace9ef2e38fb09e5",
+        "source_repo": "callosum (production-generated pairing-qr-open-refusals-v1 vectors)",
+        "source_path": "test-vectors/pairing-qr-open-refusals-v1-pretag/cases.json",
+    },
     "test-vectors/pairing-qr-ops-v1/README.md": {
         "sha256": "0e4f13b6a494696e1abbe9eadb315c5d4d8f68536080d37bad1d3d29de0671a5",
         "source_repo": "callosum (production-generated pairing-qr-ops-v1 vectors)",
