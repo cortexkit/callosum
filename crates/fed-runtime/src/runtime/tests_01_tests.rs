@@ -1333,10 +1333,10 @@
             dynamic.control_rx.recv().await,
             Some(PeerControl::SnapshotWithdrawn)
         ));
-        assert!(matches!(
-            fixed.control_rx.recv().await,
-            Some(PeerControl::SnapshotWithdrawn)
-        ));
+        assert!(
+            fixed.control_rx.try_recv().is_err(),
+            "a paired device that this account never named keeps its session"
+        );
         assert!(shared
             .store
             .rdv_candidates_with_timing(fixed.peer.public_key)

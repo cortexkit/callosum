@@ -2857,9 +2857,11 @@ impl RendezvousRuntime {
                     peers
                         .iter_mut()
                         .filter(|(pubkey, entry)| !present.contains(pubkey) && !entry.withdrawing)
-                        .map(|(pubkey, entry)| {
+                        .filter_map(|(pubkey, entry)| {
                             entry.forget_row();
-                            (*pubkey, entry.control.clone())
+                            // A paired device's session ends only if its trust did, which was
+                            // published above. One that this account never named stays connected.
+                            entry.withdrawing.then(|| (*pubkey, entry.control.clone()))
                         })
                         .collect::<Vec<_>>()
                 };

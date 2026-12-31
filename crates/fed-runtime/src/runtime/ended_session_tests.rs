@@ -164,6 +164,7 @@ pub(crate) async fn refuse_while_session_ends(
             })
         }
         SessionEnding::Closing => {
+            only_listed_by_the_account(&runtime, peer.public_key);
             assert!(runtime.apply_registry_snapshot(&[], 1).await);
             let manager = tokio::spawn(apply_one_snapshot_control(manager, active));
             timeout(Duration::from_secs(30), async {
