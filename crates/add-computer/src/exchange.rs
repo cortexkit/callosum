@@ -9,6 +9,10 @@ use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+#[cfg(all(test, feature = "verify"))]
+#[path = "exchange_samples_tests.rs"]
+mod samples_tests;
+
 use crate::{
     code::{self, CodeKind},
     cpace::{self, lv_cat, Isk, KeyShare, Share},

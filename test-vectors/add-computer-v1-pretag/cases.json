@@ -1,0 +1,909 @@
+{
+  "code_cases": [
+    {
+      "accepted": true,
+      "input": "4711 8302 5519",
+      "kind": "typed"
+    },
+    {
+      "accepted": true,
+      "input": "  4711 -8302-55 19-",
+      "kind": "typed"
+    },
+    {
+      "accepted": true,
+      "input": "471183025519",
+      "kind": "typed"
+    },
+    {
+      "accepted": false,
+      "input": "4711-8302-551",
+      "kind": "typed"
+    },
+    {
+      "accepted": false,
+      "input": "4711-8302-55190",
+      "kind": "typed"
+    },
+    {
+      "accepted": false,
+      "input": "4711\t8302 5519",
+      "kind": "typed"
+    },
+    {
+      "accepted": false,
+      "input": "４711 8302 5519",
+      "kind": "typed"
+    },
+    {
+      "accepted": false,
+      "input": "٤711 8302 5519",
+      "kind": "typed"
+    },
+    {
+      "accepted": true,
+      "input": "https://cortexkit.io/add#4711.kJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkAA",
+      "kind": "scanned"
+    },
+    {
+      "accepted": false,
+      "input": "http://cortexkit.io/add#4711.kJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkAA",
+      "kind": "scanned"
+    },
+    {
+      "accepted": false,
+      "input": "https://cortexkit.io.example/add#4711.kJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkAA",
+      "kind": "scanned"
+    },
+    {
+      "accepted": false,
+      "input": "https://cortexkit.io/add?#4711.kJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkAA",
+      "kind": "scanned"
+    },
+    {
+      "accepted": false,
+      "input": "https://cortexkit.io/add#4711%2EkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkAA",
+      "kind": "scanned"
+    },
+    {
+      "accepted": false,
+      "input": "https://cortexkit.io/add#47111.kJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkAA",
+      "kind": "scanned"
+    },
+    {
+      "accepted": false,
+      "input": "https://cortexkit.io/add#4711.kJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkAA=",
+      "kind": "scanned"
+    },
+    {
+      "accepted": false,
+      "input": "https://cortexkit.io/add#4711.kJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkAA/",
+      "kind": "scanned"
+    },
+    {
+      "accepted": false,
+      "input": "https://cortexkit.io/add#4711.kJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkA",
+      "kind": "scanned"
+    }
+  ],
+  "exchanges": [
+    {
+      "app_attest_client_data_hash_hex": "cb2c00b06edd7f7c39dd0dfd5b2e7e312c17e49fc90ce7a378831170db7fd9a1",
+      "approver": {
+        "isk_hex": "3bf35fa5c3acadf48bd13343156ba2b9108893ad293d1d106d377338a9043b481449cba08ed944024615d5e50891fa9e37e74fdaa51cc84c21c21e5e6418e06b",
+        "mac_key_hex": "912df4a36072b6a1415295d25c0cc5305264acdbecaed3dab2b406c06be3797ba78a071f9b0510467b8d22c4088cac7c715393c40ce5a918ed312d84c62739c1",
+        "prs_hex": "3833303235353139",
+        "scalar_le_hex": "0909090909090909090909090909090909090909090909090909090909090909",
+        "sid_hex": "c75b282fa2de0ad13dcedf1a9b9740b1d70cd5449f03c3af64d910795fa0796aee9a1a4726a5a0bab6dc49f1184167d0667493f71483972789c21d3d4a6a5623"
+      },
+      "finder": "4711",
+      "id": "typed-app-attest",
+      "kind": "digits",
+      "m0": "{\"v\":1,\"run\":\"sLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsAA\",\"digits\":\"Vgcgf65njBUVt-kVnddBE8I0WswnxYjCx1k9FURFNxM\",\"qr\":\"mLdjBJMoKLmV7uMGGg1QhAt48mzzLq3YTR0pWd-WmiM\"}",
+      "m1": "{\"v\":1,\"kind\":\"digits\",\"share\":\"ImBGT6WLIKfj3DWhhpLx8QoB2VTHWmjWQiLXiy4gAl0\",\"tag\":\"Cb8e5XG15WokgkNcPzD7TG4M9uLtw6TwkGUPlRGHuDRbtIh43fzBSvtPzEZtt1_XDOVS4GYWs42jjtGCAQ9c8w\"}",
+      "m2": "{\"tag\":\"geDLQoNnBrzcZMs65xV3QciokEn8apdhp_3ffsvpZ2Zai9HMAkDh6PSxT2cI-qTpi6pvJVGn7xyeTjwqQkG-EA\",\"sealed\":\"PeMDrVVKtIRJG7TIk_gxwRLgtFkSOh_hNWs65M7JF9Sy3gnJ45DHz8C1QvMG_SPILaqqC4Ou0wfa91344CEPoZ2PRo930mN0TruNTuXq4gKZwGoyrQJ7iBPUcC11gvzccf_86wBK6re_1lIcELqOP-oyYMtDVyOXqSFq9Rp_AlbxF01DfRKOlUSXPyiFjJYcfTcppz7KXtHf0Qk7XomKr2gp7CEBof2GAjEOLGURsifY3RK47v2mJRwZyVn7EL4VJun1redrqStpicUKLVdCCROdoZE61MQD9bjH6Hh-Ul99-oAsfFn735qgf7mM7olKwgQbet_r2xen9JJf66e1BegRwUIOmqA8gFBcUWWLRkGogALQB_rNhLipuyEYuS884zi341zJo9Tfkpd2Etsp6GverpcsdFs4zbFdgviHIPHtYFQXVc0eTb1l2KJbrqH6ZNgeDg\"}",
+      "m2_sealing": {
+        "key_hex": "87c46127009a9d12490065ba1b11e1621dad81c8f8ecc4c2798be549741f13f1",
+        "plaintext": "{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\",\"platform\":\"macos\"}",
+        "transcript_hash_hex": "bc2c0965e3789a2b92c863a8bc7892001ac485f691c0277c9717070dc969f669a78441961203ca6afc562480e34bd72eefe3efea9f74dc4bd7fcedf8ad25f701"
+      },
+      "m3": "{\"sealed\":\"9ByK88wLgkTjB_H07E7PPD4sUVWRCPfmgQ9ZK1eimIgK11kmyYDJoYGf8QZOPEVVemj6MbKx-Uy20oZRDvV_nOKabhVItfF27ci1rx-ZieBkJpab72YETsIayxg-TAR7MvE2bVFSzi4Hcag3ViucNokHIbZSrInA4_CuY7KjOab4QXb65xXxicTvHB3QLithgxWL8DbctgjWzoyAfnfrnnPOzclj6nhbnf-L4ni3wSAVTe8A-VB3fTf5ey4Ne5qMaIP5nn7AGM2O_E3dG_5faAWKre6KCWmZNrwGV2GK8GuwovNL8w7KodnpOzjIuxe04iJksmD6BaWWalGPsKeXW3TpGSFTyXUjokJtD3QKA4x41ZsE9VLPiM4SrjDJcAxBxSKiGhqFjRDyztNE7mGFhMV2QV8IGaK1Hal0bTP9hvhDv-KN23zWPqRsXSKsOmVjUwM6GZKL3LoA3WoUpwW3bwTcNZrqHQ1pWoDbYz9FFrp40cigYgyh53BXyerZ5QOCzyBmkbstaiAdCG6RStGQW_xsBl8eJTiOTyeUtGxH7T3QngzoVIakasnRle9JiZ_TBvAFLRdiphQJ4ZeV8C6n31QVZMtZJfS1vb6DlfSxfYPtmDU_4M-R16PEl_mZmtWgYV-K7ehpC6ixc6YfeeBiE7XEHvY6UTD3waNvIyMIn0_KCX6oN3l2n94o8mM3VQHlRsd94EAN3bKpDSV6rlgLbrtN3BerH4hSB_udOAQYJ7NKQsQ_XlBWunxP_jxc7GFTDmNpQo89Ep1W0pBg2ulcAc27M-vq0XttQ7i8_BZygvqXaFsbO1t1GqC1J9Rsk5mcZ8FEXOw6tJxuKev-RZaPInCnJO-O6RjGOmZsIGYSM8T2BQtWWd_arjCL3wP2EZvKPYQwj6fH0qnWIqbnZ6gF9O_Df1viFD4PUQpBeeyJ77jBnE4LsZkJy-UV6J8q141GEs8lH2HD_CqnLalNadaLcjILiabx4DHi8Dj9kguuu4a97TacKIMxtkzUq_YXbHC-Rprq7bUlvefwPlfYB8cpnX9s05VtTL4Jy4SSZO_84SSk0kEkiIQnMNN-t99-L0xC2PFxTc29vI5Km42T8A1ifkfbhV1chtC-q82DiAl5ETqJcj6_Q4wuf7OSVqbFhL8ZqEHghtNNJWfzVcg0qAetqjXEmUyK1-9b5OXaj3jI_4BWF7eQf5IU4VxMnq8HzJfoKYktE5yBg1wOHNk\"}",
+      "m3_sealing": {
+        "key_hex": "5bdaeba5d6b1e72c0603632e0dc435295ce816046b74ee47a74b4609ff5db7c1",
+        "plaintext": "{\"decision\":\"add\",\"approval_id\":\"12121212121212121212121212121212\",\"account\":{\"id\":\"01J00000000000000000000003\",\"key_id\":\"account-key-1\",\"public_key\":\"5555555555555555555555555555555555555555555555555555555555555555\"},\"approver\":{\"device_key\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"ed25519\":\"7777777777777777777777777777777777777777777777777777777777777777\",\"class\":\"phone\",\"name\":\"Test Approver\"},\"computers\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"machine_id\":\"89898989898989898989898989898989\",\"name\":\"mac-studio\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"machine_id\":\"90909090909090909090909090909090\",\"name\":\"Test Linux\"}],\"effective_after_ms\":600000,\"proof\":{\"format\":\"app-attest\",\"key_id\":\"XV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV0\",\"attestation\":\"c3ludGhldGljLWFwcC1hdHRlc3RhdGlvbg\"}}",
+        "transcript_hash_hex": "df32949b16890686e4439307fc41b69c98cca946c2f3571fd7d825d30fa11f62c62dc76c847e033b70e8b76d4b697a2239556edebf60ee8aa01abb06df62f310"
+      },
+      "m4": "{\"sealed\":\"4RIysnafPk9Nwq80mjv-cgoYTLX0fh5aOfIMW4Ielg\"}",
+      "m4_sealing": {
+        "key_hex": "c8ea4c56e7abd721e8f37fb0156314a500354650915ca6164017498dbeb42033",
+        "plaintext": "{\"stored\":true}",
+        "transcript_hash_hex": "2bb6a1ca75de8a98086d7817e5f4ce714ecde3892021360bc85dcf7957d49f51c5cef3c72785549b38cec842e0b1944ee7fd17315652179b30ae83990bb98673"
+      },
+      "new": {
+        "digits_scalar_le_hex": "0303030303030303030303030303030303030303030303030303030303030303",
+        "digits_secret": "83025519",
+        "isk_hex": "3bf35fa5c3acadf48bd13343156ba2b9108893ad293d1d106d377338a9043b481449cba08ed944024615d5e50891fa9e37e74fdaa51cc84c21c21e5e6418e06b",
+        "mac_key_hex": "912df4a36072b6a1415295d25c0cc5305264acdbecaed3dab2b406c06be3797ba78a071f9b0510467b8d22c4088cac7c715393c40ce5a918ed312d84c62739c1",
+        "qr_scalar_le_hex": "0606060606060606060606060606060606060606060606060606060606060606",
+        "qr_secret_hex": "9090909090909090909090909090909090909090909090909090909090909000",
+        "sid_hex": "c75b282fa2de0ad13dcedf1a9b9740b1d70cd5449f03c3af64d910795fa0796aee9a1a4726a5a0bab6dc49f1184167d0667493f71483972789c21d3d4a6a5623"
+      },
+      "proof_challenge_hex": "a0e571d8ebda1f5c369fda1deaf3c4e33c72519fe6af0d0d391bde91ade86af8",
+      "request": "01J00000000000000000000001",
+      "run_hex": "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000",
+      "scan": "https://cortexkit.io/add#4711.kJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkAA",
+      "ta": "geDLQoNnBrzcZMs65xV3QciokEn8apdhp_3ffsvpZ2Zai9HMAkDh6PSxT2cI-qTpi6pvJVGn7xyeTjwqQkG-EA",
+      "tb": "Cb8e5XG15WokgkNcPzD7TG4M9uLtw6TwkGUPlRGHuDRbtIh43fzBSvtPzEZtt1_XDOVS4GYWs42jjtGCAQ9c8w",
+      "typed": "4711 8302 5519",
+      "ya": "Vgcgf65njBUVt-kVnddBE8I0WswnxYjCx1k9FURFNxM",
+      "yb": "ImBGT6WLIKfj3DWhhpLx8QoB2VTHWmjWQiLXiy4gAl0"
+    },
+    {
+      "app_attest_client_data_hash_hex": "2b9a5c368c6f634d657b4858e51ca41c3b5c9de1eeb310729da273011c3a7517",
+      "approver": {
+        "isk_hex": "b617e12e27bfc5195aa031a988299000efe46ca7e5444e6d0bd60978abe842f3d34c4e8a6933901015b871122d8558d3e7f7a076e35678c726ccc44816bfbb1b",
+        "mac_key_hex": "869ed00503709564a5e0ad8831dd55309f7a8e85d91c1830cf03dd1462ca2278c631faf299fd3493c211db5e3bf65ee2e1d8ee3f3b55ca0f186a4efe8a7a18d6",
+        "prs_hex": "9191919191919191919191919191919191919191919191919191919191919101",
+        "scalar_le_hex": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+        "sid_hex": "cd1cad7fb75f45d6d6a40b438fef7564f64481003527fb751c74eaccfe8e8f00c6d76ae85f3da3a8502a0b0cfc1c3d009d554abd5b293a4d7cb6dcd2c817cd8f"
+      },
+      "finder": "4711",
+      "id": "scanned-android-member",
+      "kind": "qr",
+      "m0": "{\"v\":1,\"run\":\"sbGxsbGxsbGxsbGxsbGxsbGxsbGxsbGxsbGxsbGxsQE\",\"digits\":\"XDx6_82avbOoDQrA6k8HmJMKM6pApmX_M8WVdBQQD0I\",\"qr\":\"FICwLZSTR_Ep6jyh7ze4-PPuc8kH2iy6P9KmxtdEen4\"}",
+      "m1": "{\"v\":1,\"kind\":\"qr\",\"share\":\"PFxRg7GPBMrqUZuYZjvgpBFiRc3aPE66n8eEYCIQ21Q\",\"tag\":\"Iip8t8z4-_3o8GNFE4Nhf9ZoAcYoGKKWmFiszK-3fhM0OF6vE9Gry6q54Rw9CcfCKhH3w_c1IhBpBxQfTeZUtA\"}",
+      "m2": "{\"tag\":\"gF8ztN88-ET7xIL9-Tm8KSIUpEdao7t8LD1z0E-guDkJA2xH0QXHFuDD2ZHfa2PRWJVAr0pxakgKovWMKL4VBA\",\"sealed\":\"3LU4ZAzZRek_vjb_89StEMYyVCQlIKAy0Ad-iVHeqK5p-p6zUdLPNfvZ01aPB5C2TqaFsjRCKK0GiTJR5Tp7Sq34vDvTEonohQMwz1ihnSNHsUdNhcKtkYAEW_bgsQfqImScc6GdBU0SbTkYEvChJeb8FODbYYSVuZDUu5c1ngnWcQPgvE-Q0Kp5ueGskMMaAK-qmYGFWpxEcyMS4qLb_MXy5KNWa0IHZeMqteUzy53eRL1l9_cIf0RxTmjMJ1HtLz1V7rh1m9UTEbSo4hCu6kvcoMXZKWyQCbNBueFxEH1hkHPDDty_mbCS_gl7oT7pOtu-5X_kNhLylWrlrQdBSnS3EeXyaaS8DFOFGmFuU3VA97-mPB6OVJhftnfkNKqUmycDJU6fDvN2O_YT7FO6dCib8W_nxOc3BNZlriuUrtUaL1_fRMAUCGCgDl45-6ePgWmPLZsORc77KVSsIqpHPS_l9F9ZhuabyTgVv-Na1f5WP1qiXw8VcQXmitT6VffAIdtAKzxSzox-BSV4G0y9xZEomKQTSCu0a09qYaSAEPwSwt7crc_fkXZLbtkzOc6k3QOHl9KohVKO7OdOOQ\"}",
+      "m2_sealing": {
+        "key_hex": "5da45554adb6099618fd84b56f9a239aac64f78762c3ebc1c455e2ba73d54017",
+        "plaintext": "{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac \\\"Café\\\"\",\"platform\":\"macos\",\"member\":{\"account\":\"01J00000000000000000000003\",\"enrollment_id\":\"01J00000000000000000000004\"}}",
+        "transcript_hash_hex": "30a18b2ca09aaf681c86749e6df12b51e07720d92cfd47b506b39d8bb0cc8ad54c87596624f4dc096eee5cee300bc14faccdafd50ffff79bd11ecd1c0ef9739d"
+      },
+      "m3": "{\"sealed\":\"QwR9eQp4Byci7iwMYMEvAabSJo7YIhFu-btWyQLgvmxlirxcg7KWjyGRILi-y8LX2UxXacLQKRDtA9eUVKxtwPjaYiUCplrdMlI9vQz00SFXcnFLQDA_6l2RkSYzwj09007DjLBzz3HiB0sxubjfgNssfEhsdKivRbJBUCCrmll1su0NWa8mXNyuVNqwXNZj3LHZrkQxf8fgF0sDqneyDQ8Itb-wgafOBzTRFVCzPaOxo0c1HCchtaemNvaOzOqV4yd1KztSfsZZ3Hk7gUiJkjFb3fAjcF_udz918FeptGt333rL6uFi1_lzlw_o8yPC_3fCGkqYEAxuPWsZe1rV4P4qK8RN0Yl32GRxlbAAQk7hSHT9HOl3WF3QWINELQES6cEpvVkZNRQS3bZH293P-YXs5DUwB-AYKrbEILRD4dtKZufD1OTK2tDtWrTvdFnWBmsHIqZI7MkGpQJp-V4fz97XL5q830KZEHXD9zda2vRZQxyM3b7RcgX3xF5-B1iEUmjmwZVY87hdiTjdK7kvkYvjT4mOFIpXtJWrczdOplrSapAumEtk52O-2VmKuIOSR7Xon8VRQ2jDxFI6gWOowtjgKVqRPgN7usgdyiw39qB3VVE96PZvOVQ0aNARCIDlC8tmF9i-PWjSk9oBvjmvVGU7eCJRvX9tz1i05O9vjeDQyuEzItjIqhTlj3VNpmot1SDf9vptsoa0FAS_K9e2Se0tVpG-VuStWbeKwbUhC9ma9jgGHc6hjNVqYe3OWD7831zW8MWPTmoXzPIvpfdebkAkozRfDAi1Ay7Q-BykC6QWlpXfvapRTqiA_HRwyIr_bng9LIklWfcmQaO4O6fWRO_axkbnsay8LyC9PV9zBryq4KVGHe7HQo4sXu9SIBARJQ2HjEnJNQrBdG9t4BEoS9Sdq458_w2lYxMbMq-JrQGAgK2nG4gOrn7dujDhpT17rqek8Z2gcnaH3KIUcGWr_XwXvi07D1QvVjqH9QFGvIPsS3L5BwMligSukIcrNwxnrF5bCn2vZ2n_GpKQ_SWy4F0Ef_2dJZreUehy-d3HdLvBjx5XxdyH_mAF_0E09lOnDhaNmkpaCHq9AsIXtC30fp6tWDD95H2KnMHTrskKrGqBlLVQNL1Pbw88Z7-sDezz-ciHIuiDiGBaot-Tkr5WITugyjYuzI1lluvHiYJMiRQr9G9etNSi5CWqqYlkjsIYJxwxBNGlPj4cXsze1RncWOhs1RmXGSJKLvXMMbnw_wfAVs8vG0ha5Cgg4SLy\"}",
+      "m3_sealing": {
+        "key_hex": "b02ec3d06b366503d02027962fbae78a0cad504745564e02f23e3721af874a40",
+        "plaintext": "{\"decision\":\"add\",\"approval_id\":\"12121212121212121212121212121212\",\"account\":{\"id\":\"01J00000000000000000000003\",\"key_id\":\"account-key-1\",\"public_key\":\"5555555555555555555555555555555555555555555555555555555555555555\"},\"approver\":{\"device_key\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"ed25519\":\"7777777777777777777777777777777777777777777777777777777777777777\",\"class\":\"phone\",\"name\":\"Test Approver\"},\"computers\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"machine_id\":\"89898989898989898989898989898989\",\"name\":\"mac-studio\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"machine_id\":\"90909090909090909090909090909090\",\"name\":\"Test Linux\"}],\"replaces\":\"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0\",\"effective_after_ms\":0,\"proof\":{\"format\":\"android-key-attestation\",\"chain\":[\"c3ludGhldGljLWxlYWY\",\"c3ludGhldGljLXJvb3Q\"]}}",
+        "transcript_hash_hex": "fd2f713d30f29b5cd06470f31642baa8ed2960ab9bb915aa260ac0de1188c253a6ae321f80eacba63e93ae8ebca5749ed69d7b027df43badb88ed810f7f1621a"
+      },
+      "m4": "{\"sealed\":\"jDbGXlbmRDVdzg62RtIalieNBfoHK4fVggR_u_R7Wg\"}",
+      "m4_sealing": {
+        "key_hex": "4354a33d6dfdb123c8f70e551e142cf0780fecfd22767eb8b89e12b69d37ec6e",
+        "plaintext": "{\"stored\":true}",
+        "transcript_hash_hex": "bf8f8620e8e555fcccb0b7736586840ebdf90ef4cd6965d57e2ef9d3a9bbf2d51e418c88f6c3b25e4b300937569616b055de04c787d846a5edd67617f3298470"
+      },
+      "new": {
+        "digits_scalar_le_hex": "0404040404040404040404040404040404040404040404040404040404040404",
+        "digits_secret": "83025520",
+        "isk_hex": "b617e12e27bfc5195aa031a988299000efe46ca7e5444e6d0bd60978abe842f3d34c4e8a6933901015b871122d8558d3e7f7a076e35678c726ccc44816bfbb1b",
+        "mac_key_hex": "869ed00503709564a5e0ad8831dd55309f7a8e85d91c1830cf03dd1462ca2278c631faf299fd3493c211db5e3bf65ee2e1d8ee3f3b55ca0f186a4efe8a7a18d6",
+        "qr_scalar_le_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+        "qr_secret_hex": "9191919191919191919191919191919191919191919191919191919191919101",
+        "sid_hex": "cd1cad7fb75f45d6d6a40b438fef7564f64481003527fb751c74eaccfe8e8f00c6d76ae85f3da3a8502a0b0cfc1c3d009d554abd5b293a4d7cb6dcd2c817cd8f"
+      },
+      "proof_challenge_hex": "01e37680bdb372817082e8681b7d66fb19eabc6c63a661c69cdfa90a8213685a",
+      "request": "01J00000000000000000000001",
+      "run_hex": "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b101",
+      "scan": "https://cortexkit.io/add#4711.kZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkQE",
+      "ta": "gF8ztN88-ET7xIL9-Tm8KSIUpEdao7t8LD1z0E-guDkJA2xH0QXHFuDD2ZHfa2PRWJVAr0pxakgKovWMKL4VBA",
+      "tb": "Iip8t8z4-_3o8GNFE4Nhf9ZoAcYoGKKWmFiszK-3fhM0OF6vE9Gry6q54Rw9CcfCKhH3w_c1IhBpBxQfTeZUtA",
+      "typed": "4711 8302 5520",
+      "ya": "FICwLZSTR_Ep6jyh7ze4-PPuc8kH2iy6P9KmxtdEen4",
+      "yb": "PFxRg7GPBMrqUZuYZjvgpBFiRc3aPE66n8eEYCIQ21Q"
+    },
+    {
+      "app_attest_client_data_hash_hex": "b2face6467e6f51f8e9ff401ed9e60bddb76eaf78f6d06daffaafbdc9c9fc273",
+      "approver": {
+        "isk_hex": "47a809be84d4793f6247a6aa2e9a220f0af998d7c3742c3f4a4341c612081ed1cabbfce98367a1776c3634e67f6492856813a82eff961a0373a33d3a13489cf0",
+        "mac_key_hex": "f8e547b6a4ba771f92e3c72ec524a3437932317cdf1594162b6efe4230f1e83d8ac03f23ddc04550ed844d78c2d0bec25e7a7511323165082d784090be09f1ac",
+        "prs_hex": "3833303235353231",
+        "scalar_le_hex": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+        "sid_hex": "820060b904f361bb43aa2784f39f5de42c5e9bd1f13806e4c264200a2f23b99e96d71fe8de477b86304b112872d5abfb3d2c5dfae257d34a1da0e1b1dd6cdf23"
+      },
+      "finder": "4711",
+      "id": "declined",
+      "kind": "digits",
+      "m0": "{\"v\":1,\"run\":\"srKysrKysrKysrKysrKysrKysrKysrKysrKysrKysgI\",\"digits\":\"shIhGvNaaDDt0AGQlfGg9082MZeRJ_HtOgDPJ25e4UA\",\"qr\":\"dHPsQ7XawyDhxs3pgh5V8jbee9kF9XJNV4CqzJwc9A0\"}",
+      "m1": "{\"v\":1,\"kind\":\"digits\",\"share\":\"JkXIkhGYHQ-z_-UgNcE1prMfKxJtuPAGkYXnz77Q6G4\",\"tag\":\"3sV3hfeM4jobPNGEscO-pej00Ryz7nYq4dGH1uD7qy-OubRmhuVZQWNsz2PZxcDrldgN7jhn-OgUoDJkwIThNA\"}",
+      "m2": "{\"tag\":\"XpMyaxVu-7cBkxyIXpAVr-7g9xw4Dyezashu3vm-yqw_P2DgP0t84P90Gapv0X4t_KposeF7W4MgqGlfm-jaOg\",\"sealed\":\"yne45U_ygTQXWt0TTuckRmhEXetjAXJGr4vY1FZNZTxXb_gtvWlN5RH-5k1r7SWVu10EmsYmIiBcB0xsua3mZTlQOxUJl4LAkh6aure2oTOKfjkRB8fruYt9olrmoy4jLbMrPChLrHEH9PRobnrTmSywJoQO0Nd37KSRFOloHvh8CDVlGFMGwnybku9LIw8-SdozwSpQvQ6dVIwelsKeXyGrXSg9jX_pQZa8oT3fgg_vqmSW1T2g2wIcgZmxAlNiZ01cmibft6PwctBHtFg7LQbNmoKXFLC-fWbwCxfDk0kwDCH97hMh4EjSz9owT0vNB4Ok3fUuYLv1MPgD0dUDQHhqNbA8ReXpoDZrsfAdkDU1bfox4_fbv2bn5qUmDNWbQq9r32c9AXPEmfQuZkVXmA6pSY3JC_gqfKRMIm_jzx-EkJZE_OyRihUNQi7CxBckLFGJLQ\"}",
+      "m2_sealing": {
+        "key_hex": "17417f86fe211b603e95c1ddb339fca6d13f9e9e7752b147de4a538617347e5e",
+        "plaintext": "{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\",\"platform\":\"macos\"}",
+        "transcript_hash_hex": "af8ebe93c25cfb589f78e719c6a6d91e989f25bfff479c2195a1dc2a1671705b6dac4de06470de7fd129b194723fcb1616b32c608808e464e844d5f893f3c09c"
+      },
+      "m3": "{\"sealed\":\"vCyIA-P92TkiXlaLBzSLDnATG0xkWwdmeFYOtsQgQcEB\"}",
+      "m3_sealing": {
+        "key_hex": "c35f9e34fb85284862f2bbdc7076a54aee32ccac8470a3dd83300d4107376ec0",
+        "plaintext": "{\"decision\":\"no\"}",
+        "transcript_hash_hex": "a5dcbb3ecd346e9e1206a18ebc297da69fa328978d810ff32b9c328005ebe041124cc21b97c11ee06542e685ac6406d8e74542ca189410996cfeddfde1cb0b8a"
+      },
+      "new": {
+        "digits_scalar_le_hex": "0505050505050505050505050505050505050505050505050505050505050505",
+        "digits_secret": "83025521",
+        "isk_hex": "47a809be84d4793f6247a6aa2e9a220f0af998d7c3742c3f4a4341c612081ed1cabbfce98367a1776c3634e67f6492856813a82eff961a0373a33d3a13489cf0",
+        "mac_key_hex": "f8e547b6a4ba771f92e3c72ec524a3437932317cdf1594162b6efe4230f1e83d8ac03f23ddc04550ed844d78c2d0bec25e7a7511323165082d784090be09f1ac",
+        "qr_scalar_le_hex": "0808080808080808080808080808080808080808080808080808080808080808",
+        "qr_secret_hex": "9292929292929292929292929292929292929292929292929292929292929202",
+        "sid_hex": "820060b904f361bb43aa2784f39f5de42c5e9bd1f13806e4c264200a2f23b99e96d71fe8de477b86304b112872d5abfb3d2c5dfae257d34a1da0e1b1dd6cdf23"
+      },
+      "proof_challenge_hex": "4f3a89d322ae08b827760979b8a4e8a9c7ac6860dfea84da616afb6d77fac758",
+      "request": "01J00000000000000000000001",
+      "run_hex": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b202",
+      "scan": "https://cortexkit.io/add#4711.kpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkgI",
+      "ta": "XpMyaxVu-7cBkxyIXpAVr-7g9xw4Dyezashu3vm-yqw_P2DgP0t84P90Gapv0X4t_KposeF7W4MgqGlfm-jaOg",
+      "tb": "3sV3hfeM4jobPNGEscO-pej00Ryz7nYq4dGH1uD7qy-OubRmhuVZQWNsz2PZxcDrldgN7jhn-OgUoDJkwIThNA",
+      "typed": "4711 8302 5521",
+      "ya": "shIhGvNaaDDt0AGQlfGg9082MZeRJ_HtOgDPJ25e4UA",
+      "yb": "JkXIkhGYHQ-z_-UgNcE1prMfKxJtuPAGkYXnz77Q6G4"
+    },
+    {
+      "app_attest_client_data_hash_hex": "389ee89691dfdfe9b22a8a6c6fd8a4f15ace6a15f48ea07b6fe5347285a0eea8",
+      "approver": {
+        "isk_hex": "32e5e42d8671b4fc2892028881ce65b5f5727e1c393b5eec4ec5bd6cdbdddf24253be6d6b1a27d7c41d1351abec19623c7ade6d452d04c0a56cf8a6d0ac0992d",
+        "mac_key_hex": "8895c287db4cc664fb33c9f7f02e77ea9902dc703f47dee8d8e867309976b3ecb7aac67cf9a1a51616de3758402ca79a578b70aa22936826937ab22b83f8c1ff",
+        "prs_hex": "3833303235353232",
+        "scalar_le_hex": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+        "sid_hex": "69e93a77eaed562787b73f449a147700a27bcb3f01a7a42e2e211ea8598b5121f89ef3ef575752304b9a661401d4c4b15b48a1d2b025aa12d0616510c3306094"
+      },
+      "finder": "4711",
+      "id": "not-stored",
+      "kind": "digits",
+      "m0": "{\"v\":1,\"run\":\"s7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7OzswM\",\"digits\":\"QGFiK4qmV3TK0dUpxbKAPehUwph2XSTUu7VjxhUKLjs\",\"qr\":\"juhHwHTkRG8KqyZDHM0r3DOUkya7taTC5UJAMmicLn0\"}",
+      "m1": "{\"v\":1,\"kind\":\"digits\",\"share\":\"IImLcGGQ7Yh5LW8HTB6enWCMOruy9-qdNWzV7eXtHTo\",\"tag\":\"egMfDv9Madx5N8x-mW0wSzdP4I25M8r5Q7125H0FTjUd1q5UaoyMC6NvkR1jkx3EXoDkkqBWpHKMBzpXEqAzwA\"}",
+      "m2": "{\"tag\":\"Rztx5IBGT_h3RcqbgtVfIZHIY9slYLR_1omrKGaqpj2OgaAUGarGZ1N9qQbvspw-llC3WbFFAtJCEFTpHtu6HQ\",\"sealed\":\"OcjS_bj6jW1tPkYO9TmfwfOF8EFFaI2y37ISzPTsm4DnspU6CL-uDpSgxlNQzXmfDbaRxXzEgL5mxY18jCy9cuJBwVVg3_rR0jGjkXBqw9dTiugMDOdo8PHprr9EXKVGl28jveLojZVvolgjcKwX7sQRRTqqUJDWdYPfOBcgMIajKdcWMEDHgNlaUqoLBxRUYuR3fe8x8K3JHg4r1HY_8-dhxh5mFJVzRdjB7nmmwGtjBJCAANf4V2G8QmRylHl7yBAMHTaUsk1cr65_m8QJrQElnINvjPKMkoAvNP_wDYkuVukxGdPszNhDt7jr0qI44Tv2T9fio9fRbahI-jHnJt9E1Va9CB-ZynfaoyY9prEf5CAqMAdqDy97cbQO9E1M53E6ixkk8KT1PJQ4DK6MDzxQP47LRCsng-TZNSJtxlnN4P_hmw24qmYYX_J58SxjdUYSzQ\"}",
+      "m2_sealing": {
+        "key_hex": "35257c3dedb494dbb7d6f02bbde01c35c4defc2b468851a659ee5f715fb915a4",
+        "plaintext": "{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\",\"platform\":\"macos\"}",
+        "transcript_hash_hex": "60b31be70c5c384f725386664e8f714c0ecec51cf60ab76b4f664fecd9a6fe0d3ccf523109acc5d7521aa58b3680e2600aeec3526a02ebd4e9fae3ad3e8a6d6c"
+      },
+      "m3": "{\"sealed\":\"gfVPo52tEzYxnjrDlfMBSXkVhydicERukXB5zEK-Ce7_C0Sr_xD1zcXEppm0O-c5tjhXHzrfH1tynfq9MvfYJleGYgrg_pGGQiznwPaxJkqIqhASE67KI14kR3_lQfH-YywhbWAU8f9-anUT6PJPI4pjRGSVtEB3GgWnXcdvVCPmMK_xxWzeu_EsCPjp9N6CRC7RFfvlXYGmSup31XrQ-HjDdNfJ7rrWIL0fHr_bXZEFMoYYr7fXXz9QtVsSpTT6P9Ri8eC4kNQM2bCT5ZcB4ltHS4Y9zNkv-lAn1LPvgv1XhF3YCVTwW8Nqy7jgcYMS6RmCO9J07OE7xZ2quiLEMsz5Rk-v4QLY35-ORpcQ8kq2-fBTSn6_tpoGo8QmY-N7F6Wa4mnX7-ZaQId5t6ZnYyc7zN4Svt7fikYsL4uzhfL7QfSfgE6oRHBnAhf30jLKIHZY1lnCTZ5zIdM07UXzzQAorOtR5xrW-HfqlqxAT-8uRA3drLl96M94GbCjAyBobD7naxqSOMF5QlKro7hqrMdp7YOQ1VcUJ-clRwwKIe5EwB9MXPhii-o0P0lFVFTgYISvjVBPGzM3fKWVhy9SgOg5M6vqo2o5zZkMjpe_1SxDsRRMb1TDeaeO5akHjOiajDDjf0ifLeEp_JpbvGyxjUzbGb_muCheB83kAByNyncg-T3IyW9eJBaTONpeF0wA-twbauzTzeocRPb-9dnUJcUNgDgH67aY0NNxMhd7Em7xgQUM3cH8PL5aE1TQksLYfIxriDedQaED0_Czrgaw1nTvPWQoJtEs42-4LW8-fux65fybI88fUHYlIyBkqe_GJfm50cV5R_gQtQsA9kY2Ta9uv95Fndy_8iJNDuI-Xm6CzsrYH_NG1fh8u-4y784sQAcRDJQBUMrAyvFK-gUReHM-JywUlcnNC5Zrt4OqrG3dvXVd9oFy1UIFNyl8zCmwjiupXripznrSs1BSfnxaW9AnUuaGB3KiUlVl1ibLsUN4eEts1nlXL0aVRBFt9sgIcl6HD8syZlDg-Rzkg7Ax8Ao\"}",
+      "m3_sealing": {
+        "key_hex": "486b495b8b65747f59d703ca414f5eb4addf32802f50847d25177e5afd6a9065",
+        "plaintext": "{\"decision\":\"add\",\"approval_id\":\"12121212121212121212121212121212\",\"account\":{\"id\":\"01J00000000000000000000003\",\"key_id\":\"account-key-1\",\"public_key\":\"5555555555555555555555555555555555555555555555555555555555555555\"},\"approver\":{\"device_key\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"ed25519\":\"7777777777777777777777777777777777777777777777777777777777777777\",\"class\":\"phone\",\"name\":\"Test Approver\"},\"computers\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"machine_id\":\"89898989898989898989898989898989\",\"name\":\"mac-studio\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"machine_id\":\"90909090909090909090909090909090\",\"name\":\"Test Linux\"}],\"effective_after_ms\":600000}",
+        "transcript_hash_hex": "6341fe0d409c030e5e2f752d5d8d9392c53dfd2886daa3ef7cf21bda010cbd9472e0bf33d5422886675ce5d15839530122bb83864559a68830ff99ea20121d5d"
+      },
+      "m4": "{\"sealed\":\"MVOoE2RW6qIQBGNr8vPZh9JePbD7R7-idrlNCju5gHtupY1055VtwxTYthuELEzW8KkI\"}",
+      "m4_sealing": {
+        "key_hex": "162c3dd65772fcaf754e557bb1e53965faf796c9cdcf99146d46b13f8acd522a",
+        "plaintext": "{\"stored\":false,\"reason\":\"storage\"}",
+        "transcript_hash_hex": "1ab00562898ee95a4a68465d5ec5d0eeb066faa7052d964ad761003d3a027d6e0ed08acbd81f85a5b6cd2ec114b61d5a95d33fe54946b609bdb5ec5fc09d417a"
+      },
+      "new": {
+        "digits_scalar_le_hex": "0606060606060606060606060606060606060606060606060606060606060606",
+        "digits_secret": "83025522",
+        "isk_hex": "32e5e42d8671b4fc2892028881ce65b5f5727e1c393b5eec4ec5bd6cdbdddf24253be6d6b1a27d7c41d1351abec19623c7ade6d452d04c0a56cf8a6d0ac0992d",
+        "mac_key_hex": "8895c287db4cc664fb33c9f7f02e77ea9902dc703f47dee8d8e867309976b3ecb7aac67cf9a1a51616de3758402ca79a578b70aa22936826937ab22b83f8c1ff",
+        "qr_scalar_le_hex": "0909090909090909090909090909090909090909090909090909090909090909",
+        "qr_secret_hex": "9393939393939393939393939393939393939393939393939393939393939303",
+        "sid_hex": "69e93a77eaed562787b73f449a147700a27bcb3f01a7a42e2e211ea8598b5121f89ef3ef575752304b9a661401d4c4b15b48a1d2b025aa12d0616510c3306094"
+      },
+      "proof_challenge_hex": "80d52edab7f058450c2cc34ebad710a083576162eb0233c1208f9237fb1656af",
+      "request": "01J00000000000000000000001",
+      "run_hex": "b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b303",
+      "scan": "https://cortexkit.io/add#4711.k5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTkwM",
+      "ta": "Rztx5IBGT_h3RcqbgtVfIZHIY9slYLR_1omrKGaqpj2OgaAUGarGZ1N9qQbvspw-llC3WbFFAtJCEFTpHtu6HQ",
+      "tb": "egMfDv9Madx5N8x-mW0wSzdP4I25M8r5Q7125H0FTjUd1q5UaoyMC6NvkR1jkx3EXoDkkqBWpHKMBzpXEqAzwA",
+      "typed": "4711 8302 5522",
+      "ya": "QGFiK4qmV3TK0dUpxbKAPehUwph2XSTUu7VjxhUKLjs",
+      "yb": "IImLcGGQ7Yh5LW8HTB6enWCMOruy9-qdNWzV7eXtHTo"
+    },
+    {
+      "app_attest_client_data_hash_hex": "83821c388aba7d04a7c29975e3baffeb4d391a9138b5e9240effe87e599a1ebc",
+      "approver": {
+        "isk_hex": "b3f41a38202d28530b32c7762486dd74e89da90c13e93f5322d184eee1b225cdafb820cfe0d94a715c799b8b1538f819c120a0c14fa444d7eb76b47389b24f9d",
+        "mac_key_hex": "ddf26c0075833ac1c7524b629aa5c55a5fd6ae1ffa23764b4886712796db410b4b770afa5f1c80bb4c8d6fb0b882468b4ad1dfd71219b5f05c7257786f7d6190",
+        "prs_hex": "3833303235353233",
+        "scalar_le_hex": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+        "sid_hex": "23405a4a41f1003375889c9f3bf57c80fb75024bc322ab5b41d89ba7915ce0e12f6d526e6c8b1c4e7e485d433b640bb42f6a093c183d887e7c1c58515c31cd51"
+      },
+      "finder": "4711",
+      "id": "computer-approver",
+      "kind": "digits",
+      "m0": "{\"v\":1,\"run\":\"tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tAQ\",\"digits\":\"3mt13OmsS0O6mnDdrXxYKrLbPts5aDxr9_VfqnI-dk0\",\"qr\":\"ps8yQFGCyVdED6H7bmiFDw5c_0dS2cmxSRBzIru06Us\"}",
+      "m1": "{\"v\":1,\"kind\":\"digits\",\"share\":\"aCHTZGBmD0Eet07q_2y7omI2x4ufHxpAIIjZFo71wls\",\"tag\":\"tlWHNglasG4bJ8Fzh6_g4zrsIuBH2Qs5HtTD6GGsUa8ih-Ab7PtK_4Ck5k-s8h6Mskaa1H_n990fM5BVZcfF5w\"}",
+      "m2": "{\"tag\":\"GBHf0PpdkVGL3likZ5vcMz6N9U555bLwp1ZBYCHQdSMfB7Tsy7MPPfJUJ0UqjUYmobkwuYRDccE3zE6-QZthTA\",\"sealed\":\"icb9r9-PJAPkAe8jkH7S8W5RZhUA5ZBuxzce67fIgLVgq5GapVhVIP1Nu1fFwlDFVBlFB47vXMu1Ps5WJ3Eb4bf-FHzCP818qwfOb0nutko6jkLjkNzuwdTos5TZIzSSVh3XYdMG_MPGcZL-r988c8HVc1LohaCYK-KxkMzqs7fEb-SpgPxv3drQi8vUV8f8mVEK1-hrHvzX6qVmk9XW3Aw_kbduHPSCiBI6tw6kr_IGnYgyLunKyuMNFyB0C09LIFP13wCaXxKfmY-FwTgm1OttE1DpsJ6X5E9IoC6v0gHwxYzl5m9ZG8ljX6fOARLKR8flc5E9SpvoqaBIFimq-gYn5ox-D51Qf2oD8FhUThxx4NSxN_zMAOgmf_N7xttskJ2v7Q-SDZ_KUO8JayDlakEBEdzVg4R4yYaze-y5jAXU5irsceTKG7QBdE4bDL1gB2iOFg\"}",
+      "m2_sealing": {
+        "key_hex": "276c1bf45f855e62894fd11bbe5f4dd15ad6e406ffe45229dd16742b0f244e79",
+        "plaintext": "{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\",\"platform\":\"macos\"}",
+        "transcript_hash_hex": "431bd926c2bf21df4a4bd410d2cc1ecc6e2d17c6daf52d06f9307d1426220d29396c862809e16e6311ead56cd0ccc5e939d12a49542babbd723e7ac488f6c630"
+      },
+      "m3": "{\"sealed\":\"KgNhukHauB_7j0hTVaf3U3DLS_KtIL-GjbbjebYHvEu7rkIO9Lw8qQ7Xulc_RC4weUpEf5-VC3qeUBpNNBxvbL-hl_Emj9o4_7GplG2CNdGORmOW6Y22kzSMAHKf1D4buKz-XAd4H0Z5SeTPVjpSRDGLhNaW8B5QPZymPdz86l7MgzcTGwR6Egjs0i_98mYcOkd4TekeUrXTS_SPi6-Pl1QrPPc-g53oANOQbexQfnLb0FDcsQ8tcusKnC49XRrWwDbbZWXkxYqNKCkz13LrNdBX2XEvz6ry1HSzQR4UWhjodaNJ51xqECVXi6GoBGV5I7ZRBmVjREY1V5j94_-YOx5GY2DJt1PjzbC3dyDUqzPKe8zUxMwalQ_Kw0AYl4CH_q5bnZPygCVdh1Z_jvaf3MTmXcVVcagheAsZLs38AEJZAn1ba4-n7BNjlBTB2B6tg4n3A3PGfQAPz7E6wJ9JGF9GQ7LMZVYc-fNpAwfUgdK11ia_g3St-eJ63-siBQYsQN1OwFvZ4ZrMdBJWbsmFi-EHfoo8piYgukw5sAj1eFURWGSdpjyymeczHmhdul-9rp8hlc-X-gQ3tPndT_TdjTDNOO5l-nHmwXpqP-wWdIRw3xrw3MG84jzXwf8TT26tDXTUfGsNtng0lx3D7Td5_P_RreGhDBZ5_QY4D0VPLuPRVaEKO9ybOJ5wb-OxQlqmlhHYrgiWGETZfPcUCLP0wCDsAh0d8PmS7JOasoUcvteEFDBlbMosZhDqes5bhSbINtqPBf7peLEqSAf7_1fw0MCnktpwDotnxA2Qa-UK7YaDJ7fLGr1lpRxYrN_-VSZ8NHwl2x0J7kSfGupulX_E9dPAh5l9mPYDyfOPLuE9oUL6RnEC0aNaQLdAvl4Vnt02OuGgu8hWHcdvWmZlnZsvPTUphtt8fk7gUu3FxZ3xFQab0CDt2CgRG_JA27HbLAAjM8FRYH_l9vvJ6nHMcGO2lC70wyI96jIVXBrcWRkW0C5O6B4wrCbqHgC8bosXfJ1vOgUrj502_yfdh2P1N329dIKzQvexHPCrO1FVcQwPAn2xoOYo0MxeWIWJJSNBQUXrpxhtPUwUuYBZgtND3EF56gIqSb0\"}",
+      "m3_sealing": {
+        "key_hex": "39031aac78dace33e17e5944770768dc98022079e23758914b92a88b8497dbb3",
+        "plaintext": "{\"decision\":\"add\",\"approval_id\":\"12121212121212121212121212121212\",\"account\":{\"id\":\"01J00000000000000000000003\",\"key_id\":\"account-key-1\",\"public_key\":\"5555555555555555555555555555555555555555555555555555555555555555\"},\"approver\":{\"device_key\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"ed25519\":\"7777777777777777777777777777777777777777777777777777777777777777\",\"class\":\"computer\",\"name\":\"Test Approver\",\"machine_id\":\"78787878787878787878787878787878\"},\"computers\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"machine_id\":\"89898989898989898989898989898989\",\"name\":\"mac-studio\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"machine_id\":\"90909090909090909090909090909090\",\"name\":\"Test Linux\"}],\"effective_after_ms\":600000}",
+        "transcript_hash_hex": "76a0bdcf325188af5d0c63618e7686cc185d3c49690d92139345b3ce6ffd6555edec0f853606c64c658d67be0bf20f9fa8666424ed14b23a8a3a8acc11e6161a"
+      },
+      "m4": "{\"sealed\":\"P62wuyoW0FZ5WPebStaTNjylhHDCZVaEQWljprYwfA\"}",
+      "m4_sealing": {
+        "key_hex": "24dc1e80871b9dbe7ff2c58531d234e147e84f940a1ff8cbd112a63f1dca37be",
+        "plaintext": "{\"stored\":true}",
+        "transcript_hash_hex": "34ec941314e9949cf097abf67981f216f3c3f993dca057d17f8f6556b6242780eef63e87d0acce0b3de3fc617568d3cb82b8a7d9b395f7d17c8f7b3dd57471e6"
+      },
+      "new": {
+        "digits_scalar_le_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+        "digits_secret": "83025523",
+        "isk_hex": "b3f41a38202d28530b32c7762486dd74e89da90c13e93f5322d184eee1b225cdafb820cfe0d94a715c799b8b1538f819c120a0c14fa444d7eb76b47389b24f9d",
+        "mac_key_hex": "ddf26c0075833ac1c7524b629aa5c55a5fd6ae1ffa23764b4886712796db410b4b770afa5f1c80bb4c8d6fb0b882468b4ad1dfd71219b5f05c7257786f7d6190",
+        "qr_scalar_le_hex": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+        "qr_secret_hex": "9494949494949494949494949494949494949494949494949494949494949404",
+        "sid_hex": "23405a4a41f1003375889c9f3bf57c80fb75024bc322ab5b41d89ba7915ce0e12f6d526e6c8b1c4e7e485d433b640bb42f6a093c183d887e7c1c58515c31cd51"
+      },
+      "proof_challenge_hex": "639c387a36eb3a0ca58bdc0b7656d21aa62a571652a641ddbe195aa16b3fbeca",
+      "request": "01J00000000000000000000001",
+      "run_hex": "b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b404",
+      "scan": "https://cortexkit.io/add#4711.lJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlAQ",
+      "ta": "GBHf0PpdkVGL3likZ5vcMz6N9U555bLwp1ZBYCHQdSMfB7Tsy7MPPfJUJ0UqjUYmobkwuYRDccE3zE6-QZthTA",
+      "tb": "tlWHNglasG4bJ8Fzh6_g4zrsIuBH2Qs5HtTD6GGsUa8ih-Ab7PtK_4Ck5k-s8h6Mskaa1H_n990fM5BVZcfF5w",
+      "typed": "4711 8302 5523",
+      "ya": "3mt13OmsS0O6mnDdrXxYKrLbPts5aDxr9_VfqnI-dk0",
+      "yb": "aCHTZGBmD0Eet07q_2y7omI2x4ufHxpAIIjZFo71wls"
+    }
+  ],
+  "message_refusals": [
+    {
+      "error": "Malformed",
+      "id": "unknown-member",
+      "input": "{\"v\":1,\"run\":\"sLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsAA\",\"digits\":\"Vgcgf65njBUVt-kVnddBE8I0WswnxYjCx1k9FURFNxM\",\"qr\":\"mLdjBJMoKLmV7uMGGg1QhAt48mzzLq3YTR0pWd-WmiM\",\"unknown\":0}",
+      "stage": "m0"
+    },
+    {
+      "error": "Malformed",
+      "id": "doubled-member",
+      "input": "{\"v\":1,\"run\":\"sLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsAA\",\"digits\":\"Vgcgf65njBUVt-kVnddBE8I0WswnxYjCx1k9FURFNxM\",\"qr\":\"mLdjBJMoKLmV7uMGGg1QhAt48mzzLq3YTR0pWd-WmiM\",\"v\":1}",
+      "stage": "m0"
+    },
+    {
+      "error": "Malformed",
+      "id": "too-long",
+      "input": "{\"v\":1,\"run\":\"sLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsAA\",\"digits\":\"Vgcgf65njBUVt-kVnddBE8I0WswnxYjCx1k9FURFNxM\",\"qr\":\"mLdjBJMoKLmV7uMGGg1QhAt48mzzLq3YTR0pWd-WmiM\"}                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            ",
+      "stage": "m0"
+    },
+    {
+      "error": "Version",
+      "id": "other-version",
+      "input": "{\"digits\":\"Vgcgf65njBUVt-kVnddBE8I0WswnxYjCx1k9FURFNxM\",\"qr\":\"mLdjBJMoKLmV7uMGGg1QhAt48mzzLq3YTR0pWd-WmiM\",\"run\":\"sLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsAA\",\"v\":2}",
+      "stage": "m0"
+    },
+    {
+      "error": "Malformed",
+      "id": "unknown-member",
+      "input": "{\"v\":1,\"kind\":\"digits\",\"share\":\"ImBGT6WLIKfj3DWhhpLx8QoB2VTHWmjWQiLXiy4gAl0\",\"tag\":\"Cb8e5XG15WokgkNcPzD7TG4M9uLtw6TwkGUPlRGHuDRbtIh43fzBSvtPzEZtt1_XDOVS4GYWs42jjtGCAQ9c8w\",\"unknown\":0}",
+      "stage": "m1"
+    },
+    {
+      "error": "Malformed",
+      "id": "doubled-member",
+      "input": "{\"v\":1,\"kind\":\"digits\",\"share\":\"ImBGT6WLIKfj3DWhhpLx8QoB2VTHWmjWQiLXiy4gAl0\",\"tag\":\"Cb8e5XG15WokgkNcPzD7TG4M9uLtw6TwkGUPlRGHuDRbtIh43fzBSvtPzEZtt1_XDOVS4GYWs42jjtGCAQ9c8w\",\"v\":1}",
+      "stage": "m1"
+    },
+    {
+      "error": "Malformed",
+      "id": "too-long",
+      "input": "{\"v\":1,\"kind\":\"digits\",\"share\":\"ImBGT6WLIKfj3DWhhpLx8QoB2VTHWmjWQiLXiy4gAl0\",\"tag\":\"Cb8e5XG15WokgkNcPzD7TG4M9uLtw6TwkGUPlRGHuDRbtIh43fzBSvtPzEZtt1_XDOVS4GYWs42jjtGCAQ9c8w\"}                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     ",
+      "stage": "m1"
+    },
+    {
+      "error": "Version",
+      "id": "other-version",
+      "input": "{\"kind\":\"digits\",\"share\":\"ImBGT6WLIKfj3DWhhpLx8QoB2VTHWmjWQiLXiy4gAl0\",\"tag\":\"Cb8e5XG15WokgkNcPzD7TG4M9uLtw6TwkGUPlRGHuDRbtIh43fzBSvtPzEZtt1_XDOVS4GYWs42jjtGCAQ9c8w\",\"v\":2}",
+      "stage": "m1"
+    },
+    {
+      "error": "WrongCode",
+      "id": "one-byte-changed",
+      "input": "{\"v\":1,\"kind\":\"digits\",\"share\":\"ImBGT6WLIKfj3DWhhpLx8QoB2VTHWmjWQiLXiy4gAl0\",\"tag\":\"Ab8e5XG15WokgkNcPzD7TG4M9uLtw6TwkGUPlRGHuDRbtIh43fzBSvtPzEZtt1_XDOVS4GYWs42jjtGCAQ9c8w\"}",
+      "stage": "m1"
+    },
+    {
+      "error": "Malformed",
+      "id": "unknown-member",
+      "input": "{\"tag\":\"geDLQoNnBrzcZMs65xV3QciokEn8apdhp_3ffsvpZ2Zai9HMAkDh6PSxT2cI-qTpi6pvJVGn7xyeTjwqQkG-EA\",\"sealed\":\"PeMDrVVKtIRJG7TIk_gxwRLgtFkSOh_hNWs65M7JF9Sy3gnJ45DHz8C1QvMG_SPILaqqC4Ou0wfa91344CEPoZ2PRo930mN0TruNTuXq4gKZwGoyrQJ7iBPUcC11gvzccf_86wBK6re_1lIcELqOP-oyYMtDVyOXqSFq9Rp_AlbxF01DfRKOlUSXPyiFjJYcfTcppz7KXtHf0Qk7XomKr2gp7CEBof2GAjEOLGURsifY3RK47v2mJRwZyVn7EL4VJun1redrqStpicUKLVdCCROdoZE61MQD9bjH6Hh-Ul99-oAsfFn735qgf7mM7olKwgQbet_r2xen9JJf66e1BegRwUIOmqA8gFBcUWWLRkGogALQB_rNhLipuyEYuS884zi341zJo9Tfkpd2Etsp6GverpcsdFs4zbFdgviHIPHtYFQXVc0eTb1l2KJbrqH6ZNgeDg\",\"unknown\":0}",
+      "stage": "m2"
+    },
+    {
+      "error": "Malformed",
+      "id": "doubled-member",
+      "input": "{\"tag\":\"geDLQoNnBrzcZMs65xV3QciokEn8apdhp_3ffsvpZ2Zai9HMAkDh6PSxT2cI-qTpi6pvJVGn7xyeTjwqQkG-EA\",\"sealed\":\"PeMDrVVKtIRJG7TIk_gxwRLgtFkSOh_hNWs65M7JF9Sy3gnJ45DHz8C1QvMG_SPILaqqC4Ou0wfa91344CEPoZ2PRo930mN0TruNTuXq4gKZwGoyrQJ7iBPUcC11gvzccf_86wBK6re_1lIcELqOP-oyYMtDVyOXqSFq9Rp_AlbxF01DfRKOlUSXPyiFjJYcfTcppz7KXtHf0Qk7XomKr2gp7CEBof2GAjEOLGURsifY3RK47v2mJRwZyVn7EL4VJun1redrqStpicUKLVdCCROdoZE61MQD9bjH6Hh-Ul99-oAsfFn735qgf7mM7olKwgQbet_r2xen9JJf66e1BegRwUIOmqA8gFBcUWWLRkGogALQB_rNhLipuyEYuS884zi341zJo9Tfkpd2Etsp6GverpcsdFs4zbFdgviHIPHtYFQXVc0eTb1l2KJbrqH6ZNgeDg\",\"tag\":\"extra\"}",
+      "stage": "m2"
+    },
+    {
+      "error": "Malformed",
+      "id": "too-long",
+      "input": "{\"tag\":\"geDLQoNnBrzcZMs65xV3QciokEn8apdhp_3ffsvpZ2Zai9HMAkDh6PSxT2cI-qTpi6pvJVGn7xyeTjwqQkG-EA\",\"sealed\":\"PeMDrVVKtIRJG7TIk_gxwRLgtFkSOh_hNWs65M7JF9Sy3gnJ45DHz8C1QvMG_SPILaqqC4Ou0wfa91344CEPoZ2PRo930mN0TruNTuXq4gKZwGoyrQJ7iBPUcC11gvzccf_86wBK6re_1lIcELqOP-oyYMtDVyOXqSFq9Rp_AlbxF01DfRKOlUSXPyiFjJYcfTcppz7KXtHf0Qk7XomKr2gp7CEBof2GAjEOLGURsifY3RK47v2mJRwZyVn7EL4VJun1redrqStpicUKLVdCCROdoZE61MQD9bjH6Hh-Ul99-oAsfFn735qgf7mM7olKwgQbet_r2xen9JJf66e1BegRwUIOmqA8gFBcUWWLRkGogALQB_rNhLipuyEYuS884zi341zJo9Tfkpd2Etsp6GverpcsdFs4zbFdgviHIPHtYFQXVc0eTb1l2KJbrqH6ZNgeDg\"}                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               ",
+      "stage": "m2"
+    },
+    {
+      "error": "WrongCode",
+      "id": "one-byte-changed",
+      "input": "{\"tag\":\"AeDLQoNnBrzcZMs65xV3QciokEn8apdhp_3ffsvpZ2Zai9HMAkDh6PSxT2cI-qTpi6pvJVGn7xyeTjwqQkG-EA\",\"sealed\":\"PeMDrVVKtIRJG7TIk_gxwRLgtFkSOh_hNWs65M7JF9Sy3gnJ45DHz8C1QvMG_SPILaqqC4Ou0wfa91344CEPoZ2PRo930mN0TruNTuXq4gKZwGoyrQJ7iBPUcC11gvzccf_86wBK6re_1lIcELqOP-oyYMtDVyOXqSFq9Rp_AlbxF01DfRKOlUSXPyiFjJYcfTcppz7KXtHf0Qk7XomKr2gp7CEBof2GAjEOLGURsifY3RK47v2mJRwZyVn7EL4VJun1redrqStpicUKLVdCCROdoZE61MQD9bjH6Hh-Ul99-oAsfFn735qgf7mM7olKwgQbet_r2xen9JJf66e1BegRwUIOmqA8gFBcUWWLRkGogALQB_rNhLipuyEYuS884zi341zJo9Tfkpd2Etsp6GverpcsdFs4zbFdgviHIPHtYFQXVc0eTb1l2KJbrqH6ZNgeDg\"}",
+      "stage": "m2"
+    },
+    {
+      "error": "Malformed",
+      "id": "unknown-member",
+      "input": "{\"sealed\":\"9ByK88wLgkTjB_H07E7PPD4sUVWRCPfmgQ9ZK1eimIgK11kmyYDJoYGf8QZOPEVVemj6MbKx-Uy20oZRDvV_nOKabhVItfF27ci1rx-ZieBkJpab72YETsIayxg-TAR7MvE2bVFSzi4Hcag3ViucNokHIbZSrInA4_CuY7KjOab4QXb65xXxicTvHB3QLithgxWL8DbctgjWzoyAfnfrnnPOzclj6nhbnf-L4ni3wSAVTe8A-VB3fTf5ey4Ne5qMaIP5nn7AGM2O_E3dG_5faAWKre6KCWmZNrwGV2GK8GuwovNL8w7KodnpOzjIuxe04iJksmD6BaWWalGPsKeXW3TpGSFTyXUjokJtD3QKA4x41ZsE9VLPiM4SrjDJcAxBxSKiGhqFjRDyztNE7mGFhMV2QV8IGaK1Hal0bTP9hvhDv-KN23zWPqRsXSKsOmVjUwM6GZKL3LoA3WoUpwW3bwTcNZrqHQ1pWoDbYz9FFrp40cigYgyh53BXyerZ5QOCzyBmkbstaiAdCG6RStGQW_xsBl8eJTiOTyeUtGxH7T3QngzoVIakasnRle9JiZ_TBvAFLRdiphQJ4ZeV8C6n31QVZMtZJfS1vb6DlfSxfYPtmDU_4M-R16PEl_mZmtWgYV-K7ehpC6ixc6YfeeBiE7XEHvY6UTD3waNvIyMIn0_KCX6oN3l2n94o8mM3VQHlRsd94EAN3bKpDSV6rlgLbrtN3BerH4hSB_udOAQYJ7NKQsQ_XlBWunxP_jxc7GFTDmNpQo89Ep1W0pBg2ulcAc27M-vq0XttQ7i8_BZygvqXaFsbO1t1GqC1J9Rsk5mcZ8FEXOw6tJxuKev-RZaPInCnJO-O6RjGOmZsIGYSM8T2BQtWWd_arjCL3wP2EZvKPYQwj6fH0qnWIqbnZ6gF9O_Df1viFD4PUQpBeeyJ77jBnE4LsZkJy-UV6J8q141GEs8lH2HD_CqnLalNadaLcjILiabx4DHi8Dj9kguuu4a97TacKIMxtkzUq_YXbHC-Rprq7bUlvefwPlfYB8cpnX9s05VtTL4Jy4SSZO_84SSk0kEkiIQnMNN-t99-L0xC2PFxTc29vI5Km42T8A1ifkfbhV1chtC-q82DiAl5ETqJcj6_Q4wuf7OSVqbFhL8ZqEHghtNNJWfzVcg0qAetqjXEmUyK1-9b5OXaj3jI_4BWF7eQf5IU4VxMnq8HzJfoKYktE5yBg1wOHNk\",\"unknown\":0}",
+      "stage": "m3"
+    },
+    {
+      "error": "Malformed",
+      "id": "doubled-member",
+      "input": "{\"sealed\":\"9ByK88wLgkTjB_H07E7PPD4sUVWRCPfmgQ9ZK1eimIgK11kmyYDJoYGf8QZOPEVVemj6MbKx-Uy20oZRDvV_nOKabhVItfF27ci1rx-ZieBkJpab72YETsIayxg-TAR7MvE2bVFSzi4Hcag3ViucNokHIbZSrInA4_CuY7KjOab4QXb65xXxicTvHB3QLithgxWL8DbctgjWzoyAfnfrnnPOzclj6nhbnf-L4ni3wSAVTe8A-VB3fTf5ey4Ne5qMaIP5nn7AGM2O_E3dG_5faAWKre6KCWmZNrwGV2GK8GuwovNL8w7KodnpOzjIuxe04iJksmD6BaWWalGPsKeXW3TpGSFTyXUjokJtD3QKA4x41ZsE9VLPiM4SrjDJcAxBxSKiGhqFjRDyztNE7mGFhMV2QV8IGaK1Hal0bTP9hvhDv-KN23zWPqRsXSKsOmVjUwM6GZKL3LoA3WoUpwW3bwTcNZrqHQ1pWoDbYz9FFrp40cigYgyh53BXyerZ5QOCzyBmkbstaiAdCG6RStGQW_xsBl8eJTiOTyeUtGxH7T3QngzoVIakasnRle9JiZ_TBvAFLRdiphQJ4ZeV8C6n31QVZMtZJfS1vb6DlfSxfYPtmDU_4M-R16PEl_mZmtWgYV-K7ehpC6ixc6YfeeBiE7XEHvY6UTD3waNvIyMIn0_KCX6oN3l2n94o8mM3VQHlRsd94EAN3bKpDSV6rlgLbrtN3BerH4hSB_udOAQYJ7NKQsQ_XlBWunxP_jxc7GFTDmNpQo89Ep1W0pBg2ulcAc27M-vq0XttQ7i8_BZygvqXaFsbO1t1GqC1J9Rsk5mcZ8FEXOw6tJxuKev-RZaPInCnJO-O6RjGOmZsIGYSM8T2BQtWWd_arjCL3wP2EZvKPYQwj6fH0qnWIqbnZ6gF9O_Df1viFD4PUQpBeeyJ77jBnE4LsZkJy-UV6J8q141GEs8lH2HD_CqnLalNadaLcjILiabx4DHi8Dj9kguuu4a97TacKIMxtkzUq_YXbHC-Rprq7bUlvefwPlfYB8cpnX9s05VtTL4Jy4SSZO_84SSk0kEkiIQnMNN-t99-L0xC2PFxTc29vI5Km42T8A1ifkfbhV1chtC-q82DiAl5ETqJcj6_Q4wuf7OSVqbFhL8ZqEHghtNNJWfzVcg0qAetqjXEmUyK1-9b5OXaj3jI_4BWF7eQf5IU4VxMnq8HzJfoKYktE5yBg1wOHNk\",\"sealed\":\"extra\"}",
+      "stage": "m3"
+    },
+    {
+      "error": "Malformed",
+      "id": "too-long",
+      "input": "{\"sealed\":\"9ByK88wLgkTjB_H07E7PPD4sUVWRCPfmgQ9ZK1eimIgK11kmyYDJoYGf8QZOPEVVemj6MbKx-Uy20oZRDvV_nOKabhVItfF27ci1rx-ZieBkJpab72YETsIayxg-TAR7MvE2bVFSzi4Hcag3ViucNokHIbZSrInA4_CuY7KjOab4QXb65xXxicTvHB3QLithgxWL8DbctgjWzoyAfnfrnnPOzclj6nhbnf-L4ni3wSAVTe8A-VB3fTf5ey4Ne5qMaIP5nn7AGM2O_E3dG_5faAWKre6KCWmZNrwGV2GK8GuwovNL8w7KodnpOzjIuxe04iJksmD6BaWWalGPsKeXW3TpGSFTyXUjokJtD3QKA4x41ZsE9VLPiM4SrjDJcAxBxSKiGhqFjRDyztNE7mGFhMV2QV8IGaK1Hal0bTP9hvhDv-KN23zWPqRsXSKsOmVjUwM6GZKL3LoA3WoUpwW3bwTcNZrqHQ1pWoDbYz9FFrp40cigYgyh53BXyerZ5QOCzyBmkbstaiAdCG6RStGQW_xsBl8eJTiOTyeUtGxH7T3QngzoVIakasnRle9JiZ_TBvAFLRdiphQJ4ZeV8C6n31QVZMtZJfS1vb6DlfSxfYPtmDU_4M-R16PEl_mZmtWgYV-K7ehpC6ixc6YfeeBiE7XEHvY6UTD3waNvIyMIn0_KCX6oN3l2n94o8mM3VQHlRsd94EAN3bKpDSV6rlgLbrtN3BerH4hSB_udOAQYJ7NKQsQ_XlBWunxP_jxc7GFTDmNpQo89Ep1W0pBg2ulcAc27M-vq0XttQ7i8_BZygvqXaFsbO1t1GqC1J9Rsk5mcZ8FEXOw6tJxuKev-RZaPInCnJO-O6RjGOmZsIGYSM8T2BQtWWd_arjCL3wP2EZvKPYQwj6fH0qnWIqbnZ6gF9O_Df1viFD4PUQpBeeyJ77jBnE4LsZkJy-UV6J8q141GEs8lH2HD_CqnLalNadaLcjILiabx4DHi8Dj9kguuu4a97TacKIMxtkzUq_YXbHC-Rprq7bUlvefwPlfYB8cpnX9s05VtTL4Jy4SSZO_84SSk0kEkiIQnMNN-t99-L0xC2PFxTc29vI5Km42T8A1ifkfbhV1chtC-q82DiAl5ETqJcj6_Q4wuf7OSVqbFhL8ZqEHghtNNJWfzVcg0qAetqjXEmUyK1-9b5OXaj3jI_4BWF7eQf5IU4VxMnq8HzJfoKYktE5yBg1wOHNk\"}                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     ",
+      "stage": "m3"
+    },
+    {
+      "error": "Malformed",
+      "id": "one-byte-changed",
+      "input": "{\"sealed\":\"AByK88wLgkTjB_H07E7PPD4sUVWRCPfmgQ9ZK1eimIgK11kmyYDJoYGf8QZOPEVVemj6MbKx-Uy20oZRDvV_nOKabhVItfF27ci1rx-ZieBkJpab72YETsIayxg-TAR7MvE2bVFSzi4Hcag3ViucNokHIbZSrInA4_CuY7KjOab4QXb65xXxicTvHB3QLithgxWL8DbctgjWzoyAfnfrnnPOzclj6nhbnf-L4ni3wSAVTe8A-VB3fTf5ey4Ne5qMaIP5nn7AGM2O_E3dG_5faAWKre6KCWmZNrwGV2GK8GuwovNL8w7KodnpOzjIuxe04iJksmD6BaWWalGPsKeXW3TpGSFTyXUjokJtD3QKA4x41ZsE9VLPiM4SrjDJcAxBxSKiGhqFjRDyztNE7mGFhMV2QV8IGaK1Hal0bTP9hvhDv-KN23zWPqRsXSKsOmVjUwM6GZKL3LoA3WoUpwW3bwTcNZrqHQ1pWoDbYz9FFrp40cigYgyh53BXyerZ5QOCzyBmkbstaiAdCG6RStGQW_xsBl8eJTiOTyeUtGxH7T3QngzoVIakasnRle9JiZ_TBvAFLRdiphQJ4ZeV8C6n31QVZMtZJfS1vb6DlfSxfYPtmDU_4M-R16PEl_mZmtWgYV-K7ehpC6ixc6YfeeBiE7XEHvY6UTD3waNvIyMIn0_KCX6oN3l2n94o8mM3VQHlRsd94EAN3bKpDSV6rlgLbrtN3BerH4hSB_udOAQYJ7NKQsQ_XlBWunxP_jxc7GFTDmNpQo89Ep1W0pBg2ulcAc27M-vq0XttQ7i8_BZygvqXaFsbO1t1GqC1J9Rsk5mcZ8FEXOw6tJxuKev-RZaPInCnJO-O6RjGOmZsIGYSM8T2BQtWWd_arjCL3wP2EZvKPYQwj6fH0qnWIqbnZ6gF9O_Df1viFD4PUQpBeeyJ77jBnE4LsZkJy-UV6J8q141GEs8lH2HD_CqnLalNadaLcjILiabx4DHi8Dj9kguuu4a97TacKIMxtkzUq_YXbHC-Rprq7bUlvefwPlfYB8cpnX9s05VtTL4Jy4SSZO_84SSk0kEkiIQnMNN-t99-L0xC2PFxTc29vI5Km42T8A1ifkfbhV1chtC-q82DiAl5ETqJcj6_Q4wuf7OSVqbFhL8ZqEHghtNNJWfzVcg0qAetqjXEmUyK1-9b5OXaj3jI_4BWF7eQf5IU4VxMnq8HzJfoKYktE5yBg1wOHNk\"}",
+      "stage": "m3"
+    },
+    {
+      "error": "Malformed",
+      "id": "unknown-member",
+      "input": "{\"sealed\":\"4RIysnafPk9Nwq80mjv-cgoYTLX0fh5aOfIMW4Ielg\",\"unknown\":0}",
+      "stage": "m4"
+    },
+    {
+      "error": "Malformed",
+      "id": "doubled-member",
+      "input": "{\"sealed\":\"4RIysnafPk9Nwq80mjv-cgoYTLX0fh5aOfIMW4Ielg\",\"sealed\":\"extra\"}",
+      "stage": "m4"
+    },
+    {
+      "error": "Malformed",
+      "id": "too-long",
+      "input": "{\"sealed\":\"4RIysnafPk9Nwq80mjv-cgoYTLX0fh5aOfIMW4Ielg\"}                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          ",
+      "stage": "m4"
+    },
+    {
+      "error": "Malformed",
+      "id": "one-byte-changed",
+      "input": "{\"sealed\":\"ARIysnafPk9Nwq80mjv-cgoYTLX0fh5aOfIMW4Ielg\"}",
+      "stage": "m4"
+    },
+    {
+      "error": "NotAllowed",
+      "id": "equal-shares",
+      "input": "{\"digits\":\"Vgcgf65njBUVt-kVnddBE8I0WswnxYjCx1k9FURFNxM\",\"qr\":\"Vgcgf65njBUVt-kVnddBE8I0WswnxYjCx1k9FURFNxM\",\"run\":\"sLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsAA\",\"v\":1}",
+      "stage": "m0"
+    },
+    {
+      "error": "NotAllowed",
+      "id": "neutral",
+      "input": "{\"digits\":\"Vgcgf65njBUVt-kVnddBE8I0WswnxYjCx1k9FURFNxM\",\"qr\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"run\":\"sLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsAA\",\"v\":1}",
+      "stage": "m0"
+    },
+    {
+      "error": "NotAllowed",
+      "id": "invalid-encoding",
+      "input": "{\"digits\":\"Vgcgf65njBUVt-kVnddBE8I0WswnxYjCx1k9FURFNxM\",\"qr\":\"__________________________________________8\",\"run\":\"sLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsAA\",\"v\":1}",
+      "stage": "m0"
+    },
+    {
+      "error": "NotAllowed",
+      "id": "own-share-returned",
+      "input": "{\"digits\":\"Vgcgf65njBUVt-kVnddBE8I0WswnxYjCx1k9FURFNxM\",\"qr\":\"ImBGT6WLIKfj3DWhhpLx8QoB2VTHWmjWQiLXiy4gAl0\",\"run\":\"sLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsAA\",\"v\":1}",
+      "stage": "m0"
+    },
+    {
+      "error": "NotAllowed",
+      "id": "neutral",
+      "input": "{\"kind\":\"digits\",\"share\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"tag\":\"Cb8e5XG15WokgkNcPzD7TG4M9uLtw6TwkGUPlRGHuDRbtIh43fzBSvtPzEZtt1_XDOVS4GYWs42jjtGCAQ9c8w\",\"v\":1}",
+      "stage": "m1"
+    },
+    {
+      "error": "NotAllowed",
+      "id": "invalid-encoding",
+      "input": "{\"kind\":\"digits\",\"share\":\"__________________________________________8\",\"tag\":\"Cb8e5XG15WokgkNcPzD7TG4M9uLtw6TwkGUPlRGHuDRbtIh43fzBSvtPzEZtt1_XDOVS4GYWs42jjtGCAQ9c8w\",\"v\":1}",
+      "stage": "m1"
+    },
+    {
+      "error": "NotAllowed",
+      "id": "own-share-returned",
+      "input": "{\"kind\":\"digits\",\"share\":\"mLdjBJMoKLmV7uMGGg1QhAt48mzzLq3YTR0pWd-WmiM\",\"tag\":\"Cb8e5XG15WokgkNcPzD7TG4M9uLtw6TwkGUPlRGHuDRbtIh43fzBSvtPzEZtt1_XDOVS4GYWs42jjtGCAQ9c8w\",\"v\":1}",
+      "stage": "m1"
+    },
+    {
+      "approver_m0": "{\"v\":1,\"run\":\"ALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsAA\",\"digits\":\"Vgcgf65njBUVt-kVnddBE8I0WswnxYjCx1k9FURFNxM\",\"qr\":\"mLdjBJMoKLmV7uMGGg1QhAt48mzzLq3YTR0pWd-WmiM\"}",
+      "approver_request": "01J00000000000000000000001",
+      "error": "WrongCode",
+      "id": "one-byte-changed",
+      "input": "{\"v\":1,\"kind\":\"digits\",\"share\":\"Ppye1vjglHI24Bm6GtpNlUQdwzb7-gkmCEn2IW9aSxk\",\"tag\":\"kE8NNDFF1qltHLcAKxGz0eTPgGo8fSWT0PyMXweDCv33tdjB4uiE4I5y-YWxvaciCyYzI6VTa21BqPx-kXyvxQ\"}",
+      "stage": "m1",
+      "typed": "4711 8302 5519"
+    },
+    {
+      "approver_m0": "{\"v\":1,\"run\":\"sLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsAA\",\"digits\":\"mLdjBJMoKLmV7uMGGg1QhAt48mzzLq3YTR0pWd-WmiM\",\"qr\":\"Vgcgf65njBUVt-kVnddBE8I0WswnxYjCx1k9FURFNxM\"}",
+      "approver_request": "01J00000000000000000000001",
+      "error": "WrongCode",
+      "id": "shares-exchanged",
+      "input": "{\"v\":1,\"kind\":\"digits\",\"share\":\"ImBGT6WLIKfj3DWhhpLx8QoB2VTHWmjWQiLXiy4gAl0\",\"tag\":\"xV30CMKoNzVwSXIt6Lx76Tl1Pu5rwvmPPD8B_S590-kVeJKal_IChUi7JSu7a1BJ0MKRfuU40tcs2BSEDSX1OA\"}",
+      "stage": "m1",
+      "typed": "4711 8302 5519"
+    },
+    {
+      "approver_m0": "{\"v\":1,\"run\":\"sLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsAA\",\"digits\":\"Vgcgf65njBUVt-kVnddBE8I0WswnxYjCx1k9FURFNxM\",\"qr\":\"mLdjBJMoKLmV7uMGGg1QhAt48mzzLq3YTR0pWd-WmiM\"}",
+      "approver_request": "01J00000000000000000000002",
+      "error": "WrongCode",
+      "id": "wrong-request",
+      "input": "{\"v\":1,\"kind\":\"digits\",\"share\":\"RGaE19aLte2gA1LWK3ibP8na8b9lb1B4cVongIzGUUw\",\"tag\":\"9jws09GMOXacf0AgRe-KzpLivSOcbEk7h2zhREgL7KsjvAuAts6wBs8Nyc4qRGlU-oD6DtTDhjmzHQK8CW2akA\"}",
+      "stage": "m1",
+      "typed": "4711 8302 5519"
+    },
+    {
+      "approver_m0": "{\"v\":1,\"run\":\"sLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsAA\",\"digits\":\"Vgcgf65njBUVt-kVnddBE8I0WswnxYjCx1k9FURFNxM\",\"qr\":\"mLdjBJMoKLmV7uMGGg1QhAt48mzzLq3YTR0pWd-WmiM\"}",
+      "approver_request": "01J00000000000000000000001",
+      "error": "WrongCode",
+      "id": "wrong-digits",
+      "input": "{\"v\":1,\"kind\":\"digits\",\"share\":\"MG1QNsaV8QiSmcThsa6TmK4-I5HwpjHOa3dmdG9AXSc\",\"tag\":\"SFmvjO6l3NA6uUGgW6o6kHL2Lv1Z2SolcnruFoA4-bS18Lb5PK229ZjPg2qq-GOw_LgcMP--rwRlGom4BFFWnQ\"}",
+      "stage": "m1",
+      "typed": "4711 8302 5518"
+    }
+  ],
+  "statements": {
+    "builder_refusals": [
+      {
+        "error": "NotAllowed",
+        "expires_at_ms": 1799345599000,
+        "id": "non-phone",
+        "issued_at_ms": 1798740799000,
+        "recipients": [
+          {
+            "device_key": "8888888888888888888888888888888888888888888888888888888888888888",
+            "pairing_id": "pair:synthetic-0"
+          }
+        ]
+      },
+      {
+        "error": "NotAllowed",
+        "expires_at_ms": 1799345599000,
+        "id": "not-approved",
+        "issued_at_ms": 1798740799000,
+        "recipients": [
+          {
+            "device_key": "abababababababababababababababababababababababababababababababab",
+            "pairing_id": "pair:synthetic-0"
+          }
+        ]
+      },
+      {
+        "error": "NotAllowed",
+        "expires_at_ms": 1799345599000,
+        "id": "empty-recipients",
+        "issued_at_ms": 1798740799000,
+        "recipients": []
+      },
+      {
+        "error": "NotAllowed",
+        "expires_at_ms": 1799345599000,
+        "id": "duplicate-recipients",
+        "issued_at_ms": 1798740799000,
+        "recipients": [
+          {
+            "device_key": "8888888888888888888888888888888888888888888888888888888888888888",
+            "pairing_id": "pair:synthetic-0"
+          },
+          {
+            "device_key": "8888888888888888888888888888888888888888888888888888888888888888",
+            "pairing_id": "pair:synthetic-0"
+          }
+        ]
+      },
+      {
+        "error": "NotAllowed",
+        "expires_at_ms": 1798740799000,
+        "id": "bad-time-range",
+        "issued_at_ms": 1798740799000,
+        "recipients": [
+          {
+            "device_key": "8888888888888888888888888888888888888888888888888888888888888888",
+            "pairing_id": "pair:synthetic-0"
+          }
+        ]
+      }
+    ],
+    "bundle": "[{\"statement\":\"{\\\"account\\\":\\\"01J00000000000000000000003\\\",\\\"approval_id\\\":\\\"12121212121212121212121212121212\\\",\\\"approver\\\":\\\"6666666666666666666666666666666666666666666666666666666666666666\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"1111111111111111111111111111111111111111111111111111111111111111\\\",\\\"ed25519\\\":\\\"2222222222222222222222222222222222222222222222222222222222222222\\\",\\\"machine_id\\\":\\\"33333333333333333333333333333333\\\",\\\"machine_key\\\":\\\"4444444444444444444444444444444444444444444444444444444444444444\\\",\\\"name\\\":\\\"Test Mac\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01J00000000000000000000001\\\",\\\"expires_at_ms\\\":1799345599000,\\\"for\\\":[{\\\"device_key\\\":\\\"9999999999999999999999999999999999999999999999999999999999999999\\\",\\\"pairing_id\\\":\\\"pair:synthetic-1\\\"}],\\\"issued_at_ms\\\":1798740799000,\\\"request\\\":\\\"01J00000000000000000000001\\\",\\\"run\\\":\\\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\",\"signature\":\"MEUCIQC9pGKTaTykxvP7ne4jFGPOdCkRuNmwWSRH7zpqtDcGHQIgHQ8rQyL6Ci9J2Q7rZNYz9LoTYTMROi-6YsCjlKskd44\"},{\"statement\":\"{\\\"account\\\":\\\"01J00000000000000000000003\\\",\\\"approval_id\\\":\\\"12121212121212121212121212121212\\\",\\\"approver\\\":\\\"6666666666666666666666666666666666666666666666666666666666666666\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"1111111111111111111111111111111111111111111111111111111111111111\\\",\\\"ed25519\\\":\\\"2222222222222222222222222222222222222222222222222222222222222222\\\",\\\"machine_id\\\":\\\"33333333333333333333333333333333\\\",\\\"machine_key\\\":\\\"4444444444444444444444444444444444444444444444444444444444444444\\\",\\\"name\\\":\\\"Test Mac\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01J00000000000000000000001\\\",\\\"expires_at_ms\\\":1799345599000,\\\"for\\\":[{\\\"device_key\\\":\\\"8888888888888888888888888888888888888888888888888888888888888888\\\",\\\"pairing_id\\\":\\\"pair:synthetic-0\\\"}],\\\"issued_at_ms\\\":1798740799000,\\\"request\\\":\\\"01J00000000000000000000001\\\",\\\"run\\\":\\\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\",\"signature\":\"MEUCIQCqADNejcnS26dXHd3XZKffx0q8HqJJpQcHNod_jsNrhQIgQtqLGTmCdEgfesgr9E3FDNul1hrLVbOrCd1kxDmJTsM\"}]",
+    "bundle_refusals": [
+      {
+        "bundle": "[{\"statement\":\"{\\\"account\\\":\\\"01J00000000000000000000003\\\",\\\"approval_id\\\":\\\"12121212121212121212121212121212\\\",\\\"approver\\\":\\\"6666666666666666666666666666666666666666666666666666666666666666\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"1111111111111111111111111111111111111111111111111111111111111111\\\",\\\"ed25519\\\":\\\"2222222222222222222222222222222222222222222222222222222222222222\\\",\\\"machine_id\\\":\\\"33333333333333333333333333333333\\\",\\\"machine_key\\\":\\\"4444444444444444444444444444444444444444444444444444444444444444\\\",\\\"name\\\":\\\"Test Mac\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01J00000000000000000000001\\\",\\\"expires_at_ms\\\":1799345599000,\\\"for\\\":[{\\\"device_key\\\":\\\"8888888888888888888888888888888888888888888888888888888888888888\\\",\\\"pairing_id\\\":\\\"pair:synthetic-0\\\"}],\\\"issued_at_ms\\\":1798740799000,\\\"request\\\":\\\"01J00000000000000000000001\\\",\\\"run\\\":\\\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\",\"signature\":\"MEUCIQCqADNejcnS26dXHd3XZKffx0q8HqJJpQcHNod_jsNrhQIgQtqLGTmCdEgfesgr9E3FDNul1hrLVbOrCd1kxDmJTsM\"},{\"statement\":\"{\\\"account\\\":\\\"01J00000000000000000000003\\\",\\\"approval_id\\\":\\\"12121212121212121212121212121212\\\",\\\"approver\\\":\\\"6666666666666666666666666666666666666666666666666666666666666666\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"1111111111111111111111111111111111111111111111111111111111111111\\\",\\\"ed25519\\\":\\\"2222222222222222222222222222222222222222222222222222222222222222\\\",\\\"machine_id\\\":\\\"33333333333333333333333333333333\\\",\\\"machine_key\\\":\\\"4444444444444444444444444444444444444444444444444444444444444444\\\",\\\"name\\\":\\\"Test Mac\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01J00000000000000000000001\\\",\\\"expires_at_ms\\\":1799345599000,\\\"for\\\":[{\\\"device_key\\\":\\\"8888888888888888888888888888888888888888888888888888888888888888\\\",\\\"pairing_id\\\":\\\"pair:synthetic-0\\\"}],\\\"issued_at_ms\\\":1798740799000,\\\"request\\\":\\\"01J00000000000000000000001\\\",\\\"run\\\":\\\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\",\"signature\":\"MEUCIQCqADNejcnS26dXHd3XZKffx0q8HqJJpQcHNod_jsNrhQIgQtqLGTmCdEgfesgr9E3FDNul1hrLVbOrCd1kxDmJTsM\"}]",
+        "id": "ambiguous-recipient"
+      },
+      {
+        "bundle": "[{\"signature\":\"MEUCIQCqADNejcnS26dXHd3XZKffx0q8HqJJpQcHNod_jsNrhQIgQtqLGTmCdEgfesgr9E3FDNul1hrLVbOrCd1kxDmJTsM\",\"statement\":\"{\\\"account\\\":\\\"01J00000000000000000000003\\\",\\\"approval_id\\\":\\\"12121212121212121212121212121212\\\",\\\"approver\\\":\\\"6666666666666666666666666666666666666666666666666666666666666666\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"1111111111111111111111111111111111111111111111111111111111111111\\\",\\\"ed25519\\\":\\\"2222222222222222222222222222222222222222222222222222222222222222\\\",\\\"machine_id\\\":\\\"33333333333333333333333333333333\\\",\\\"machine_key\\\":\\\"4444444444444444444444444444444444444444444444444444444444444444\\\",\\\"name\\\":\\\"Test Mac\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01J00000000000000000000001\\\",\\\"expires_at_ms\\\":1799345599000,\\\"for\\\":[{\\\"device_key\\\":\\\"8888888888888888888888888888888888888888888888888888888888888888\\\",\\\"pairing_id\\\":\\\"pair:synthetic-0\\\"}],\\\"issued_at_ms\\\":1798740799000,\\\"request\\\":\\\"01J00000000000000000000001\\\",\\\"run\\\":\\\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\"},{\"signature\":\"MEUCIQCqADNejcnS26dXHd3XZKffx0q8HqJJpQcHNod_jsNrhQIgQtqLGTmCdEgfesgr9E3FDNul1hrLVbOrCd1kxDmJTsM\",\"statement\":\"{\\\"account\\\":\\\"01J00000000000000000000003\\\",\\\"approval_id\\\":\\\"12121212121212121212121212121212\\\",\\\"approver\\\":\\\"6666666666666666666666666666666666666666666666666666666666666666\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"1111111111111111111111111111111111111111111111111111111111111111\\\",\\\"ed25519\\\":\\\"2222222222222222222222222222222222222222222222222222222222222222\\\",\\\"machine_id\\\":\\\"33333333333333333333333333333333\\\",\\\"machine_key\\\":\\\"4444444444444444444444444444444444444444444444444444444444444444\\\",\\\"name\\\":\\\"Test Mac\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01J00000000000000000000001\\\",\\\"expires_at_ms\\\":1799345599000,\\\"for\\\":[{\\\"device_key\\\":\\\"8888888888888888888888888888888888888888888888888888888888888888\\\",\\\"pairing_id\\\":\\\"pair:synthetic-0\\\"}],\\\"issued_at_ms\\\":1798740799000,\\\"request\\\":\\\"01J00000000000000000000001\\\",\\\"run\\\":\\\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\"},{\"signature\":\"MEUCIQCqADNejcnS26dXHd3XZKffx0q8HqJJpQcHNod_jsNrhQIgQtqLGTmCdEgfesgr9E3FDNul1hrLVbOrCd1kxDmJTsM\",\"statement\":\"{\\\"account\\\":\\\"01J00000000000000000000003\\\",\\\"approval_id\\\":\\\"12121212121212121212121212121212\\\",\\\"approver\\\":\\\"6666666666666666666666666666666666666666666666666666666666666666\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"1111111111111111111111111111111111111111111111111111111111111111\\\",\\\"ed25519\\\":\\\"2222222222222222222222222222222222222222222222222222222222222222\\\",\\\"machine_id\\\":\\\"33333333333333333333333333333333\\\",\\\"machine_key\\\":\\\"4444444444444444444444444444444444444444444444444444444444444444\\\",\\\"name\\\":\\\"Test Mac\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01J00000000000000000000001\\\",\\\"expires_at_ms\\\":1799345599000,\\\"for\\\":[{\\\"device_key\\\":\\\"8888888888888888888888888888888888888888888888888888888888888888\\\",\\\"pairing_id\\\":\\\"pair:synthetic-0\\\"}],\\\"issued_at_ms\\\":1798740799000,\\\"request\\\":\\\"01J00000000000000000000001\\\",\\\"run\\\":\\\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\"},{\"signature\":\"MEUCIQCqADNejcnS26dXHd3XZKffx0q8HqJJpQcHNod_jsNrhQIgQtqLGTmCdEgfesgr9E3FDNul1hrLVbOrCd1kxDmJTsM\",\"statement\":\"{\\\"account\\\":\\\"01J00000000000000000000003\\\",\\\"approval_id\\\":\\\"12121212121212121212121212121212\\\",\\\"approver\\\":\\\"6666666666666666666666666666666666666666666666666666666666666666\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"1111111111111111111111111111111111111111111111111111111111111111\\\",\\\"ed25519\\\":\\\"2222222222222222222222222222222222222222222222222222222222222222\\\",\\\"machine_id\\\":\\\"33333333333333333333333333333333\\\",\\\"machine_key\\\":\\\"4444444444444444444444444444444444444444444444444444444444444444\\\",\\\"name\\\":\\\"Test Mac\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01J00000000000000000000001\\\",\\\"expires_at_ms\\\":1799345599000,\\\"for\\\":[{\\\"device_key\\\":\\\"8888888888888888888888888888888888888888888888888888888888888888\\\",\\\"pairing_id\\\":\\\"pair:synthetic-0\\\"}],\\\"issued_at_ms\\\":1798740799000,\\\"request\\\":\\\"01J00000000000000000000001\\\",\\\"run\\\":\\\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\"},{\"signature\":\"MEUCIQCqADNejcnS26dXHd3XZKffx0q8HqJJpQcHNod_jsNrhQIgQtqLGTmCdEgfesgr9E3FDNul1hrLVbOrCd1kxDmJTsM\",\"statement\":\"{\\\"account\\\":\\\"01J00000000000000000000003\\\",\\\"approval_id\\\":\\\"12121212121212121212121212121212\\\",\\\"approver\\\":\\\"6666666666666666666666666666666666666666666666666666666666666666\\\",\\\"computer\\\":{\\\"device_key\\\":\\\"1111111111111111111111111111111111111111111111111111111111111111\\\",\\\"ed25519\\\":\\\"2222222222222222222222222222222222222222222222222222222222222222\\\",\\\"machine_id\\\":\\\"33333333333333333333333333333333\\\",\\\"machine_key\\\":\\\"4444444444444444444444444444444444444444444444444444444444444444\\\",\\\"name\\\":\\\"Test Mac\\\"},\\\"effective_after_ms\\\":600000,\\\"enrollment_id\\\":\\\"01J00000000000000000000001\\\",\\\"expires_at_ms\\\":1799345599000,\\\"for\\\":[{\\\"device_key\\\":\\\"8888888888888888888888888888888888888888888888888888888888888888\\\",\\\"pairing_id\\\":\\\"pair:synthetic-0\\\"}],\\\"issued_at_ms\\\":1798740799000,\\\"request\\\":\\\"01J00000000000000000000001\\\",\\\"run\\\":\\\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\\\",\\\"v\\\":\\\"ck-add-computer-statement/v1\\\"}\"}]",
+        "id": "too-many"
+      },
+      {
+        "bundle": "[]",
+        "id": "empty"
+      }
+    ],
+    "clock": [
+      {
+        "accepted": false,
+        "now_ms": 1798740498999
+      },
+      {
+        "accepted": true,
+        "now_ms": 1798740499000
+      },
+      {
+        "accepted": true,
+        "now_ms": 1799345598999
+      },
+      {
+        "accepted": false,
+        "now_ms": 1799345599000
+      }
+    ],
+    "other_public_key_sec1_hex": "043ad3861a95621392516bb593ef05583ed2e5866f5cb6260a3017237fd89b90afd0961c7e37075a6791a39c61f56295b02b6d26567b615e60aa41ee1c8e83388d",
+    "other_signing_key_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+    "public_key_sec1_hex": "0266923754662b8af865bbf2a89dc1edaf7b19647544fd5b1ed4f14e2f886d8adf",
+    "test_signing_key_hex": "4141414141414141414141414141414141414141414141414141414141414141",
+    "verification_refusals": [
+      {
+        "error": "NotAllowed",
+        "id": "account-form",
+        "signature": "MEQCIFAulCBbdHOE4__T2dkzMUUdMf_3aCbdzIYJVEWd3vRsAiBmeb6CM0iLLSY6UOs2FssDJ-3h4WNU1u6W291AnnUBWA",
+        "text": "{\"account\":\"account\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "approval-id-form",
+        "signature": "MEQCIBV5meA6Rf4YppjYoBWM7TuLdx-nwAnbOamVf2okLCgnAiBJcCbS7MnBRmFgVyNNFp0hWKyrc8cURU7tE-ufv9JGqQ",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "approver-form",
+        "signature": "MEUCIQDbe3NQgBdIlC2XIb7Ly9STBvNKdI9H3Jzp4j-78cKN6AIgRXDSNucftuAfi6ik5UZ_I-Rzvli0VhzQkCWVC6gaBcA",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "effective-after",
+        "signature": "MEUCIQCYqhGSErA2TKv41ccP2t9PxFrNYgKP-eCABbUnL2JsZgIgAsCAyQwT63mslFy96OrkpBPudVEf1jWdD5QK6_FgtIA",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":1,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "enrollment-id-form",
+        "signature": "MEUCIQCG3l2U0vTUdUkHIhpHsyxFwAuQOpqfwlepUTpz0ee5kAIgVmA00gKYQifUSsmI-GXg_w4UFhtkU39I-MHse7fLXTs",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"wrong\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "same-expiry",
+        "signature": "MEQCIBWk4tgn5zDQKVIlXcaBoxf5t4hNIjLYOP8-sFsrV_DjAiBo0RfyYVulzrxVs9LxJ6lh03CJJnEoh6uxT-RrR-h3Jw",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1798740799000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "expiry-before-issue",
+        "signature": "MEQCIF1NQdoQUGyO4GA8V7OXmKlHS-TGfQJ_xDOPrbKqaGfnAiBnkQRmReAaKGHvpYGqjvW0GRc5pDPILJvramzX5v5w4g",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1798740798999,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "expiry-too-late",
+        "signature": "MEQCIG38gQY6yCUvLnby_lioSnfLSa8HuKvQNdXSUt6q34hFAiB1yQih_3kt4o_6s-h_ZeH3zsOx_TGR8ALzp54Qh2Fwtw",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599001,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "unsafe-time",
+        "signature": "MEQCIAvtMrm3gB0_6VPyDvCwhz_X9-ksNMXTm3VJGZIZoLuUAiATtVzuOT1o36gOHWWmBBEWy2U85lzI3AKvO_7G6C6xEg",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":9007199254740992,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "Malformed",
+        "id": "negative-time",
+        "signature": "MEQCIGzhDnsjRCdMhxoZt1TBhomuwVl6EbRKcb4spg8915wrAiBJN5OTsJa0i8pw1ctjS8Tv8_Megph5AELDyLS6K-_U2Q",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":-1,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "empty-recipients",
+        "signature": "MEQCIECFqrb3ez_5tOZlmqmd6KW9t9iDpStkLaH0kUDxxQJDAiAmUDHmZgO4lCCz_Er9ns55RnghQrj4yqLKhwWgPj6lhQ",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "too-many-recipients",
+        "signature": "MEUCIQDDM1IEYO01NYVvuX7hUqDoI__7Mj7HF213QDzNm3quFwIgXwRS5sKmy6zxmQz6NhQ9zGOSj-E3DMjEvWwCFXtz-2A",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000001\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000002\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000003\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000004\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000005\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000006\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000007\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000008\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000009\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000000a\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000000b\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000000c\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000000d\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000000e\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000000f\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000010\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000011\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000012\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000013\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000014\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000015\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000016\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000017\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000018\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000019\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000001a\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000001b\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000001c\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000001d\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000001e\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000001f\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000020\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000021\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000022\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000023\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000024\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000025\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000026\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000027\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000028\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000029\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000002a\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000002b\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000002c\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000002d\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000002e\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"000000000000000000000000000000000000000000000000000000000000002f\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000030\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000031\",\"pairing_id\":\"pair:synthetic\"},{\"device_key\":\"0000000000000000000000000000000000000000000000000000000000000032\",\"pairing_id\":\"pair:synthetic\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "unsorted-recipients",
+        "signature": "MEQCIH7_g1RMd8RsRv_VXxq4hwY2kBqUtcKBbfMR2xRF_R7AAiBbheoZqVq4iwztfnH6LGtUkhYV2Qjq0FU0JVnZ1_71mA",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"},{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "duplicate-recipient",
+        "signature": "MEUCIQD5Y_EtPalp8aFOAE5UgXoBY1YjzFL6xsi0GdgSS_SyigIgR_HoZ4L45-spJiCNWjjxwRJSYSLJQO-rh-0ZVy_7Vn4",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:wrong\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "recipient-id-form",
+        "signature": "MEQCIE4o_r0wy-e85pWxATL0UbeGosti_OrwZ40SFQPnZVl3AiBmvWI1PPYL8jTGdb8Mx-hOecnD6KrQYogjyLX48Q72RA",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"bad pair\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "recipient-key-form",
+        "signature": "MEUCIQD0DSR4RBjKj0T1Vum7KRrT-n2YYP6iezg-BHrlhWYUkwIgPZ5FmHUCcKG-LoGIQKT0RlUyCg4iJ-CV6OgXve69R2M",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"bad\",\"pairing_id\":\"pair:synthetic-0\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "recipient-is-approver",
+        "signature": "MEUCIQDTPrVztp_mwe623YRiGP1xd-j5Tc2wuExoVqs8EgUr3wIgMUsDbzGlxb3Ik1O9a3tk83RjVS5VURUIeqb0eeoPP3Y",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"pairing_id\":\"pair:synthetic-0\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "replaces-form",
+        "signature": "MEQCIBDf4478iE0CzwWFqHjHuuoPXQUwMOQt0Rij1TnfekUIAiAapxQlQwL5gEa2cCbaTuXtjO3K3D_Zl9iSzJFHVJFLdw",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"replaces\":\"wrong\",\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "Malformed",
+        "id": "replaces-null",
+        "signature": "MEQCICdK3az5dbFQUIZsw0cYQlB5keFIBgSFLJrlg9rKEVdLAiAnYr-xtleOCc9gSsY9HjyBb3zIvrzSYV0xv7qPbvpx2Q",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"replaces\":null,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "request-form",
+        "signature": "MEUCIQDxuRS9_qpSE31Z3TiB0MSCN1lZkMiVIXPJBKPMs6yPJQIgSIzvsWhsWxPxGfav4q0fUCO73DYib5Jtjes6a0ZhZW8",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"wrong\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "run-form",
+        "signature": "MEUCIQCfmqee7LDOFU8AJ_jmKZ7i9RQI-O7JX_oDWhps2cNtzgIgS0kutuSj-4TR3IgjVDZ2KBp7OKDD5XKT2uj61_mrnY4",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"wrong\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "Version",
+        "id": "version",
+        "signature": "MEMCID8LJ9BBJ16MwEOHSFLKUOZBsjZBrE_oR-RQqmdkGiISAh8zkAIlapob-4kt9QZAq_47rO_ds_E13hAYhzuKp1hX",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer/v1\"}"
+      },
+      {
+        "error": "Malformed",
+        "id": "unknown-member",
+        "signature": "MEQCIHZxpp-KQi-eCbyOBPeCQiMO3U6TJZ8h9UTqzkgy5ozLAiBojI-LmGZrHV99Qd2CU3iuyu2mlNuGDlb_-lLhHU-Q5Q",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"unknown\":true,\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "computer-device_key-form",
+        "signature": "MEQCIEEP70mdJz6-Jz3iYB0jPlkPrtBgh7zRgOF0xEPuLfzgAiAlt0ofs5-n4ofQc1RtVhfhjyQK-QC2Iu_SFdO5N0pdkA",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"wrong\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "computer-ed25519-form",
+        "signature": "MEQCIGdEikvojKElgyR9gP_0nwKP5dA5cfDoOiff1R0zAc5nAiA5bhOzpwvLXfntjul8kFbmquVw-Hrk-RSBQi84kbZYog",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"wrong\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "computer-machine_id-form",
+        "signature": "MEQCIF_-PDGHyx-HyfsX8FDI_uepppO5pKz-9vCwkuUcg_EpAiBv06SArNh8rJNMw-nSa-19vfPTS8NQXJ11CB7BT91wsw",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"wrong\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "computer-machine_key-form",
+        "signature": "MEUCIQCN_rfM5psd8Yye2dN-c_3_VzmK9e9QjAz1ZAfw58s2MAIgWE6f8h3GItrwhKm2u2y1CREZ_vectEPbHoe69Yzk2Pg",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"wrong\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "computer-name-form",
+        "signature": "MEUCIQCVM2wfs9-_yMzar_NxkMtsLabmeo7NGKlDesKGys4nQAIgFagAoSr39hcaBKxq3pfum4o2VnI_91wsN1bER2KgeAY",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Café\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "computer-name-form",
+        "signature": "MEUCIQCBjMSWXhxGqDoEvKYWT0dvtvfczYjXUjjScYEAQJM8yAIgP_tsRdnDU8nufo3NX-Y8d0q-yyUf1H5yto3ljVXkzzo",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test|Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "computer-name-form",
+        "signature": "MEQCIAll-UxxA4PXTwZsapWUFtlY2BYTEdgWZ6zsQ9a9ZWDJAiB2TMnySWAgCZZ-8sLtczGpnaRQJ4V-GGLV7-KA40lGCA",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"a\\n\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "computer-name-form",
+        "signature": "MEUCIQDkmqUn8pUma0D9DuavdUUQsCP8h5_AMcGqMHuvWLBh_gIgblXqdqBiRUxHFRHKP1HkAr74d4w2l0IbJ0Wlg846Hy0",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"ééééééééééééééééééééééééééééééééé\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "computer-name-form",
+        "signature": "MEQCIAHgY5tW19J1M-zsdD_sZUVkM0daN-wzhUdbsyRlgQ6ZAiBKZXovg50EsfWghLt4cNcM4jucRiUU2TdEgzYPlQfilQ",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "Malformed",
+        "id": "missing-member",
+        "signature": "MEUCIQDtbOmVYOnzg09NL6MHOI2W3kj39p7hLqlPS_5rBI1kpgIgPB8RiZpWeh1iH2vyBxpQis9Me4-wuwHReNo6VNvKvfg",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "Malformed",
+        "id": "duplicate-nested-member",
+        "signature": "MEUCIQCYJK9hygiZ2bxUZFUld-vB_J02Dz_6jntGopHJ2hOhBgIgP4k0u6AKwIxm3fes37AtkvgiYJ8AloxtBN0bAjYr9P8",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Other\",\"n\\u0061me\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "noncanonical-escaping",
+        "signature": "MEUCIQDLm4FC7VFljJJB9rNSUn2d-OW6yJaM7Pu2Ppx5CnEHbQIgAiQWNZtiL6GhpfZt_cKufjMWoPCXDqPG9Gpup1xQnmE",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test \\u004dac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "NotAllowed",
+        "id": "noncanonical-whitespace",
+        "signature": "MEQCIHJTP-xsk0FubQRo0gx8vXoBl1Xn7Qf5pgG6CTBJtPl6AiBelNZMvv8GAM8BB7-npGCE20XOxfWtG4UWzxBZSYa6rQ",
+        "text": " {\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "Signature",
+        "id": "signature-before-parse",
+        "signature": "MEUCIQC7158z1dEGTmxLUu9ZdTXTkYulOmvy-_P-LH93C2nlegIgf-VQ8frpDzJ0aqYkOxRafC-u4gR9PU1HacNbH_J69R4",
+        "text": "not JSON"
+      },
+      {
+        "error": "Signature",
+        "id": "wrong-key",
+        "signature": "MEUCIQC9Q2Uyt2bpI58lXX2dbuE_0b_WPjvp7EooEPMBoBkAQQIgdsmWuT3FinsZmgTZUrr5oWQSHFKQOBC704FbA9eI66U",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "Signature",
+        "id": "padded-signature",
+        "signature": "MEUCIQC7158z1dEGTmxLUu9ZdTXTkYulOmvy-_P-LH93C2nlegIgf-VQ8frpDzJ0aqYkOxRafC-u4gR9PU1HacNbH_J69R4=",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "Signature",
+        "id": "trailing-der",
+        "signature": "MEUCIQC7158z1dEGTmxLUu9ZdTXTkYulOmvy-_P-LH93C2nlegIgf-VQ8frpDzJ0aqYkOxRafC-u4gR9PU1HacNbH_J69R4A",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "Signature",
+        "id": "nonminimal-der",
+        "signature": "MEYCIgAAu9efM9XRBk5sS1LvWXU105GLpTpr8vvz_ix_dwtp5XoCIH_lUPH66Q8ydGqmJDsUWnwvruIEfT1NR2nDWx_yevUe",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      },
+      {
+        "error": "Signature",
+        "id": "high-s",
+        "signature": "MEYCIQC7158z1dEGTmxLUu9ZdTXTkYulOmvy-_P-LH93C2nlegIhAIAarw0FFvDOi5VZ28TrpYONOBipKdpRPYn2b6MJ6DAz",
+        "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+      }
+    ],
+    "with_replaces": {
+      "signature": "MEQCICx6FVyc_6_KkNkVH5Ivvk_NM3kWYg9pb1RumvO-o29FAiB-RPj0L8HQT3Qxt7sPeRdOXGQv5tfN7oXtd_l1gUVpfw",
+      "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac \\\"Café\\\"\"},\"effective_after_ms\":0,\"enrollment_id\":\"01J00000000000000000000004\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"}],\"issued_at_ms\":1798740799000,\"replaces\":\"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0\",\"request\":\"01J00000000000000000000001\",\"run\":\"b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b101\",\"v\":\"ck-add-computer-statement/v1\"}"
+    },
+    "without_replaces": {
+      "signature": "MEUCIQC7158z1dEGTmxLUu9ZdTXTkYulOmvy-_P-LH93C2nlegIgf-VQ8frpDzJ0aqYkOxRafC-u4gR9PU1HacNbH_J69R4",
+      "text": "{\"account\":\"01J00000000000000000000003\",\"approval_id\":\"12121212121212121212121212121212\",\"approver\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"computer\":{\"device_key\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"ed25519\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"machine_id\":\"33333333333333333333333333333333\",\"machine_key\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"Test Mac\"},\"effective_after_ms\":600000,\"enrollment_id\":\"01J00000000000000000000001\",\"expires_at_ms\":1799345599000,\"for\":[{\"device_key\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"pairing_id\":\"pair:synthetic-0\"},{\"device_key\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"pairing_id\":\"pair:synthetic-1\"}],\"issued_at_ms\":1798740799000,\"request\":\"01J00000000000000000000001\",\"run\":\"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b000\",\"v\":\"ck-add-computer-statement/v1\"}"
+    }
+  },
+  "version": "add-computer-v1-pretag"
+}

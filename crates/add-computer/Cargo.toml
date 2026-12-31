@@ -7,7 +7,7 @@ license = "MIT"
 repository = "https://github.com/cortexkit/callosum"
 publish = true
 description = "The authenticated, one-code exchange for adding a computer to a CortexKit account. No network or storage."
-exclude = ["src/**/*_tests.rs"]
+exclude = ["src/exchange_samples_tests.rs"]
 
 [features]
 verify = ["dep:p256"]

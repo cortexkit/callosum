@@ -108,6 +108,11 @@ pub(crate) struct KeyShare {
 }
 
 impl KeyShare {
+    #[cfg(all(test, feature = "verify"))]
+    pub(crate) fn scalar_bytes(&self) -> [u8; 32] {
+        self.scalar.to_bytes()
+    }
+
     pub(crate) fn new(
         prs: &[u8],
         ci: &[u8],
@@ -140,7 +145,7 @@ impl KeyShare {
     }
 }
 
-fn mac_key(sid: &[u8], isk: &[u8]) -> Zeroizing<[u8; 64]> {
+pub(crate) fn mac_key(sid: &[u8], isk: &[u8]) -> Zeroizing<[u8; 64]> {
     Zeroizing::new(
         Sha512::new()
             .chain_update(b"CPaceMac")
