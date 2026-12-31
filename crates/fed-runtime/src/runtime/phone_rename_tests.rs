@@ -282,10 +282,14 @@ async fn phone_management_rename_obeys_the_promotion_boundary() {
     assert_eq!(body(&terminal(&mut f).await)["code"], "fed_cancelled");
     let store = &f.peer.harness.store;
     let fp = &f.peer.harness.peer_fp;
-    assert_eq!(
-        store.ledger_lookup(fp, &effect(1)).unwrap(),
-        LedgerAnswer::NotDispatched
-    );
+    // The answer to the cancel goes out before the outcome is written.
+    timeout(WAIT, async {
+        while store.ledger_lookup(fp, &effect(1)).unwrap() != LedgerAnswer::NotDispatched {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the cancelled rename should be settled as never sent");
     assert!(timeout(Duration::from_millis(50), server.accept())
         .await
         .is_err());
