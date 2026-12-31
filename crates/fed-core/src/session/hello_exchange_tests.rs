@@ -10,13 +10,13 @@ use tokio::io::{duplex, DuplexStream, ReadBuf};
 
 use super::*;
 use crate::{
-    frame::{FedFrame, HelloAnnouncement},
+    frame::{FedFrame, HelloAnnouncement, LetsYouAdd},
     identity::DeviceKeypair,
     session::{
         encode_hello, encode_leaf_bridge_hello, encode_share_hello, exchange_hello,
-        exchange_leaf_bridge_hello, exchange_leaf_hello, exchange_share_hello, send_bye_bounded,
-        send_hello_refusal_bye, NegotiatedSession, OutboundFrame, SessionDriver, SessionEvent,
-        HELLO_DEADLINE, SUPPORTED_FEATURES,
+        exchange_hello_announcing, exchange_leaf_bridge_hello, exchange_leaf_hello,
+        exchange_share_hello, send_bye_bounded, send_hello_refusal_bye, NegotiatedSession,
+        OutboundFrame, SessionDriver, SessionEvent, HELLO_DEADLINE, SUPPORTED_FEATURES,
     },
     transport::FixedHandshake,
 };
@@ -319,9 +319,16 @@ async fn every_kind_of_session_runs_the_exchange() {
         let mut ours = params("a");
         ours.features
             .extend(features.iter().map(|feature| (*feature).to_owned()));
+        let announce = HelloAnnouncement {
+            lets_you_add: Some(LetsYouAdd {
+                phone: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
         let (at_dialer, at_acceptor) = tokio::join!(
             dial(&mut d, &mut nd),
-            exchange_hello(&mut a, &mut na, &ours),
+            exchange_hello_announcing(&mut a, &mut na, &ours, &announce),
         );
         assert_keys_agree((&mut d, &mut nd), (&mut a, &mut na)).await;
         (at_dialer, at_acceptor.unwrap())
@@ -366,8 +373,14 @@ async fn every_kind_of_session_runs_the_exchange() {
         )
         .await,
     ];
-    for (at_dialer, at_acceptor) in sessions {
+    for (index, (at_dialer, at_acceptor)) in sessions.into_iter().enumerate() {
         assert!(at_dialer.quantum_safe && at_acceptor.quantum_safe);
+        let advertised = at_dialer.peer_announcement.lets_you_add;
+        assert_eq!(
+            advertised.map(LetsYouAdd::classes),
+            (index < 2).then_some(vec!["phone"])
+        );
+        assert_eq!(at_acceptor.peer_announcement.lets_you_add, None);
     }
 }
 

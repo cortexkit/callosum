@@ -4928,7 +4928,9 @@ pub fn build_runtimes_with_control(
         Some(Arc::clone(&shared.local_membership)),
         Arc::clone(&shared.transient_tombstones),
     );
-    let _ = shared.remote_pairing.set(router.remote_pairing());
+    let remote_pairing = router.remote_pairing();
+    remote_pairing.install_announcement_sessions(Arc::clone(shared.health.own_record_sessions()));
+    let _ = shared.remote_pairing.set(remote_pairing);
     let control = Arc::new(RendezvousRuntime::new(Arc::clone(&shared), router.clone()));
     router.inner.grant_publisher.attach(&control);
     shared.leaf_bridges.attach_runtime(&control);

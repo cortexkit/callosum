@@ -32,6 +32,7 @@ pub(crate) mod approval_key;
 mod arbiter;
 #[path = "remote_pair/own_app_key.rs"]
 mod own_app_key;
+pub(crate) use own_app_key::OwnAppReport;
 #[path = "remote_pair/qr_relay.rs"]
 mod qr_relay;
 pub use approval_key::handle_approval_key_confirm;
@@ -111,6 +112,7 @@ pub(crate) struct Control {
     pub approval_key: bool,
     pub rsa_approval_key: bool,
     pub own_app_key: bool,
+    pub our_app: Option<Arc<OwnAppReport>>,
     /// The key that this computer named last for its own Alfonso, also when it was refused.
     /// Held while the key is saved, so that an older one can't end up behind a newer one.
     pub own_app_heard: Arc<tokio::sync::Mutex<Option<String>>>,
@@ -380,6 +382,7 @@ impl TargetWindow {
 
 pub struct RemotePairHub {
     pub(crate) store: Arc<FedStore>,
+    announcement_sessions: OnceLock<Arc<crate::runtime::OwnRecordSessions>>,
     grant_publisher: Arc<crate::runtime::GrantPublisher>,
     config: OnceLock<CpairConfig>,
     notices: OnceLock<Arc<dyn crate::config_consent::ModuleService>>,
@@ -456,6 +459,7 @@ impl RemotePairHub {
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
+            announcement_sessions: OnceLock::new(),
             grant_publisher,
             config: OnceLock::new(),
             notices: OnceLock::new(),
@@ -498,6 +502,24 @@ impl RemotePairHub {
 
     pub(crate) fn install_presence(&self, presence: Arc<crate::presence::PresenceRegistry>) {
         let _ = self.presence.set(presence);
+    }
+
+    pub(crate) fn install_announcement_sessions(
+        &self,
+        sessions: Arc<crate::runtime::OwnRecordSessions>,
+    ) {
+        let _ = self.announcement_sessions.set(sessions);
+    }
+
+    pub(crate) fn pairing_permission_changed(
+        &self,
+        peer: PublicKey,
+        generation: u64,
+        permission: crate::store::RemotePairPermission,
+    ) {
+        if let Some(sessions) = self.announcement_sessions.get() {
+            sessions.pairing_permission_changed(peer, generation, permission);
+        }
     }
 
     pub fn install_approvers(&self, approvers: Arc<dyn LiveApproverOffers>) {

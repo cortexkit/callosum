@@ -366,6 +366,79 @@ fn start_anew_saves_both_waiting_states_and_boots_an_ordinary_empty_store() {
     }
 }
 
+/// Start anew from a store in which `prepare` chose a hub, and return the choice that the
+/// new store has after its first start.
+fn hub_after_starting_anew(prepare: impl FnOnce(&Fixture, &FedStore)) -> Option<bool> {
+    let f = Fixture::new();
+    let old = f.plant_old_store();
+    prepare(&f, &old);
+    approve(&f.target(old)).unwrap();
+    assert_eq!(f.restart(|| Ok(())).unwrap(), Resume::Ready);
+    let store = f.start();
+    let own = SecretSource::load_vault(store.clone(), f.vault.clone())
+        .unwrap()
+        .keypair()
+        .public();
+    let kept = keep_own_hub(&f.db(), &store, own).unwrap();
+    assert!(!keep_own_hub(&f.db(), &store, own).unwrap());
+    let hub = store.hub_read().unwrap();
+    assert_eq!(kept, hub.is_some());
+    hub.map(|hub| hub.choice.fingerprint == Some(own.fingerprint()))
+}
+
+#[test]
+fn a_computer_that_was_its_own_hub_is_it_again_after_starting_anew() {
+    assert_eq!(
+        hub_after_starting_anew(|f, old| {
+            {
+                let own = f.old_key.public().fingerprint();
+                old.hub_set(Some(&own), &own, None)
+            }
+            .unwrap();
+        }),
+        Some(true)
+    );
+    // Another computer's hub, or none: only a pairing or a person can choose.
+    assert_eq!(
+        hub_after_starting_anew(|f, old| {
+            let hex = f.peer.public().to_hex();
+            let db = rusqlite::Connection::open(f.db()).unwrap();
+            db.execute(
+                "UPDATE roster SET device_class = 'computer' WHERE peer_pubkey_hex = ?1",
+                [&hex],
+            )
+            .unwrap();
+            old.hub_set(
+                Some(&f.peer.public().fingerprint()),
+                &f.old_key.public().fingerprint(),
+                Some(f.peer.public()),
+            )
+            .unwrap();
+        }),
+        None
+    );
+    assert_eq!(hub_after_starting_anew(|_, _| {}), None);
+}
+
+#[test]
+fn the_latest_kept_folder_is_found_by_day_and_number() {
+    let f = Fixture::new();
+    assert_eq!(latest_kept_folder(&f.dir).unwrap(), None);
+    for name in [
+        "before-2026-12-31-9",
+        "before-2026-12-31-10",
+        "before-2026-12-31",
+        "before-2026-12-30-11",
+        "before-something",
+    ] {
+        fs::create_dir(f.dir.join(name)).unwrap();
+    }
+    assert_eq!(
+        latest_kept_folder(&f.dir).unwrap(),
+        Some(f.dir.join("before-2026-12-31-10"))
+    );
+}
+
 fn stop_at(step: usize) -> impl FnMut() -> io::Result<()> {
     let mut seen = 0;
     move || {

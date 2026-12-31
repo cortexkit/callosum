@@ -84,6 +84,8 @@ pub struct DeviceMetadata {
     /// because only the other computer saw the removal, but that one refuses until the two are
     /// paired again.
     pub needs_pairing_again: bool,
+    /// The current local computer pairing, if still verified.
+    pub computer_pairing_generation: Option<u64>,
 }
 
 pub struct DevicesMetadataBatch {
@@ -468,6 +470,9 @@ impl FedStore {
                         account_joined_ms,
                         needs_pairing_again: listed.contains_key(&hex)
                             && ended_by_return.contains(&hex),
+                        computer_pairing_generation: super::remote_pair::verified_generation(
+                            &snapshot, *peer, "computer",
+                        )?,
                     })
                 })
                 .collect::<rusqlite::Result<Vec<_>>>()?;

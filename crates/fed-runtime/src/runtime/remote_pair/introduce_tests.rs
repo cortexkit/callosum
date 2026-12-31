@@ -221,6 +221,7 @@ async fn connect_versions(a: &Node, b: &Node, both_know: bool) -> Link {
         approval_key: false,
         rsa_approval_key: false,
         own_app_key: false,
+        our_app: None,
         own_app_heard: Default::default(),
         introduce,
         rotate: Some(rotate),

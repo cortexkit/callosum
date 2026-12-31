@@ -118,7 +118,7 @@ async fn pages() -> [Value; 3] {
         "Maple desk",
         CarrierKind::Tcp,
         true,
-        (Some(counter), seen),
+        (Some(counter), seen, None, None),
     );
 
     let no_main = f.read().await;

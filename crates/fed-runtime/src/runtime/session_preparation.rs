@@ -1,9 +1,17 @@
 use super::*;
-use crate::store::{EffectiveHubChoice, HubHelloSnapshot, IntroducedMachine};
+use crate::store::{EffectiveHubChoice, HubHelloSnapshot, IntroducedMachine, RemotePairPermission};
 use fed_core::{
-    frame::HubAnnouncement,
+    frame::{HubAnnouncement, LetsYouAdd},
     session::{HelloError, HelloWriteFence},
 };
+
+pub(super) fn pairing_classes(permission: RemotePairPermission) -> LetsYouAdd {
+    LetsYouAdd {
+        app: permission.app,
+        computer: permission.computer,
+        phone: permission.phone,
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct PreparedLocalHello {
@@ -178,6 +186,7 @@ impl SessionPreparation {
         let snapshot = shared.store.hub_hello_snapshot(&own, peer.public_key)?;
         let hub_attempt = Some(hello_attempt(&snapshot));
         let suppressed = snapshot.outbound_suppressed;
+        let lets_you_add = snapshot.pairing_permission.map(pairing_classes);
         let (hub, hub_detached) = projected_hub(snapshot, &own, &fingerprint);
         let omitted_hub = if suppressed && hub.is_none() && !hub_detached {
             hub_attempt
@@ -191,6 +200,7 @@ impl SessionPreparation {
                 key_record_seen,
                 hub,
                 hub_detached,
+                lets_you_add,
             },
             hub_attempt,
             omitted_hub,
@@ -219,12 +229,14 @@ impl SessionPreparation {
         .flatten()
         .ok_or(HelloError::StaleAnnouncement)?;
         let current = hello_attempt(&snapshot);
+        let lets_you_add = snapshot.pairing_permission.map(pairing_classes);
         let own = self.shared.keypair.public().fingerprint();
         let (hub, detached) = projected_hub(snapshot, &own, &peer.fingerprint());
         if current != built_with
             || current != pre_noise
             || hub != prepared.announcement.hub
             || detached != prepared.announcement.hub_detached
+            || lets_you_add != prepared.announcement.lets_you_add
         {
             return Err(HelloError::StaleAnnouncement);
         }
@@ -743,6 +755,14 @@ impl SessionPreparation {
         if !class.is_some_and(DeviceClass::names_app_version) {
             negotiated.peer_app_version = None;
         }
+        if !self.admission.roster_entry().is_some_and(|entry| {
+            entry.device_class == Some(DeviceClass::Computer)
+                && entry.provenance == Provenance::Local(LocalTrust::Verified)
+                && !entry.resync_required
+                && !entry.gone_from_account
+        }) {
+            negotiated.peer_announcement.lets_you_add = None;
+        }
         let settled_hello_log = SettledHelloLog::new(&self.admission);
         log_settled_hello(
             peer,
@@ -836,6 +856,9 @@ impl SessionPreparation {
         own_record_hello.announced = announce.announcement.key_record;
         own_record_hello.seen = negotiated.peer_announcement.key_record_seen.clone();
         own_record_hello.omitted_hub = announce.omitted_hub;
+        own_record_hello.pairing_permission = announce.announcement.lets_you_add;
+        own_record_hello.pairing_generation =
+            raw.hub_attempt.pairing.and_then(|n| n.try_into().ok());
         Some(PreparedSession {
             limits,
             stream: raw.stream,

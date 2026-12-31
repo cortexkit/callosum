@@ -1151,12 +1151,18 @@ mod share {
     async fn share_hello_never_reads_identity_fields() {
         let announce = HelloAnnouncement {
             hub_detached: true,
+            lets_you_add: Some(crate::frame::LetsYouAdd {
+                phone: true,
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let mut hello: Value =
             serde_json::from_slice(&encode_share_hello(&phone_params(), &announce)).unwrap();
         assert!(hello.get("hub_detached").is_none());
+        assert!(hello.get("lets_you_add").is_none());
         hello["hub_detached"] = json!(true);
+        hello["lets_you_add"] = json!(["phone"]);
         hello["key_record"] = json!({"not":"an identity record"});
         hello["key_record_seen"] = json!(false);
         let header = serde_json::to_vec(&hello).unwrap();

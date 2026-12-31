@@ -2915,6 +2915,12 @@ impl ConnectionManager {
         let remote_pair = computer && negotiated.peer_supports_remote_pairing();
         let approval_key = computer && negotiated.peer_supports_approval_key();
         let own_app_key = computer && negotiated.peer_supports_own_app_key();
+        let our_app = pairing_counter.filter(|_| own_app_key).map(|generation| {
+            self.runtime
+                .shared
+                .health
+                .own_app_for_pairing(peer.public_key, generation)
+        });
         let introduce = computer && negotiated.peer_supports_introductions();
         if let Some(hub) = self
             .runtime
@@ -2956,6 +2962,7 @@ impl ConnectionManager {
                     approval_key,
                     rsa_approval_key: approval_key && negotiated.peer_supports_rsa_approval_key(),
                     own_app_key,
+                    our_app: our_app.clone(),
                     own_app_heard: Arc::default(),
                     introduce,
                     rotate: Some(rotate.clone()),
@@ -2998,13 +3005,23 @@ impl ConnectionManager {
             prepared.own_record_hello,
             &self.runtime.shared.health,
         );
-        if let Some(attempt) = omitted_hub {
-            // Track first so a crossing hello can either find this session or
-            // commit alignment that the following read can see.
+        if omitted_hub.is_some() || (computer && pairing_counter.is_some()) {
+            // Track first so a change can either find this session or commit
+            // before the following read, which then finds the changed facts.
             let shared = Arc::clone(&self.runtime.shared);
             let peer = peer.public_key;
-            let _ = run_blocking("tracked hub hello alignment", move || {
-                super::session_preparation::check_tracked_hub_alignment(&shared, peer, attempt);
+            let _ = run_blocking("tracked hello facts", move || {
+                if let Some(attempt) = omitted_hub {
+                    super::session_preparation::check_tracked_hub_alignment(&shared, peer, attempt);
+                }
+                if let Ok(Some((generation, permission))) =
+                    shared.store.remote_pair_permission(peer)
+                {
+                    shared
+                        .health
+                        .own_record_sessions()
+                        .pairing_permission_changed(peer, generation, permission);
+                }
             })
             .await;
         }
@@ -3266,7 +3283,12 @@ impl ConnectionManager {
             &peer.name,
             carrier,
             negotiated.quantum_safe,
-            (pairing_counter, last_seen),
+            (
+                pairing_counter,
+                last_seen,
+                negotiated.peer_announcement.lets_you_add,
+                our_app,
+            ),
         );
 
         self.backoff = DIAL_BACKOFF_INITIAL;

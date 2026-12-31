@@ -594,6 +594,8 @@ struct OwnRecordHello {
     announced: Option<KeyRecord>,
     seen: Option<KeyRecordSeen>,
     omitted_hub: Option<HubHelloAttempt>,
+    pairing_permission: Option<fed_core::frame::LetsYouAdd>,
+    pairing_generation: Option<u64>,
 }
 
 struct OwnRecordSession {
@@ -776,6 +778,10 @@ pub struct PeerHealthEntry {
     last_seen_unix_ms: Arc<AtomicU64>,
     #[serde(skip)]
     pairing_counter: Option<u64>,
+    #[serde(skip)]
+    lets_us_add: Option<fed_core::frame::LetsYouAdd>,
+    #[serde(skip)]
+    our_app: Option<Arc<crate::remote_pair_runtime::OwnAppReport>>,
     /// Unix ms of the dormant reconnect deadline, present only while dormant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deadline_unix_ms: Option<u64>,

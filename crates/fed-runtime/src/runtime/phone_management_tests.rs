@@ -601,7 +601,7 @@ async fn phone_management_page_is_closed_and_joins_health_only_for_the_same_pair
         "private-health-name",
         CarrierKind::Tcp,
         true,
-        (Some(counter), seen.clone()),
+        (Some(counter), seen.clone(), None, None),
     );
 
     let first = page(&mut peer, 1).await;
@@ -905,7 +905,7 @@ async fn phone_management_watch_coalesces_inventory_changes_but_not_clock_or_con
         "private",
         CarrierKind::Tcp,
         true,
-        (Some(a_generation), seen.clone()),
+        (Some(a_generation), seen.clone(), None, None),
     );
     let caller = f.peer.harness.peer_public;
     let own = f.peer.session.shared.keypair.public();
@@ -965,7 +965,7 @@ async fn phone_management_watch_coalesces_inventory_changes_but_not_clock_or_con
         "private",
         CarrierKind::Tcp,
         true,
-        (Some(b_generation), b_seen),
+        (Some(b_generation), b_seen, None, None),
     );
     seen.store(125, Ordering::Relaxed);
 
@@ -1118,6 +1118,7 @@ async fn report_links(
         approval_key: false,
         rsa_approval_key: false,
         own_app_key: false,
+        our_app: None,
         own_app_heard: Default::default(),
         introduce: true,
         rotate: None,

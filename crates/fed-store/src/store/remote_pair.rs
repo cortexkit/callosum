@@ -185,6 +185,18 @@ pub(super) fn permission_conn(
     ).optional()?.unwrap_or_default())
 }
 
+pub(super) fn computer_permission_conn(
+    conn: &rusqlite::Connection,
+    peer: PublicKey,
+) -> rusqlite::Result<Option<(u64, RemotePairPermission)>> {
+    verified_generation(conn, peer, "computer")?
+        .map(|generation| {
+            permission_conn(conn, &peer.to_hex(), generation)
+                .map(|permission| (generation, permission))
+        })
+        .transpose()
+}
+
 fn allow_confirmer(
     conn: &rusqlite::Connection,
     key: PublicKey,
@@ -230,12 +242,7 @@ impl FedStore {
     ) -> Result<Option<(u64, RemotePairPermission)>, StoreError> {
         self.store.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            verified_generation(&tx, peer, "computer")?
-                .map(|generation| {
-                    permission_conn(&tx, &peer.to_hex(), generation)
-                        .map(|permission| (generation, permission))
-                })
-                .transpose()
+            computer_permission_conn(&tx, peer)
         })
     }
 
@@ -249,11 +256,15 @@ impl FedStore {
         // Taken before the write, so that no app can be saved between the
         // change and the end of what the pairing allowed.
         let mut first_apps = self.first_apps.lock();
-        let saved = with_write_transaction(self, |tx| {
+        let changed = expected != permission;
+        let saved = with_hello_sensitive_write_transaction(self, |tx| {
             if verified_generation(tx, peer, "computer")? != Some(generation)
                 || permission_conn(tx, &peer.to_hex(), generation)? != expected
             {
-                return Ok(false);
+                return Ok((false, false));
+            }
+            if !changed {
+                return Ok((true, false));
             }
             let hex = peer.to_hex();
             let before = super::consent_key::voucher_before(tx, &hex)?;
@@ -265,9 +276,9 @@ impl FedStore {
                 rusqlite::params![hex, sql_integer(generation)?, permission.phone, permission.app, permission.computer],
             )?;
             super::consent_key::voucher_after(tx, &hex, before)?;
-            Ok(true)
+            Ok((true, true))
         })?;
-        if saved {
+        if saved && changed {
             // Without this, allowing apps again would also bring back what the
             // withdrawn permission had ended.
             if !(expected.app && permission.app) {

@@ -82,6 +82,7 @@ mod tests {
             key_record_seen: None,
             hub: None,
             hub_detached: false,
+            lets_you_add: None,
         }
     }
 
@@ -454,6 +455,7 @@ mod tests {
             key_record_seen: None,
             hub: None,
             hub_detached: false,
+            lets_you_add: None,
         };
         assert_eq!(
             store
@@ -696,6 +698,7 @@ mod tests {
                         key_record_seen: None,
                         hub: None,
                         hub_detached: false,
+                        lets_you_add: None,
                     },
                     now_ms(),
                 )
