@@ -7033,6 +7033,13 @@ While the computer stands outside:
 Both watches send the change when it begins and when it ends. Samples of the key book
 are in [`key-book-removed-v3`](../test-vectors/key-book-removed-v3/README.md).
 
+**`null` on a first computer is something else.** There, `fleet_id` is `null` and
+`membership` is present: the vault answered that it has no group yet. The group gets
+its name with the vault's first key, so the vault must be able to make that key while
+the book says this. Connected Devices never makes or chooses a group; it repeats
+`current` of the vault's `fleet.list`. The order is recorded in
+[`key-book-first-computer-v1`](../test-vectors/key-book-first-computer-v1/README.md).
+
 #### Noticing a removal while you were stopped
 
 `membership` is a random local value of 32 lowercase hex characters. It changes
@@ -7689,6 +7696,7 @@ the test-vector set that publishes them.
 | `paired-devices-v10` and `key-book-removed-v2` | The key book and the vault's paired-device read and watch carry `membership` (under `self` for the vault). It changes at removal and is absent while outside, so readers can distinguish a return to the same group even if they were stopped. The ck-bus reply is unchanged. |
 | `paired-devices-v11` | The vault's paired-device read and watch may carry `direct_pairing: true` for a phone's current direct QR/code pairing. The ck-bus reply and permissions are unchanged. |
 | `paired-devices-v12` | Only the vault gets `self.confirmed_account_id`, including while signed out if the computer isn't outside. |
+| `key-book-first-computer-v1` | Samples only: the key book of a first computer, whose `null` comes with `membership`, before and after the vault's first key. |
 | `key-book-removed-v3` | A sign-in to a different account hides the group and `membership` until the person confirms the move. |
 | `shared-permissions-use-v1` | Requests and replies for confirming a move before or after joining, including a refusal and a reply with nothing to confirm. |
 | `paired-devices-v9` | Added the optional member `returned` to the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch`: the removals that are over, because the device joined the account again and was paired again. Without such a device every reply keeps its bytes, and ck-bus's never has the member. |

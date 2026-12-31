@@ -133,6 +133,43 @@ async fn key_book_removed_cases(fleet: &str, include_move: bool) -> Vec<Value> {
     cases
 }
 
+/// The vault gives a new group its name with its first key, so the first computer's book must
+/// answer before there is a group, and in a way that differs from a computer outside.
+#[tokio::test]
+async fn key_book_first_computer_vectors_match_production() {
+    const MEMBERSHIP: &str = "11111111111111111111111111111111";
+    const GROUP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let fixture = with_second_keys();
+    let store = &fixture.carrier.store;
+    store.set_shared_membership_for_test(MEMBERSHIP).unwrap();
+    forget_the_vaults_answer(&fixture);
+    let mut guard = Client::new(&fixture, "reserved:test-guard").await;
+    let mut cases = Vec::new();
+    for (name, group) in [
+        ("before_the_vault_answers", None),
+        ("no_group_yet", Some(Value::Null)),
+        ("group_named_by_the_first_key", Some(json!(GROUP))),
+    ] {
+        if let Some(group) = &group {
+            assert!(set_fleet(&fixture, Ok(group.as_str().map(str::to_owned))).await);
+        }
+        let reply = guard.reply(&read(), FrameType::Response).await;
+        assert_eq!(reply.get("fleet_id"), group.as_ref(), "{name}");
+        assert_eq!(reply["membership"], MEMBERSHIP, "{name}");
+        assert_eq!(reply["computers"], json!([]), "{name}");
+        cases.push(json!({"name": name, "request": read(), "reply": reply}));
+    }
+    let generated = json!({"version": 1, "caller": "a guard", "cases": cases});
+    let generated = serde_json::to_string_pretty(&generated).unwrap() + "\n";
+    if let Some(output) = std::env::var_os("WRITE_KEY_BOOK_FIRST_COMPUTER_VECTORS") {
+        std::fs::write(output, generated).unwrap();
+        return;
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/key-book-first-computer-v1/cases.json");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
+}
+
 #[tokio::test]
 async fn shared_permissions_use_account_move_vectors_match_production() {
     use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
