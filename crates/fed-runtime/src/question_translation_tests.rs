@@ -82,6 +82,7 @@ fn question_phrases_render_the_same_english() {
         "accept_new_account_key",
         "keep_work_in_new_account",
         "set_local_approval_key_on_computers",
+        "show_add_computer_code",
         "start_as_new_computer",
         "use_shared_permissions_before_sync",
     ];
