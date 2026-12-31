@@ -55,6 +55,7 @@ pub struct Hub {
     clients: Option<(cloud::AddClient, RemovalClient)>,
     code_key: [u8; 32],
     opening: Mutex<()>,
+    refreshing: Mutex<()>,
     serial: Mutex<Live>,
     changed: tokio::sync::Notify,
     stop: CancellationToken,
@@ -70,6 +71,8 @@ struct Live {
     codes: HashMap<[u8; 32], String>,
     remote: HashMap<String, view::Seen>,
     offered: bool,
+    feature_checked: Option<tokio::time::Instant>,
+    remote_checked: Option<tokio::time::Instant>,
 }
 
 struct Pending {
@@ -147,6 +150,7 @@ impl Hub {
             stop,
             code_key: rand::random(),
             opening: Mutex::default(),
+            refreshing: Mutex::default(),
             serial: Mutex::default(),
             changed: tokio::sync::Notify::new(),
         });
@@ -334,13 +338,24 @@ impl Hub {
         {
             return Err(refused("too_many_codes").retry(after));
         }
-        if let Some(old) = &live.pending {
+        let retired = if let Some(old) = &live.pending {
             let (mut entry, mut saved) = self.find(&enrolled, &old.request)?;
             self.stop_exchange(&mut entry, &mut saved, "declined")?;
             live.forget_pending();
-        }
+            Some((entry, saved))
+        } else {
+            None
+        };
         live.offered = true;
+        live.feature_checked = Some(tokio::time::Instant::now());
         drop(live);
+        if let Some((mut entry, mut saved)) = retired {
+            let _ = tokio::time::timeout_at(
+                deadline,
+                self.decline_at_service(&enrolled, &mut entry, &mut saved),
+            )
+            .await;
+        }
         let client = self.client()?;
         let taken = until(
             deadline,
@@ -424,6 +439,12 @@ impl Hub {
             }
         }
         let client = self.client()?;
+        // A wrong typed secret makes the new computer withdraw without sending m2.
+        // Closing its page looks the same; either way the person needs a new code.
+        let if_withdrawn = match entered.kind() {
+            exchange::CodeKind::Digits => "wrong_code",
+            exchange::CodeKind::Qr => "over",
+        };
         let (approver, m1) = exchange::Approver::begin(entered, &taken.request_id, &taken.m0)
             .map_err(words::exchange_error)?;
         until(
@@ -432,7 +453,7 @@ impl Hub {
         )
         .await?;
         let (m2, read) = self
-            .message(enrolled, &taken.request_id, 2, deadline)
+            .message(enrolled, &taken.request_id, 2, deadline, if_withdrawn)
             .await?;
         let (exchange, about) = approver.read(&m2).map_err(words::exchange_error)?;
         self.store()
@@ -471,6 +492,7 @@ impl Hub {
         request: &str,
         n: u8,
         deadline: tokio::time::Instant,
+        if_withdrawn: &'static str,
     ) -> Result<(Vec<u8>, cloud::Read)> {
         let client = self.client()?;
         loop {
@@ -478,9 +500,19 @@ impl Hub {
                 deadline,
                 retry_delivery(|| client.read(&enrolled.bearer, request, Some(n - 2), 20)),
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if error.reason() == "add_not_found" {
+                    refused(if_withdrawn)
+                } else {
+                    error
+                }
+            })?;
             if let Some(message) = reply.messages.iter().find(|message| message.n == n) {
                 return Ok((message.body.clone(), reply));
+            }
+            if reply.state == cloud::RequestState::Ended {
+                return Err(refused(if_withdrawn));
             }
             if !matches!(
                 reply.state,

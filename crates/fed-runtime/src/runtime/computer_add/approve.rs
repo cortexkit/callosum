@@ -207,7 +207,7 @@ impl Hub {
         .await
         .map_err(receipt_error)?;
         let (m4, read) = self
-            .message(&enrolled, &pending.request, 4, deadline)
+            .message(&enrolled, &pending.request, 4, deadline, "over")
             .await
             .map_err(receipt_error)?;
         if !matches!(await_receipt.read(&m4), Ok(exchange::Receipt::Stored(_))) {

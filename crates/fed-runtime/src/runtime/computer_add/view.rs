@@ -136,11 +136,26 @@ impl Hub {
     }
 
     fn never_connected(&self, key: PublicKey) -> bool {
-        self.runtime
+        let unseen = self
+            .runtime
             .shared
             .health
             .peer_entry(key)
-            .is_none_or(|peer| peer.last_seen_ms().is_none())
+            .is_none_or(|peer| peer.last_seen_ms().is_none());
+        if !unseen {
+            return false;
+        }
+        // The authenticated hello proves the machine id in the store, even
+        // after a restart has cleared the live tunnel's last-seen time.
+        let introduced = self
+            .store()
+            .introduced_computers()
+            .is_ok_and(|peers| peers.contains_key(key.as_bytes()));
+        !introduced
+            || self
+                .store()
+                .introduced_machine_unproven(key)
+                .unwrap_or(true)
     }
 
     pub(super) fn asking_row(&self, request: &str, review: &Review, expires: u64) -> Result<Row> {
@@ -190,6 +205,10 @@ impl Hub {
     }
 
     pub(super) async fn read(&self) -> Result<Value> {
+        self.page(true).await
+    }
+
+    async fn page(&self, refresh: bool) -> Result<Value> {
         let enrolled = match self.enrolled() {
             Ok(enrolled) => enrolled,
             Err(error) if error.reason() == "not_enrolled" => {
@@ -197,7 +216,11 @@ impl Hub {
             }
             Err(error) => return Err(error),
         };
+        if refresh {
+            self.refresh_view(&enrolled).await?;
+        }
         let mut live = self.serial.lock().await;
+        self.current(&enrolled.binding)?;
         live.select(&enrolled.binding);
         let mut journal = self.journal(&enrolled)?;
         let mut rows = Vec::new();
@@ -249,6 +272,48 @@ impl Hub {
         )
     }
 
+    async fn refresh_view(&self, enrolled: &Enrolled) -> Result<()> {
+        let _refreshing = self.refreshing.lock().await;
+        let (feature, list, offered) = {
+            let mut live = self.serial.lock().await;
+            self.current(&enrolled.binding)?;
+            live.select(&enrolled.binding);
+            let feature = live
+                .feature_checked
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(15));
+            let list = live
+                .remote_checked
+                .is_none_or(|last| last.elapsed() >= POLL);
+            (feature, list, live.offered)
+        };
+        let checked = if feature {
+            self.offered(enrolled).await.ok()
+        } else {
+            None
+        };
+        let adds = if checked.unwrap_or(offered) && list {
+            self.client()?.list(&enrolled.bearer).await.result.ok()
+        } else {
+            None
+        };
+        let mut live = self.serial.lock().await;
+        self.current(&enrolled.binding)?;
+        let now = tokio::time::Instant::now();
+        if feature {
+            live.feature_checked = Some(now);
+        }
+        if let Some(offered) = checked {
+            live.offered = offered;
+        }
+        if list && live.offered {
+            live.remote_checked = Some(now);
+        }
+        if let Some(adds) = adds {
+            live.observe(adds);
+        }
+        Ok(())
+    }
+
     pub(super) async fn watch(&self, ctx: &RequestCtx) -> HandlerOutcome {
         let mut previous = None;
         loop {
@@ -256,7 +321,7 @@ impl Hub {
             let row = tokio::select! {
                 biased;
                 _ = ctx.cancelled() => return HandlerOutcome::Streamed,
-                outcome = self.read() => match outcome { Ok(value) => value, Err(error) => return error.outcome() },
+                outcome = self.page(previous.is_some()) => match outcome { Ok(value) => value, Err(error) => return error.outcome() },
             };
             if previous.as_ref() != Some(&row) {
                 let bytes = serde_json::to_vec(&row).expect("add watch serializes");
@@ -274,7 +339,11 @@ impl Hub {
     }
 
     fn project_links(&self, row: &mut Row, approved: &Approved) -> Result<()> {
-        let Some(computers) = &mut row.computers else {
+        let Some(computers) = row
+            .computers
+            .as_mut()
+            .filter(|computers| !computers.is_empty())
+        else {
             return Ok(());
         };
         let new = PublicKey::from_hex(&approved.review.about.device_key).map_err(|_| failure())?;

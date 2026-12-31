@@ -76,6 +76,8 @@ struct Script {
     decline_count: usize,
     network_other: bool,
     withhold: Option<u8>,
+    ended: bool,
+    challenge_error: Option<(u16, &'static str)>,
 }
 
 impl Script {
@@ -102,6 +104,8 @@ impl Script {
                 decline_count: 0,
                 network_other,
                 withhold: None,
+                ended: false,
+                challenge_error: None,
             },
             code,
         )
@@ -189,16 +193,13 @@ impl Script {
                         .decode(input["body"].as_str().unwrap())
                         .unwrap();
                     match n {
-                        1 => {
-                            let (pending, answer) = self
-                                .new
-                                .take()
-                                .unwrap()
-                                .answer(&message, &self.about)
-                                .unwrap();
-                            self.pending = Some(pending);
-                            self.answers.insert(2, answer);
-                        }
+                        1 => match self.new.take().unwrap().answer(&message, &self.about) {
+                            Ok((pending, answer)) => {
+                                self.pending = Some(pending);
+                                self.answers.insert(2, answer);
+                            }
+                            Err(_) => self.ended = true,
+                        },
                         3 => {
                             if let exchange::Decided::Add(approval, pending) =
                                 self.pending.take().unwrap().read(&message).unwrap()
@@ -227,11 +228,15 @@ impl Script {
                 (
                     "read",
                     json!({
-                        "request_id": REQUEST, "state": "taken", "expires_at_ms": self.expires.to_string(),
+                        "request_id": REQUEST, "state": if self.ended { "ended" } else { "taken" }, "expires_at_ms": self.expires.to_string(),
                         "messages": messages.iter().collect::<Vec<_>>(),
                         "network": if self.network_other {json!({"kind":"other","city":"Pine Lake","country":"CA"})} else {json!({"kind":"same"})},
                     }),
                 )
+            }
+            "POST /v1/device/adds/request/challenge" if self.challenge_error.is_some() => {
+                let (status, error) = self.challenge_error.unwrap();
+                return Some((status, "", json!({"error": error})));
             }
             "POST /v1/device/adds/request/challenge" => {
                 ("challenge", self.challenge(input["action"] == "cancel"))
@@ -701,4 +706,59 @@ async fn neither_missing_exchange_answer_can_create_an_approval() {
         assert!(rig.saved(&hub).unwrap().0.approval_body.is_none());
         hub.stop.cancel();
     }
+}
+
+#[tokio::test]
+async fn wrong_typed_digits_end_after_m1_without_an_approval() {
+    let rig = Rig::start(false).await;
+    let hub = rig.hub();
+    let mut wrong = rig.code.clone();
+    let last = wrong.pop().unwrap();
+    wrong.push(if last == '9' { '8' } else { '9' });
+    let error = hub.open(OpenParams { code: wrong }).await.err().unwrap();
+    assert_eq!(error.reason(), "wrong_code");
+    assert!(rig.script.lock().unwrap().messages.contains_key(&1));
+    assert!(rig.script.lock().unwrap().answers.is_empty());
+    assert!(rig.saved(&hub).unwrap().0.approval_body.is_none());
+    hub.stop.cancel();
+}
+
+#[tokio::test]
+async fn cloud_challenge_refusals_do_not_ask_the_person() {
+    let rig = Rig::start(false).await;
+    let hub = rig.hub();
+    assert!(rig.open(&hub).await.step == Step::Asking);
+    for (status, reason) in [
+        (404, "add_not_found"),
+        (409, "enroll_limit"),
+        (409, "key_limit"),
+        (409, "account_deletion_pending"),
+        (503, "approval_unavailable"),
+        (429, "add_limit"),
+        (409, "enrolled_elsewhere"),
+        (409, "enroll_conflict"),
+        (409, "key_retired"),
+        (429, "rate_limited"),
+    ] {
+        rig.script.lock().unwrap().challenge_error = Some((status, reason));
+        let result = hub
+            .confirm(
+                input(NetworkKind::Same),
+                std::future::pending(),
+                |_| async { panic!("a refused challenge mustn't ask") },
+            )
+            .await;
+        assert_eq!(result.err().unwrap().reason(), reason);
+        assert!(rig.saved(&hub).unwrap().1.row.unwrap().step == Step::Asking);
+    }
+    rig.script.lock().unwrap().challenge_error = None;
+    let accepted = hub
+        .confirm(
+            input(NetworkKind::Same),
+            std::future::pending(),
+            |_| async { Ok(()) },
+        )
+        .await;
+    assert!(test_result(accepted).step == Step::Deciding);
+    hub.stop.cancel();
 }

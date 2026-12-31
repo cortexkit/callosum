@@ -7,12 +7,11 @@ use super::{approve::fixed_hex, *};
 
 impl Hub {
     pub(super) async fn recover(self: Arc<Self>) {
-        let mut next_feature_check = tokio::time::Instant::now();
         loop {
             tokio::select! {
                 biased;
                 _ = self.stop.cancelled() => return,
-                _ = self.recover_once(&mut next_feature_check) => {},
+                _ = self.recover_once() => {},
             }
             tokio::select! {
                 _ = self.stop.cancelled() => return,
@@ -21,29 +20,38 @@ impl Hub {
         }
     }
 
-    async fn recover_once(&self, next_feature_check: &mut tokio::time::Instant) -> Result<()> {
-        let enrolled = self.enrolled()?;
-        let client = self.client()?;
-        if tokio::time::Instant::now() >= *next_feature_check {
-            if let Ok(offered) = self.offered(&enrolled).await {
+    async fn recover_once(&self) -> Result<()> {
+        let enrolled = match self.enrolled() {
+            Ok(enrolled) => enrolled,
+            Err(error) if error.reason() == "not_enrolled" => {
                 let mut live = self.serial.lock().await;
-                self.current(&enrolled.binding)?;
-                live.select(&enrolled.binding);
-                if live.offered != offered {
-                    self.changed.notify_waiters();
-                }
-                live.offered = offered;
+                live.forget_pending();
+                *live = Live::default();
+                return Ok(());
             }
-            *next_feature_check = tokio::time::Instant::now() + Duration::from_secs(15);
-        }
-        let adds = client.list(&enrolled.bearer).await.result.ok();
+            Err(error) => return Err(error),
+        };
+        let client = self.client()?;
+        let journal = self.journal(&enrolled)?;
+        let needs_list = journal.iter().any(|(entry, saved)| match &saved.work {
+            Work::Approve(approved) | Work::Introduce(approved) | Work::Linked(approved) => {
+                entry.ended_ms.is_none() && approved.review.about.member.is_none()
+            }
+            Work::TakeBack(_) => true,
+            _ => false,
+        });
+        let adds = if needs_list {
+            client.list(&enrolled.bearer).await.result.ok()
+        } else {
+            None
+        };
         if let Some(adds) = &adds {
             let mut live = self.serial.lock().await;
             self.current(&enrolled.binding)?;
             live.select(&enrolled.binding);
             live.observe(adds.clone());
         }
-        for (entry, _) in self.journal(&enrolled)? {
+        for (entry, _) in journal {
             let mut live = self.serial.lock().await;
             self.current(&enrolled.binding)?;
             let Ok((mut entry, mut saved)) = self.find(&enrolled, &entry.request) else {
