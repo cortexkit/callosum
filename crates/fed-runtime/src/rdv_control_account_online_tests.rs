@@ -552,10 +552,7 @@ async fn removal_other_list_rejects_repeated_keys_in_a_stored_snapshot() {
         .store
         .qr_select_credential(Some(&root.join("device-token.json")), unix_now_ms())
         .unwrap();
-    let host = CallosumControl {
-        shared: &shared,
-        runtime: &runtime,
-    };
+    let host = CallosumControl::new(&shared, &runtime);
     let row = seen(desk(), "Desk", true, 4);
     let mut duplicate = row.clone();
     duplicate.ed25519_pubkey_hex = "55".repeat(32);

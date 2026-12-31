@@ -319,6 +319,13 @@ impl RendezvousRuntime {
             }
             if let Some(introduced_by) = introduced.remove(key.as_bytes()) {
                 device["introduced_by"] = serde_json::json!(introduced_by);
+                if introduced_by.kind != crate::store::IntroducerKind::Computer {
+                    device["introduced_by"]["kind"] =
+                        serde_json::json!(introduced_by.kind.as_str());
+                }
+                if trust == "verified" && tunnel != "established" && introduced_by.waiting_there {
+                    device["waiting_there"] = serde_json::json!(true);
+                }
             }
             if let Some(metadata) = metadata.get(&key) {
                 if entry.device_class == Some(DeviceClass::Computer) {
@@ -402,6 +409,10 @@ impl RendezvousRuntime {
         }
         let mut reply = self.hub_projection(&hub.role, true)?;
         reply["devices"] = serde_json::json!(devices);
+        let adding = super::computer_approval::adding(&self.shared.store)?;
+        if !adding.is_empty() {
+            reply["adding"] = serde_json::json!(adding);
+        }
         if let Some(hub) = self.shared.remote_pairing.get() {
             let missing = hub.missing_links(|key| self.shared.health.peer_established(key))?;
             if !missing.is_empty() {

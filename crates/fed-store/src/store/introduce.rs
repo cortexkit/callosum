@@ -153,6 +153,8 @@ pub struct IntroducedBy {
     pub name: Option<String>,
     #[serde(skip)]
     pub kind: IntroducerKind,
+    #[serde(skip)]
+    pub waiting_there: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,7 +165,7 @@ pub enum IntroducerKind {
 }
 
 impl IntroducerKind {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Computer => "computer",
             Self::Phone => "phone",
@@ -1547,6 +1549,21 @@ impl FedStore {
         self.store.with_conn(introduced_computers_conn)
     }
 
+    /// An addition approved here or by a phone, still waiting for the new
+    /// computer's first authenticated hello. An approval from another computer
+    /// is on the other side of the exchange: Continue was pressed here.
+    pub fn computer_approval_waiting_there(&self, peer: PublicKey) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM introduced_computers i JOIN roster r USING (peer_pubkey_hex)
+               WHERE i.peer_pubkey_hex = ?1 AND i.pairing_generation = r.ceremony_counter
+                 AND i.machine_proven = 0 AND (
+                     i.introducer_kind = 'phone' OR (i.introducer_kind = 'approval'
+                     AND i.introducer_key IS (SELECT public_key_hex FROM fed_identity WHERE id = 0)))
+                 AND r.gone_from_account = 0)",
+            [peer.to_hex()], |row| row.get(0),
+        ))
+    }
+
     /// The computers that are paired here now, each with the generation of its
     /// pairing, for `computer_links`.
     pub fn introduction_links(&self) -> Result<Vec<(PublicKey, u64)>, StoreError> {
@@ -1680,7 +1697,10 @@ pub(super) fn introduced_computers_conn(
 ) -> rusqlite::Result<BTreeMap<[u8; 32], IntroducedBy>> {
     let rows = conn
         .prepare_cached(
-            "SELECT i.peer_pubkey_hex, i.introducer_key, i.introducer_name, i.introducer_kind
+            "SELECT i.peer_pubkey_hex, i.introducer_key, i.introducer_name, i.introducer_kind,
+                    i.machine_proven = 0 AND (
+                        i.introducer_kind = 'phone' OR (i.introducer_kind = 'approval'
+                        AND i.introducer_key IS (SELECT public_key_hex FROM fed_identity WHERE id = 0)))
              FROM introduced_computers i JOIN roster r USING (peer_pubkey_hex)
              WHERE i.pairing_generation = r.ceremony_counter",
         )?
@@ -1690,11 +1710,12 @@ pub(super) fn introduced_computers_conn(
                 key_column(row, 1)?,
                 row.get::<_, Option<String>>(2)?,
                 IntroducerKind::parse(&row.get::<_, String>(3)?)?,
+                row.get::<_, bool>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut introduced = BTreeMap::new();
-    for (peer, introducer, stored, kind) in rows {
+    for (peer, introducer, stored, kind, waiting_there) in rows {
         let fingerprint = introducer.fingerprint();
         let paired = match kind {
             IntroducerKind::Computer | IntroducerKind::Phone => {
@@ -1710,6 +1731,7 @@ pub(super) fn introduced_computers_conn(
             *peer.as_bytes(),
             IntroducedBy {
                 kind,
+                waiting_there,
                 name: name
                     .and_then(|name| crate::devices_read::paired_display_name(&name, &fingerprint)),
                 fingerprint,

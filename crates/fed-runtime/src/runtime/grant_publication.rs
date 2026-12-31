@@ -120,10 +120,17 @@ impl RendezvousRuntime {
     /// Evaluate saved approvals using the same installed-session fence as a
     /// pairing by code. The store holds it through replacement and commit.
     pub(crate) fn evaluate_computer_approvals(&self) -> Result<(), cortexkit_store::StoreError> {
+        self.evaluate_computer_approvals_at(fed_core::time::now_ms)
+    }
+
+    pub(super) fn evaluate_computer_approvals_at(
+        &self,
+        clock: impl Fn() -> u64,
+    ) -> Result<(), cortexkit_store::StoreError> {
         let sessions = self.health().hub_sessions();
         self.shared.store.computer_approvals_evaluate(
             self.shared.keypair.public(),
-            fed_core::time::now_ms,
+            clock,
             || {
                 self.shared
                     .live_settings()

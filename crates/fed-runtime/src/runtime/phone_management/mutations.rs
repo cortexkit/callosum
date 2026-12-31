@@ -47,6 +47,7 @@ impl PhoneManagement {
             INTRODUCE => self.introduce(body, admitted).await,
             UNPAIR => self.unpair(body, admitted).await,
             LEAVE => self.leave(body, admitted).await,
+            super::DELIVER => self.computer_approval_deliver(body).await,
             _ => DispatchOutcome::NotExposed,
         }
     }

@@ -228,6 +228,18 @@
       ]
     },
     {
+      "code": "computer_waiting_for_continue",
+      "group": "permission",
+      "about": "Somebody has to press ‘Continue’ on the computer before it can connect.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
       "code": "connection_lost",
       "group": "connection",
       "about": "The connection ended before the answer came. The work may have happened.",
@@ -1301,6 +1313,38 @@
       "code": "keep_work_in_new_account",
       "as": "sentence",
       "about": "Asked when a computer moves to a different account. Yes keeps its work and permissions for the new account."
+    },
+    {
+      "code": "pair_approved_computer",
+      "as": "sentence",
+      "about": "Asked when a phone allowed a computer that was declined or unpaired here before. Yes pairs with target, the computer's name, whose displayed short fingerprint is key. Introducer is the phone's name. Here says whether local_computer, this computer's name, is supplied.",
+      "values": [
+        {
+          "name": "here",
+          "type": "choice",
+          "options": [
+            "named",
+            "this_computer"
+          ]
+        },
+        {
+          "name": "introducer",
+          "type": "name"
+        },
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "local_computer",
+          "type": "name",
+          "optional": true
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
     },
     {
       "code": "pair_computer",

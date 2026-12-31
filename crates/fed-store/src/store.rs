@@ -92,6 +92,7 @@ mod new_computer_join;
 pub use computer_approvals::{
     ApprovalAcceptance, ApprovalDevice, ApprovalDeviceClass, ApprovalPhoneProof, ApprovalReason,
     ApprovalSource, ApprovalState, ComputerApproval, ComputerApprovalRow, SaveApproval,
+    SaveStatement,
 };
 pub use new_computer_join::{NewComputerGuess, NewComputerJoin, NewComputerJoinSaved};
 

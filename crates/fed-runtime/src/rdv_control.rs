@@ -45,6 +45,8 @@ use crate::{
 
 #[cfg(test)]
 use test_adapters::*;
+#[path = "rdv_control/computer_added.rs"]
+mod computer_added;
 #[path = "rdv_control/default_route.rs"]
 mod default_route;
 #[cfg(test)]
@@ -63,10 +65,11 @@ const CAPABILITIES_UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEVICE_APPROVAL_CAPABILITY: &str = "device-approval-v1";
 /// What every computer announces: the calls it takes, the notices it stores, and how it reads the
 /// lists of joins and removals.
-const COMPUTER_CAPABILITIES: [&str; 3] = [
+const COMPUTER_CAPABILITIES: [&str; 4] = [
     FED_SERVE_CAPABILITY,
     DEVICE_APPROVAL_CAPABILITY,
     cortexkit_fed_client::approvals::APPROVAL_ROWS_CAPABILITY,
+    fed_core::rdv::COMPUTER_ADDED_CAPABILITY,
 ];
 
 /// The advertiser and dialers share one observed interface view. An empty
@@ -198,10 +201,7 @@ pub fn spawn_control_client(
     let config = shared.profile.rendezvous.clone()?;
     let shutdown = shared.shutdown.clone();
     Some(spawn_needed_until_shutdown(shutdown, async move {
-        let host = CallosumControl {
-            shared: &shared,
-            runtime: &runtime,
-        };
+        let host = CallosumControl::new(&shared, &runtime);
         let credentials = Arc::new(CallosumCredentials(Arc::clone(&shared)));
         let client = ControlClient::new(
             &config,
@@ -324,9 +324,18 @@ fn signed_out_health(reason: SignedOut) -> RendezvousHealth {
 struct CallosumControl<'a> {
     shared: &'a Arc<Shared>,
     runtime: &'a RendezvousRuntime,
+    approvals: computer_added::Fetcher,
 }
 
-impl CallosumControl<'_> {
+impl<'a> CallosumControl<'a> {
+    fn new(shared: &'a Arc<Shared>, runtime: &'a RendezvousRuntime) -> Self {
+        Self {
+            shared,
+            runtime,
+            approvals: Default::default(),
+        }
+    }
+
     fn account_online(&self) -> &AccountOnline {
         &self.shared.store.management_signals.account_online
     }
@@ -370,6 +379,7 @@ impl ControlHooks for CallosumControl<'_> {
         // A session that ends for a new sign-in reports no status, so the
         // former account's state is dropped here at the latest.
         self.account_online().clear();
+        self.approvals.disconnected();
         self.runtime.begin_control_reconnect()
     }
 
@@ -387,6 +397,9 @@ impl ControlHooks for CallosumControl<'_> {
             .removal_other_connection_status(status == ControlStatus::Connected);
         if status != ControlStatus::Connected {
             self.account_online().clear();
+            self.approvals.disconnected();
+        } else {
+            self.approvals.connected(self.shared);
         }
         self.shared.health.set_rendezvous(match status {
             ControlStatus::NotEnrolled => RendezvousHealth::NotEnrolled,
@@ -407,6 +420,7 @@ impl ControlHooks for CallosumControl<'_> {
     }
 
     fn superseded(&self) {
+        self.approvals.disconnected();
         self.shared.health.connection_superseded();
     }
 
@@ -635,6 +649,10 @@ impl ControlHooks for CallosumControl<'_> {
         payload: SignedPayload,
     ) -> Result<bool, ControlError> {
         match payload {
+            SignedPayload::ComputerAdded(added) => {
+                return computer_added::on_notice(self.shared, &self.approvals, binding, added)
+                    .await;
+            }
             SignedPayload::DeviceJoined(joined) => {
                 let pubkey =
                     PublicKey::from_hex(&joined.device.x25519_pubkey_hex).map_err(|e| {

@@ -76,8 +76,14 @@ struct Live {
     reported: HashMap<ReceivedId, State>,
     /// Frames that must be answered even if the state is an old one.
     owed: HashMap<ReceivedId, State>,
-    question: Option<(ReceivedId, CancellationToken)>,
-    ask_after: HashMap<ReceivedId, Instant>,
+    question: Option<(QuestionAt, CancellationToken)>,
+    ask_after: HashMap<QuestionAt, Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum QuestionAt {
+    Introduction(ReceivedId),
+    Approval([u8; 16], PublicKey),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -90,6 +96,9 @@ struct LinkReport {
 #[async_trait::async_trait]
 pub(crate) trait Ask: Send + Sync {
     async fn ask(&self, at: ReceivedId) -> Asked;
+    async fn ask_approval(&self, _id: [u8; 16], _device: PublicKey) -> Asked {
+        Asked::Later
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,14 +126,36 @@ struct AskParams {
     introduction_id: String,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalAskParams {
+    approval_id: String,
+    device: String,
+}
+
 #[async_trait::async_trait]
 impl Ask for AskSelf {
     async fn ask(&self, at: ReceivedId) -> Asked {
-        let body = json!({"method": ASK_OPERATION, "params": AskParams {
+        self.ask_with(json!(AskParams {
             introducer: at.introducer.to_hex(),
             generation: at.generation,
             introduction_id: hex::encode(at.id),
-        }});
+        }))
+        .await
+    }
+
+    async fn ask_approval(&self, id: [u8; 16], device: PublicKey) -> Asked {
+        self.ask_with(json!(ApprovalAskParams {
+            approval_id: hex::encode(id),
+            device: device.to_hex()
+        }))
+        .await
+    }
+}
+
+impl AskSelf {
+    async fn ask_with(&self, params: serde_json::Value) -> Asked {
+        let body = json!({"method": ASK_OPERATION, "params": params});
         let reply = self
             .0
             .call_management("callosum", body.to_string().into_bytes(), ASK_DEADLINE)
@@ -213,11 +244,19 @@ where
         .and_then(|params| {
             let mut id = [0; 16];
             hex::decode_to_slice(&params.introduction_id, &mut id).ok()?;
-            Some(ReceivedId {
+            Some(QuestionAt::Introduction(ReceivedId {
                 introducer: PublicKey::from_hex(&params.introducer).ok()?,
                 generation: params.generation,
                 id,
-            })
+            }))
+        })
+        .or_else(|| {
+            let params: ApprovalAskParams = serde_json::from_value(params.clone()).ok()?;
+            let id = hex::decode(params.approval_id).ok()?.try_into().ok()?;
+            Some(QuestionAt::Approval(
+                id,
+                PublicKey::from_hex(&params.device).ok()?,
+            ))
         });
     let Some(at) = at else {
         return crate::sharing::error("fed_bad_request", "invalid introduction");
@@ -227,7 +266,11 @@ where
     };
     let store = Arc::clone(&hub.store);
     let question = run_blocking("introduction question", move || {
-        store.introduction_question(at, fed_core::time::now_ms())
+        let now = fed_core::time::now_ms();
+        match at {
+            QuestionAt::Introduction(at) => store.introduction_question(at, now),
+            QuestionAt::Approval(id, device) => store.computer_approval_question(id, device, now),
+        }
     })
     .await;
     // The caller waits for this very question. When it stops waiting, the
@@ -237,12 +280,14 @@ where
         (Ok(Ok(Some(question))), Some(withdrawn)) => {
             let name =
                 crate::devices_read::resolve_account_name(Some(Arc::clone(&hub.store)), own).await;
-            let summary = question_text(name.as_deref(), &question);
+            let summary = match at {
+                QuestionAt::Introduction(_) => question_text(name.as_deref(), &question),
+                QuestionAt::Approval(..) => question_text_for(name.as_deref(), &question, true),
+            };
             // Ends with this block, however the question ends.
-            let _asked = hub
-                .presence
-                .get()
-                .map(|presence| presence.introduction_asked(summary.english(), at.introducer));
+            let _asked = hub.presence.get().map(|presence| {
+                presence.introduction_asked(summary.english(), question.introducer)
+            });
             tokio::select! {
                 biased;
                 () = ended => Asked::Later,
@@ -264,6 +309,14 @@ fn question_text(
     own: Option<&str>,
     question: &crate::store::IntroductionQuestion,
 ) -> crate::trust_confirmation::Question {
+    question_text_for(own, question, false)
+}
+
+fn question_text_for(
+    own: Option<&str>,
+    question: &crate::store::IntroductionQuestion,
+    approval: bool,
+) -> crate::trust_confirmation::Question {
     use cortexkit_causes::Value as Word;
     let own = own.map_or_else(|| "this computer".to_owned(), |name| format!("\"{name}\""));
     let fingerprint = question.device.fingerprint();
@@ -280,8 +333,13 @@ fn question_text(
             names[0].clone()
         };
         let key = format!("{} {}", &fingerprint[..4], &fingerprint[4..8]);
+        let verb = if approval {
+            "allowed it"
+        } else {
+            "vouches for it"
+        };
         let english = format!(
-            "Pair {own} with \"{}\" (key {key})? \"{}\" vouches for it. It shares like a computer you pair by hand.",
+            "Pair {own} with \"{}\" (key {key})? \"{}\" {verb}. It shares like a computer you pair by hand.",
             names[1],
             names[2],
         );
@@ -297,8 +355,29 @@ fn question_text(
         if quoted {
             values.push(("local_computer", Word::name(&names[0])));
         }
-        crate::trust_confirmation::Question::new("pair_introduced_computer", english, values)
+        let code = if approval {
+            "pair_approved_computer"
+        } else {
+            "pair_introduced_computer"
+        };
+        crate::trust_confirmation::Question::new(code, english, values)
     })
+}
+
+fn approval_questions(
+    store: &crate::store::FedStore,
+    now: u64,
+) -> Result<Vec<QuestionAt>, cortexkit_store::StoreError> {
+    Ok(store
+        .computer_approvals_waiting()?
+        .into_iter()
+        .filter_map(|row| {
+            (row.state
+                == crate::store::ApprovalState::Waiting(crate::store::ApprovalReason::Person)
+                && now < row.expires_ms)
+                .then_some(QuestionAt::Approval(row.id, row.device))
+        })
+        .collect())
 }
 
 /// Ends the open question when the service stops this module.
@@ -326,7 +405,7 @@ impl Introductions {
         }
     }
 
-    fn open_question(&self, at: ReceivedId) -> Option<CancellationToken> {
+    fn open_question(&self, at: QuestionAt) -> Option<CancellationToken> {
         self.lock()
             .question
             .as_ref()
@@ -550,7 +629,9 @@ impl RemotePairHub {
             let mut next_approval = None;
             if let Some(runtime) = runtime {
                 // A failed row stays waiting and is retried on the next pass.
-                let _ = runtime.evaluate_computer_approvals();
+                if runtime.evaluate_computer_approvals().is_err() {
+                    tracing::error!(target: "runtime", "could not evaluate saved computer approvals");
+                }
                 next_approval = store
                     .computer_approvals_next_effective_ms(now)
                     .ok()
@@ -562,11 +643,13 @@ impl RemotePairHub {
                 store.introductions_made(now)?,
                 store.introduction_machine_ids()?,
                 store.introductions_evaluate(now)?,
+                approval_questions(&store, now)?,
                 next_approval,
             ))
         })
         .await;
-        let (computers, made, machine_ids, received, next_approval) = match read {
+        let (computers, made, machine_ids, received, approval_questions, next_approval) = match read
+        {
             Ok(Ok(read)) => read,
             Ok(Err(error)) => {
                 tracing::warn!(target: "runtime", %error, "could not read the introductions");
@@ -575,7 +658,7 @@ impl RemotePairHub {
             Err(_) => return PASS_INTERVAL,
         };
         let controls = self.introduction_controls();
-        self.withdraw_question(&received);
+        self.withdraw_question(&received, &approval_questions);
 
         // Commit where both agree on their present sessions. Without both
         // connected, one alone would end up paired.
@@ -635,7 +718,7 @@ impl RemotePairHub {
             }
         }
         let sent = futures_util::future::join_all(queues).await;
-        self.start_question().await;
+        self.start_question(approval_questions).await;
         let live = self.introductions.lock();
         let next = live.ask_after.values().min().copied();
         let introductions = if sent.contains(&false) {
@@ -1043,12 +1126,16 @@ impl RemotePairHub {
     }
 
     /// Take back the open question if its introduction no longer needs one.
-    fn withdraw_question(&self, received: &[(ReceivedId, State)]) {
+    fn withdraw_question(&self, received: &[(ReceivedId, State)], approvals: &[QuestionAt]) {
         let live = self.introductions.lock();
         if let Some((at, withdrawn)) = &live.question {
-            let still_asks = received.iter().any(|(stored, state)| {
-                stored == at && matches!(state, State::Waiting(Waiting::Person | Waiting::Surface))
-            });
+            let still_asks = match at {
+                QuestionAt::Introduction(at) => received.iter().any(|(stored, state)| {
+                    stored == at
+                        && matches!(state, State::Waiting(Waiting::Person | Waiting::Surface))
+                }),
+                QuestionAt::Approval(..) => approvals.contains(at),
+            };
             if !still_asks {
                 withdrawn.cancel();
             }
@@ -1056,7 +1143,7 @@ impl RemotePairHub {
     }
 
     /// Ask the next question, one at a time.
-    async fn start_question(self: &Arc<Self>) {
+    async fn start_question(self: &Arc<Self>, approvals: Vec<QuestionAt>) {
         let Some(ask) = self.introductions.ask.get().cloned() else {
             return;
         };
@@ -1068,9 +1155,14 @@ impl RemotePairHub {
             store.introductions_to_ask(fed_core::time::now_ms())
         })
         .await;
-        let Ok(Ok(to_ask)) = to_ask else {
+        let Ok(Ok(introductions)) = to_ask else {
             return;
         };
+        let to_ask: Vec<_> = introductions
+            .into_iter()
+            .map(QuestionAt::Introduction)
+            .chain(approvals)
+            .collect();
         let withdrawn = CancellationToken::new();
         let at = {
             let mut live = self.introductions.lock();
@@ -1103,7 +1195,12 @@ impl RemotePairHub {
                 () = stopped => None,
                 () = hub.introductions.stopping() => None,
                 () = withdrawn.cancelled() => Some(Asked::NoAnswer),
-                answer = ask.ask(at) => Some(answer),
+                answer = async {
+                    match at {
+                        QuestionAt::Introduction(at) => ask.ask(at).await,
+                        QuestionAt::Approval(id, device) => ask.ask_approval(id, device).await,
+                    }
+                } => Some(answer),
             };
             // A late no still counts: it opens nothing, and it is remembered so
             // that the person isn't asked about the same computer again.
@@ -1120,7 +1217,7 @@ impl RemotePairHub {
         }
     }
 
-    async fn question_ended(self: Arc<Self>, at: ReceivedId, answer: Option<Asked>) {
+    async fn question_ended(self: Arc<Self>, at: QuestionAt, answer: Option<Asked>) {
         let Some(answer) = answer else {
             // The module stops. The slot stays taken, so nothing asks again.
             return;
@@ -1134,8 +1231,21 @@ impl RemotePairHub {
         };
         if let Some(saved) = saved {
             let store = Arc::clone(&self.store);
-            let result = run_blocking("introduction answer", move || {
-                store.introduction_answered(at, saved, fed_core::time::now_ms())
+            let result = run_blocking("introduction answer", move || match at {
+                QuestionAt::Introduction(at) => store
+                    .introduction_answered(at, saved, fed_core::time::now_ms())
+                    .map(drop),
+                QuestionAt::Approval(id, device) => match saved {
+                    QuestionAnswer::Yes | QuestionAnswer::No => store
+                        .computer_approval_answer(
+                            id,
+                            device,
+                            saved == QuestionAnswer::Yes,
+                            fed_core::time::now_ms,
+                        )
+                        .map(drop),
+                    _ => Ok(()),
+                },
             })
             .await;
             if !matches!(result, Ok(Ok(_))) {
@@ -1148,6 +1258,7 @@ impl RemotePairHub {
             live.question = None;
             let pause = match answer {
                 Asked::Nobody => Some(ASK_AGAIN),
+                Asked::NoAnswer if matches!(at, QuestionAt::Approval(..)) => Some(ASK_AGAIN),
                 Asked::Later => Some(ASK_LATER),
                 _ => None,
             };
