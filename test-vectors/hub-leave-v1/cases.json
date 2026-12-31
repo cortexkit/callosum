@@ -628,9 +628,10 @@
         "message": "The cancellation has not finished. Try again later."
       },
       "hub_status_reply": {
-        "generation": "007",
+        "hub": null,
         "hub_setup_error": "The hub is still warming up.",
-        "linked": false
+        "linked": false,
+        "state": "unreachable"
       },
       "operation": "callosum.hub_leave",
       "params": {},
@@ -699,9 +700,10 @@
         "message": "The cancellation has not finished. Try again later."
       },
       "hub_status_reply": {
-        "generation": "007",
+        "hub": null,
         "hub_setup_error": "Private first line.\nPrivate second line.",
-        "linked": false
+        "linked": false,
+        "state": "unreachable"
       },
       "operation": "callosum.hub_leave",
       "params": {},
