@@ -849,10 +849,14 @@ async fn unavailable_accounts_and_local_limits_do_not_start_the_exchange() {
         hub.open(input("not a code")).await.err().unwrap().reason(),
         "code_unreadable"
     );
+    let signed_out_fixture = crate::fixture::Fixture::new();
     let secrets = Arc::new(SecretSource::from_keypair(
         rig.runtime.shared.keypair.clone(),
-        rig.fixture.store.clone(),
+        signed_out_fixture.store.clone(),
     ));
+    secrets
+        .initialize_credential(&signed_out_fixture.dir.join("signed-out.json"))
+        .unwrap();
     let signed_out = Hub::start(rig.runtime.clone(), secrets, CancellationToken::new());
     assert_eq!(
         signed_out
