@@ -96,7 +96,7 @@ impl Service {
             caller: Mutex::new(None),
         };
         let (sdk, serve, stream) =
-            scripted_daemon::register_module(root, handler, &["operator.confirm"]).await;
+            scripted_daemon::register_module(root, handler, &["operator.confirm"], &[]).await;
         assert!(handle.set(sdk).is_ok());
         Self {
             stream,

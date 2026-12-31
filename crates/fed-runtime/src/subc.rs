@@ -5184,11 +5184,11 @@ pub mod scripted_daemon {
     pub(crate) const FIRST_ROUTE_CHANNEL: u16 = 5;
     pub(crate) const ROUTE_EPOCH: u32 = 1;
 
-    #[cfg(test)]
-    pub(crate) async fn register_module<H: subc_client_rs::ModuleHandler>(
+    pub async fn register_module<H: subc_client_rs::ModuleHandler>(
         dir: &std::path::Path,
         handler: H,
         ops: &[&str],
+        capabilities: &[&str],
     ) -> (
         subc_client_rs::ModuleHandle,
         subc_client_rs::ModuleServeFuture,
@@ -5211,7 +5211,10 @@ pub mod scripted_daemon {
                         resume_token: None,
                         negotiated_ver: subc_protocol::PROTOCOL_VERSION,
                         subc_ops: ops.iter().map(|op| (*op).to_owned()).collect(),
-                        subc_capabilities: Vec::new(),
+                        subc_capabilities: capabilities
+                            .iter()
+                            .map(|name| (*name).to_owned())
+                            .collect(),
                         storage: None,
                         machine_id: None,
                     })

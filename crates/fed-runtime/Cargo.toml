@@ -25,7 +25,7 @@ subc-transport = { workspace = true }
 # `key-list` adds the request for the service's list of CortexKit's signing keys.
 subc-client-rs = { workspace = true, features = ["key-list"] }
 subc-control = { workspace = true }
-subc-jsonc = "=0.1.7"
+subc-jsonc = "=0.1.9"
 rand = { workspace = true }
 cortexkit-approval-statement = { workspace = true }
 cortexkit-store = { workspace = true }

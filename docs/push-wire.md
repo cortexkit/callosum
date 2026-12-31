@@ -2877,10 +2877,14 @@ In that waiting state only this operation is served on the management surface.
 Other operations return `fed_not_ready`.
 
 If the vault has no identity item, Connected Devices asks on the caller's route
-for `callosum.start_anew` using `start_as_new_computer` with no values. Leaving
-while that question is open cancels the request. After a yes, it verifies that
-the vault still has no identity item before writing the marker; the vault must
-list its items successfully before and after the question. This path does not
+for `callosum.start_anew` using `start_as_new_computer` with no values. With
+CortexKit 0.25.69 or later, if `HELLO_ACK.subc_capabilities` advertises
+`approver-list-start-anew/v1`, the question includes `approver_list: "start_anew"`
+so one yes also covers starting the service's approval list over. No other question
+includes that member. Leaving while that question is open cancels the request.
+After a yes, it verifies that the vault still has no identity item before writing
+the marker; the vault must list its items successfully before and after the
+question. This path does not
 require `module-secret-set-aside/v1`. If the item is present and does not match
 the store's identity (or cannot be decoded), the vault must provide that
 capability, verifies the person itself, and checks the item's version. The vault
@@ -2891,7 +2895,14 @@ the service does not schedule an automatic restart, the reply also has
 `"restart_needed":true`; run `ck module restart callosum`. The restart saves
 the old files before opening the new store. If the correct identity comes
 back before the saved files are committed, the restart puts the old files back.
-Every answer is recorded in
+After an automatic restart, the command waits for the module to come back and
+for the service to answer its first `approver.take_over`, which checks whether
+the approval list belongs to the new identity. The command then calls the service's
+local owner operation `approver.start_anew`. This can ask separately when the
+vault asked the first question and the approval list still belongs to the old
+identity. A refusal or no answer doesn't undo the new identity. A service that
+doesn't know the operation is left alone. Every `callosum.start_anew` answer is
+recorded in
 [`start-anew-v2`](../test-vectors/start-anew-v2/README.md).
 
 | Error | When |
