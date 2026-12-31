@@ -764,6 +764,7 @@ impl FedStore {
             .collect::<Result<Vec<_>, _>>()?;
         let present = rows.iter().map(|(pubkey, ..)| *pubkey).collect::<Vec<_>>();
         let mut renamed_store = false;
+        let mut approvals_woke = false;
         let applied = with_registry_write_transaction(self, None, |tx| {
             peer_account::refuse_former_list(tx, binding)?;
             let mut reset = Vec::new();
@@ -789,6 +790,7 @@ impl FedStore {
             pairing::snapshot(tx, rows, names, binding, own.zip(own_enrollment_id))?;
             if pairing::binding_matches(tx, binding)? {
                 shared_permissions::note_device_list(tx, retained.is_empty())?;
+                approvals_woke = super::computer_approvals::note_fresh_list_tx(tx, binding)?;
             }
             let own_name = own
                 .filter(|own| present.contains(own))
@@ -874,6 +876,9 @@ impl FedStore {
         })?;
         if renamed_store {
             self.name_only_this_instance();
+        }
+        if approvals_woke {
+            self.management_signals.introductions_changed();
         }
         Ok(applied)
     }

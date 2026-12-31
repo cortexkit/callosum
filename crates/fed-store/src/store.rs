@@ -79,12 +79,19 @@ pub use remote_pair::{
 #[path = "store/introduce.rs"]
 mod introduce;
 pub use introduce::{
-    IntroducedBy, IntroducedMachine, IntroductionQuestion, Made, MadeEnd, MadeSide, MakeRefusal,
-    PhoneIntroductionError, QuestionAnswer, ReceivedId,
+    IntroducedBy, IntroducedMachine, IntroducerKind, IntroductionQuestion, Made, MadeEnd, MadeSide,
+    MakeRefusal, PhoneIntroductionError, QuestionAnswer, ReceivedId,
 };
 
 #[cfg(any(test, feature = "fault-hooks"))]
 pub use introduce::fixture as introduce_test_support;
+
+#[path = "store/computer_approvals.rs"]
+mod computer_approvals;
+pub use computer_approvals::{
+    ApprovalAcceptance, ApprovalDevice, ApprovalDeviceClass, ApprovalPhoneProof, ApprovalReason,
+    ApprovalSource, ApprovalState, ComputerApproval, ComputerApprovalRow, SaveApproval,
+};
 
 #[path = "store/phone_management.rs"]
 mod phone_management;
@@ -254,6 +261,7 @@ const REMOVAL_OTHER_SCHEMA: u32 = 126;
 const KEPT_SETTINGS_SCHEMA: u32 = 127;
 const OWN_APP_KEYS_SCHEMA: u32 = 128;
 const FLEET_SEEN_SIGNER_SCHEMA: u32 = 129;
+const COMPUTER_APPROVALS_SCHEMA: u32 = 130;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -696,6 +704,8 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "introductions_made",
     "introductions_received",
     "introduction_questions",
+    // An approval belongs to the account and pairings of the receiving store.
+    "computer_approvals",
     "qr_foreign_attempts",
     "qr_pairing_windows",
     "qr_account_devices",

@@ -52,6 +52,7 @@ fn an_accepted_introduction_pairs_only_on_the_commit() {
     assert_eq!(
         introduced[c.as_bytes()],
         IntroducedBy {
+            kind: IntroducerKind::Computer,
             fingerprint: a.fingerprint(),
             name: Some("computer 0a".into())
         }

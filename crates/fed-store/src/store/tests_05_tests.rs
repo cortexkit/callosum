@@ -232,6 +232,14 @@
         assert!(program.iter().any(|file| file.package == "fed-base"
             && file.path == std::path::Path::new("roster.rs")
             && file.role == Role::Production));
+        for (path, role) in [
+            ("store/computer_approvals.rs", Role::Production),
+            ("store/computer_approvals_tests.rs", Role::TestOnly),
+        ] {
+            assert!(program.iter().any(|file| file.package == "fed-store"
+                && file.path == std::path::Path::new(path)
+                && file.role == role));
+        }
         let mut source = String::new();
         for file in program.iter().filter(|file| file.role == Role::Production) {
             source.push('\n');
@@ -261,28 +269,32 @@
         // Who may call the grant. Each caller holds its own gate in the same
         // transaction.
         let code = crate::source_scan::code(&source);
-        let mut callers = BTreeSet::new();
-        for (offset, _) in code.match_indices("roster_cli_compare_and_grant_tx(") {
-            let enclosing = code[..offset]
-                .rfind("fn ")
-                .expect("a call sits in a function");
-            let name: String = code[enclosing + 3..]
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            let line = code[..enclosing].rfind('\n').map_or(0, |n| n + 1);
-            let test_gated = code[..line]
-                .lines()
-                .rev()
-                .take_while(|line| line.trim().starts_with('#') || line.trim().is_empty())
-                .any(|line| line.trim() == "#[cfg(test)]");
-            // The match in the definition itself isn't a call.
-            if name != "roster_cli_compare_and_grant_tx" && !test_gated {
-                callers.insert(name);
+        let callers_of = |callee: &str| {
+            let mut callers = BTreeSet::new();
+            let pattern = format!("{callee}(");
+            for (offset, _) in code.match_indices(pattern.as_str()) {
+                let enclosing = code[..offset]
+                    .rfind("fn ")
+                    .expect("a call sits in a function");
+                let name: String = code[enclosing + 3..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                let line = code[..enclosing].rfind('\n').map_or(0, |n| n + 1);
+                let test_gated = code[..line]
+                    .lines()
+                    .rev()
+                    .take_while(|line| line.trim().starts_with('#') || line.trim().is_empty())
+                    .any(|line| line.trim() == "#[cfg(test)]");
+                // The match in the definition itself isn't a call.
+                if name != callee && !test_gated {
+                    callers.insert(name);
+                }
             }
-        }
+            callers.into_iter().collect::<Vec<_>>()
+        };
         assert_eq!(
-            callers.into_iter().collect::<Vec<_>>(),
+            callers_of("roster_cli_compare_and_grant_tx"),
             [
                 // A typed pairing. Only tests still use one, and only a build
                 // with the test feature has it.
@@ -293,8 +305,6 @@
                 "cpair_grant_replacing",
                 // A pairing by QR code: a claimed window and the typed words.
                 "grant_window",
-                // Remote pairing: a window confirmed by an allowed computer.
-                "remote_pair_grant",
                 // Its test-only form without any window, with the same gate as
                 // the typed pairing.
                 "roster_cli_compare_and_grant",
@@ -302,9 +312,23 @@
                 // word of an allowed computer or on the person's yes, and
                 // rechecked in the same transaction before the grant.
                 "write_approved_computer_tx",
+                // A remote pairing window confirmed by an allowed computer, or
+                // the phone that approved this computer's checked exchange.
+                "write_approved_remote_device_tx",
             ],
             "a new way to mint trust; read this test's comment before editing the list"
         );
+        assert_eq!(
+            callers_of("write_approved_computer_tx"),
+            ["introduction_commit", "write_grant_tx"]
+        );
+        assert_eq!(
+            callers_of("write_approved_remote_device_tx"),
+            ["remote_pair_grant", "write_grant_tx"]
+        );
+        // The evaluator writes only a live, accepted approval whose policy,
+        // enrollment, pins and effective time it checked in the grant transaction.
+        assert_eq!(callers_of("write_grant_tx"), ["evaluate_approval_row"]);
     }
     #[test]
     fn production_cli_cannot_write_trust_or_widen_access() {

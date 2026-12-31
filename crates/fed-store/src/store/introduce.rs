@@ -151,6 +151,34 @@ pub struct IntroducedBy {
     pub fingerprint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(skip)]
+    pub kind: IntroducerKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntroducerKind {
+    Computer,
+    Phone,
+    Approval,
+}
+
+impl IntroducerKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Computer => "computer",
+            Self::Phone => "phone",
+            Self::Approval => "approval",
+        }
+    }
+
+    fn parse(value: &str) -> rusqlite::Result<Self> {
+        match value {
+            "computer" => Ok(Self::Computer),
+            "phone" => Ok(Self::Phone),
+            "approval" => Ok(Self::Approval),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        }
+    }
 }
 
 /// A pairing of a computer that works now.
@@ -241,13 +269,16 @@ pub(super) fn clear_mark_tx(
 }
 
 /// Whether the computer needs a question. Marks that can't be read count as set.
-pub(super) fn marked(conn: &rusqlite::Connection, device_hex: &str) -> bool {
+fn marked(conn: &rusqlite::Connection, device_hex: &str) -> bool {
+    marked_conn(conn, device_hex).unwrap_or(true)
+}
+
+pub(super) fn marked_conn(conn: &rusqlite::Connection, device_hex: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM introduction_marks WHERE device_key = ?1)",
         [device_hex],
         |row| row.get(0),
     )
-    .unwrap_or(true)
 }
 
 fn new_id() -> rusqlite::Result<[u8; 16]> {
@@ -467,7 +498,7 @@ pub(super) fn only_introduced_since(
 
 /// Every open introduction of a computer that is paired here now has found its
 /// end, whoever made it.
-fn received_device_paired_tx(
+pub(super) fn received_device_paired_tx(
     tx: &rusqlite::Transaction<'_>,
     device: PublicKey,
 ) -> rusqlite::Result<()> {
@@ -766,26 +797,34 @@ pub(super) fn account_computer(
     if !serves || !COMPUTER_PLATFORMS.contains(&platform.as_str()) {
         return Ok(None);
     }
-    let lineage = conn
-        .query_row(
-            "SELECT reenrollment_enrollment_id FROM rdv_supersession WHERE peer_pubkey_hex = ?1",
-            [&hex],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let roster_version =
-        super::roster::roster_entry_conn(conn, &hex)?.map_or(0, |entry| entry.roster_version);
     Ok(Some(AccountComputer {
         name: super::paired_devices::computer_display_name(
             key,
             &name.or(listed_name).unwrap_or_default(),
         ),
-        pins: Pins {
-            enrollment_id,
-            lineage,
-            roster_version,
-        },
+        pins: account_pins(conn, &hex, enrollment_id)?,
     }))
+}
+
+pub(super) fn account_pins(
+    conn: &rusqlite::Connection,
+    hex: &str,
+    enrollment_id: Option<String>,
+) -> rusqlite::Result<Pins> {
+    let lineage = conn
+        .query_row(
+            "SELECT reenrollment_enrollment_id FROM rdv_supersession WHERE peer_pubkey_hex = ?1",
+            [hex],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let roster_version =
+        super::roster::roster_entry_conn(conn, hex)?.map_or(0, |entry| entry.roster_version);
+    Ok(Pins {
+        enrollment_id,
+        lineage,
+        roster_version,
+    })
 }
 
 /// The name of a paired computer here, safe to show.
@@ -892,7 +931,7 @@ pub(super) enum MachineIdHolder {
     Nobody,
     /// This computer, or another pairing that works or that a person still has
     /// to confirm after a restore. No introduction takes it away.
-    Taken,
+    Taken(Option<PublicKey>),
     /// Only a row whose pairing is over.
     Dead(PublicKey),
 }
@@ -910,7 +949,7 @@ pub(super) fn machine_id_holder_state(
         |row| row.get(0),
     )?;
     if own.as_deref() == Some(machine_id) {
-        return Ok(MachineIdHolder::Taken);
+        return Ok(MachineIdHolder::Taken(None));
     }
     let Some(holder) = machine_id_holder(conn, &device.to_hex(), machine_id)? else {
         return Ok(MachineIdHolder::Nobody);
@@ -919,12 +958,12 @@ pub(super) fn machine_id_holder_state(
     let works = entry.as_ref().is_some_and(RosterEntry::effective_verified)
         && !rdv_is_tombstoned_conn(conn, &holder)?
         && !super::cpair::computer_pairing_ended_by_rejoin(conn, &holder, entry.as_ref())?;
-    if works || held_after_restore(conn, &holder)? {
-        return Ok(MachineIdHolder::Taken);
-    }
-    PublicKey::from_hex(&holder)
-        .map(MachineIdHolder::Dead)
-        .map_err(|_| rusqlite::Error::InvalidQuery)
+    let key = PublicKey::from_hex(&holder).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    Ok(if works || held_after_restore(conn, &holder)? {
+        MachineIdHolder::Taken(Some(key))
+    } else {
+        MachineIdHolder::Dead(key)
+    })
 }
 
 /// Decide an undecided or accepted introduction again from what is stored now.
@@ -1004,14 +1043,23 @@ fn decide_tx(tx: &rusqlite::Transaction<'_>, row: &mut Received) -> rusqlite::Re
             row.pins = Some(found.pins);
         }
     }
-    if matches!(
-        machine_id_holder_state(tx, row.device, &row.machine_id)?,
-        MachineIdHolder::Taken
-    ) {
+    let holder = machine_id_holder_state(tx, row.device, &row.machine_id)?;
+    if matches!(holder, MachineIdHolder::Taken(_)) {
         return Ok(State::Refused(Refused::MachineAlreadyPaired));
     }
-    let allowed =
-        super::remote_pair::permission_conn(tx, &row.at.introducer.to_hex(), row.at.generation)?
+    use super::computer_approvals::{introduction_approval_tx, IntroductionApproval};
+    let approved = match introduction_approval_tx(
+        tx,
+        row.device,
+        &row.machine_id,
+        matches!(holder, MachineIdHolder::Dead(_)),
+    )? {
+        IntroductionApproval::Ready => true,
+        IntroductionApproval::Waiting => return Ok(State::Waiting(Waiting::Account)),
+        IntroductionApproval::None => false,
+    };
+    let allowed = approved
+        || super::remote_pair::permission_conn(tx, &row.at.introducer.to_hex(), row.at.generation)?
             .computer;
     // A person may have unpaired the computer after the restored store was saved, and the mark of
     // that is missing here. That holds for every computer while the journal of unpairings can't
@@ -1039,6 +1087,7 @@ pub(super) struct ApprovedComputerGrant {
     pub introducer: PublicKey,
     pub introducer_pairing_id: String,
     pub introduction_id: [u8; 16],
+    pub kind: IntroducerKind,
 }
 
 /// Write an approved computer pairing. The caller must check the approval and
@@ -1126,15 +1175,16 @@ pub(super) fn write_approved_computer_tx(
     })?;
     tx.execute(
         "INSERT OR REPLACE INTO introduced_computers (peer_pubkey_hex, pairing_generation,
-             introducer_key, introducer_pairing_id, introducer_name, introduction_id)
-         SELECT peer_pubkey_hex, ceremony_counter, ?2, ?3, ?4, ?5
+             introducer_key, introducer_pairing_id, introducer_name, introduction_id, introducer_kind)
+         SELECT peer_pubkey_hex, ceremony_counter, ?2, ?3, ?4, ?5, ?6
          FROM roster WHERE peer_pubkey_hex = ?1",
         rusqlite::params![
             hex,
             grant.introducer.to_hex(),
             grant.introducer_pairing_id,
             introducer_name()?,
-            hex::encode(grant.introduction_id)
+            hex::encode(grant.introduction_id),
+            grant.kind.as_str()
         ],
     )?;
     Ok(true)
@@ -1441,6 +1491,7 @@ impl FedStore {
                     introducer: at.introducer,
                     introducer_pairing_id: pairing_id(self.incarnation(), at.generation),
                     introduction_id: at.id,
+                    kind: IntroducerKind::Computer,
                 },
                 || super::paired_devices::paired_device_name_conn(tx, at.introducer),
             )?;
@@ -1525,8 +1576,7 @@ impl FedStore {
         unpair_device_unmarked(self, peer).map(|_| ())
     }
 
-    /// Whether the pairing with `peer` came through an introduction and the
-    /// computer hasn't yet named the machine id it was introduced with.
+    /// Whether an introduced or approved computer hasn't yet named its machine id.
     pub fn introduced_machine_unproven(&self, peer: PublicKey) -> Result<bool, StoreError> {
         self.store.with_conn(|conn| {
             conn.query_row(
@@ -1550,7 +1600,7 @@ impl FedStore {
             let hex = peer.to_hex();
             let row = tx
                 .query_row(
-                    "SELECT r.peer_machine_id, i.introduction_id, i.introducer_key
+                    "SELECT r.peer_machine_id, i.introduction_id, i.introducer_key, i.introducer_kind
                      FROM introduced_computers i JOIN roster r USING (peer_pubkey_hex)
                      WHERE i.peer_pubkey_hex = ?1 AND i.machine_proven = 0",
                     [&hex],
@@ -1559,11 +1609,12 @@ impl FedStore {
                             row.get::<_, Option<String>>(0)?,
                             row.get::<_, String>(1)?,
                             row.get::<_, String>(2)?,
+                            IntroducerKind::parse(&row.get::<_, String>(3)?)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((bound, introduction, introducer)) = row else {
+            let Some((bound, introduction, introducer, kind)) = row else {
                 return Ok((IntroducedMachine::Proven, false));
             };
             if announced.is_none() {
@@ -1576,11 +1627,19 @@ impl FedStore {
                 )?;
                 return Ok((IntroducedMachine::Proven, true));
             }
-            tx.execute(
-                "UPDATE introductions_received SET state = 'refused', reason = 'changed'
-                 WHERE device_key = ?1 AND introducer_key = ?2 AND introduction_id = ?3",
-                [&hex, &introducer, &introduction],
-            )?;
+            if kind == IntroducerKind::Computer {
+                tx.execute(
+                    "UPDATE introductions_received SET state = 'refused', reason = 'changed'
+                     WHERE device_key = ?1 AND introducer_key = ?2 AND introduction_id = ?3",
+                    [&hex, &introducer, &introduction],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE computer_approvals SET state = 'refused', reason = 'changed', ended_ms = ?3
+                     WHERE device_key = ?1 AND approval_id = ?2 AND state = 'granted'",
+                    rusqlite::params![hex, introduction, sql_integer(now)?],
+                )?;
+            }
             audit_tx(
                 tx,
                 peer,
@@ -1621,7 +1680,7 @@ pub(super) fn introduced_computers_conn(
 ) -> rusqlite::Result<BTreeMap<[u8; 32], IntroducedBy>> {
     let rows = conn
         .prepare_cached(
-            "SELECT i.peer_pubkey_hex, i.introducer_key, i.introducer_name
+            "SELECT i.peer_pubkey_hex, i.introducer_key, i.introducer_name, i.introducer_kind
              FROM introduced_computers i JOIN roster r USING (peer_pubkey_hex)
              WHERE i.pairing_generation = r.ceremony_counter",
         )?
@@ -1630,13 +1689,19 @@ pub(super) fn introduced_computers_conn(
                 key_column(row, 0)?,
                 key_column(row, 1)?,
                 row.get::<_, Option<String>>(2)?,
+                IntroducerKind::parse(&row.get::<_, String>(3)?)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut introduced = BTreeMap::new();
-    for (peer, introducer, stored) in rows {
+    for (peer, introducer, stored, kind) in rows {
         let fingerprint = introducer.fingerprint();
-        let paired = super::remote_pair::verified_generation(conn, introducer, "computer")?;
+        let paired = match kind {
+            IntroducerKind::Computer | IntroducerKind::Phone => {
+                super::remote_pair::verified_generation(conn, introducer, kind.as_str())?
+            }
+            IntroducerKind::Approval => None,
+        };
         let name = match paired {
             Some(_) => super::paired_devices::paired_device_name_conn(conn, introducer)?,
             None => stored,
@@ -1644,6 +1709,7 @@ pub(super) fn introduced_computers_conn(
         introduced.insert(
             *peer.as_bytes(),
             IntroducedBy {
+                kind,
                 name: name
                     .and_then(|name| crate::devices_read::paired_display_name(&name, &fingerprint)),
                 fingerprint,
