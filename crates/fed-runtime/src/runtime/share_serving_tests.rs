@@ -387,6 +387,7 @@ async fn peer_harness_uses_authenticated_key_and_roster_not_hello_claims() {
         ),
         hub: None,
         hub_detached: false,
+        lets_you_add: None,
     };
     let hello = params(
         "reserved:claustrum fed-computer:impostor callosum-self",

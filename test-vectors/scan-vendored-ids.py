@@ -4006,6 +4006,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated devices-batch-left-out-v1 vectors)",
         "source_path": "crates/fed-runtime/src/devices_watch_tests.rs:devices_batch_left_out_vectors_match_production",
     },
+    "test-vectors/devices-lets-us-add-v1-pretag/README.md": {
+        "sha256": "860778e700ec23b967a84bd3737c3a3cd8280a04038aeeeda2baa26b93f076c8",
+        "source_repo": "callosum (devices-lets-us-add-v1-pretag vectors)",
+        "source_path": "test-vectors/devices-lets-us-add-v1-pretag/README.md",
+    },
+    "test-vectors/devices-lets-us-add-v1-pretag/SHA256SUMS": {
+        "sha256": "2739cd3e99c658effb1781f20aa57a41288bbafead7ac605f997415f6f96dc8b",
+        "source_repo": "callosum (devices-lets-us-add-v1-pretag vectors)",
+        "source_path": "test-vectors/devices-lets-us-add-v1-pretag/SHA256SUMS",
+    },
+    "test-vectors/devices-lets-us-add-v1-pretag/cases.json": {
+        "sha256": "0ec48e121d8e5576bace56b89c6d03107de9cf0b2c0c9369a014e06392b93d98",
+        "source_repo": "callosum (production-generated devices-lets-us-add-v1-pretag vectors)",
+        "source_path": "crates/fed-runtime/src/devices_watch_tests.rs:devices_lets_us_add_vectors_match_production",
+    },
     "test-vectors/computer-pairing-ops-v15/cases.json": {
         "sha256": "c4e74a7726244e413c5f1545d197d955834c5f0079c2f8629fe6edaac3f35234",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",

@@ -380,6 +380,7 @@ impl TargetWindow {
 
 pub struct RemotePairHub {
     pub(crate) store: Arc<FedStore>,
+    announcement_sessions: OnceLock<Arc<crate::runtime::OwnRecordSessions>>,
     grant_publisher: Arc<crate::runtime::GrantPublisher>,
     config: OnceLock<CpairConfig>,
     notices: OnceLock<Arc<dyn crate::config_consent::ModuleService>>,
@@ -456,6 +457,7 @@ impl RemotePairHub {
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
+            announcement_sessions: OnceLock::new(),
             grant_publisher,
             config: OnceLock::new(),
             notices: OnceLock::new(),
@@ -498,6 +500,24 @@ impl RemotePairHub {
 
     pub(crate) fn install_presence(&self, presence: Arc<crate::presence::PresenceRegistry>) {
         let _ = self.presence.set(presence);
+    }
+
+    pub(crate) fn install_announcement_sessions(
+        &self,
+        sessions: Arc<crate::runtime::OwnRecordSessions>,
+    ) {
+        let _ = self.announcement_sessions.set(sessions);
+    }
+
+    pub(crate) fn pairing_permission_changed(
+        &self,
+        peer: PublicKey,
+        generation: u64,
+        permission: crate::store::RemotePairPermission,
+    ) {
+        if let Some(sessions) = self.announcement_sessions.get() {
+            sessions.pairing_permission_changed(peer, generation, permission);
+        }
     }
 
     pub fn install_approvers(&self, approvers: Arc<dyn LiveApproverOffers>) {

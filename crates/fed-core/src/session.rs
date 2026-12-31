@@ -365,10 +365,9 @@ pub fn encode_share_hello(params: &HelloParams, announce: &HelloAnnouncement) ->
         serde_json::from_slice(&encode_hello(params, announce)).expect("our hello is JSON");
     hello["session_kind"] = serde_json::Value::String(SESSION_KIND_SHARE.to_string());
     remove_app_version(&mut hello);
-    hello
-        .as_object_mut()
-        .expect("our hello is an object")
-        .remove("hub_detached");
+    let members = hello.as_object_mut().expect("our hello is an object");
+    members.remove("hub_detached");
+    members.remove("lets_you_add");
     serde_json::to_vec(&hello).expect("hello serialization cannot fail")
 }
 
@@ -481,6 +480,9 @@ impl HelloParams {
             hello["hub_detached"] = true.into();
         } else if let Some(hub) = &announce.hub {
             hello["hub"] = hub.to_wire();
+        }
+        if let Some(classes) = announce.lets_you_add {
+            hello["lets_you_add"] = serde_json::json!(classes.classes());
         }
         if let Some(app_version) = &self.app_version {
             hello["app_version"] = app_version.to_wire();
@@ -1448,11 +1450,18 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|e| limits(e.to_string()))?;
     // A share or bridge hello's identity fields are never read, so they
     // can never be stored (fed-wire §3.7, §3.9).
-    let peer_announcement = if peer_session_kind != SessionKind::Ordinary {
+    let mut peer_announcement = if peer_session_kind != SessionKind::Ordinary {
         HelloAnnouncement::default()
     } else {
         theirs.announcement().map_err(|e| limits(e.to_string()))?
     };
+    // The responder doesn't know yet which kind the dialer is opening.
+    if matches!(
+        require,
+        PeerRequirement::ServesShares | PeerRequirement::LeafBridge
+    ) {
+        peer_announcement.lets_you_add = None;
+    }
     let peer_app_version = theirs
         .app_version
         .filter(|_| peer_session_kind == SessionKind::Ordinary)
@@ -8818,6 +8827,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hello_lets_you_add_tolerates_unknown_words_and_wrong_types() {
+        use serde_json::json;
+        for (wire, expected) in [
+            (
+                json!(["phone", "future", "app", "app", "computer"]),
+                Some(vec!["app", "computer", "phone"]),
+            ),
+            (json!(["future"]), Some(vec![])),
+            (json!([]), Some(vec![])),
+            (json!("phone"), None),
+            (json!(["phone", true]), None),
+            (json!(null), None),
+        ] {
+            let announcement = accepted("lets_you_add", wire).await;
+            assert_eq!(
+                announcement.lets_you_add.map(|classes| classes.classes()),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn hello_hub_strict_fields_receive_limits_unsupported() {
         let hub = serde_json::json!({"choice": {"kind": "computer",
             "fingerprint": "11".repeat(16), "generation": "3", "set_by": "22".repeat(16)},
@@ -9327,6 +9358,7 @@ mod tests {
                     key_record_seen: Some(vector_seen()),
                     hub: None,
                     hub_detached: false,
+                    lets_you_add: None,
                 },
             ),
             (

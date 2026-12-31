@@ -6,6 +6,12 @@ use fed_core::causes::{self, Cause, Causes, MAX_CAUSES};
 use std::borrow::Cow;
 use subc_protocol::session::HealthStatus;
 
+type SessionContact = (
+    Option<u64>,
+    Arc<AtomicU64>,
+    Option<fed_core::frame::LetsYouAdd>,
+);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum IdentityBoot {
     Waiting,
@@ -305,6 +311,7 @@ impl PeerHealthEntry {
             since_unix_ms: unix_now_ms(),
             last_seen_unix_ms: Arc::new(AtomicU64::new(0)),
             pairing_counter: None,
+            lets_us_add: None,
             deadline_unix_ms: None,
         }
     }
@@ -677,6 +684,7 @@ impl HealthState {
                         "a paired computer no longer accepts this one; pair them again");
                 }
                 entry.transport_fault = None;
+                entry.lets_us_add = None;
             } else if !entry.unpaired_there && !entry.tunnel.forgets_faults() {
                 entry.transport_fault = Some(session_end_label(reason));
             }
@@ -823,7 +831,7 @@ impl HealthState {
         peer_name: &str,
         carrier: CarrierKind,
         quantum_safe: bool,
-        contact: (Option<u64>, Arc<AtomicU64>),
+        contact: SessionContact,
     ) {
         self.set_with_deadline_for_peer(
             peer_key,
@@ -849,7 +857,7 @@ impl HealthState {
             peer_name,
             carrier,
             quantum_safe,
-            (None, observed),
+            (None, observed, None),
         );
     }
 
@@ -857,6 +865,22 @@ impl HealthState {
     #[cfg(test)]
     pub(crate) fn set_connected_for_tests(&self, peer_key: PublicKey) {
         self.set_established_for_peer(peer_key, "peer", CarrierKind::Tcp, true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pairing_announcement_for_tests(
+        &self,
+        peer_key: PublicKey,
+        generation: u64,
+        classes: Option<fed_core::frame::LetsYouAdd>,
+    ) {
+        self.set_established_for_pairing(
+            peer_key,
+            "Studio computer",
+            CarrierKind::Tcp,
+            true,
+            (Some(generation), Arc::new(AtomicU64::new(0)), classes),
+        );
     }
 
     #[cfg(test)]
@@ -905,7 +929,7 @@ impl HealthState {
         tunnel: impl Into<String>,
         deadline_unix_ms: Option<u64>,
         link: Option<(&'static str, bool)>,
-        contact: Option<(Option<u64>, Arc<AtomicU64>)>,
+        contact: Option<SessionContact>,
     ) {
         let (carrier, quantum_safe) = link.unzip();
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
@@ -942,10 +966,17 @@ impl HealthState {
         };
         // Publish the contact cell and its generation with the tunnel state.
         // An older driver's observations cannot populate a new pairing's row.
-        let (pairing_counter, last_seen_unix_ms) = contact.unwrap_or_else(|| {
+        let unpaired = tunnel == TunnelState::Unpaired || tunnel.standing() == Standing::Removed;
+        let (pairing_counter, last_seen_unix_ms, lets_us_add) = contact.unwrap_or_else(|| {
             peers.get(&peer_key).map_or_else(
-                || (None, Arc::new(AtomicU64::new(0))),
-                |entry| (entry.pairing_counter, Arc::clone(&entry.last_seen_unix_ms)),
+                || (None, Arc::new(AtomicU64::new(0)), None),
+                |entry| {
+                    (
+                        entry.pairing_counter,
+                        Arc::clone(&entry.last_seen_unix_ms),
+                        entry.lets_us_add.filter(|_| !unpaired),
+                    )
+                },
             )
         });
         let poisoned_ledger_epoch = peers
@@ -1023,6 +1054,7 @@ impl HealthState {
                 since_unix_ms,
                 last_seen_unix_ms,
                 pairing_counter,
+                lets_us_add,
                 deadline_unix_ms,
             },
         );

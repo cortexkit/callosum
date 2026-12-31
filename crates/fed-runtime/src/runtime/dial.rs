@@ -2998,13 +2998,23 @@ impl ConnectionManager {
             prepared.own_record_hello,
             &self.runtime.shared.health,
         );
-        if let Some(attempt) = omitted_hub {
-            // Track first so a crossing hello can either find this session or
-            // commit alignment that the following read can see.
+        if omitted_hub.is_some() || (computer && pairing_counter.is_some()) {
+            // Track first so a change can either find this session or commit
+            // before the following read, which then finds the changed facts.
             let shared = Arc::clone(&self.runtime.shared);
             let peer = peer.public_key;
-            let _ = run_blocking("tracked hub hello alignment", move || {
-                super::session_preparation::check_tracked_hub_alignment(&shared, peer, attempt);
+            let _ = run_blocking("tracked hello facts", move || {
+                if let Some(attempt) = omitted_hub {
+                    super::session_preparation::check_tracked_hub_alignment(&shared, peer, attempt);
+                }
+                if let Ok(Some((generation, permission))) =
+                    shared.store.remote_pair_permission(peer)
+                {
+                    shared
+                        .health
+                        .own_record_sessions()
+                        .pairing_permission_changed(peer, generation, permission);
+                }
             })
             .await;
         }
@@ -3266,7 +3276,11 @@ impl ConnectionManager {
             &peer.name,
             carrier,
             negotiated.quantum_safe,
-            (pairing_counter, last_seen),
+            (
+                pairing_counter,
+                last_seen,
+                negotiated.peer_announcement.lets_you_add,
+            ),
         );
 
         self.backoff = DIAL_BACKOFF_INITIAL;

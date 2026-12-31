@@ -53,13 +53,14 @@ impl HubHelloAttempts {
     }
 }
 
-/// All of the store inputs to one peer's outgoing hub announcement.
+/// Store inputs to one peer's outgoing hub and pairing permission announcements.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubHelloSnapshot {
     pub role: EffectiveHubRole,
     pub pairing: Option<i64>,
     pub outbound_suppressed: bool,
     pub aligned: bool,
+    pub pairing_permission: Option<RemotePairPermission>,
 }
 
 pub(super) fn hello_role_state(conn: &rusqlite::Connection) -> rusqlite::Result<(u64, bool)> {
@@ -230,6 +231,10 @@ impl FedStore {
                 pairing: pairing(&snapshot, &peer_hex)?,
                 outbound_suppressed,
                 aligned,
+                pairing_permission: super::remote_pair::computer_permission_conn(&snapshot, peer)
+                    .ok()
+                    .flatten()
+                    .map(|(_, permission)| permission),
             })
         })?;
         #[cfg(any(test, feature = "fault-hooks"))]

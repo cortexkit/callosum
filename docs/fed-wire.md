@@ -1459,6 +1459,19 @@ The responder reads it, logs the reason and closes. If the initiator doesn't lik
   current pairing. A conflicting choice from an unaligned peer is kept as
   evidence, not adopted. Omission is not a clear, including for receivers that
   don't know about detachment. See [local hub discovery and choice](push-wire.md#local-hub-discovery-and-choice).
+- **`lets_you_add`:** optional top-level list of classes the sender currently
+  lets the receiving computer add here. Send the allowed subset of `app`,
+  `computer`, and `phone` in that order; an empty list means no classes.
+  Send it only to a currently verified local computer pairing, as classified in
+  the roster, and only from a read of that pairing's current permission. Omit
+  it if the permission cannot be read. An accepting hello may carry it before
+  the responder knows the session kind; a share or leaf-bridge dialer omits it,
+  and neither side uses it on those sessions. A receiver on an ordinary session
+  ignores it unless the sender is a currently verified local computer pairing.
+  Ignore unknown class names; a value other than a list of strings counts as
+  absent. This is display information about the sender, not proof of permission;
+  the actual pairing or introduction still checks permission as before. When a
+  permission changes, renew just that computer's ordinary session (§3.5).
 - A receiver accepts only the `key_record` and `key_record_seen` shapes defined above.
 - The device class is set by pairing and read from the live roster, never from `hello`. An `app` is a calling-only peer. It does not receive or announce `hub`, `key_record` or `key_record_seen`, and cannot use the phone-only session assertion (§3.6.1) to mark its routes as a production build.
 - Until both hellos are processed, only `hello` may be sent, or the initiator's `bye` in its place. Calls/catalog before negotiation completes are a protocol violation.
@@ -3091,6 +3104,7 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | r6.18 | Let the serving side hold an effect status answer for up to 3 seconds while the asked change is still running (§8.8), so an origin must wait clearly longer than that for an answer. No new wire vocabulary. |
 | r6.19 | Let either key order use a direct dial from the hub on `bridge_request` (§3.9). After a failed direct dial, the ordinary session's carrier orders the reverse request and any relay the bridging computer may open. No new wire vocabulary. |
 | r6.20 | Added the optional top-level `hub_detached` marker for ordinary computer hellos (§6). A detached computer omits `hub`, so a receiver without the marker rule sees no choice to adopt. |
+| r6.21 | Added the optional top-level `lets_you_add` announcement for paired computers (§6). It is only for display and does not change pairing or introduction admission. |
 | `effects-v2` | Added list status queries and confirmed ranges to the effect ledger (§5.1, §8.8). |
 | `share-v2` | Added share framing and the v2 share-session budgets (§3.7, §8.10, §10, §14e), leaving the share-v1 wire and vectors unchanged. |
 | `on-behalf-v1` | Added agent claims on calls (§8.11). |
