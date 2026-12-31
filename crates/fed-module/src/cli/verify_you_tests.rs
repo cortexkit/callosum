@@ -157,6 +157,10 @@ const CONFIRMING: &[(&str, &str)] = &[
         crate::SHARED_PERMISSIONS_USE_OPERATION,
     ),
     ("keep-as-new", crate::REPLACEMENT_KEEP_OPERATION),
+    (
+        "computer-add confirm",
+        crate::runtime::computer_add::CONFIRM,
+    ),
     ("start-anew", crate::START_ANEW_OPERATION),
     ("start-anew", subc_control::approver::START_ANEW),
     ("share studio aft/tools on", crate::SHARING_SET_OPERATION),

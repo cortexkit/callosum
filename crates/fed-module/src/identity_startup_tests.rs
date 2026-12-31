@@ -561,7 +561,10 @@ fn local_device_lists_open_only_after_the_roster_is_loaded() {
         .0;
     let loaded = startup.find("} = replay_roster_then_bind(").unwrap();
     // The key book for guards names the paired computers, too.
-    for opens in [".peer_keys\n", ".fleet_carrier.set("] {
+    for opens in [
+        "= Some(Arc::clone(&rendezvous_runtime));",
+        ".fleet_carrier.set(",
+    ] {
         let opened: Vec<_> = startup.match_indices(opens).map(|(at, _)| at).collect();
         assert_eq!(opened.len(), 1, "{opens} is in one place");
         assert!(loaded < opened[0], "{opens} comes before the pairings");

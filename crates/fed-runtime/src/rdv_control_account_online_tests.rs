@@ -67,7 +67,7 @@ impl Setup {
         let (steps, mut script) = mpsc::unbounded_channel();
         let (connected, connections) = mpsc::unbounded_channel();
         tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            while let Ok(stream) = accept_control_session(&listener).await {
                 let mut socket = accept_hdr_async(stream, negotiate_rdv_subprotocol)
                     .await
                     .unwrap();
