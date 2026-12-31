@@ -323,7 +323,7 @@ async fn reply(stream: TcpStream, script: Arc<StdMutex<Script>>) {
     }
     let mut body = vec![0; size];
     io.read_exact(&mut body).await.unwrap();
-    if route.starts_with("POST /v1/device/adds/request/cancel ") {
+    if route.starts_with(&format!("POST /v1/device/adds/{REQUEST}/cancel ")) {
         let gate = {
             let mut script = script.lock().unwrap();
             script.cancel_calls += 1;
@@ -662,9 +662,10 @@ fn check_vectors(
         "in_other_account", "this_computer", "not_enrolled", "not_offered", "not_connected", "busy", "changed",
         "over", "already_joined", "add_not_found", "enroll_limit", "key_limit", "account_deletion_pending",
         "approval_unavailable", "add_limit", "enrolled_elsewhere", "enroll_conflict", "key_retired", "rate_limited",
+        "challenge_limit", "challenge_expired",
     ].into_iter().map(|reason| {
         let refusal = match reason {
-            "too_many_codes" | "add_limit" | "rate_limited" => refused(reason).retry(3600),
+            "too_many_codes" | "add_limit" | "rate_limited" | "challenge_limit" => refused(reason).retry(3600),
             "changed" => Refused::changed(asking),
             _ => refused(reason),
         };
@@ -683,6 +684,106 @@ fn check_vectors(
         let path = workspace.join("test-vectors/computer-add-ops-v1-pretag/cases.json");
         assert_eq!(output, std::fs::read_to_string(path).unwrap());
     }
+}
+
+#[test]
+fn unfinished_addition_refusals_and_failed_rows_use_published_choices() {
+    use cloud::RefusalKind as C;
+    use fed_core::causes::{CAUSES, COMPUTER_ADD_UNFINISHED_REASONS};
+
+    let mut row: Row = serde_json::from_value(json!({
+        "request": REQUEST, "step": "asking", "name": "North Studio", "platform": "macos",
+        "in_account": false, "network": {"kind": "same"},
+        "approved_by": {"name": "This computer", "this_computer": true},
+        "can_take_back": false, "waiting_there": false,
+    }))
+    .unwrap();
+    let listed = CAUSES.to_list();
+    let mut check = |refusal: Refused, expected: &str| {
+        let reason = refusal.reason().to_owned();
+        let causes = words::causes(&reason);
+        let [cause] = causes.as_slice() else {
+            panic!("expected one cause for {reason}")
+        };
+        listed.allows(cause).unwrap();
+        let expected = json!(expected);
+        let HandlerOutcome::ErrorWithDetail { detail, .. } = refusal.outcome() else {
+            panic!("expected structured refusal for {reason}");
+        };
+        assert_eq!(
+            detail["causes"][0]["values"]["reason"], expected,
+            "{reason}"
+        );
+        row.fail(&reason);
+        let failed = row.causes.as_ref().unwrap();
+        assert_eq!(failed[0]["values"]["reason"], expected, "{reason}");
+        assert_eq!(row.reason.as_deref(), Some(reason.as_str()));
+    };
+
+    for &reason in COMPUTER_ADD_UNFINISHED_REASONS {
+        check(refused(reason), reason);
+    }
+    for (kind, expected) in [
+        (C::NotOffered, "not_offered"),
+        (C::AddNotFound, "add_not_found"),
+        (C::EnrollLimit, "enroll_limit"),
+        (C::KeyLimit, "key_limit"),
+        (C::AccountDeletionPending, "account_deletion_pending"),
+        (C::EnrolledElsewhere, "enrolled_elsewhere"),
+        (C::EnrollConflict, "enroll_conflict"),
+        (C::KeyRetired, "key_retired"),
+        (C::RateLimited, "rate_limited"),
+        (C::AddLimit, "add_limit"),
+        (C::ChallengeLimit, "challenge_limit"),
+        (C::ApprovalUnavailable, "approval_unavailable"),
+    ] {
+        check(
+            words::cloud_error(cloud::Failure::Refused(cloud::Refusal {
+                kind,
+                retry_after: None,
+            })),
+            expected,
+        );
+    }
+    for kind in [
+        C::BadRequest,
+        C::InvalidRequest,
+        C::AuthFailed,
+        C::DeviceTokenExpired,
+        C::Revoked,
+        C::ApproverRemoved,
+        C::AccountDeleted,
+        C::AccountNotActive,
+        C::DeviceApprovalRequired,
+        C::CompanionNotAllowed,
+        C::AddConflict,
+        C::NetworkDiffers,
+        C::AddBusy,
+        C::PayloadTooLarge,
+        C::SignatureInvalid,
+        C::ChallengeExpired,
+        C::ChallengeSpent,
+        C::ApproverChanged,
+        C::SequenceExhausted,
+        C::ActivationPending,
+        C::EnrollmentNotFound,
+        C::EnrollmentCancelled,
+        C::EnrollmentAlreadyActive,
+        C::EnrollmentConflict,
+        C::Unknown("a_future_reason".into()),
+    ] {
+        check(
+            words::cloud_error(cloud::Failure::Refused(cloud::Refusal {
+                kind,
+                retry_after: None,
+            })),
+            "service_refused",
+        );
+    }
+    check(
+        words::cloud_error(cloud::Failure::ChallengeExpired),
+        "service_refused",
+    );
 }
 
 #[tokio::test]
@@ -849,25 +950,24 @@ async fn unavailable_accounts_and_local_limits_do_not_start_the_exchange() {
         hub.open(input("not a code")).await.err().unwrap().reason(),
         "code_unreadable"
     );
-    let signed_out_fixture = crate::fixture::Fixture::new();
-    let secrets = Arc::new(SecretSource::from_keypair(
-        rig.runtime.shared.keypair.clone(),
-        signed_out_fixture.store.clone(),
-    ));
-    secrets
-        .initialize_credential(&signed_out_fixture.dir.join("signed-out.json"))
-        .unwrap();
-    let signed_out = Hub::start(rig.runtime.clone(), secrets, CancellationToken::new());
+    let missing_token = Hub::start(
+        rig.runtime.clone(),
+        Arc::new(SecretSource::from_keypair(
+            rig.runtime.shared.keypair.clone(),
+            rig.fixture.store.clone(),
+        )),
+        CancellationToken::new(),
+    );
     assert_eq!(
-        signed_out
+        missing_token
             .open(input(&rig.code))
             .await
             .err()
             .unwrap()
             .reason(),
-        "not_enrolled"
+        "not_connected"
     );
-    signed_out.stop.cancel();
+    missing_token.stop.cancel();
     for (offered, reason) in [(Some(false), "not_offered"), (None, "not_connected")] {
         rig.script.lock().unwrap().offered = offered;
         assert_eq!(
@@ -894,6 +994,42 @@ async fn unavailable_accounts_and_local_limits_do_not_start_the_exchange() {
         .unwrap();
     assert!(rig.open(&hub).await.step == Step::Asking);
     hub.stop.cancel();
+
+    // A recorded sign-out is different from an enrolled computer losing its token.
+    let credential = rig.secrets.authentication_credential().unwrap();
+    assert!(rig
+        .secrets
+        .sign_out_removed_computer(&credential.device_token, None));
+    let signed_out = rig.hub();
+    assert_eq!(
+        signed_out
+            .open(input(&rig.code))
+            .await
+            .err()
+            .unwrap()
+            .reason(),
+        "not_enrolled"
+    );
+    signed_out.stop.cancel();
+
+    let reopened = Arc::new(SecretSource::from_keypair(
+        rig.runtime.shared.keypair.clone(),
+        rig.fixture.store.clone(),
+    ));
+    reopened
+        .initialize_credential(&rig.fixture.dir.join("approver.json"))
+        .unwrap();
+    let signed_out = Hub::start(rig.runtime.clone(), reopened, CancellationToken::new());
+    assert_eq!(
+        signed_out
+            .open(input(&rig.code))
+            .await
+            .err()
+            .unwrap()
+            .reason(),
+        "not_enrolled"
+    );
+    signed_out.stop.cancel();
 }
 
 #[tokio::test]
