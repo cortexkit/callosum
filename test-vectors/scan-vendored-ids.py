@@ -191,6 +191,24 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
+        f"test-vectors/own-alfonso-v1-pretag/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated own-alfonso-v1-pretag samples)",
+            "source_path": {
+                "companion.json": "crates/fed-runtime/src/runtime/companion.rs",
+                "devices.json": "crates/fed-runtime/src/devices_read.rs",
+                "pairing.json": "crates/fed-runtime/src/runtime/remote_pair/kept_yes_tests.rs",
+            }.get(name, f"test-vectors/own-alfonso-v1-pretag/{name}"),
+        }
+        for name, sha256 in {
+            "README.md": "593bcd876cafa374761791a5f1cffb1afe07900587f146d8451cb490c4e5b7e9",
+            "SHA256SUMS": "b7a5232376e26d57afb71b050ce479676593d0766905d9bb44e52c3adeb295b3",
+            "companion.json": "2fad87727dbcdfbb2bed03a894c9a55690f5c3f242ffb7dc15adeffa9a33e18d",
+            "devices.json": "9b3b1f2cee610c8ed16638348d2de3f3486320ba1d877618752d9cfbea1aca8e",
+            "pairing.json": "93509a2adf95c8eb563f8c8995feaaeeb55346372d89b14ee39c21b3bb13b13e",
+        }.items()
+    },
+    **{
         f"test-vectors/computer-link-v1/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (synthetic computer-link-v1 signer sample)",

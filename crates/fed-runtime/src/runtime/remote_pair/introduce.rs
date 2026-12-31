@@ -1288,10 +1288,12 @@ pub(crate) fn question_samples(long: &str) -> Vec<crate::trust_confirmation::Que
         introducer_name: "Office".into(),
     };
     let unnamed = question_text(None, &introduction, false);
+    let unnamed_with_alfonso = question_text(None, &introduction, true);
     introduction.device_name = long.into();
     introduction.introducer_name = long.into();
     vec![
         unnamed,
+        unnamed_with_alfonso,
         question_text(Some(long), &introduction, false),
         question_text(Some(long), &introduction, true),
         introduce_question("Studio", "Office"),

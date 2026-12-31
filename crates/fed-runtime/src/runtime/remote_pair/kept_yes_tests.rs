@@ -74,9 +74,13 @@ async fn added_alfonso_calls_only_use_the_current_one_app_pairing() {
             HandlerOutcome::Response(body) => {
                 let mut value: Value = serde_json::from_slice(&body).unwrap();
                 if op == BATCH_OPEN {
-                    // Batch ids and capabilities come from system randomness.
+                    // Batch credentials and the fixture's local computer key
+                    // change between runs. Check the key before substituting it.
+                    assert_eq!(value["confirmer_key"], rig.fixture.local.public().to_hex());
                     value["batch_id"] = json!("a1".repeat(16));
                     value["capability"] = json!("b2".repeat(32));
+                    value["confirmer_key"] =
+                        json!("bc8a298d0aa534f658f2f372a135e3eafa68521e2e6d202eba4f6716b91f1139");
                 }
                 value
             }

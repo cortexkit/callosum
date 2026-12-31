@@ -380,7 +380,7 @@ mod tests {
                     Some(&subc_protocol::Principal::Direct),
                     &json!({"method": DEVICES_READ_OPERATION, "params": {}}),
                     None,
-                    None,
+                    Some(vec![]),
                 )
                 .await,
             );
