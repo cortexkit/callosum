@@ -1,0 +1,184 @@
+# add-computer-wire: adding a computer with one code (v1)
+
+A person adds a new computer to their account and connects it with their other
+computers. They carry one code from the new computer's screen to a device that is
+already theirs, by scanning or typing it, and confirm there. Nobody signs in on the
+new computer.
+
+This document covers the code, the exchange between the two devices and the statement
+for the person's other computers. The `cortexkit-add-computer` crate implements it, and
+the samples in `test-vectors/add-computer-v1` are normative for the bytes. The account
+service's routes are not part of it.
+
+**Status:** the code is public only when Connected Devices says so in its release notes.
+
+## 1. Roles and trust
+
+- **N**, the new computer, makes the code. **P**, the approver, is a phone or a computer
+  in the account. The **service** carries the messages.
+- The service must not be able to put a device of its own in the place of N or P. It can
+  stop the exchange at any time.
+- What a person saw on P is the upper limit of what N is connected with.
+
+## 2. The code
+
+N draws two independent secrets for each request: eight decimal digits (each value from
+`00000000` to `99999999` is equally likely) and 32 random bytes. The service assigns the
+**finder**, four decimal digits that are unique among the open requests.
+
+- **To type:** the finder and the eight digits, shown as `4711 8302 5519`. A reader drops
+  spaces and hyphens and then needs exactly twelve ASCII digits.
+- **To scan:** `https://cortexkit.io/add#<finder>.<secret>`, with the 32 bytes as 43
+  characters of base64url without padding. A reader accepts exactly this form. An app
+  that is opened by such an address MUST ignore the part after `#` and read the code
+  with its own camera. Otherwise a link in a message could start an approval.
+
+Neither secret is ever sent, logged or stored. Only the finder goes to the service.
+
+A request lives at most ten minutes. Its first `m1` uses it up, whether that is right or
+wrong, for both secrets. N then needs a new request with new secrets. A restart ends
+the request as well.
+
+## 3. The exchange
+
+CPace as in `draft-irtf-cfrg-cpace-18`, suite `CPACE-RISTR255-SHA512`, with initiator
+and responder roles. N is the initiator (A) and P the responder (B). `lv_cat` is the
+draft's function. `H` is SHA-512.
+
+| Input | Value |
+|---|---|
+| `PRS` | the eight ASCII digits, or the 32 bytes |
+| `CI` | `lv_cat("ck-add-computer/v1", kind)`; `kind` is `digits` or `qr` |
+| `sid` | `H(lv_cat("ck-add-computer/v1", run))`; `run` is 32 random bytes |
+| `ADa`, `ADb` | `new`, `approver` |
+
+N computes one share for each kind, with an independent scalar for each. An encoding
+that isn't a valid group element, or that is the neutral element, ends the exchange, and
+so does a result that is the neutral element. P refuses an `m0` whose two shares are
+equal, and each side refuses a share equal to one of its own.
+
+**Confirmation,** as in section 9.4 of the draft: `mac_key = H("CPaceMac" || sid || ISK)`,
+`Ta = HMAC-SHA-512(mac_key, lv_cat(Ya, ADa))`, `Tb = HMAC-SHA-512(mac_key, lv_cat(Yb, ADb))`.
+Tags are compared in constant time.
+
+**Messages.** Each is a JSON object in UTF-8 with exactly these members, strict as in
+fed-wire §5.0. Bytes are base64url without padding. A receiver keeps the exact bytes that
+it got, because the keys depend on them.
+
+| | From | Members | At most |
+|---|---|---|---|
+| `m0` | N | `v` (the number 1), `run`, `digits` (Ya for that kind), `qr` (Ya for that kind) | 4,096 bytes |
+| `m1` | P | `v`, `kind`, `share` (Yb), `tag` (Tb) | 4,096 bytes |
+| `m2` | N | `tag` (Ta), `sealed` | 4,096 bytes |
+| `m3` | P | `sealed` | 16,384 bytes |
+| `m4` | N | `sealed` | 4,096 bytes |
+
+`m0` goes to the service with the request. Another number in `v` means that one of the
+two needs an update; it isn't a wrong code.
+
+**Sealing.** `sealed` is ChaCha20-Poly1305 over the plaintext's UTF-8 bytes, with an
+all-zero nonce and no associated data. Each key is used for one message:
+
+`key = HKDF-SHA-512(salt = sid, ikm = ISK, info = lv_cat("ck-add-computer/v1", name, T), 32 bytes)`
+
+`name` is `m2`, `m3` or `m4`. `T` is `H(lv_cat(...))` over the exact bytes of all messages
+before it: `m0, m1` for `m2`; `m0, m1, m2` for `m3`; `m0, m1, m2, m3` for `m4`.
+
+**Order.**
+
+1. N makes `m0`. The service answers with the finder. N shows the code.
+2. P gets `m0` for the finder and sends `m1`.
+3. N checks `Tb`. If it's wrong, N sends nothing and the request is used up. If it's
+   right, N hides the code and sends `m2`.
+4. P checks `Ta`, opens `m2` and shows the question. Before this, P knows no name.
+5. After the person's decision P sends `m3`.
+6. N stores an approval durably as waiting, which gives nobody access, and sends `m4`.
+7. Only after a valid `m4` with `stored: true` does P approve N at the service and hand out
+   statements (§5). Without one, P approves nothing.
+
+No side sends anything twice with other content. A repeated request at the service
+carries the same bytes.
+
+**Counting guesses.** Each side counts before the guess can be used, durably:
+
+- N counts a request as used up before it checks its `m1`. After ten requests that an `m1`
+  used up without success within an hour, or thirty within a day, N makes no new one
+  before the time is over, and says so.
+- P counts a run before it sends `m1`. It makes one run for each input of the person,
+  never a repeat by itself, and doesn't accept the same digits for the same `run` again.
+  After ten runs without a valid `m2` within an hour, or thirty within a day, P refuses
+  further ones before the time is over.
+
+## 4. What the messages say
+
+The plaintexts are JSON objects, strict as in fed-wire §5.0. A receiver ignores members
+that it doesn't know, and refuses the message if a required one is missing or malformed.
+
+**`m2`, the new computer:**
+
+| Member | |
+|---|---|
+| `device_key`, `ed25519`, `machine_key` | its three public keys, 64 lowercase hex characters each: Connected Devices' X25519 and Ed25519 keys and the vault's account machine key |
+| `machine_id` | 32 lowercase hex characters |
+| `name` | what the computer calls itself, NFC, 1 to 64 characters. It's the other side's word: show it as text and never as proof |
+| `platform` | `macos`, `windows` or `linux` |
+| `account` | optional: the id of the account that it is in already |
+
+**`m3`, the decision.** `{"decision":"no"}`, or:
+
+| Member | |
+|---|---|
+| `decision` | `add` |
+| `approval_id` | 16 random bytes, 32 lowercase hex characters |
+| `account` | `{"id","key_id","public_key"}`: the account and its signing key, as P has verified them. N refuses to join if the service names others |
+| `approver` | `{"device_key","ed25519","class","name"}`; `class` is `computer`, `phone` or `app`. A computer adds `machine_id`. A phone or app may add `approval_key`, its P-256 key for confirmations, as base64 of the compressed point |
+| `computers` | up to 50 of `{"device_key","machine_id","name"}`: the computers that the question named, without the approver. The values are the ones bound at P's own pairings, never ones from the account's list |
+| `replaces` | optional: the `device_key` of an earlier entry of the same computer that this one replaces |
+| `effective_after_ms` | `0` or `600000`. The longer one if the service didn't say that both are on the same network |
+
+**`m4`, the receipt:** `{"stored":true}`, or `{"stored":false,"reason":"<code>"}` with
+`account_not_accepted`, `storage` or `expired`.
+
+## 5. The statement of a phone
+
+A phone tells the computers that it's paired with about N by a signed statement. A
+computer that approves needs none: it is paired with N by the exchange and introduces N
+to the others (fed-wire §3.12).
+
+The statement is canonical JSON (RFC 8785) with exactly these members:
+
+```json
+{
+  "account": "01J…",
+  "approval_id": "<32 hex>",
+  "approver": "<the phone's device key, 64 hex>",
+  "computer": {
+    "device_key": "<64 hex>",
+    "ed25519": "<64 hex>",
+    "machine_id": "<32 hex>",
+    "machine_key": "<64 hex>"
+  },
+  "effective_after_ms": 600000,
+  "expires_at_ms": 1798999999000,
+  "for": [
+    {"device_key": "<64 hex>", "pairing_id": "<pairing id of the phone there>"}
+  ],
+  "issued_at_ms": 1798740799000,
+  "run": "<64 hex>",
+  "v": "ck-add-computer/v1"
+}
+```
+
+- `for` has 1 to 50 entries, in ascending order of `device_key`, without repeats.
+- `replaces`, 64 hex characters, is there only if `m3` has it.
+- Times are Unix milliseconds. `expires_at_ms` is at most seven days after `issued_at_ms`.
+- The phone signs the UTF-8 bytes with ECDSA P-256 and SHA-256, with the approval key that the
+  receiving computer has registered for this pairing. If the computers know different keys of
+  the phone, it makes one statement for each key, naming only the computers that know it.
+  The signature is DER with the lower `s`, as base64url without padding.
+- It travels as `{"statement":"<the exact text>","signature":"<base64url>"}`. The phone
+  delivers it on its own session, and the service keeps it for computers that are away.
+  The receiver checks the signature over the exact text before it parses it, and refuses
+  a text that isn't its own canonical form. Who delivered it doesn't matter.
+
+What a computer checks before a statement counts is part of Connected Devices' contract.
