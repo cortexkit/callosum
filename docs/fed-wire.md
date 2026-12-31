@@ -1650,7 +1650,8 @@ The tool name lives **inside** the body (the v1 provider tool-call contract: `{ 
 (`claustrum`) may expose static management operations to current roster computers,
 except for these management operations for roster phones and apps:
 `secret.home`, `secret.phone_keys_register`, `secret.deposit_keys`,
-`secret.deposit`, `secret.approve`, `secret.list`, `secret.delete`,
+`secret.deposit`, `secret.approve`, `secret.list`,
+`secret.copies_check`, `secret.copies`, `secret.delete`,
 `secret.revoke_grant`, `manifest.approve`, `access.approve`,
 `recovery.passkey_seal_phone`, `connect.describe`, `key.deposit`,
 `connectors.list`, `manage.logout`, `manage.remove`, `manage.reactivate`,
@@ -1658,7 +1659,8 @@ except for these management operations for roster phones and apps:
 `manage.revoke_grant`, `manage.sync_resolve`, `manage.set_this_computer_only`,
 `manage.secret_set_this_computer_only`, `manage.secret_edit` and `push.secrets_read`. Phones
 deposit sealed secrets and post signed approvals straight to the vault, ask any
-vault which computer holds the account's secrets, approve a bot's GitHub App
+vault which computer holds the account's secrets, list the names of the keys and
+passwords to change after a lost computer was removed, approve a bot's GitHub App
 gaining a repository, approve a module's request for access to a vault item,
 seal the vault's recovery passkey file after the person approves its card, and,
 during a package review, see which connections a computer already has and add
