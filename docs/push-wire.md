@@ -4056,7 +4056,7 @@ whether replacement is available. Show the old name before asking if the codes
 match, and tell the person to decline if the new computer is a copy of one still
 in use. The old computer is left out of `also_pairs` while replacement is offered.
 `took_place_of` has the same shape and appears only if the committed grant ended
-that pairing. See [the v17 pairing samples](../test-vectors/computer-pairing-ops-v17-pretag/README.md).
+that pairing. See [the v17 pairing samples](../test-vectors/computer-pairing-ops-v17/README.md).
 
 `reason` is exactly one of `commit_mismatch`, `protocol` (a frame refused
 under §3.8 Strictness, including an equal nonce), `device_changed` (the grant

@@ -1,6 +1,6 @@
-# Computer pairing operations v17 pretag
+# Computer pairing operations v17
 
-These are samples for v0.1.17 before that release is tagged.
+Samples of Connected Devices 0.1.17.
 
 This version adds a watch offer to replace an earlier pairing, a refreshed offer
 when the earlier computer connects or disconnects, and a terminal notice that

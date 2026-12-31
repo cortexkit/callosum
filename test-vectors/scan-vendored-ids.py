@@ -4031,8 +4031,8 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
         "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },
-    "test-vectors/computer-pairing-ops-v17-pretag/cases.json": {
-        "sha256": "60474930351a180a3a2e261c89cc6706d21f1132e54aa8b3b6af2b57b54701ce",
+    "test-vectors/computer-pairing-ops-v17/cases.json": {
+        "sha256": "66a11da45ad605b4c4c415787e69162011d8a3f29dafe17123e6f40bec9c83b0",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
         "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },
