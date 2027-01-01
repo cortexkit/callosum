@@ -20,7 +20,7 @@ use fed_core::{frame::CallFrameKind, time::now_ms};
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use std::sync::{Arc, OnceLock};
 
-const PHONE: &str = "Add-computer phone";
+pub(super) const PHONE: &str = "Add-computer phone";
 const PAGE: &str = "callosum.computer_page_read";
 const READY: &str = "callosum.computer_approval_ready";
 const DELIVER: &str = "callosum.computer_approval_deliver";

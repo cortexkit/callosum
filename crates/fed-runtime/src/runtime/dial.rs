@@ -223,11 +223,11 @@ impl CandidateSet {
             }
         }
 
-        set.direct.extend(plan_rendezvous_candidates(
-            &fresh,
-            &sources,
-            shared.roster.effective_verified(peer.public_key),
-        ));
+        let verified = shared.roster.effective_verified(peer.public_key);
+        let planned = plan_rendezvous_candidates(&fresh, &sources, verified);
+        #[cfg(feature = "fault-hooks")]
+        let planned = append_test_loopback_candidates(planned, &fresh, &sources, verified);
+        set.direct.extend(planned);
         set
     }
 }
@@ -370,8 +370,7 @@ pub(super) fn plan_rendezvous_candidates(
         &crate::rdv_control::own_private_subnets().borrow(),
         DIRECT_CANDIDATE_BUDGET.as_millis() as u64,
     );
-    let attempts = plan
-        .attempts()
+    plan.attempts()
         .iter()
         .map(|attempt| {
             let source = planned_attempt_source(attempt, fresh, sources);
@@ -386,30 +385,29 @@ pub(super) fn plan_rendezvous_candidates(
                 addr: attempt.addr.map(|addr| addr.to_string()),
             }
         })
-        .collect();
-    #[cfg(feature = "fault-hooks")]
-    let attempts = append_test_loopback_offers(attempts, fresh, sources, peer_verified);
-    attempts
+        .collect()
 }
 
 /// In the isolated three-computer rig, each computer has a loopback home.
-/// Only candidates from signed, live signaling reach this test-only path;
-/// cached discovery and the published address policy are unchanged.
+/// A newly paired computer can dial that home from a signed device list
+/// without waiting for a new offer after it accepts the pairing.
 #[cfg(feature = "fault-hooks")]
-fn append_test_loopback_offers(
+fn append_test_loopback_candidates(
     mut attempts: Vec<DirectCandidate>,
     fresh: &[Candidate],
     sources: &[CandidateSource],
     peer_verified: bool,
 ) -> Vec<DirectCandidate> {
     if !peer_verified
-        || !std::env::var("CK_CALLOSUM_TEST_LOOPBACK_OFFERS").is_ok_and(|value| value == "1")
+        || !std::env::var("CK_CALLOSUM_TEST_LOOPBACK_CANDIDATES").is_ok_and(|value| value == "1")
     {
         return attempts;
     }
     for (candidate, source) in fresh.iter().zip(sources) {
-        if *source != CandidateSource::LiveOffer
-            || candidate.kind != CandidateKind::Public
+        if !matches!(
+            source,
+            CandidateSource::LiveOffer | CandidateSource::PersistedDiscovery
+        ) || candidate.kind != CandidateKind::Public
             || candidate.provenance != CandidateProvenance::Observed
         {
             continue;

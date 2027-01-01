@@ -14,7 +14,7 @@ use super::{
     remote_pairing::{call, DESKTOP_APPROVAL_HARNESS},
 };
 use crate::common::{
-    ckdev_binary, ckdev_callosum,
+    catalog_modules, ckdev_binary, ckdev_callosum, connect_consumer,
     forwarded_provider::{
         wait_pinned, Driver, ProviderLink, ProviderReply, FLEET, FLEET_ORIGIN_ENV, FLEET_PROBE,
     },
@@ -85,7 +85,7 @@ impl Host {
         config["modules"]["callosum"] = json!({
             "program": program, "reserved": true, "reserved_prefixes": ["fed:"],
             "env": {"CALLOSUM_ALLOW_INSECURE_ENROLLMENT": "1",
-                "CK_CALLOSUM_TEST_LOOPBACK_OFFERS": "1",
+                "CK_CALLOSUM_TEST_LOOPBACK_CANDIDATES": "1",
                 "CK_CALLOSUM_TEST_COMPUTER_APPROVAL_CLOCK": rig.join("approval-clock")},
         });
         let mut starting = config.clone();
@@ -444,6 +444,25 @@ fn check_notice(params: &Value) {
         assert!(
             text(params, "body").contains("could do this before, too"),
             "{params}"
+        );
+    } else if let Some(pair) = text(params, "key").strip_prefix("computer-approval:") {
+        assert!(
+            pair.split_once(':')
+                .is_some_and(|(approval_id, fingerprint)| [approval_id, fingerprint]
+                    .into_iter()
+                    .all(|hex| hex.len() == 32 && hex.bytes().all(|c| c.is_ascii_hexdigit()))),
+            "{params}"
+        );
+        assert_eq!(
+            params["client_id"],
+            format!("computer-approval:{pair}:granted")
+        );
+        assert_eq!(
+            params["title"],
+            format!(
+                "{N} works with this computer now, allowed on {}.",
+                phone::PHONE
+            )
         );
     } else {
         assert!(text(params, "key").starts_with("introduced:"), "{params}");
@@ -888,7 +907,22 @@ impl Rig {
 
     async fn call_server(&self) {
         let target = format!("fed:{}:{FLEET}", self.server.fingerprint());
-        wait_pinned(&self.n.daemon.connection_file, &target, None, WAIT).await;
+        // A re-export is routable but has no supervised process instance to pin.
+        timeout(WAIT, async {
+            let mut catalog = connect_consumer(&self.n.daemon.connection_file).await;
+            for corr in 1.. {
+                if catalog_modules(&mut catalog, corr, WAIT)
+                    .await
+                    .iter()
+                    .any(|row| row["module_id"] == target)
+                {
+                    return;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("N's live catalog did not list the S2 re-export {target}"));
         let response = self.probe_server(target).await;
         assert_eq!(
             response["response_bytes"],
