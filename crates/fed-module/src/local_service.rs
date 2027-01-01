@@ -73,7 +73,8 @@ impl ComputerService for LocalService {
 
     async fn computer_watch(&self) -> Result<StatusStream, ReadError> {
         let mut feed = self.0.computer_watch().await.map_err(read_error)?;
-        // The service sends the present state at once. An older one refuses only here.
+        // The service sends the present state at once. A service from before this watch takes
+        // the request, too, and refuses it only in place of that first state.
         let first = feed.next().await.map_err(read_error)?;
         let first = first.ok_or(ReadError::Service(ServiceError::NotReady))?;
         Ok(Box::pin(futures_util::stream::unfold(
