@@ -39,6 +39,17 @@ fn computer_approval_test_clock() -> Option<(u64, Duration)> {
     // real time and keep their usual cadence.
     Some((offset.max(prior), Duration::from_millis(100)))
 }
+
+/// How far the clock for waiting approvals is ahead, and how often they are
+/// looked at. Only a test build can change either.
+fn approval_clock() -> (u64, Duration) {
+    #[cfg(feature = "fault-hooks")]
+    if let Some(changed) = computer_approval_test_clock() {
+        return changed;
+    }
+    (0, PASS_INTERVAL)
+}
+
 /// The pause after a frame that couldn't be queued.
 const SEND_RETRY: Duration = Duration::from_secs(2);
 /// The pause before a question that nobody could be asked is tried again, if
@@ -657,19 +668,13 @@ impl RemotePairHub {
             let now = fed_core::time::now_ms();
             let mut next_approval = None;
             if let Some(runtime) = runtime {
-                #[cfg(feature = "fault-hooks")]
-                let test_clock = computer_approval_test_clock();
-                #[cfg(not(feature = "fault-hooks"))]
-                let test_clock: Option<(u64, Duration)> = None;
-                let (offset, poll) = test_clock.unwrap_or((0, PASS_INTERVAL));
+                let (offset, poll) = approval_clock();
                 let approval_now = || fed_core::time::now_ms().saturating_add(offset);
                 // A failed row stays waiting and is retried on the next pass.
-                let evaluated = if test_clock.is_some() {
-                    runtime.evaluate_computer_approvals_at(approval_now)
-                } else {
-                    runtime.evaluate_computer_approvals()
-                };
-                if evaluated.is_err() {
+                if runtime
+                    .evaluate_computer_approvals(approval_now)
+                    .is_err()
+                {
                     tracing::error!(target: "runtime", "could not evaluate saved computer approvals");
                 }
                 next_approval = store

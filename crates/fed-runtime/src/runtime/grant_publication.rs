@@ -119,11 +119,7 @@ impl GrantPublisher {
 impl RendezvousRuntime {
     /// Evaluate saved approvals using the same installed-session fence as a
     /// pairing by code. The store holds it through replacement and commit.
-    pub(crate) fn evaluate_computer_approvals(&self) -> Result<(), cortexkit_store::StoreError> {
-        self.evaluate_computer_approvals_at(fed_core::time::now_ms)
-    }
-
-    pub(crate) fn evaluate_computer_approvals_at(
+    pub(crate) fn evaluate_computer_approvals(
         &self,
         clock: impl Fn() -> u64,
     ) -> Result<(), cortexkit_store::StoreError> {

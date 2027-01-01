@@ -219,7 +219,7 @@ fn receive_from_phone(
                 .get()
                 .and_then(|hub| hub.approval_runtime())
             {
-                runtime.evaluate_computer_approvals_at(clock)?;
+                runtime.evaluate_computer_approvals(clock)?;
                 rows = shared.store.computer_approval_state(approval.id)?;
             }
             Ok(rows.pop().map_or(Delivery::Unavailable, row_result))
