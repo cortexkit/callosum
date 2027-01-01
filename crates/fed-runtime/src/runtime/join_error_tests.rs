@@ -297,3 +297,37 @@ fn startup_buffer_release_underflow_saturates_instead_of_panicking() {
     assert_eq!(budget.retained_body_bytes(), 0);
     assert!(budget.try_reserve(100));
 }
+
+/// A session that is being replaced no longer handles pairing messages. One that was
+/// already on its way is dropped; otherwise calls on that session would be cut off.
+#[tokio::test]
+async fn a_late_pairing_message_does_not_end_a_session_that_is_being_replaced() {
+    use fed_core::{approval_key::OwnAppFrame, introduce};
+    let mut harness = Harness::new(&[FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2]).await;
+    let (mut session, forwarder, retention, mut incoming) = serving_path(&mut harness);
+    let messages = || {
+        [
+            FedHeader::OwnAppKey(OwnAppFrame::Key(None)),
+            FedHeader::Introduce(introduce::Frame::Links(Vec::new())),
+        ]
+        .map(|header| FedFrame {
+            header,
+            body: Vec::new(),
+        })
+    };
+    let replaced = CancellationToken::new();
+    replaced.cancel();
+    session.pairing_ended = Some(replaced);
+    for frame in messages() {
+        let state = session
+            .on_frame(frame, &forwarder, &retention, &mut incoming)
+            .await;
+        assert_eq!(state, PeerSessionState::Active);
+    }
+    session.pairing_ended = Some(CancellationToken::new());
+    let [frame, _] = messages();
+    let state = session
+        .on_frame(frame, &forwarder, &retention, &mut incoming)
+        .await;
+    assert_eq!(state, PeerSessionState::Closing);
+}

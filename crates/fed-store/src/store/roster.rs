@@ -556,7 +556,11 @@ impl FedStore {
                     paired_by_person: device.entry.provenance
                         == Provenance::Local(LocalTrust::Verified)
                         && device.ceremony_counter > 0
-                        && introduced_by.is_none(),
+                        // With an approval by code or from a phone, a person confirmed
+                        // this computer on one of their own devices.
+                        && introduced_by
+                            .as_ref()
+                            .is_none_or(|by| by.kind != super::IntroducerKind::Computer),
                     introduced_by,
                     same_account,
                     // A computer outside the account didn't see this one's removal.

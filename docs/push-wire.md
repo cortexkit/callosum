@@ -1412,9 +1412,11 @@ Three callers receive additional members:
 | `reserved:engram` | `verified_by_person`, `introduced_by`, `same_account`, `connected`, `last_seen_ms`, `pair_again` | Optional `self.enrollment_id` and the `removed` array below |
 
 `verified_by_person` is always present for the last two. It is true only for a
-locally verified pairing with a recorded ceremony; a migrated trust bit or an
-organization grant is not evidence that a person paired the computer here, and
-neither is an introduction by another computer (fed-wire §3.12).
+locally verified pairing with a recorded ceremony, or for a computer that a person
+confirmed on one of their other devices: one that was added by code, or from a phone.
+A migrated trust bit or an organization grant is not evidence that a person confirmed
+the computer, and neither is an introduction by another computer (fed-wire §3.12).
+Up to version 0.1.20, a computer that was added by code or from a phone had `false`.
 `introduced_by: {"fingerprint","name"}` is there only for a computer that was
 paired through an introduction. It names the computer that introduced it, and it
 stays when that one is unpaired here or removed from the account. `name` is the

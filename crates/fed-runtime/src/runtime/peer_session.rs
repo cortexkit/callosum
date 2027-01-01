@@ -938,6 +938,10 @@ impl PeerSession {
         mut events: mpsc::Receiver<SessionEvent>,
         notice_tx: mpsc::Sender<SessionNotice>,
     ) -> CloseReason {
+        self.pairing_ended = self
+            .remote_pairing
+            .as_ref()
+            .map(|control| control.ended.clone());
         let _remote_pairing = self.remote_pairing.as_ref().and_then(|control| {
             let hub = self.shared.remote_pairing.get()?;
             hub.register(control.clone())
@@ -2420,6 +2424,21 @@ impl PeerSession {
             .await;
     }
 
+    /// A pairing message that this session can't take. Once a session is being
+    /// replaced, its part for pairing has ended while the other computer, which
+    /// doesn't know yet, still sends such messages. They are dropped: both sides
+    /// say everything again on the session that follows.
+    async fn refuse_pairing_frame(&self) -> PeerSessionState {
+        if self
+            .pairing_ended
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return PeerSessionState::Active;
+        }
+        self.begin_protocol_close().await
+    }
+
     async fn begin_protocol_close(&self) -> PeerSessionState {
         // Keep the composition loop alive until the driver consumes this command;
         // returning or fencing here would abort the driver before the BYE is written.
@@ -2864,10 +2883,10 @@ impl PeerSession {
                 let (Some(hub), Some(control)) =
                     (self.shared.remote_pairing.get(), &self.remote_pairing)
                 else {
-                    return self.begin_protocol_close().await;
+                    return self.refuse_pairing_frame().await;
                 };
                 if !control.remote_pair {
-                    return self.begin_protocol_close().await;
+                    return self.refuse_pairing_frame().await;
                 }
                 let frame = match header {
                     FedHeader::RemotePairOpen { device_key, class } => {
@@ -2896,30 +2915,30 @@ impl PeerSession {
                 let (Some(hub), Some(control)) =
                     (self.shared.remote_pairing.get(), &self.remote_pairing)
                 else {
-                    return self.begin_protocol_close().await;
+                    return self.refuse_pairing_frame().await;
                 };
                 if !hub.approval_key_frame(control, frame).await {
-                    return self.begin_protocol_close().await;
+                    return self.refuse_pairing_frame().await;
                 }
             }
             FedHeader::OwnAppKey(frame) => {
                 let (Some(hub), Some(control)) =
                     (self.shared.remote_pairing.get(), &self.remote_pairing)
                 else {
-                    return self.begin_protocol_close().await;
+                    return self.refuse_pairing_frame().await;
                 };
                 if !hub.own_app_key_frame(control, frame).await {
-                    return self.begin_protocol_close().await;
+                    return self.refuse_pairing_frame().await;
                 }
             }
             FedHeader::Introduce(frame) => {
                 let (Some(hub), Some(control)) =
                     (self.shared.remote_pairing.get(), &self.remote_pairing)
                 else {
-                    return self.begin_protocol_close().await;
+                    return self.refuse_pairing_frame().await;
                 };
                 if !hub.introduction_frame(control, frame).await {
-                    return self.begin_protocol_close().await;
+                    return self.refuse_pairing_frame().await;
                 }
             }
             // The session driver closes an ordinary session that receives

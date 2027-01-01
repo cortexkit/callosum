@@ -2433,6 +2433,7 @@ impl Harness {
         let release_build = Arc::new(ReleaseProof::new(false));
         let session = PeerSession {
             remote_pairing: None,
+            pairing_ended: None,
             pairing_counter: None,
             shared: Arc::clone(&runtime.shared),
             peer: Arc::clone(&runtime.peer),
