@@ -1472,7 +1472,7 @@ async fn run_module(
                 PathBuf::from(path),
                 Arc::clone(renewal),
             )?
-            .with_vault(Arc::clone(&dispatch) as Arc<dyn fed_module::subc::LocalManagementCall>)
+            .with_modules(Arc::clone(&dispatch) as Arc<dyn fed_module::subc::LocalManagementCall>)
             .with_new_computer_connections(move |key| {
                 connection_state.upgrade().is_some_and(|state| {
                     state

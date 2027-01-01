@@ -1808,6 +1808,9 @@ padding; see [Adding a computer with one code](add-computer-wire.md).
 | `leave` | `{}` | `{"left":"<account id>"}`. Confirms locally, then takes this computer out of its account, or ends its saved approval while it is still waiting. |
 
 `new-start` asks the person at this computer once, unless the computer is known to be new.
+It's new if it was never in an account, was never paired, and Agents and Projects (0.1.190
+or later) answers `agents.ever_here {}` with `{"ever":false}`. Any other answer, and none
+within five seconds, means that the person is asked.
 That yes also covers the next codes, when one was used up or got old: each has to start
 within a minute after the one before ended, and an hour after the yes it's asked again.
 A saved approval or `leave` ends it. `new-start` can refuse with `not_confirmed`, `too_many_codes` (with

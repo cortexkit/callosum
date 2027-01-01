@@ -24,6 +24,9 @@ pub const APPROVAL: &str = "callosum.join_new_approval";
 pub const ACCEPT: &str = "callosum.join_new_accept";
 pub const STOP: &str = "callosum.join_new_stop";
 
+const EVER_HERE: &str = "agents.ever_here";
+const EVER_HERE_TIMEOUT: Duration = Duration::from_secs(5);
+const EVER_HERE_RETRY: Duration = Duration::from_millis(500);
 const CODE_LIFETIME: Duration = Duration::from_secs(600);
 pub(super) const CONFIRM_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long one yes lasts at most, and how soon the next code has to follow.
@@ -330,10 +333,28 @@ fn needs_confirmation(was_in_account: bool, has_pairing: bool, fonso: Option<boo
     was_in_account || has_pairing || fonso != Some(false)
 }
 
-async fn fonso_ever_lived(_context: &Context) -> Option<bool> {
-    // Agents and Projects has no call for this yet. Until it does, a person is asked
-    // even on a computer that is really new.
-    None
+/// Whether a Fonso ever lived on this computer. `None` if Agents and Projects can't rule it
+/// out, doesn't answer, or is older than 0.1.190: then a person is asked.
+async fn fonso_ever_lived(context: &Context) -> Option<bool> {
+    use crate::fleet_carrier::ENTORHINAL_MODULE;
+    let modules = context.modules.as_ref()?;
+    let body = serde_json::to_vec(&json!({"method": EVER_HERE, "params": {}})).ok()?;
+    let until = tokio::time::Instant::now() + EVER_HERE_TIMEOUT;
+    loop {
+        let left = until.checked_duration_since(tokio::time::Instant::now())?;
+        match modules
+            .call_management_with_error(ENTORHINAL_MODULE, body.clone(), left)
+            .await
+        {
+            Ok(reply) => {
+                let reply: Value = serde_json::from_slice(&reply).ok()?;
+                return reply["result"]["ever"].as_bool();
+            }
+            Err(error) if error.code.is_some() => return None,
+            // During setup, the modules of a new computer are still starting.
+            Err(_) => tokio::time::sleep(EVER_HERE_RETRY).await,
+        }
+    }
 }
 
 async fn freshness(context: &Arc<Context>) -> Result<bool, JoinError> {

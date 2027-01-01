@@ -3255,6 +3255,8 @@ mod join_flow {
     enum MachineVault {
         Key(Option<String>),
         Refusal(Value),
+        /// A key, and what Agents and Projects answers.
+        EverHere(String, Value),
     }
 
     #[async_trait::async_trait]
@@ -3265,14 +3267,24 @@ mod join_flow {
             body: Vec<u8>,
             _: Duration,
         ) -> Result<Vec<u8>, String> {
-            assert_eq!(module, crate::subc::VAULT_MODULE_ID);
             let request: Value = serde_json::from_slice(&body).unwrap();
+            if module == "entorhinal" {
+                assert_eq!(request, json!({"method":"agents.ever_here","params":{}}));
+                let reply = match self {
+                    Self::EverHere(_, reply) => reply.clone(),
+                    _ => json!({"result":{}}),
+                };
+                return Ok(serde_json::to_vec(&reply).unwrap());
+            }
+            assert_eq!(module, crate::subc::VAULT_MODULE_ID);
             assert_eq!(request["params"]["credential_id"], MACHINE_KEY_ID);
             let result = match (request["method"].as_str().unwrap(), self) {
-                ("credential.status", Self::Key(Some(_))) => json!({"record_version": 1}),
+                ("credential.status", Self::Key(Some(_)) | Self::EverHere(..)) => {
+                    json!({"record_version": 1})
+                }
                 ("credential.status", Self::Key(None)) => json!({"last_error_code": "not_found"}),
                 ("credential.status", Self::Refusal(error)) => json!({"error": error}),
-                ("credential.public_key", Self::Key(Some(public))) => {
+                ("credential.public_key", Self::Key(Some(public)) | Self::EverHere(public, _)) => {
                     json!({"public_key_hex": public})
                 }
                 (method, _) => panic!("unexpected vault request {method}"),
@@ -3346,7 +3358,7 @@ mod join_flow {
             Arc::new(crate::rdv_renew::production(source, url)),
         )
         .unwrap()
-        .with_vault(Arc::new(vault));
+        .with_modules(Arc::new(vault));
         Harness {
             _dir: dir,
             device,
@@ -3667,6 +3679,41 @@ mod join_flow {
             .unwrap_err();
         assert_eq!(refusal["reason"], "already_connected");
         assert_eq!(refusal["account_id"], other);
+    }
+
+    #[tokio::test]
+    async fn new_computer_join_asks_nobody_where_no_fonso_ever_lived() {
+        let machine = ed25519_hex(6);
+        for (reply, asks) in [
+            (json!({"result":{"ever":false}}), false),
+            (json!({"result":{"ever":true}}), true),
+            (json!({"result":{"ever":null}}), true),
+            (json!({"error":{"code":"residence_history_unknown"}}), true),
+        ] {
+            let h = harness_with_vault(
+                "http://127.0.0.1:9",
+                MachineVault::EverHere(machine.clone(), reply.clone()),
+                Arc::new(DeviceKeypair::generate().unwrap()),
+            );
+            h.context
+                .secrets
+                .store()
+                .record_machine_id(&subc_protocol::MachineId::parse(&"a0".repeat(16)).unwrap())
+                .unwrap();
+            assert_eq!(
+                call(&h, STATUS, json!({"with_new":true})).await.unwrap()["new_needs_confirm"],
+                asks,
+                "{reply}"
+            );
+            let started = new_join_start(&h, new_join_params(ID, &machine, false), false).await;
+            match started {
+                Ok(_) => assert!(!asks, "{reply}"),
+                Err(refusal) => {
+                    assert!(asks, "{reply}");
+                    assert_eq!(refusal["reason"], "not_confirmed");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -4063,7 +4110,7 @@ mod join_flow {
                 Arc::new(crate::rdv_renew::production(source, &server.url)),
             )
             .unwrap()
-            .with_vault(Arc::new(MachineVault::Key(Some(machine.clone())))),
+            .with_modules(Arc::new(MachineVault::Key(Some(machine.clone())))),
         );
         let h = Harness {
             _dir: dir,
@@ -4920,7 +4967,7 @@ mod join_flow {
                 Arc::new(crate::rdv_renew::production(source, &server.url)),
             )
             .unwrap()
-            .with_vault(Arc::new(MachineVault::Key(Some(machine.clone())))),
+            .with_modules(Arc::new(MachineVault::Key(Some(machine.clone())))),
         );
         let h = Harness {
             _dir: dir,
@@ -5332,7 +5379,7 @@ mod join_flow {
                 Arc::new(crate::rdv_renew::production(secrets, url)),
             )
             .unwrap()
-            .with_vault(Arc::new(MachineVault::Key(machine)));
+            .with_modules(Arc::new(MachineVault::Key(machine)));
             Harness {
                 _dir: dir,
                 device,
@@ -5950,7 +5997,7 @@ mod join_flow {
                 Arc::new(crate::rdv_renew::production(secrets, url)),
             )
             .unwrap()
-            .with_vault(Arc::new(MachineVault::Key(Some(ed25519_hex(6)))));
+            .with_modules(Arc::new(MachineVault::Key(Some(ed25519_hex(6)))));
             let outcome = Arc::new(context)
                 .handle(MATERIAL, Some(&Principal::Direct), material_params())
                 .await;
