@@ -1393,7 +1393,8 @@ async fn the_list_is_asked_for_news_and_regularly_only_while_an_addition_is_open
     page().await;
     assert_eq!(calls(), 3);
 
-    // It waits for days for a computer that was never switched on again.
+    // An addition stays open for days if its computer is never switched on again. Then the
+    // list is asked for only rarely.
     let old = (now_ms() - 2 * YOUNG.as_millis() as u64).to_string();
     {
         let mut script = rig.script.lock().unwrap();

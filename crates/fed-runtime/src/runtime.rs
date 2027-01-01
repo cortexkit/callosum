@@ -2246,7 +2246,8 @@ struct PeerSession {
     local_membership_generation: u64,
     session_fence: CancellationToken,
     remote_pairing: Option<crate::remote_pair_runtime::Control>,
-    /// Ends this session's part for pairing. Kept when that part is gone.
+    /// Cancelled once `remote_pairing` has ended. It stays after that one is dropped, so that a
+    /// late pairing message can be told from one on a session that never paired.
     pairing_ended: Option<CancellationToken>,
     pairing_counter: Option<u64>,
     vault_hold: StdMutex<Option<VaultHold>>,
