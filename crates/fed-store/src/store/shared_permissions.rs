@@ -395,7 +395,7 @@ fn connected_hub(
     })
 }
 
-fn own_key(conn: &rusqlite::Connection) -> rusqlite::Result<Option<PublicKey>> {
+pub(super) fn own_key(conn: &rusqlite::Connection) -> rusqlite::Result<Option<PublicKey>> {
     let own: Option<String> = conn.query_row(
         "SELECT public_key_hex FROM fed_identity WHERE id = 0",
         [],

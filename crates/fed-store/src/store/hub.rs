@@ -319,7 +319,10 @@ fn just_paired_by_person(
 }
 
 /// Whether the old fingerprint still names a verified paired computer here.
-fn is_paired_hub(conn: &rusqlite::Connection, fingerprint: &str) -> rusqlite::Result<bool> {
+pub(super) fn is_paired_hub(
+    conn: &rusqlite::Connection,
+    fingerprint: &str,
+) -> rusqlite::Result<bool> {
     let mut statement =
         conn.prepare_cached("SELECT peer_pubkey_hex FROM roster WHERE device_class = 'computer'")?;
     let mut rows = statement.query([])?;

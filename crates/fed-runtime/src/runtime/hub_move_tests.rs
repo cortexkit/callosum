@@ -696,6 +696,31 @@ async fn hub_move_after_account_confirmation_retries_on_registration() {
     let _ = task.await;
 }
 
+/// Leaving the former account can already have ended the pairing with its main computer.
+/// That computer never comes back here either.
+#[test]
+fn hub_move_after_account_confirmation_covers_a_main_computer_unpaired_before() {
+    let rig = Rig::new("account-move-unpaired-hub");
+    let store = rig.store();
+    store.vault_answered_group(Some("fleet"), None).unwrap();
+    rig.choose(Some(&rig.peer.fingerprint()));
+    crate::store::unpair_device(store, rig.peer).unwrap();
+    rig.account.change_account("account-b", "22");
+    let asked = store.account_move(None).unwrap().unwrap();
+    store.accept_account_move(&asked).unwrap();
+    assert!(store.account_hub_move().unwrap().is_some());
+
+    // Its own hub needs no change.
+    let rig = Rig::new("account-move-keeps-own-hub");
+    let store = rig.store();
+    store.vault_answered_group(Some("fleet"), None).unwrap();
+    rig.choose(Some(&rig.own()));
+    rig.account.change_account("account-b", "22");
+    let asked = store.account_move(None).unwrap().unwrap();
+    store.accept_account_move(&asked).unwrap();
+    assert!(store.account_hub_move().unwrap().is_none());
+}
+
 /// A first choice on a computer without paired ones still asks here. The setting
 /// can skip a later question but does not answer one already opened.
 #[tokio::test]
