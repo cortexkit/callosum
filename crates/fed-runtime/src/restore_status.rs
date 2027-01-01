@@ -50,6 +50,7 @@ pub fn declaration() -> Value {
             json!({"surface": "management", "name": name, "audience": ["phone", "app"],
             "title": title, "description": description})
         })
+        .chain(crate::computer_read::phone_operations())
         .collect();
     json!({"version": 1, "phone_operations": operations})
 }
@@ -78,6 +79,11 @@ pub trait RestoreService: Send + Sync {
 
 fn is_self(principal: Option<&Principal>) -> bool {
     matches!(principal, Some(Principal::Reserved { module_id }) if module_id == "callosum")
+}
+
+/// `peer_bind`: what [`is_restore_peer_bind`] said about the caller's route.
+pub(crate) fn may_ask(caller: Option<&Principal>, peer_bind: bool) -> bool {
+    matches!(caller, Some(Principal::Direct)) || (is_self(caller) && peer_bind)
 }
 
 pub fn is_restore_peer_bind(request: &RouteBindRequest) -> bool {
@@ -122,10 +128,10 @@ async fn serve<F: Future<Output = bool>>(
     peer_bind: bool,
     method: &str,
     params: &Value,
-    mut emit: impl FnMut(Vec<u8>) -> F,
+    emit: impl FnMut(Vec<u8>) -> F,
     cancelled: impl Future<Output = ()>,
 ) -> HandlerOutcome {
-    if !(matches!(caller, Some(Principal::Direct)) || (is_self(caller) && peer_bind)) {
+    if !may_ask(caller, peer_bind) {
         return error(
             "not_authorized",
             "restore status requires a direct caller or eligible paired app",
@@ -167,13 +173,23 @@ async fn serve<F: Future<Output = bool>>(
         };
     }
 
+    relay(service.restore_watch(), service_error, emit, cancelled).await
+}
+
+/// Pass on each notice of a watch that the service opens, until one of its two ends is gone.
+pub(crate) async fn relay<E, F: Future<Output = bool>>(
+    open: impl Future<Output = Result<StatusStream, E>>,
+    refusal: impl FnOnce(E) -> HandlerOutcome,
+    mut emit: impl FnMut(Vec<u8>) -> F,
+    cancelled: impl Future<Output = ()>,
+) -> HandlerOutcome {
     tokio::pin!(cancelled);
     let mut watch = tokio::select! {
         biased;
         () = &mut cancelled => return HandlerOutcome::Streamed,
-        result = service.restore_watch() => match result {
+        result = open => match result {
             Ok(watch) => watch,
-            Err(err) => return service_error(err),
+            Err(err) => return refusal(err),
         },
     };
     loop {
@@ -193,11 +209,11 @@ async fn serve<F: Future<Output = bool>>(
     }
 }
 
-fn status_bytes(value: &Value) -> Vec<u8> {
+pub(crate) fn status_bytes(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).expect("restore status JSON serializes")
 }
 
-fn error(code: &str, message: &str) -> HandlerOutcome {
+pub(crate) fn error(code: &str, message: &str) -> HandlerOutcome {
     HandlerOutcome::Error {
         code: code.into(),
         message: message.into(),

@@ -127,6 +127,7 @@ impl PeerAdmission {
         expected: Option<&ShareAuthority>,
     ) -> Result<ShareAuthority, &'static str> {
         if crate::restore_status::is_operation(module, method)
+            || crate::computer_read::is_operation(module, method)
             || super::phone_management::operation(module, CallSurfaceKind::Management, method)
                 .is_some()
         {

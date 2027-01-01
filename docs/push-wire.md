@@ -2823,6 +2823,35 @@ If the service is unreachable or too old to know the operation, the answer is
 at the module gets `not_authorized`. See the
 [samples](../test-vectors/restore-status-v1/README.md).
 
+#### How a computer is doing: `callosum.computer_read` and `callosum.computer_watch`
+
+An app reads over its own connection to a computer what the CortexKit service there says
+about it: CortexKit's version, its parts with their state and health, memory and processor
+use, and the updates that wait. The same callers as for the restore status get these two
+queries, by declaration. They can be switched off on the computer.
+
+- `callosum.computer_read {}` returns `{"computer": {…}}`. The object is the service's
+  `computer.read` reply without `op`, otherwise unchanged. Its form is `ck.computer/v1`,
+  which the service defines. Skip members that you don't know.
+- `callosum.computer_watch {}` has watch delivery. Use `subscribe`, not `call`. Each notice
+  has the form of the reply, complete, and the first one comes at once. Each open watch has
+  one service subscription and ends with it, also when it can't keep up. Then subscribe
+  again. Keep a watch open only while somebody looks at the page.
+
+Connected Devices may add members beside `computer`.
+
+| Code | Meaning |
+| --- | --- |
+| `not_ready` | The service there doesn't answer at the moment. Ask again. |
+| `service_too_old` | CortexKit there is from before this read. It has to be updated on that computer once. |
+| `bad_request` | The params weren't an empty object. |
+| `not_authorized` | The caller may not ask. |
+
+The service's own refusals keep their `code`, `message` and optional `detail`. On the paired
+connection a service refusal whose code begins with `fed_` is wrapped as `executor_error`. A
+computer whose catalog doesn't have the operation has a Connected Devices from before
+0.1.22, or somebody switched it off there.
+
 #### A phone's own proof of the genuine app: `callosum.own_proof_read`
 
 `callosum.own_proof_read {}` is a query that every paired phone may call, also
@@ -5312,6 +5341,8 @@ it.
 | `callosum.restore_read` | Direct caller or eligible paired app on a Callosum route | By declaration only: release-proven phone or paired Alfonso |
 | `callosum.restore_watch` | Direct caller or eligible paired app on a Callosum route | By declaration only: release-proven phone or paired Alfonso |
 | `callosum.restore_todo_set` | Direct caller or eligible paired app on a Callosum route; no presence check | By declaration only: release-proven phone or paired Alfonso |
+| `callosum.computer_read` | Direct caller or eligible paired app on a Callosum route; no presence check | By declaration only: release-proven phone or paired Alfonso |
+| `callosum.computer_watch` | Direct caller or eligible paired app on a Callosum route; no presence check | By declaration only: release-proven phone or paired Alfonso |
 | `callosum.pairing_qr_open` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_watch` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_confirm` | Direct caller (`ck` terminal app) | Never federated |

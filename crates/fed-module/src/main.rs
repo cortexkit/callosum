@@ -72,7 +72,7 @@ use fed_module::{
     REMOTE_PAIRING_PERMISSION_SET_OPERATION, REMOTE_PAIRING_WATCH_OPERATION,
     VAULT_HOLD_CLEAR_OPERATION,
 };
-use fed_runtime::{removal_other, restore_status};
+use fed_runtime::{computer_read, removal_other, restore_status};
 mod approval_service;
 mod computer_add_surface;
 mod local_service;
@@ -322,6 +322,7 @@ const MANAGEMENT_WATCHES: &[&str] = &[
     device_approvals::WATCH,
     device_access::WATCH,
     restore_status::WATCH,
+    computer_read::WATCH,
     PAIRED_DEVICES_WATCH_OPERATION,
     PEER_KEYS_WATCH_OPERATION,
     REMOTE_PROVIDERS_WATCH_OPERATION,
@@ -936,7 +937,7 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
             ].into_iter().chain(fed_module::remote_pairing::OPERATIONS.iter().chain(fed_module::remote_pairing_batch::OPERATIONS).map(|&(name, description, mutate)| ManagementOperation {
                 name: name.into(), description: Some(description.into()),
                 kind: if mutate { ManagementOperationKind::Mutate } else { ManagementOperationKind::Query },
-            })).chain(restore_status::operations()).chain(removal_other_surface::operations()).chain(computer_add_surface::operations()).collect(),
+            })).chain(restore_status::operations()).chain(computer_read::operations()).chain(removal_other_surface::operations()).chain(computer_add_surface::operations()).collect(),
             config_schema: serde_json::json!({ "type": "object" }),
             observability: vec![],
             identity_scope: vec![],
@@ -1167,6 +1168,7 @@ async fn run_module(
         push_callers: recovery_guard_routes::ManagementCallers::default(),
         restore_peer_routes: Default::default(),
         restore_service: Default::default(),
+        computer_service: Default::default(),
         batch_app_routes: Default::default(),
         candidate_updates: std::sync::OnceLock::new(),
         device_keypair: std::sync::Mutex::new(None),
@@ -2269,6 +2271,7 @@ struct FedModuleHandlerState {
     push_callers: recovery_guard_routes::ManagementCallers,
     restore_peer_routes: std::sync::Mutex<std::collections::HashSet<(u16, u32)>>,
     restore_service: std::sync::OnceLock<Arc<dyn restore_status::RestoreService>>,
+    computer_service: std::sync::OnceLock<Arc<dyn computer_read::ComputerService>>,
     batch_app_routes: std::sync::Mutex<std::collections::HashMap<(u16, u32), CancellationToken>>,
     candidate_updates:
         std::sync::OnceLock<tokio::sync::watch::Receiver<fed_module::rdv_control::CandidateSet>>,
@@ -3025,6 +3028,23 @@ impl ModuleHandler for FedModuleHandler {
                     .contains(&(route.channel, route.epoch));
                 restore_status::handle(
                     self.state.restore_service.get().map(Arc::as_ref),
+                    caller.as_ref(),
+                    peer_bind,
+                    &request.method,
+                    &request.value["params"],
+                    &ctx,
+                )
+                .await
+            }
+            computer_read::READ | computer_read::WATCH => {
+                let peer_bind = self
+                    .state
+                    .restore_peer_routes
+                    .lock()
+                    .unwrap()
+                    .contains(&(route.channel, route.epoch));
+                computer_read::handle(
+                    self.state.computer_service.get().map(Arc::as_ref),
                     caller.as_ref(),
                     peer_bind,
                     &request.method,
@@ -5097,6 +5117,8 @@ mod tests {
             (restore_status::READ, "query"),
             (restore_status::WATCH, WATCH),
             (restore_status::TODO_SET, "mutate"),
+            (computer_read::READ, "query"),
+            (computer_read::WATCH, WATCH),
             (fed_module::DEVICE_NAMES_OPERATION, "query"),
             (ACCOUNT_READ_OPERATION, "query"),
             (PEER_KEYS_WATCH_OPERATION, WATCH),
@@ -5177,11 +5199,13 @@ mod tests {
         let declarations = manifest["provider_declarations"]["callosum"]["phone_operations"]
             .as_array()
             .unwrap();
-        assert_eq!(declarations.len(), 3);
+        assert_eq!(declarations.len(), 5);
         for name in [
             restore_status::READ,
             restore_status::WATCH,
             restore_status::TODO_SET,
+            computer_read::READ,
+            computer_read::WATCH,
         ] {
             let declaration = declarations.iter().find(|row| row["name"] == name).unwrap();
             assert_eq!(declaration["surface"], "management");
@@ -5570,6 +5594,7 @@ mod tests {
             push_callers: recovery_guard_routes::ManagementCallers::default(),
             restore_peer_routes: Default::default(),
             restore_service: Default::default(),
+            computer_service: Default::default(),
             batch_app_routes: Default::default(),
             candidate_updates: std::sync::OnceLock::new(),
             device_keypair: std::sync::Mutex::new(None),
@@ -5994,6 +6019,7 @@ mod tests {
                 push_callers: recovery_guard_routes::ManagementCallers::default(),
                 restore_peer_routes: Default::default(),
                 restore_service: Default::default(),
+                computer_service: Default::default(),
                 batch_app_routes: Default::default(),
                 candidate_updates: std::sync::OnceLock::new(),
                 device_keypair: std::sync::Mutex::new(None),
