@@ -26,6 +26,9 @@ pub const STOP: &str = "callosum.join_new_stop";
 
 const CODE_LIFETIME: Duration = Duration::from_secs(600);
 pub(super) const CONFIRM_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long one yes lasts at most, and how soon the next code has to follow.
+const CONFIRMED_FOR: Duration = Duration::from_secs(3600);
+const NEXT_CODE: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -33,6 +36,31 @@ pub(crate) struct State {
     opening: Option<String>,
     active: Option<Exchange>,
     expiry: Option<tokio::task::AbortHandle>,
+    confirmed: Option<Confirmed>,
+}
+
+/// A person said yes to showing a code. A used-up or old code is followed by another
+/// one, and nobody should have to say yes to each. The yes ends soon after the last
+/// code, so that it isn't left behind when the page was closed.
+struct Confirmed {
+    until: tokio::time::Instant,
+    at_most: tokio::time::Instant,
+    member: Option<Membership>,
+}
+
+impl Confirmed {
+    /// Another code is shown until `deadline`.
+    fn follows(&mut self, deadline: tokio::time::Instant) {
+        self.until = self.at_most.min(deadline + NEXT_CODE);
+    }
+}
+
+impl State {
+    fn confirmed(&self, member: &Option<Membership>) -> bool {
+        self.confirmed
+            .as_ref()
+            .is_some_and(|yes| tokio::time::Instant::now() < yes.until && &yes.member == member)
+    }
 }
 
 struct Exchange {
@@ -189,7 +217,8 @@ where
             "the machine key is not this computer's account machine key",
         ));
     }
-    let _writer = if needs_confirmation {
+    let confirmed = crate::lock_poison::lock(&context.new_computer_join).confirmed(&member);
+    let _writer = if needs_confirmation && !confirmed {
         // The confirmation can stay open for minutes. A newer start or stop
         // must be able to end this request while the question is open.
         drop(writer);
@@ -215,6 +244,12 @@ where
                 "the machine key changed while asking for confirmation",
             ));
         }
+        let now = tokio::time::Instant::now();
+        crate::lock_poison::lock(&context.new_computer_join).confirmed = Some(Confirmed {
+            until: now + NEXT_CODE,
+            at_most: now + CONFIRMED_FOR,
+            member: member.clone(),
+        });
         writer
     } else {
         writer
@@ -262,6 +297,9 @@ where
     let deadline = tokio::time::Instant::now() + CODE_LIFETIME;
     let mut state = crate::lock_poison::lock(&context.new_computer_join);
     state.opening = None;
+    if let Some(yes) = &mut state.confirmed {
+        yes.follows(deadline);
+    }
     state.active = Some(Exchange {
         request: params.request,
         run,
@@ -623,6 +661,10 @@ async fn approval(context: &Arc<Context>, value: Value) -> Result<Value, JoinErr
             .map_err(|_| store_unavailable())
     })
     .await;
+    if matches!(saved, Ok(Some(SaveApproval::Stored(_)))) {
+        // The yes was for getting this far. A later code needs a new one.
+        crate::lock_poison::lock(&context.new_computer_join).confirmed = None;
+    }
     match saved {
         Ok(Some(SaveApproval::Stored(rows))) => Ok(json!({
             "m4": BASE64.encode(receipt.stored()),
@@ -823,6 +865,9 @@ async fn stop(context: &Arc<Context>, value: Value) -> Result<Value, JoinError> 
 
 pub(super) fn stop_exchange(context: &Context, request: Option<&str>) {
     let mut state = crate::lock_poison::lock(&context.new_computer_join);
+    if request.is_none() {
+        state.confirmed = None;
+    }
     if request.is_none_or(|request| {
         state.opening.as_deref() == Some(request)
             || state
@@ -853,7 +898,12 @@ pub(super) async fn saved(
 }
 
 pub(super) async fn status(context: &Arc<Context>, mut plain: Value) -> Result<Value, JoinError> {
-    plain["new_needs_confirm"] = json!(freshness(context).await?);
+    let needs_confirmation = freshness(context).await?;
+    let confirmed = crate::lock_poison::lock(&context.new_computer_join)
+        .confirmed
+        .as_ref()
+        .is_some_and(|yes| tokio::time::Instant::now() < yes.until);
+    plain["new_needs_confirm"] = json!(needs_confirmation && !confirmed);
     if let Some(saved) = saved(context, None).await? {
         plain["waits_until_ms"] = json!(saved.waits.then_some(saved.effective_ms));
         plain["accepted"] = json!(saved.accepted);
@@ -877,6 +927,37 @@ pub(super) async fn status(context: &Arc<Context>, mut plain: Value) -> Result<V
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn a_yes_lasts_from_code_to_code_but_never_longer_than_an_hour() {
+        use super::*;
+
+        let start = tokio::time::Instant::now();
+        let mut yes = Confirmed {
+            until: start + NEXT_CODE,
+            at_most: start + CONFIRMED_FOR,
+            member: None,
+        };
+        yes.follows(start + CODE_LIFETIME);
+        let state = State {
+            confirmed: Some(yes),
+            ..State::default()
+        };
+        let other = Some(Membership {
+            account: "01J00000000000000000000001".into(),
+            enrollment_id: "01J00000000000000000000002".into(),
+        });
+        assert!(state.confirmed(&None));
+        assert!(!state.confirmed(&other));
+        tokio::time::advance(CODE_LIFETIME + NEXT_CODE - Duration::from_secs(1)).await;
+        assert!(state.confirmed(&None));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!state.confirmed(&None));
+
+        let mut yes = state.confirmed.unwrap();
+        yes.follows(start + CONFIRMED_FOR);
+        assert_eq!(yes.until, start + CONFIRMED_FOR);
+    }
+
     #[test]
     fn new_computer_join_requires_confirmation_unless_known_fresh() {
         use super::needs_confirmation;

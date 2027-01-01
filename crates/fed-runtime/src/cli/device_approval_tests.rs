@@ -3697,7 +3697,12 @@ mod join_flow {
         assert_eq!(refusal["causes"][0]["code"], "add_computer_not_confirmed");
         let started = new_join_start(&h, params.clone(), true).await.unwrap();
         let other_params = new_join_params(FLOW, &machine, false);
-        let replaced = new_join_start(&h, other_params.clone(), true)
+        // The yes before the first code is enough for the next ones.
+        assert_eq!(
+            call(&h, STATUS, json!({"with_new":true})).await.unwrap()["new_needs_confirm"],
+            false
+        );
+        let replaced = new_join_start(&h, other_params.clone(), false)
             .await
             .unwrap();
         assert!(call(&h, CODE, json!({"request":ID,"find":"1234"}))
@@ -3731,7 +3736,7 @@ mod join_flow {
         assert!(call(&h, CODE, json!({"request":FLOW,"find":"1234"}))
             .await
             .is_err());
-        let started_again = new_join_start(&h, params.clone(), true).await.unwrap();
+        let started_again = new_join_start(&h, params.clone(), false).await.unwrap();
         assert_ne!(started["m0"], started_again["m0"]);
 
         let approver_key = DeviceKeypair::generate().unwrap().public();
@@ -3882,6 +3887,9 @@ mod join_flow {
         assert_eq!(status.0, REFUSED);
         assert_eq!(status.1["detail"]["reason"], "ended");
         assert!(h.context.secrets.read_pending().unwrap().is_none());
+        // The saved approval ended that yes.
+        let refusal = new_join_start(&h, params.clone(), false).await.unwrap_err();
+        assert_eq!(refusal["reason"], "not_confirmed");
         assert!(new_join_start(&h, params.clone(), true).await.is_ok());
         for _ in 0..10 {
             let _ = store.new_computer_count_guess(now_ms()).unwrap();
