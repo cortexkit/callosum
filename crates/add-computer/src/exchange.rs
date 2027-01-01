@@ -302,6 +302,7 @@ impl NewComputer {
         Ok((
             AwaitDecision {
                 exchange,
+                device_key: about.device_key.clone(),
                 account: about.member.as_ref().map(|m| m.account.clone()),
             },
             m2,
@@ -312,6 +313,7 @@ impl NewComputer {
 /// The new computer, waiting for the person's authenticated decision.
 pub struct AwaitDecision {
     exchange: Exchange,
+    device_key: String,
     account: Option<String>,
 }
 
@@ -339,8 +341,10 @@ impl AwaitDecision {
             DecisionIn::Add(approval) => {
                 approval.validate()?;
                 check(
-                    self.account
-                        .is_none_or(|account| account == approval.account.id),
+                    !approval.names(&self.device_key)
+                        && self
+                            .account
+                            .is_none_or(|account| account == approval.account.id),
                 )?;
                 let challenge = exchange.proof_challenge();
                 exchange.record(m3);
@@ -514,10 +518,12 @@ impl AwaitPerson {
     fn validate_approval(&self, approval: &Approval) -> Result<(), Error> {
         approval.validate()?;
         check(
-            self.about
-                .member
-                .as_ref()
-                .is_none_or(|m| m.account == approval.account.id),
+            !approval.names(&self.about.device_key)
+                && self
+                    .about
+                    .member
+                    .as_ref()
+                    .is_none_or(|m| m.account == approval.account.id),
         )
     }
 

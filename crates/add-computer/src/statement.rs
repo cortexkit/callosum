@@ -109,10 +109,11 @@ impl StatementClaims {
                     .checked_sub(self.issued_at_ms)
                     .is_some_and(|age| (1..=WEEK).contains(&age))
                 && (1..=50).contains(&self.recipients.len())
-                && self
-                    .recipients
-                    .iter()
-                    .all(|r| r.valid() && r.device_key != self.approver)
+                && self.recipients.iter().all(|r| {
+                    r.valid()
+                        && r.device_key != self.approver
+                        && r.device_key != self.computer.device_key
+                })
                 && self
                     .recipients
                     .windows(2)
@@ -120,7 +121,8 @@ impl StatementClaims {
                 && self
                     .replaces
                     .as_deref()
-                    .is_none_or(|key| lowercase_hex(key, 64))
+                    .is_none_or(|key| lowercase_hex(key, 64) && key != self.computer.device_key)
+                && self.approver != self.computer.device_key
                 && lowercase_hex(&self.run, 64),
         )
     }

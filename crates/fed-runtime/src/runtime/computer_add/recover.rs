@@ -142,7 +142,23 @@ impl Hub {
             let cloud = adds
                 .as_ref()
                 .and_then(|adds| adds.iter().find(|add| add.request_id == entry.request));
+            // The service lists an addition for a week after its end. One that's gone from
+            // a list it answered with can't be taken back or followed any further.
+            let gone = adds.is_some() && cloud.is_none();
             let result = match saved.work.clone() {
+                Work::TakeBack(_) if gone => {
+                    if let Some(row) = &mut saved.row {
+                        row.fail("over");
+                    }
+                    self.ended(&mut entry, &mut saved)
+                }
+                Work::Linked(approved)
+                    if gone
+                        && entry.ended_ms.is_none()
+                        && approved.review.about.member.is_none() =>
+                {
+                    self.ended(&mut entry, &mut saved)
+                }
                 Work::Exchange => {
                     let asking = live
                         .pending

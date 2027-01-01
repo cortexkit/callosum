@@ -1304,6 +1304,31 @@ async fn an_addition_by_another_device_stays_listed_after_joining() {
     hub.stop.cancel();
 }
 
+/// A computer that was off for longer than the service lists an addition must not ask
+/// about it forever, nor say that it was taken back.
+#[tokio::test]
+async fn a_take_back_ends_when_the_service_no_longer_lists_the_addition() {
+    let rig = Rig::start(false).await;
+    rig.offer_from_another_device();
+    let first = rig.hub();
+    assert_eq!(test_result(first.read().await)["adds"][0]["step"], "added");
+    rig.script.lock().unwrap().fail_once.push("cancel");
+    assert!(test_result(first.take_back(REQUEST).await).step == Step::TakingBack);
+    first.stop.cancel();
+    rig.script.lock().unwrap().approved = None;
+
+    let second = rig.hub();
+    wait_for(|| {
+        rig.saved(&second).is_some_and(|(entry, saved)| {
+            entry.ended_ms.is_some() && matches!(saved.work, Work::Done)
+        })
+    })
+    .await;
+    let row = rig.saved(&second).unwrap().1.row.unwrap();
+    assert!(row.step == Step::Failed && row.reason.as_deref() == Some("over"));
+    second.stop.cancel();
+}
+
 #[tokio::test]
 async fn read_returns_while_the_account_is_not_answering_take_back() {
     let rig = Rig::start(false).await;
