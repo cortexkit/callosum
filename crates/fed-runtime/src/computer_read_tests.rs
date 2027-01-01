@@ -254,6 +254,7 @@ async fn the_samples_match_what_an_app_gets() {
     for state in [
         "degraded_stopped_and_update_waiting",
         "update_running",
+        "update_ended_with_a_worse_part",
         "asks_there",
         "unfinished",
         "not_checked_yet",
@@ -269,6 +270,11 @@ async fn the_samples_match_what_an_app_gets() {
         ),
         ("notes", NOTES, Ok(notes["reply"].clone())),
         ("notes_cut", NOTES, Ok(notes["cut_reply"].clone())),
+        (
+            "notes_of_another_part",
+            NOTES,
+            Ok(notes["reference_reply"].clone()),
+        ),
         ("notes_no_update", NOTES, refused(&notes["refusal"])),
     ]);
     let mut cases = Vec::new();
@@ -278,7 +284,12 @@ async fn the_samples_match_what_an_app_gets() {
             watch: vec![],
         };
         let params = if method == NOTES {
-            json!({"part": notes["request"]["part"]})
+            let request = if name == "notes_of_another_part" {
+                &notes["reference_request"]
+            } else {
+                &notes["request"]
+            };
+            json!({"part": request["part"]})
         } else {
             json!({})
         };

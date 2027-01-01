@@ -5,6 +5,17 @@
       "reply": {
         "computer": {
           "cortexkit": {
+            "cpu_last_hour": {
+              "covered_ms": 3600000,
+              "cpu_ms": 8200
+            },
+            "resources": {
+              "cpu_system_ms": 3900,
+              "cpu_user_ms": 11400,
+              "memory_bytes": 28311552,
+              "memory_kind": "resident_set",
+              "status": "measured"
+            },
             "started_at_ms": 1798812000000,
             "system": "linux-arm64",
             "version": "0.25.80"
@@ -13,23 +24,48 @@
             {
               "causes": [],
               "checked_at_ms": 1798816499000,
+              "cpu_last_hour": {
+                "covered_ms": 3600000,
+                "cpu_ms": 53000
+              },
               "enabled": true,
               "health": "ok",
               "health_line": "Running normally",
               "live": true,
               "module_id": "example",
               "name": "example",
+              "resources": {
+                "cpu_system_ms": 13500,
+                "cpu_user_ms": 79000,
+                "memory_bytes": 73400320,
+                "memory_kind": "resident_set",
+                "status": "measured"
+              },
               "state": "running",
               "version": "1.0.0"
             },
             {
               "causes": [],
+              "comes_with": "core",
               "enabled": true,
               "health": "not_reported",
               "health_line": "No health report",
               "live": true,
               "module_id": "bus",
               "name": "bus",
+              "state": "running",
+              "version": "0.25.80"
+            },
+            {
+              "causes": [],
+              "checked_at_ms": 1798816499000,
+              "enabled": true,
+              "health": "ok",
+              "health_line": "Running normally",
+              "installed_version": "1.1.0",
+              "live": true,
+              "module_id": "helper",
+              "name": "helper",
               "state": "running",
               "version": "1.0.0"
             }
@@ -39,7 +75,7 @@
           "update_from_here": {
             "code": "nothing_to_update",
             "possible": false,
-            "sentence": "This computer is up to date."
+            "sentence": "Everything is up to date."
           },
           "updates": {
             "app_placement": null,
@@ -143,16 +179,23 @@
                 {
                   "changelog_in": "core",
                   "finish": "module_restart",
-                  "from": null,
+                  "from": "1.0.0",
                   "id": "example",
                   "name": "Example",
                   "to": "2.0.0"
                 },
                 {
-                  "finish": "module_restart",
-                  "from": null,
+                  "finish": "service_restart",
+                  "from": "0.25.80",
                   "id": "core",
                   "name": "CortexKit",
+                  "to": "0.25.81"
+                },
+                {
+                  "finish": "module_restart",
+                  "from": null,
+                  "id": "widget",
+                  "name": "Widget",
                   "to": "2.0.0"
                 }
               ]
@@ -194,7 +237,7 @@
           "update_from_here": {
             "code": "update_running",
             "possible": false,
-            "sentence": "An update is already running on this computer."
+            "sentence": "An update is running already."
           },
           "updates": {
             "app_placement": null,
@@ -256,19 +299,113 @@
                 {
                   "changelog_in": "core",
                   "finish": "module_restart",
-                  "from": null,
+                  "from": "1.0.0",
                   "id": "example",
                   "name": "Example",
                   "to": "2.0.0"
                 },
                 {
-                  "finish": "module_restart",
-                  "from": null,
+                  "finish": "service_restart",
+                  "from": "0.25.80",
                   "id": "core",
                   "name": "CortexKit",
+                  "to": "0.25.81"
+                },
+                {
+                  "finish": "module_restart",
+                  "from": null,
+                  "id": "widget",
+                  "name": "Widget",
                   "to": "2.0.0"
                 }
               ]
+            },
+            "undo": null
+          }
+        }
+      },
+      "request": {
+        "method": "callosum.computer_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "update_ended_with_a_worse_part",
+      "reply": {
+        "computer": {
+          "cortexkit": {
+            "started_at_ms": 1798812000000,
+            "system": "linux-arm64",
+            "version": "0.25.80"
+          },
+          "parts": [
+            {
+              "causes": [],
+              "checked_at_ms": 1798816499000,
+              "enabled": true,
+              "health": "failing",
+              "health_line": "Not working",
+              "live": true,
+              "module_id": "example",
+              "name": "example",
+              "state": "running",
+              "version": "1.0.0"
+            }
+          ],
+          "read_at_ms": 1798816500000,
+          "schema": "ck.computer/v1",
+          "update_from_here": {
+            "code": "nothing_to_update",
+            "possible": false,
+            "sentence": "Everything is up to date."
+          },
+          "updates": {
+            "app_placement": null,
+            "apply": {
+              "can_stop": false,
+              "error": null,
+              "finished_at_ms": 1798816480000,
+              "plan_digest": "1212121212121212121212121212121212121212121212121212121212121212",
+              "reason": null,
+              "result": "updated",
+              "run_id": "20270101T170000Z-0000",
+              "started_at_ms": 1798816200000,
+              "state": "succeeded",
+              "worse": [
+                "example"
+              ]
+            },
+            "refreshing": false,
+            "report": {
+              "app": {
+                "installed": "0.6.1",
+                "restart_needed": false,
+                "staged": null
+              },
+              "apply": {
+                "can_stop": false,
+                "error": null,
+                "finished_at_ms": 1798816480000,
+                "plan_digest": "1212121212121212121212121212121212121212121212121212121212121212",
+                "reason": null,
+                "result": "updated",
+                "run_id": "20270101T170000Z-0000",
+                "started_at_ms": 1798816200000,
+                "state": "succeeded",
+                "worse": [
+                  "example"
+                ]
+              },
+              "checked_at_ms": 1798816490000,
+              "held": [],
+              "index": {
+                "reason": null,
+                "state": "ok"
+              },
+              "plan_digest": "1212121212121212121212121212121212121212121212121212121212121212",
+              "schema": "ck.upgrade.check/v1",
+              "unmanaged": [],
+              "updates": []
             },
             "undo": null
           }
@@ -307,7 +444,7 @@
           "update_from_here": {
             "code": "asks_there",
             "possible": false,
-            "sentence": "This computer asks you to verify it is you before updating."
+            "sentence": "The computer itself asks \"Verify it's you\" before an update. Start the update there."
           },
           "updates": {
             "app_placement": null,
@@ -332,16 +469,23 @@
                 {
                   "changelog_in": "core",
                   "finish": "module_restart",
-                  "from": null,
+                  "from": "1.0.0",
                   "id": "example",
                   "name": "Example",
                   "to": "2.0.0"
                 },
                 {
-                  "finish": "module_restart",
-                  "from": null,
+                  "finish": "service_restart",
+                  "from": "0.25.80",
                   "id": "core",
                   "name": "CortexKit",
+                  "to": "0.25.81"
+                },
+                {
+                  "finish": "module_restart",
+                  "from": null,
+                  "id": "widget",
+                  "name": "Widget",
                   "to": "2.0.0"
                 }
               ]
@@ -383,7 +527,7 @@
           "update_from_here": {
             "code": "unfinished",
             "possible": false,
-            "sentence": "Finish the interrupted update or Setup on this computer first."
+            "sentence": "An interrupted update or Setup has to be finished on the computer itself first."
           },
           "updates": {
             "app_placement": null,
@@ -429,16 +573,23 @@
                 {
                   "changelog_in": "core",
                   "finish": "module_restart",
-                  "from": null,
+                  "from": "1.0.0",
                   "id": "example",
                   "name": "Example",
                   "to": "2.0.0"
                 },
                 {
-                  "finish": "module_restart",
-                  "from": null,
+                  "finish": "service_restart",
+                  "from": "0.25.80",
                   "id": "core",
                   "name": "CortexKit",
+                  "to": "0.25.81"
+                },
+                {
+                  "finish": "module_restart",
+                  "from": null,
+                  "id": "widget",
+                  "name": "Widget",
                   "to": "2.0.0"
                 }
               ]
@@ -480,7 +631,7 @@
           "update_from_here": {
             "code": "not_checked_yet",
             "possible": false,
-            "sentence": "This computer has not finished checking for updates."
+            "sentence": "The check for updates isn't finished yet."
           },
           "updates": {
             "app_placement": null,
@@ -526,18 +677,17 @@
             "entries": [
               {
                 "notes": "The latest release adds an overview.",
-                "published_at": "2027-01-01",
+                "published_at": "2027-01-01T04:30:00Z",
                 "version": "2.0.0"
               },
               {
                 "notes": "An older release adds a detail.",
-                "published_at": "2026-12-01",
-                "version": "1.0.0"
+                "published_at": "2026-12-01T04:30:00Z",
+                "version": "1.1.0"
               }
             ]
           },
-          "changelog_in": "core",
-          "from": null,
+          "from": "1.0.0",
           "part": "example",
           "to": "2.0.0"
         }
@@ -558,13 +708,12 @@
             "entries": [
               {
                 "notes": "The latest release adds an overview.",
-                "published_at": "2027-01-01",
+                "published_at": "2027-01-01T04:30:00Z",
                 "version": "2.0.0"
               }
             ]
           },
-          "changelog_in": "core",
-          "from": null,
+          "from": "1.0.0",
           "part": "example",
           "to": "2.0.0"
         }
@@ -573,6 +722,23 @@
         "method": "callosum.computer_notes",
         "params": {
           "part": "example"
+        }
+      }
+    },
+    {
+      "name": "notes_of_another_part",
+      "reply": {
+        "notes": {
+          "changelog_in": "example",
+          "from": null,
+          "part": "widget",
+          "to": "2.0.0"
+        }
+      },
+      "request": {
+        "method": "callosum.computer_notes",
+        "params": {
+          "part": "widget"
         }
       }
     },
@@ -595,6 +761,17 @@
         {
           "computer": {
             "cortexkit": {
+              "cpu_last_hour": {
+                "covered_ms": 3600000,
+                "cpu_ms": 8200
+              },
+              "resources": {
+                "cpu_system_ms": 3900,
+                "cpu_user_ms": 11400,
+                "memory_bytes": 28311552,
+                "memory_kind": "resident_set",
+                "status": "measured"
+              },
               "started_at_ms": 1798812000000,
               "system": "linux-arm64",
               "version": "0.25.80"
@@ -603,23 +780,48 @@
               {
                 "causes": [],
                 "checked_at_ms": 1798816499000,
+                "cpu_last_hour": {
+                  "covered_ms": 3600000,
+                  "cpu_ms": 53000
+                },
                 "enabled": true,
                 "health": "ok",
                 "health_line": "Running normally",
                 "live": true,
                 "module_id": "example",
                 "name": "example",
+                "resources": {
+                  "cpu_system_ms": 13500,
+                  "cpu_user_ms": 79000,
+                  "memory_bytes": 73400320,
+                  "memory_kind": "resident_set",
+                  "status": "measured"
+                },
                 "state": "running",
                 "version": "1.0.0"
               },
               {
                 "causes": [],
+                "comes_with": "core",
                 "enabled": true,
                 "health": "not_reported",
                 "health_line": "No health report",
                 "live": true,
                 "module_id": "bus",
                 "name": "bus",
+                "state": "running",
+                "version": "0.25.80"
+              },
+              {
+                "causes": [],
+                "checked_at_ms": 1798816499000,
+                "enabled": true,
+                "health": "ok",
+                "health_line": "Running normally",
+                "installed_version": "1.1.0",
+                "live": true,
+                "module_id": "helper",
+                "name": "helper",
                 "state": "running",
                 "version": "1.0.0"
               }
@@ -629,7 +831,7 @@
             "update_from_here": {
               "code": "nothing_to_update",
               "possible": false,
-              "sentence": "This computer is up to date."
+              "sentence": "Everything is up to date."
             },
             "updates": {
               "app_placement": null,
@@ -726,16 +928,23 @@
                   {
                     "changelog_in": "core",
                     "finish": "module_restart",
-                    "from": null,
+                    "from": "1.0.0",
                     "id": "example",
                     "name": "Example",
                     "to": "2.0.0"
                   },
                   {
-                    "finish": "module_restart",
-                    "from": null,
+                    "finish": "service_restart",
+                    "from": "0.25.80",
                     "id": "core",
                     "name": "CortexKit",
+                    "to": "0.25.81"
+                  },
+                  {
+                    "finish": "module_restart",
+                    "from": null,
+                    "id": "widget",
+                    "name": "Widget",
                     "to": "2.0.0"
                   }
                 ]
@@ -770,7 +979,7 @@
             "update_from_here": {
               "code": "update_running",
               "possible": false,
-              "sentence": "An update is already running on this computer."
+              "sentence": "An update is running already."
             },
             "updates": {
               "app_placement": null,
@@ -832,16 +1041,23 @@
                   {
                     "changelog_in": "core",
                     "finish": "module_restart",
-                    "from": null,
+                    "from": "1.0.0",
                     "id": "example",
                     "name": "Example",
                     "to": "2.0.0"
                   },
                   {
-                    "finish": "module_restart",
-                    "from": null,
+                    "finish": "service_restart",
+                    "from": "0.25.80",
                     "id": "core",
                     "name": "CortexKit",
+                    "to": "0.25.81"
+                  },
+                  {
+                    "finish": "module_restart",
+                    "from": null,
+                    "id": "widget",
+                    "name": "Widget",
                     "to": "2.0.0"
                   }
                 ]
