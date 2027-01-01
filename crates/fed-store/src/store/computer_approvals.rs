@@ -705,6 +705,11 @@ fn checked_pins_tx(
     let Some(ed25519) = ed25519 else {
         return Ok(Err(Waiting(Account)));
     };
+    // Ids of enrollments sort by time: the list still shows the one before this approval.
+    if matches!((&device.enrollment_id, &pins.enrollment_id), (Some(expected), Some(listed)) if listed < expected)
+    {
+        return Ok(Err(Waiting(Account)));
+    }
     if device
         .ed25519
         .is_some_and(|expected| hex::encode(expected) != ed25519)
@@ -759,6 +764,8 @@ fn own_enrollment_state(
     let own = PublicKey::from_hex(&own).map_err(|_| rusqlite::Error::InvalidQuery)?;
     Ok(match pairing::own_enrollment_on_bound_list(tx, own)? {
         Some(enrollment_id) if enrollment_id == *expected => None,
+        // The saved list is from before this computer joined again; the new one is on its way.
+        Some(enrollment_id) if enrollment_id < *expected => Some(waiting),
         Some(_) => Some(ApprovalState::Refused(ApprovalReason::Changed)),
         None => Some(waiting),
     })
