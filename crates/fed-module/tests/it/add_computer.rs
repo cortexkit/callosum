@@ -992,16 +992,16 @@ async fn typed_digits_on_the_same_network() {
     rig.questions(1, 0, fresh_questions);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires CALLOSUM_OPERATOR_TEST_DAEMON built with subc-core/test-support"]
-async fn a_computer_that_left_is_added_again_and_connects() {
-    let mut rig = Rig::start(false, true, None).await;
-    let first = Exchange::start(&rig, DeviceKeypair::generate().unwrap()).await;
-    approve(&rig, &first, false).await;
-    first.adopt(&rig).await;
-    first.accept(&rig).await;
+async fn first_add(rig: &Rig) -> Exchange {
+    let first = Exchange::start(rig, DeviceKeypair::generate().unwrap()).await;
+    approve(rig, &first, false).await;
+    first.adopt(rig).await;
+    first.accept(rig).await;
     rig.finish(&first).await;
+    first
+}
 
+async fn leave_and_readd(rig: &mut Rig, first: &Exchange, s2_online: bool) -> Exchange {
     let key = text(&first.material, "x25519_pubkey_hex");
     let original = rig.service.registry_row(key).expect("N's first enrollment");
     assert_eq!(rig.join("leave", json!({})).await, json!({"left":ACCOUNT}));
@@ -1009,7 +1009,7 @@ async fn a_computer_that_left_is_added_again_and_connects() {
 
     // The device identity stays on N. The account machine key was retired with
     // the first enrollment, so the new sign-in supplies a fresh one.
-    let second = Exchange::start(&rig, DeviceKeypair::generate().unwrap()).await;
+    let second = Exchange::start(rig, DeviceKeypair::generate().unwrap()).await;
     assert_eq!(second.material["x25519_pubkey_hex"], key);
     assert_eq!(
         second.material["ed25519_pubkey_hex"],
@@ -1018,6 +1018,9 @@ async fn a_computer_that_left_is_added_again_and_connects() {
     assert_ne!(second.id, first.id);
     let fp = first.fingerprint();
     for (name, host) in [(S1, &rig.s1), (S2, &rig.s2)] {
+        if name == S2 && !s2_online {
+            continue;
+        }
         poll(
             &format!("{name} sees N as removed and closes its tunnel before the second approval"),
             async || host.rpc(DEVICES, json!({})).await,
@@ -1032,12 +1035,12 @@ async fn a_computer_that_left_is_added_again_and_connects() {
 
     // S1 saves the approval while N still counts as removed: only adoption
     // puts the new enrollment in the account's signed device list.
-    approve(&rig, &second, false).await;
+    approve(rig, &second, false).await;
     assert!(
         rig.service.registry_row(key).is_none(),
         "N was listed before the second adoption"
     );
-    second.adopt(&rig).await;
+    second.adopt(rig).await;
     let returned = rig
         .service
         .registry_row(key)
@@ -1056,7 +1059,66 @@ async fn a_computer_that_left_is_added_again_and_connects() {
                 .parse_u64()
                 .unwrap()
     );
-    second.accept(&rig).await;
+    second.accept(rig).await;
+    second
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires CALLOSUM_OPERATOR_TEST_DAEMON built with subc-core/test-support"]
+async fn a_computer_that_left_is_added_again_and_connects() {
+    let mut rig = Rig::start(false, true, None).await;
+    let first = first_add(&rig).await;
+    let second = leave_and_readd(&mut rig, &first, true).await;
+    rig.finish(&second).await;
+    rig.questions(1, 0, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires CALLOSUM_OPERATOR_TEST_DAEMON built with subc-core/test-support"]
+async fn a_computer_that_was_off_connects_with_one_that_came_back() {
+    let mut rig = Rig::start(false, true, None).await;
+    let first = first_add(&rig).await;
+    let server_key = rig.server.public().to_hex();
+    rig.s2.daemon.shutdown(WAIT).await.unwrap();
+    until("S2 is off before N leaves", || {
+        !rig.service.is_connected(&server_key)
+    })
+    .await;
+    let second = leave_and_readd(&mut rig, &first, false).await;
+    let (n, s2) = (second.fingerprint(), rig.server.fingerprint());
+    poll(
+        "N reconnects to S1 before S2 starts again",
+        async || rig.s1.rpc(DEVICES, json!({})).await,
+        |view| peer(view, &n).is_some_and(linked),
+    )
+    .await;
+
+    // See S2's answer to the new introduction before it can read the new list.
+    let release = rig.service.hold_next_registry(&server_key);
+    rig.s2 = rig.s2.restart(&rig.subc).await;
+    poll(
+        "S2 tells S1 it is waiting for its account list before deciding",
+        async || rig.s1.rpc(DEVICES, json!({})).await,
+        |view| {
+            entries(view, "missing_links").any(|link| {
+                link["state"] == "waiting"
+                    && link["waiting_for"] == "account"
+                    && link["on"] == s2
+                    && ((link["left"] == n && link["right"] == s2)
+                        || (link["left"] == s2 && link["right"] == n))
+            })
+        },
+    )
+    .await;
+    let devices = rig.s2.rpc(DEVICES, json!({})).await;
+    assert!(
+        peer(&devices, &n).is_some_and(paired),
+        "S2 should still see N's old pairing: {devices}"
+    );
+    release
+        .send(true)
+        .expect("the service still holds S2's first list");
+
     rig.finish(&second).await;
     rig.questions(1, 0, 1);
 }

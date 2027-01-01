@@ -42,7 +42,7 @@ use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::{JoinHandle, JoinSet},
 };
 use tokio_tungstenite::{
@@ -128,6 +128,18 @@ impl AccountService {
             .iter()
             .find(|member| member.row.x25519_pubkey_hex == key)
             .map(|member| member.row.clone())
+    }
+
+    /// Withhold a reconnecting device's registry snapshot until the test releases it.
+    pub(crate) fn hold_next_registry(&self, key: &str) -> watch::Sender<bool> {
+        let (release, held) = watch::channel(false);
+        assert!(self
+            .service
+            .account()
+            .held_registry
+            .replace((key.to_owned(), held))
+            .is_none());
+        release
     }
 
     /// Whether the device `reader` has acknowledged that the device `joined` came
@@ -392,6 +404,7 @@ struct Account {
     adds: adds::Adds,
     observed_listeners: HashMap<String, String>,
     offers: HashMap<(String, String), PendingOffer>,
+    held_registry: Option<(String, watch::Receiver<bool>)>,
 }
 
 impl Account {
@@ -1228,7 +1241,7 @@ impl Service {
             return Err(format!("a device answered with something else: {hello:?}"));
         };
         let (outgoing, mut frames) = mpsc::unbounded_channel();
-        let (key, session) = {
+        let (key, session, held) = {
             let mut account = self.account();
             let session = account.id();
             let Some(member) = account.by_token(token.as_deref()) else {
@@ -1266,8 +1279,18 @@ impl Service {
             let key = member.row.x25519_pubkey_hex.clone();
             self.note(format!("{} is connected", member.row.name));
             self.greet(&mut account, &key);
-            (key, session)
+            let held = account
+                .held_registry
+                .as_ref()
+                .filter(|(target, _)| target == &key)
+                .map(|(_, held)| held.clone());
+            (key, session, held)
         };
+        // The snapshot is first in the queue. Hold retries too: a device can
+        // time out waiting for it and reconnect before the test lets it through.
+        if let Some(mut held) = held {
+            let _ = held.wait_for(|released| *released).await;
+        }
         let ended: String = loop {
             tokio::select! {
                 frame = frames.recv() => {
