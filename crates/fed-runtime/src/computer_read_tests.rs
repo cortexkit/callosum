@@ -1,7 +1,10 @@
 use super::*;
 use std::{
     future,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
 };
 
 /// A service whose answers all have the same words.
@@ -205,5 +208,135 @@ async fn an_app_can_tell_an_old_service_from_one_that_is_away() {
             }))
         });
         assert_eq!(code(Some(&refused)).await, "computer_read_busy");
+    }
+}
+
+/// What an app gets for the recorded answers of the CortexKit service.
+#[tokio::test]
+async fn the_samples_match_what_an_app_gets() {
+    struct Recorded {
+        read: Mutex<Option<Result<Value, ReadError>>>,
+        watch: Vec<Value>,
+    }
+    #[async_trait::async_trait]
+    impl ComputerService for Recorded {
+        async fn computer_read(&self) -> Result<Value, ReadError> {
+            self.read.lock().unwrap().take().unwrap()
+        }
+        async fn computer_watch(&self) -> Result<StatusStream, ReadError> {
+            Ok(Box::pin(futures_util::stream::iter(self.watch.clone())))
+        }
+        async fn computer_notes(&self, _: &str) -> Result<Value, ReadError> {
+            self.computer_read().await
+        }
+    }
+    let snapshots: Value = serde_json::from_str(include_str!(
+        "../tests/fixtures/computer-read-service/snapshots.json"
+    ))
+    .unwrap();
+    let notes: Value = serde_json::from_str(include_str!(
+        "../tests/fixtures/computer-read-service/notes.json"
+    ))
+    .unwrap();
+    let refused = |refusal: &Value| {
+        Err(ReadError::Service(ServiceError::Refused {
+            code: refusal["code"].as_str().unwrap().into(),
+            message: refusal["message"].as_str().unwrap().into(),
+            detail: None,
+        }))
+    };
+
+    let mut asks = vec![(
+        "read_healthy",
+        READ,
+        Ok(snapshots["wire_read_reply"].clone()),
+    )];
+    for state in [
+        "degraded_stopped_and_update_waiting",
+        "update_running",
+        "asks_there",
+        "unfinished",
+        "not_checked_yet",
+    ] {
+        asks.push((state, READ, Ok(snapshots[state].clone())));
+    }
+    asks.extend([
+        ("service_too_old", READ, Err(ReadError::TooOld)),
+        (
+            "service_away",
+            READ,
+            Err(ReadError::Service(ServiceError::NotReady)),
+        ),
+        ("notes", NOTES, Ok(notes["reply"].clone())),
+        ("notes_cut", NOTES, Ok(notes["cut_reply"].clone())),
+        ("notes_no_update", NOTES, refused(&notes["refusal"])),
+    ]);
+    let mut cases = Vec::new();
+    for (name, method, answer) in asks {
+        let service = Recorded {
+            read: Mutex::new(Some(answer)),
+            watch: vec![],
+        };
+        let params = if method == NOTES {
+            json!({"part": notes["request"]["part"]})
+        } else {
+            json!({})
+        };
+        let (outcome, _) = ask(
+            Some(&service),
+            Some(&Principal::Direct),
+            false,
+            method,
+            params.clone(),
+        )
+        .await;
+        let mut case = json!({"name": name, "request": {"method": method, "params": params}});
+        match outcome {
+            HandlerOutcome::Response(body) => {
+                case["reply"] = serde_json::from_slice(&body).unwrap();
+            }
+            HandlerOutcome::Error { code, message } => {
+                case["error"] = json!({"code": code, "message": message});
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+        cases.push(case);
+    }
+    let service = Recorded {
+        read: Mutex::new(None),
+        watch: snapshots["wire_watch_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["status"].clone())
+            .collect(),
+    };
+    let (_, notices) = ask(
+        Some(&service),
+        Some(&Principal::Direct),
+        false,
+        WATCH,
+        json!({}),
+    )
+    .await;
+    assert_eq!(notices.len(), 3);
+    cases.push(json!({
+        "name": "watch",
+        "request": {"method": WATCH, "params": {}},
+        "notices": notices,
+    }));
+
+    let output = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({"version": 1, "cases": cases})).unwrap()
+    );
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../test-vectors/computer-read-v1-pretag/cases.json"
+    );
+    if std::env::var_os("WRITE_COMPUTER_READ_VECTORS").is_some() {
+        std::fs::write(path, output).unwrap();
+    } else {
+        assert_eq!(output, std::fs::read_to_string(path).unwrap());
     }
 }

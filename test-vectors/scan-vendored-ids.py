@@ -226,6 +226,22 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
+        f"test-vectors/computer-read-v1-pretag/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated computer-read-v1-pretag samples)",
+            "source_path": (
+                "crates/fed-runtime/src/computer_read_tests.rs"
+                if name == "cases.json"
+                else f"test-vectors/computer-read-v1-pretag/{name}"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "335f8a92bcc1f96e8089a5630fb71235881b696f402efce754705d5db4147fa4",
+            "SHA256SUMS": "d26a222e9d2e5727e71bfdb661faf55287f1c1b0dab448858f72d4bf0bdb4552",
+            "cases.json": "8c04d39d5abb556003f79359adb77a74b09e3b4d678fd9a4e961876694f316f9",
+        }.items()
+    },
+    **{
         f"test-vectors/catching-up-v1-pretag/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (production-generated catching-up-v1-pretag samples)",
@@ -4263,6 +4279,7 @@ SCOPED_SCENARIO_IDS = {
     "test-vectors/declared-operations-v3/release-phone.json": {"remote"},
     "test-vectors/declared-operations-v3/watch.json": {"remote"},
     "test-vectors/restore-status-v1/cases.json": {"example"},  # The service's invented module.
+    "test-vectors/computer-read-v1-pretag/cases.json": {"bus", "example", "sample"},  # Invented, too.
     # The access fixtures use a notes module and an unresolved dependency, not fleet ids.
     "test-vectors/device-access-v1/operations.json": {"remote", "missing"},
     "test-vectors/device-access-v1/watch.json": {"remote", "missing"},
