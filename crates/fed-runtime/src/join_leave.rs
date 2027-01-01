@@ -175,7 +175,8 @@ impl Local {
             let same_member = active.is_some_and(|m| m.matches(record));
             let mut record = record.clone();
             // Collection of this particular pending enrollment installs a new sign-in.
-            // Its durable join result, not just its account, lets the same yes follow it.
+            // The saved result of this join, not just the account, lets the person's yes
+            // carry over.
             if let Some(member) = active.filter(|m| {
                 record.phase == Phase::Waiting
                     && m.credential.account_id == record.account

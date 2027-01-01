@@ -1332,7 +1332,7 @@ async fn status(context: &Arc<Context>, with_waiting_date: bool) -> Result<Value
             "This computer is leaving its account. Run ck callosum join leave again to continue.",
         ));
     }
-    // A take-back may arrive after handoff but before the next poll. When a
+    // The approval may be withdrawn after the computer got it but before the next poll. When a
     // collection is already running, the service ends the request and the
     // local approval evaluator prevents its waiting rows from granting trust.
     if saved.add_computer_pin.is_some()

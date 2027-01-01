@@ -245,7 +245,7 @@ fn allow_confirmer(
     Ok(Ok(without_hold))
 }
 
-/// Allow this computer to add its own Alfonso in the pairing just granted.
+/// Allow this computer to add its own app (Alfonso) in the pairing just granted.
 pub(super) fn grant_one_app_tx(
     tx: &rusqlite::Transaction<'_>,
     hex: &str,

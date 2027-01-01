@@ -135,8 +135,8 @@ These forms hold here and in the statement:
 - A **pairing id** is 1 to 96 characters of `[A-Za-z0-9:._-]`. It's compared as text.
 - **Keys** are 64 lowercase hex characters. This crate checks the form only; whoever uses a
   key checks that it is a valid point.
-- A **name** is in NFC and has 1 to 64 bytes in UTF-8, without control characters and
-  without `|`.
+- A **name** is in Unicode Normalization Form C (NFC) and has 1 to 64 bytes in UTF-8,
+  without control characters and without `|`.
 
 **`m2`, the new computer:**
 
