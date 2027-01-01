@@ -230,15 +230,15 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "sha256": sha256,
             "source_repo": "callosum (production-generated catching-up-v1-pretag samples)",
             "source_path": (
-                "crates/fed-runtime/src/devices_read.rs"
+                "crates/fed-runtime/src/runtime/device_reads_tests.rs"
                 if name == "cases.json"
                 else f"test-vectors/catching-up-v1-pretag/{name}"
             ),
         }
         for name, sha256 in {
-            "README.md": "711fb11f06e925f3f3e1a688a49b5a6ccb022ac7e697051fae59737c670b383c",
-            "SHA256SUMS": "569defb450492e73297bd5ba6bfe45eec9dcfa661e3f0b84cbc5daf821a0ac13",
-            "cases.json": "3612cda402ab78a6434aba34b4f23af40f58970cf9df540bc8daecbb87ccee75",
+            "README.md": "724e44a6266debeee5516b8ef66b2911d93794fdaf382221faa0d3c275d3dc78",
+            "SHA256SUMS": "1577f9b049b8e2a1834aec829c80b7bf8fd9ddb16130ffadfb1c43fece5c4b45",
+            "cases.json": "8dd6b15d39c96b474af1a441a8de5e8b26b6952123b85536b69d322134ad987b",
         }.items()
     },
     **{
