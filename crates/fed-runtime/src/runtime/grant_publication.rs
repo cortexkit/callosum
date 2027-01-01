@@ -123,7 +123,7 @@ impl RendezvousRuntime {
         self.evaluate_computer_approvals_at(fed_core::time::now_ms)
     }
 
-    pub(super) fn evaluate_computer_approvals_at(
+    pub(crate) fn evaluate_computer_approvals_at(
         &self,
         clock: impl Fn() -> u64,
     ) -> Result<(), cortexkit_store::StoreError> {

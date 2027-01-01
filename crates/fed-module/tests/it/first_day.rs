@@ -12,7 +12,7 @@
 //! prompt), and an address that stays the same when the computer restarts
 //! ([`FixedAddress`]).
 
-mod account_service;
+pub(super) mod account_service;
 
 use std::{
     ffi::OsString,
@@ -61,7 +61,7 @@ use crate::common::{
 use account_service::{AccountService, ACCOUNT, ACCOUNT_TOKEN};
 
 /// The longest wait for anything that should happen.
-const WAIT: Duration = Duration::from_secs(30);
+pub(super) const WAIT: Duration = Duration::from_secs(30);
 /// The app gives up after 30 seconds by itself and then says why, so this limit
 /// is a little longer.
 const APP_ANSWERS: Duration = Duration::from_secs(40);
@@ -69,19 +69,19 @@ const COMPUTER_NAME: &str = "First-day computer";
 const PHONE_NAME: &str = "First-day phone";
 const GROUP: &str = "first-day";
 /// Where the vault keeps this computer's account machine key.
-const MACHINE_KEY: &str = "signing:ck-account-machine:1";
+pub(super) const MACHINE_KEY: &str = "signing:ck-account-machine:1";
 
 /// A home address: it stays the same while the computer behind it restarts and
 /// gets another port from the system. A customer's computer has a fixed port,
 /// which tests that run side by side can't have.
-struct FixedAddress {
-    address: String,
+pub(super) struct FixedAddress {
+    pub(super) address: String,
     computer: watch::Sender<Option<String>>,
     task: JoinHandle<()>,
 }
 
 impl FixedAddress {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let (computer, leads_to) = watch::channel(None::<String>);
@@ -109,7 +109,7 @@ impl FixedAddress {
         }
     }
 
-    fn lead_to(&self, computer: &str) {
+    pub(super) fn lead_to(&self, computer: &str) {
         self.computer.send_replace(Some(computer.to_owned()));
     }
 }
@@ -131,14 +131,18 @@ fn person() -> BindIdentity {
 }
 
 /// The local connection of a program that the person runs.
-async fn connect(daemon: &DaemonRig) -> SubcConsumer {
+pub(super) async fn connect(daemon: &DaemonRig) -> SubcConsumer {
     SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
         .await
         .expect("connect to the CortexKit service as a local program")
 }
 
 /// Ask Callosum for its health until it says what `ready` looks for.
-async fn health_until(daemon: &DaemonRig, expected: &str, ready: impl Fn(&Value) -> bool) -> Value {
+pub(super) async fn health_until(
+    daemon: &DaemonRig,
+    expected: &str,
+    ready: impl Fn(&Value) -> bool,
+) -> Value {
     let mut last = Value::Null;
     let found = timeout(WAIT, async {
         let mut control = connect_consumer(&daemon.connection_file).await;
@@ -166,7 +170,7 @@ async fn health_until(daemon: &DaemonRig, expected: &str, ready: impl Fn(&Value)
 }
 
 /// Health as a person reads it: nothing to do, nothing wrong, start finished.
-fn all_is_well(health: &Value) -> bool {
+pub(super) fn all_is_well(health: &Value) -> bool {
     let metrics = &health["metrics"];
     health["status"] == "ok"
         && health["summary"].is_null()
@@ -181,12 +185,12 @@ fn all_is_well(health: &Value) -> bool {
         .all(|fault| metrics[fault].is_null())
 }
 
-fn is_signed_in(health: &Value) -> bool {
+pub(super) fn is_signed_in(health: &Value) -> bool {
     let metrics = &health["metrics"];
     all_is_well(health) && metrics["rendezvous"] == "connected" && metrics["account"].is_null()
 }
 
-fn listen_address(health: &Value) -> String {
+pub(super) fn listen_address(health: &Value) -> String {
     let address = health["metrics"]["listen_addr"].as_str();
     address
         .unwrap_or_else(|| panic!("health names no listen address: {health}"))
@@ -213,7 +217,7 @@ async fn callosum_pid(daemon: &DaemonRig) -> Option<u64> {
 
 /// Run `ck callosum <args>` as a person or `ck account` does, against the
 /// running program. Returns what it printed.
-async fn ck_callosum(
+pub(super) async fn ck_callosum(
     daemon: &DaemonRig,
     program: &Path,
     args: &[&str],
@@ -255,7 +259,12 @@ async fn ck_callosum(
 }
 
 /// One step of `ck callosum join`: JSON in, one JSON object out.
-async fn join_step(daemon: &DaemonRig, program: &Path, step: &str, input: Option<&Value>) -> Value {
+pub(super) async fn join_step(
+    daemon: &DaemonRig,
+    program: &Path,
+    step: &str,
+    input: Option<&Value>,
+) -> Value {
     let printed = ck_callosum(daemon, program, &["join", step], input).await;
     serde_json::from_str(printed.trim())
         .unwrap_or_else(|error| panic!("`join {step}` printed no JSON ({error}): {printed}"))
@@ -264,7 +273,12 @@ async fn join_step(daemon: &DaemonRig, program: &Path, step: &str, input: Option
 /// What `ck account login --pair` does once the person has signed in in the
 /// browser: get the account machine key from the vault, register both halves of
 /// this computer with one request, and hand over the half that is Callosum's.
-async fn sign_in(daemon: &DaemonRig, program: &Path, service: &AccountService) {
+pub(super) async fn sign_in(
+    daemon: &DaemonRig,
+    program: &Path,
+    service: &AccountService,
+    name: &str,
+) {
     let machine = DeviceKeypair::generate().unwrap();
     let machine_key = machine.cloud_signing_public_hex().unwrap();
     std::fs::write(
@@ -280,17 +294,33 @@ async fn sign_in(daemon: &DaemonRig, program: &Path, service: &AccountService) {
         service.base_url(),
         "the computer would register with another service than the one in its settings"
     );
-    let challenge = service.pair_challenge(&machine_key, &material, COMPUTER_NAME);
+    let challenge = service.pair_challenge(&machine_key, &material, name);
+    let (signature, proofs) = pair_proofs(daemon, program, &machine, &challenge, name, None).await;
+    let challenge_id = challenge["challenge_id"].as_str().unwrap();
+    let registration = service
+        .pair(challenge_id, &signature, &proofs)
+        .unwrap_or_else(|error| panic!("the account service refused the computer: {error}"));
+    adopt_pair(daemon, program, challenge_id, &registration).await;
+}
+
+pub(super) async fn pair_proofs(
+    daemon: &DaemonRig,
+    program: &Path,
+    machine: &DeviceKeypair,
+    challenge: &Value,
+    name: &str,
+    request: Option<&str>,
+) -> (String, Value) {
     let line = format!(
         "ck-pair-machine-v1|{}",
         challenge["transcript_body"].as_str().unwrap()
     );
-    let machine_sig = hex::encode(CloudSigner::sign(&machine, line.as_bytes()).unwrap());
+    let machine_sig = hex::encode(CloudSigner::sign(machine, line.as_bytes()).unwrap());
 
     let mut input = json!({
         "machine_key_id": MACHINE_KEY,
-        "machine_ed25519_pubkey_hex": machine_key,
-        "name": COMPUTER_NAME,
+        "machine_ed25519_pubkey_hex": machine.cloud_signing_public_hex().unwrap(),
+        "name": name,
     });
     for member in [
         "account",
@@ -304,12 +334,19 @@ async fn sign_in(daemon: &DaemonRig, program: &Path, service: &AccountService) {
     ] {
         input[member] = challenge[member].clone();
     }
+    if let Some(request) = request {
+        input["request"] = json!(request);
+    }
     let proofs = join_step(daemon, program, "proofs", Some(&input)).await;
-    let challenge_id = challenge["challenge_id"].as_str().unwrap();
-    let registration = service
-        .pair(challenge_id, &machine_sig, &proofs)
-        .unwrap_or_else(|error| panic!("the account service refused the computer: {error}"));
+    (machine_sig, proofs)
+}
 
+pub(super) async fn adopt_pair(
+    daemon: &DaemonRig,
+    program: &Path,
+    challenge_id: &str,
+    registration: &Value,
+) {
     let enrollment_id = registration["enrollment"]["enrollment_id"].clone();
     let input = json!({
         "status": registration["status"],
@@ -337,7 +374,11 @@ async fn sign_in(daemon: &DaemonRig, program: &Path, service: &AccountService) {
     }
 }
 
-async fn subscribe(consumer: &SubcConsumer, operation: &str, params: Value) -> Subscription {
+pub(super) async fn subscribe(
+    consumer: &SubcConsumer,
+    operation: &str,
+    params: Value,
+) -> Subscription {
     let body = json!({ "method": operation, "params": params }).to_string();
     consumer
         .subscribe(
@@ -351,7 +392,7 @@ async fn subscribe(consumer: &SubcConsumer, operation: &str, params: Value) -> S
 }
 
 /// Read notices until one says what `ready` looks for.
-async fn notice_until(
+pub(super) async fn notice_until(
     notices: &mut Subscription,
     expected: &str,
     ready: impl Fn(&Value) -> bool,
@@ -381,7 +422,7 @@ fn device<'a>(notice: &'a Value, fingerprint: &str) -> Option<&'a Value> {
         .find(|device| device["fingerprint"] == fingerprint)
 }
 
-async fn until(expected: &str, mut ready: impl FnMut() -> bool) {
+pub(super) async fn until(expected: &str, mut ready: impl FnMut() -> bool) {
     timeout(WAIT, async {
         while !ready() {
             sleep(Duration::from_millis(20)).await;
@@ -391,7 +432,7 @@ async fn until(expected: &str, mut ready: impl FnMut() -> bool) {
     .unwrap_or_else(|_| panic!("it never came to this within {WAIT:?}: {expected}"));
 }
 
-async fn ask(phone: &mut App, what: &str, line: Value) -> Value {
+pub(super) async fn ask(phone: &mut App, what: &str, line: Value) -> Value {
     timeout(APP_ANSWERS, phone.ask(line))
         .await
         .unwrap_or_else(|_| panic!("the phone said nothing for {APP_ANSWERS:?}: {what}"))
@@ -635,7 +676,7 @@ async fn everything_is_back(
 
 /// An installation as it is before its first start: two empty folders, except
 /// for the few settings that a test computer has to change.
-fn install(service: &AccountService) -> PathBuf {
+pub(super) fn install(service: &AccountService) -> PathBuf {
     let rig = unique_temp_dir("first-day");
     let _ = std::fs::remove_dir_all(&rig);
     let settings = rig.join("config/cortexkit/callosum.jsonc");
@@ -657,7 +698,7 @@ fn install(service: &AccountService) -> PathBuf {
     rig
 }
 
-fn environment(files: &Path) -> [(&'static str, OsString); 2] {
+pub(super) fn environment(files: &Path) -> [(&'static str, OsString); 2] {
     [
         (
             "SUBC_TEST_OPERATOR_SCRIPT",
@@ -775,7 +816,7 @@ async fn run_day(first: PathBuf, interactive: bool) {
     let computer = PublicKey::from_hex(&computer_hex).unwrap();
 
     println!("step 3: the computer signs in as the account's first computer");
-    sign_in(&daemon, &first, &service).await;
+    sign_in(&daemon, &first, &service, COMPUTER_NAME).await;
 
     println!("step 4: the account connection comes up without a restart");
     health_until(

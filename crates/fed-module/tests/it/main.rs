@@ -2,6 +2,7 @@
 mod common;
 
 // Renaming the included child module would change test paths beyond the suite prefix.
+mod add_computer;
 #[allow(clippy::module_inception)]
 mod build_script;
 mod ckdev_binary_guard;

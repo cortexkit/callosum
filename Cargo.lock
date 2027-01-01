@@ -1325,6 +1325,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "bytes",
+ "cortexkit-add-computer",
  "cortexkit-claustrum-client",
  "cortexkit-cli-output",
  "cortexkit-doctor-conformance",
