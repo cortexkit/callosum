@@ -116,6 +116,50 @@ HTTPS. It also works behind an antivirus program or a company network that
 inspects encrypted connections, if that program's or network's certificate is on
 the computer's own certificate list.
 
+### Add a new computer with one code
+
+If one of your devices is in your account already, a new computer needs no sign-in.
+CortexKit's setup on the new computer shows a picture to scan and 12 digits. Then:
+
+1. Scan the picture with Alfonso on your phone, or type the digits on another computer:
+   in Alfonso, or with `ck account devices add <12 digits>` in a terminal.
+2. Your device says which computer it is and what it will get. Confirm once.
+3. Press **Continue** on the new computer, or run `ck account devices accept` there.
+   Look at the account first: until you do this, the new computer connects with nobody.
+
+The new computer is then in your account and paired with the device that allowed it
+and with your other computers, usually without another question on those. Alfonso on the new computer
+shows their Fonsos without being paired by itself. A computer that is switched off
+connects when it's on again.
+
+**The code** works once and for ten minutes; then the new computer shows another one.
+After a wrong code it also shows a new one.
+
+**If the new computer is in another network,** it starts to work after ten minutes.
+Until then none of your computers accepts it, and you can take it back on the device
+that allowed it, or on the new one. Your other devices get a notice. Never confirm a code
+that somebody sent you: it could be for their computer, which would then get your sign-ins
+and keys.
+
+**To undo it on the new computer,** run `ck account devices leave` there. It asks you to
+verify it's you, takes the computer out of the account and ends its pairings. If it
+breaks off, for example because the network is gone, run it again.
+
+What can keep a computer from connecting:
+
+- **Another computer doesn't let the approving one add computers.** It asks you there
+  once, as described in [Pair a new computer with all your computers](#pair-a-new-computer-with-all-your-computers).
+  If your phone allowed the new computer, a computer can also be set to take such
+  changes only from its own Alfonso app; then it isn't connected by this.
+- **Another computer has an older Connected Devices.** With 0.1.18 it connects, but Alfonso
+  on the new computer doesn't show its Fonsos until you update it. An older one may
+  need an update before it connects at all.
+- **The new computer was paired with one of them before.** If you unpaired it there or said
+  no to it, that computer asks you first.
+
+This way appears once your account supports it. Until then, and whenever you have no
+other device at hand, sign in as described above.
+
 ### Pair a phone with a QR code
 
 On the computer, run:

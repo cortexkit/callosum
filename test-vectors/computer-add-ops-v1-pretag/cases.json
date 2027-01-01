@@ -781,6 +781,53 @@
         }
       },
       "stdout": "{\"error\":{\"code\":\"fed_computer_add_refused\",\"detail\":{\"causes\":[{\"code\":\"computer_add_unfinished\",\"group\":\"other\",\"values\":{\"reason\":\"rate_limited\"}}],\"reason\":\"rate_limited\",\"retry_after_s\":3600},\"message\":\"The account service asks you to wait before trying again.\"}}\n"
+    },
+    {
+      "exit": 3,
+      "reason": "challenge_limit",
+      "response": {
+        "error": {
+          "code": "fed_computer_add_refused",
+          "detail": {
+            "causes": [
+              {
+                "code": "computer_add_unfinished",
+                "group": "other",
+                "values": {
+                  "reason": "challenge_limit"
+                }
+              }
+            ],
+            "reason": "challenge_limit",
+            "retry_after_s": 3600
+          },
+          "message": "The account service asks you to wait before trying again."
+        }
+      },
+      "stdout": "{\"error\":{\"code\":\"fed_computer_add_refused\",\"detail\":{\"causes\":[{\"code\":\"computer_add_unfinished\",\"group\":\"other\",\"values\":{\"reason\":\"challenge_limit\"}}],\"reason\":\"challenge_limit\",\"retry_after_s\":3600},\"message\":\"The account service asks you to wait before trying again.\"}}\n"
+    },
+    {
+      "exit": 3,
+      "reason": "challenge_expired",
+      "response": {
+        "error": {
+          "code": "fed_computer_add_refused",
+          "detail": {
+            "causes": [
+              {
+                "code": "computer_add_unfinished",
+                "group": "other",
+                "values": {
+                  "reason": "service_refused"
+                }
+              }
+            ],
+            "reason": "challenge_expired"
+          },
+          "message": "The account service couldn't complete this addition."
+        }
+      },
+      "stdout": "{\"error\":{\"code\":\"fed_computer_add_refused\",\"detail\":{\"causes\":[{\"code\":\"computer_add_unfinished\",\"group\":\"other\",\"values\":{\"reason\":\"service_refused\"}}],\"reason\":\"challenge_expired\"},\"message\":\"The account service couldn't complete this addition.\"}}\n"
     }
   ],
   "steps": [

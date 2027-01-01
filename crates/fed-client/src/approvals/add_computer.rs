@@ -45,7 +45,7 @@ const MAX_WAIT_S: u8 = 25;
 pub enum Failure {
     /// Invalid local arguments or a failure to build or connect before sending.
     NotSent,
-    /// There is no complete reply; the operation may have counted.
+    /// There is no complete reply; the service may have done it anyway.
     Transport,
     InvalidReply,
     UpdateRequired,

@@ -234,7 +234,7 @@ pub async fn save<S: ClientStore>(
 ///
 /// Call only after the account service has accepted that approval, and only
 /// with values kept from a stored receipt. The proof's handle ended with the
-/// app, so first settle the kept key as accepted in the app's own key store:
+/// app, so first mark the kept key as accepted in the app's own key store:
 /// a session can start as soon as this call has pinned the computer.
 ///
 /// It is safe to repeat. A computer that the account has removed since is

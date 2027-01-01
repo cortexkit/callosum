@@ -72,6 +72,8 @@ pub const COPY: &str = "callosum.join_copy";
 pub const CANCEL: &str = "callosum.join_cancel";
 pub const ACCEPT_NEW_KEY: &str = "callosum.join_accept_new_key";
 
+#[path = "join_leave.rs"]
+pub mod join_leave;
 #[path = "new_computer_join.rs"]
 pub mod new_computer_join;
 
@@ -248,6 +250,7 @@ fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>,
 #[serde(rename_all = "snake_case")]
 pub enum RefusalReason {
     NotConfirmed,
+    NotInAccount,
     TooManyCodes,
     InOtherAccount,
     AlreadyConnected,
@@ -294,6 +297,7 @@ enum JoinStep {
     DeviceProof,
     HostName,
     Enrollment,
+    Leave,
 }
 
 impl JoinStep {
@@ -309,6 +313,7 @@ impl JoinStep {
             Self::DeviceProof => "device_proof",
             Self::HostName => "host_name",
             Self::Enrollment => "enrollment",
+            Self::Leave => "leave",
         }
     }
 
@@ -394,6 +399,12 @@ pub(crate) async fn handle(
             Err(refusal) => Err(refusal),
         },
         _ => Err(refused(InvalidRequest, "unknown join operation")),
+    };
+    let result = match result {
+        Ok(reply) if matches!(operation, MATERIAL | ENROLL) => {
+            join_leave::clear_receipt(context).await.map(|()| reply)
+        }
+        other => other,
     };
     outcome(operation, result)
 }
@@ -1316,7 +1327,12 @@ async fn status(context: &Arc<Context>, with_waiting_date: bool) -> Result<Value
         ));
     }
     let enrollment_id = saved.enrollment.enrollment_id.clone();
-    // A take-back may arrive after handoff but before the next poll. When a
+    if saved.add_computer_pin.is_some() && join_leave::holds_pending(context, &saved).await? {
+        return Err(JoinStep::Leave.unavailable(
+            "This computer is leaving its account. Run ck callosum join leave again to continue.",
+        ));
+    }
+    // The approval may be withdrawn after the computer got it but before the next poll. When a
     // collection is already running, the service ends the request and the
     // local approval evaluator prevents its waiting rows from granting trust.
     if saved.add_computer_pin.is_some()

@@ -3697,7 +3697,12 @@ mod join_flow {
         assert_eq!(refusal["causes"][0]["code"], "add_computer_not_confirmed");
         let started = new_join_start(&h, params.clone(), true).await.unwrap();
         let other_params = new_join_params(FLOW, &machine, false);
-        let replaced = new_join_start(&h, other_params.clone(), true)
+        // The yes before the first code is enough for the next ones.
+        assert_eq!(
+            call(&h, STATUS, json!({"with_new":true})).await.unwrap()["new_needs_confirm"],
+            false
+        );
+        let replaced = new_join_start(&h, other_params.clone(), false)
             .await
             .unwrap();
         assert!(call(&h, CODE, json!({"request":ID,"find":"1234"}))
@@ -3731,7 +3736,7 @@ mod join_flow {
         assert!(call(&h, CODE, json!({"request":FLOW,"find":"1234"}))
             .await
             .is_err());
-        let started_again = new_join_start(&h, params.clone(), true).await.unwrap();
+        let started_again = new_join_start(&h, params.clone(), false).await.unwrap();
         assert_ne!(started["m0"], started_again["m0"]);
 
         let approver_key = DeviceKeypair::generate().unwrap().public();
@@ -3882,6 +3887,9 @@ mod join_flow {
         assert_eq!(status.0, REFUSED);
         assert_eq!(status.1["detail"]["reason"], "ended");
         assert!(h.context.secrets.read_pending().unwrap().is_none());
+        // The saved approval ended that yes.
+        let refusal = new_join_start(&h, params.clone(), false).await.unwrap_err();
+        assert_eq!(refusal["reason"], "not_confirmed");
         assert!(new_join_start(&h, params.clone(), true).await.is_ok());
         for _ in 0..10 {
             let _ = store.new_computer_count_guess(now_ms()).unwrap();
@@ -5278,6 +5286,439 @@ mod join_flow {
                 .secrets
                 .publish_sign_in(token.into(), active().account_signing_key)
                 .unwrap();
+        }
+
+        fn leave_harness(
+            url: &str,
+            machine: Option<String>,
+            device: Arc<DeviceKeypair>,
+        ) -> Harness {
+            let dir = Dir::new();
+            let path = dir.0.join("store.db");
+            let store = crate::store::FedStore::open(&cortexkit_store::StorageDescriptor {
+                module_id: "callosum".into(),
+                storage_namespace: "default".into(),
+                isolation: cortexkit_store::Isolation::Module,
+                backend: cortexkit_store::StorageBackend::Sqlite {
+                    path: path.to_string_lossy().into_owned(),
+                },
+            })
+            .unwrap();
+            store
+                .record_public_key(device.public(), device.cloud_signing_public_hex())
+                .unwrap();
+            let secrets = Arc::new(crate::secret_source::SecretSource::from_keypair(
+                device.clone(),
+                Arc::new(store),
+            ));
+            secrets.initialize_credential(&dir.credential()).unwrap();
+            let context = crate::secret_ops::Context::new(
+                secrets.clone(),
+                dir.0.join("device.key"),
+                url,
+                true,
+                path,
+                Arc::new(crate::rdv_renew::production(secrets, url)),
+            )
+            .unwrap()
+            .with_vault(Arc::new(MachineVault::Key(machine)));
+            Harness {
+                _dir: dir,
+                device,
+                context: Arc::new(context),
+            }
+        }
+
+        async fn leave_call(h: &Harness, answer: Option<bool>) -> Result<Value, (String, Value)> {
+            use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
+            let mut asks = 0;
+            let outcome = crate::pair_join::join_leave::leave(
+                Some(h.context.clone()),
+                Some(&Principal::Direct),
+                &json!({"params": {}}),
+                |question| {
+                    asks += 1;
+                    assert!(question.english().starts_with("Take \""));
+                    assert!(question.english().chars().count() <= 200);
+                    let yes = answer.expect("a retry must not ask again");
+                    async move {
+                        yes.then_some(())
+                            .ok_or(OperatorConfirmError::PresenceUnavailable)
+                    }
+                },
+            )
+            .await;
+            assert_eq!(asks, usize::from(answer.is_some()), "{outcome:?}");
+            match outcome {
+                HandlerOutcome::Response(bytes) => Ok(serde_json::from_slice(&bytes).unwrap()),
+                HandlerOutcome::Error { code, message } => Err((code, json!({"message": message}))),
+                HandlerOutcome::ErrorWithDetail {
+                    code,
+                    detail,
+                    message,
+                } => Err((code, json!({"detail": detail, "message": message}))),
+                other => panic!("expected a join leave result, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn join_leave_resumes_at_each_break_and_keeps_unrelated_pairings() {
+            for interrupted in [
+                "no break",
+                "before reply",
+                "after reply",
+                "after sign-out",
+                "between unpairs",
+            ] {
+                let device = Arc::new(DeviceKeypair::generate().unwrap());
+                let own = removal(&device, "pending");
+                let challenge = d_challenge(&own, &device, "authorize");
+                let check =
+                    || Step::post("/v1/device/removals/self/challenge", &challenge).bearer(None);
+                let revoke = || {
+                    Step::post(
+                        "/v1/device/removals/self",
+                        json!({"removal": removal(&device, "removed")}),
+                    )
+                    .bearer(None)
+                    .check(signature_check(
+                        &device,
+                        &challenge.transcript,
+                        "signature",
+                    ))
+                };
+                let mut steps = vec![check(), check(), check()];
+                let before_reply = interrupted == "before reply";
+                for _ in 0..if before_reply { 2 } else { 1 } {
+                    let mut signed = revoke();
+                    signed.disconnect = before_reply;
+                    steps.push(signed);
+                }
+                if before_reply || interrupted == "after reply" {
+                    steps.push(check().refusal(404, "removal_not_found"));
+                }
+                let expected_requests = steps.len();
+                let server = Server::new(steps);
+                let h = leave_harness(&server.url, None, device.clone());
+                sign_in(&h, token(&device, ACCOUNT, TOKEN_ID));
+                let store = h.context.secrets.store();
+                let binding = store.qr_account_binding().unwrap().unwrap();
+                let mut peers = [(); 3].map(|()| DeviceKeypair::generate().unwrap().public());
+                peers.sort_by_key(|key| key.to_hex());
+                let db = rusqlite::Connection::open(&h.context.store_path).unwrap();
+                for (i, peer) in peers.iter().enumerate() {
+                    db.execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class, ceremony_counter)
+                        VALUES (?1, 'local_verified', 1, '0', 'computer', 1)", [peer.to_hex()]).unwrap();
+                    if i < 2 {
+                        db.execute("INSERT INTO rdv_peer_accounts (peer_pubkey_hex, binding) VALUES (?1, ?2)",
+                            [&peer.to_hex(), &binding]).unwrap();
+                    }
+                }
+                let (code, no) = leave_call(&h, Some(false)).await.unwrap_err();
+                assert_eq!(code, REFUSED);
+                assert_eq!(no["detail"]["reason"], "not_confirmed");
+                assert!(h.context.secrets.token().is_ok());
+                assert_eq!(store.account_roster_keys(&binding).unwrap(), peers[..2]);
+
+                match interrupted {
+                    "after reply" => db.execute_batch("CREATE TRIGGER break_leave BEFORE UPDATE ON fed_enrollment_state
+                        WHEN NEW.name = 'join_leave' AND json_extract(NEW.value_json,'$.phase') = 'removed'
+                        BEGIN SELECT RAISE(ABORT, 'cannot save removal'); END;").unwrap(),
+                    "after sign-out" => crate::blocking::fault::arm_panic("read account pairings to end"),
+                    "between unpairs" => db.execute_batch(&format!("CREATE TRIGGER break_leave BEFORE DELETE ON roster
+                        WHEN OLD.peer_pubkey_hex = '{}' BEGIN SELECT RAISE(ABORT, 'cannot unpair'); END;", peers[1].to_hex())).unwrap(),
+                    _ => {}
+                }
+                let left = json!({"left": ACCOUNT});
+                let first = leave_call(&h, Some(true)).await;
+                if interrupted == "no break" {
+                    assert_eq!(first.unwrap(), left);
+                } else {
+                    let (code, unavailable) = first.unwrap_err();
+                    assert_eq!(
+                        code, "fed_target_unavailable",
+                        "{interrupted}: {unavailable}"
+                    );
+                    assert!(unavailable["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("same command again"));
+                    let signed_in = matches!(interrupted, "before reply" | "after reply");
+                    assert_eq!(
+                        h.context.secrets.token().is_ok(),
+                        signed_in,
+                        "{interrupted}"
+                    );
+                    let still_paired = if interrupted == "between unpairs" {
+                        &peers[1..2]
+                    } else {
+                        &peers[..2]
+                    };
+                    assert_eq!(
+                        store.account_roster_keys(&binding).unwrap(),
+                        still_paired,
+                        "{interrupted}"
+                    );
+                    db.execute_batch("DROP TRIGGER IF EXISTS break_leave")
+                        .unwrap();
+                    assert_eq!(leave_call(&h, None).await.unwrap(), left);
+                }
+                assert_eq!(leave_call(&h, None).await.unwrap(), left);
+                assert!(h.context.secrets.token().is_err());
+                assert!(store.account_roster_keys(&binding).unwrap().is_empty());
+                assert!(store.roster_entry(peers[2]).unwrap().is_some());
+                assert_eq!(server.finish(), expected_requests, "{interrupted}");
+            }
+        }
+
+        fn save_leave_approval(h: &Harness, machine: &str, request: &str, id: u8) -> PublicKey {
+            use cortexkit_fed_client::control::account_binding_for_pin;
+            use fed_store::store::{
+                ApprovalDevice, ApprovalDeviceClass, ApprovalSource, ComputerApproval,
+                NewComputerJoin, SaveApproval,
+            };
+            let pin = active().account_signing_key;
+            let approver = DeviceKeypair::generate().unwrap();
+            let material = NewComputerJoin {
+                name: "This studio".into(),
+                account: ACCOUNT.into(),
+                pin: pin.clone(),
+                machine_key_id: MACHINE_KEY_ID.into(),
+                machine_public_key: machine.into(),
+                connect_only: false,
+            };
+            let approval = ComputerApproval {
+                id: [id; 16],
+                run: [id; 32],
+                account_binding: account_binding_for_pin(ACCOUNT, &pin),
+                request: Some(request.into()),
+                approver: approver.public(),
+                approver_name: "Laptop".into(),
+                approver_class: ApprovalDeviceClass::Computer,
+                source: ApprovalSource::ExchangeNew,
+                effective_after_ms: 600_000,
+                devices: vec![ApprovalDevice {
+                    key: approver.public(),
+                    class: ApprovalDeviceClass::Computer,
+                    ed25519: Some(
+                        hex::decode(approver.cloud_signing_public_hex().unwrap())
+                            .unwrap()
+                            .try_into()
+                            .unwrap(),
+                    ),
+                    machine_id: Some(subc_protocol::MachineId::parse(&"12".repeat(16)).unwrap()),
+                    name: "Laptop".into(),
+                    machine_key: None,
+                    enrollment_id: None,
+                    replaces: None,
+                    phone_proof: None,
+                }],
+            };
+            assert!(matches!(
+                h.context
+                    .secrets
+                    .store()
+                    .new_computer_save_approval(
+                        h.device.public(),
+                        &approval,
+                        &material,
+                        request,
+                        fed_core::time::now_ms()
+                    )
+                    .unwrap(),
+                SaveApproval::Stored(_)
+            ));
+            approver.public()
+        }
+
+        #[tokio::test]
+        async fn join_leave_ends_the_wait_with_or_without_pending_enrollment() {
+            use cortexkit_fed_client::enrollment::EnrollmentStore;
+            for kind in ["approval only", "pending", "active", "wrong key"] {
+                let device = Arc::new(DeviceKeypair::generate().unwrap());
+                let machine = ed25519_hex(6);
+                let mut steps = Vec::new();
+                if kind == "pending" {
+                    steps
+                        .push(Step::get(&path(""), json!({})).refusal(503, "approval_unavailable"));
+                    steps.push(Step::get(
+                        &path(""),
+                        status(&pair_view(&device, &machine, "cancelled")),
+                    ));
+                } else if kind != "approval only" {
+                    let mut view = pair_view(&device, &machine, "active");
+                    view.access_ready = true;
+                    let mut collected = active();
+                    collected.device_token = token(&device, ACCOUNT, TOKEN_ID).into();
+                    if kind == "wrong key" {
+                        collected.account_signing_key =
+                            AccountSigningKeyPair::from_seed("other-key", [18; 32]).pin();
+                    }
+                    steps.extend([
+                        Step::get(&path(""), status(&view)),
+                        Step::post(&path("/proof/challenge"), p_challenge(&view, "withdraw")),
+                        Step::post(&path("/cancel"), json!({}))
+                            .refusal(409, "enrollment_already_active"),
+                        Step::get(&path(""), status(&view)),
+                        Step::post(&path("/proof/challenge"), p_challenge(&view, "collect")),
+                        Step::post(&path("/collect"), EnrollmentSuccess::Active(collected)),
+                    ]);
+                    if kind == "active" {
+                        steps.extend(self_removal(&device, "removed"));
+                    }
+                }
+                let expected_requests = steps.len();
+                let server = Server::new(steps);
+                let h = leave_harness(&server.url, Some(machine.clone()), device.clone());
+                let store = h.context.secrets.store();
+                let source = &h.context.secrets;
+                let pin = active().account_signing_key;
+                if kind != "approval only" {
+                    let mut pending = seed_pending(&h, &machine);
+                    pending.add_computer_pin = Some(pin.clone());
+                    source
+                        .write_pending(&serde_json::to_vec(&pending).unwrap())
+                        .unwrap();
+                }
+                let approver = save_leave_approval(&h, &machine, ID, 4);
+                let now = fed_core::time::now_ms();
+                let first = leave_call(&h, Some(true)).await;
+                let left = json!({"left":ACCOUNT});
+                if kind == "pending" {
+                    let (code, unavailable) = first.unwrap_err();
+                    assert_eq!(code, "fed_target_unavailable", "{unavailable}");
+                    assert!(source.read_pending().unwrap().is_some());
+                    assert!(
+                        store
+                            .new_computer_saved(Some(ID), now)
+                            .unwrap()
+                            .unwrap()
+                            .ended
+                    );
+                    let (code, _) = call(&h, STATUS, json!({})).await.unwrap_err();
+                    assert_eq!(
+                        code, "fed_target_unavailable",
+                        "status must leave the pending record alone"
+                    );
+                    assert_eq!(leave_call(&h, None).await.unwrap(), left);
+                } else {
+                    assert_eq!(first.unwrap(), left, "{kind}");
+                }
+                assert_eq!(leave_call(&h, None).await.unwrap(), left);
+                assert!(source.read_pending().unwrap().is_none());
+                assert!(source.token().is_err());
+                assert!(
+                    store
+                        .new_computer_saved(Some(ID), now)
+                        .unwrap()
+                        .unwrap()
+                        .ended
+                );
+                assert!(store.roster_entry(approver).unwrap().is_none());
+                assert_eq!(server.finish(), expected_requests, "{kind}");
+            }
+        }
+
+        #[tokio::test]
+        async fn join_leave_receipt_is_replaced_by_a_new_code_or_join_material() {
+            let machine = ed25519_hex(6);
+            let left = json!({"left":ACCOUNT});
+            for by_code in [true, false] {
+                let h = leave_harness(
+                    "http://127.0.0.1:9",
+                    Some(machine.clone()),
+                    Arc::new(DeviceKeypair::generate().unwrap()),
+                );
+                let store = h.context.secrets.store();
+                store
+                    .record_machine_id(&subc_protocol::MachineId::parse(&"a0".repeat(16)).unwrap())
+                    .unwrap();
+                save_leave_approval(&h, &machine, ID, 4);
+                assert_eq!(leave_call(&h, Some(true)).await.unwrap(), left);
+                assert_eq!(leave_call(&h, None).await.unwrap(), left);
+                let code_params = json!({"request": FLOW, "find": "1234"});
+                if by_code {
+                    new_join_start(&h, new_join_params(FLOW, &machine, false), true)
+                        .await
+                        .unwrap();
+                    call(&h, crate::new_computer_join::CODE, code_params.clone())
+                        .await
+                        .unwrap();
+                } else {
+                    call(&h, MATERIAL, material_params()).await.unwrap();
+                }
+                let (code, refusal) = leave_call(&h, None).await.unwrap_err();
+                assert_eq!(code, REFUSED);
+                assert_eq!(refusal["detail"]["reason"], "not_in_account");
+                save_leave_approval(&h, &machine, FLOW, 5);
+                assert_eq!(leave_call(&h, Some(true)).await.unwrap(), left);
+                assert!(
+                    store
+                        .new_computer_saved(Some(FLOW), fed_core::time::now_ms())
+                        .unwrap()
+                        .unwrap()
+                        .ended
+                );
+                assert!(call(&h, crate::new_computer_join::CODE, code_params)
+                    .await
+                    .is_err());
+            }
+        }
+
+        #[tokio::test]
+        async fn join_leave_asks_again_for_another_account_or_a_new_warning() {
+            const OTHER_ACCOUNT: &str = "01K00000000000000000000D01";
+            let device = Arc::new(DeviceKeypair::generate().unwrap());
+            let own = removal(&device, "pending");
+            let other = RemovalView {
+                account: OTHER_ACCOUNT.into(),
+                ..own.clone()
+            };
+            let check = |view: &RemovalView| {
+                Step::post(
+                    "/v1/device/removals/self/challenge",
+                    d_challenge(view, &device, "authorize"),
+                )
+                .bearer(None)
+            };
+            let server = Server::new(vec![
+                check(&own),
+                check(&own).refusal(503, "approval_unavailable"),
+                check(&other),
+                check(&other).last_approver("true"),
+                check(&other).last_approver("true"),
+                check(&other).last_approver("true"),
+                Step::post(
+                    "/v1/device/removals/self",
+                    json!({"removal": RemovalView {
+                        state: "removed".into(), ..other
+                    }}),
+                )
+                .bearer(None),
+            ]);
+            let h = leave_harness(&server.url, None, device.clone());
+            let (code, refusal) = leave_call(&h, None).await.unwrap_err();
+            assert_eq!(code, REFUSED);
+            assert_eq!(refusal["detail"]["reason"], "not_in_account");
+            sign_in(&h, token(&device, ACCOUNT, TOKEN_ID));
+            assert_eq!(
+                leave_call(&h, Some(true)).await.unwrap_err().0,
+                "fed_target_unavailable"
+            );
+            sign_in(&h, token(&device, OTHER_ACCOUNT, TOKEN_ID));
+            let (code, refusal) = leave_call(&h, Some(true)).await.unwrap_err();
+            assert_eq!(code, REFUSED);
+            assert_eq!(refusal["detail"]["reason"], "not_confirmed");
+            assert!(refusal["message"]
+                .as_str()
+                .unwrap()
+                .contains("review that warning"));
+            assert!(h.context.secrets.token().is_ok());
+            assert_eq!(
+                leave_call(&h, Some(true)).await.unwrap(),
+                json!({"left": OTHER_ACCOUNT})
+            );
+            assert_eq!(server.finish(), 7);
         }
 
         /// An older copy of the store was put back, and it knows neither the account of the

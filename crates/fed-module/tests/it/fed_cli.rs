@@ -172,6 +172,10 @@ fn help_at_every_command_level_without_a_store() {
         ("join new-accept", &["accept", "waiting period"]),
         ("join new-stop", &["ended", "account service"]),
         (
+            "join leave",
+            &["Verify it's you", "run the same command again"],
+        ),
+        (
             "enroll",
             &[
                 "--resume",

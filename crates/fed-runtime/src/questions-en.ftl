@@ -1,5 +1,12 @@
 # What Connected Devices asks in the system's verification window.
 show_add_computer_code = Show the code for adding this computer to an account?
+leave_account_on_this_computer = Take "{ $target }" out of your account? It loses the shared sign-ins and keys, and its pairings end.{ $main ->
+    [yes] { " " }It's the main computer of your others.
+   *[no] { "" }
+    }{ $last_approver ->
+    [yes] { " " }Afterwards, no device can approve a new one.
+   *[no] { "" }
+    }
 accept_new_account_key = Accept the new signing key of your CortexKit account on this computer? Say yes only if CortexKit support asked you to. Otherwise somebody may be pretending to be the account service.
 allow_alfonso_to_answer_approvals = Let Alfonso on this computer answer approvals from "{ $target }"?
 allow_device_actions = Let "{ $device }" { $availability ->

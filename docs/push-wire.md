@@ -1786,6 +1786,7 @@ padding; see [Adding a computer with one code](add-computer-wire.md).
 | `new-approval` | `{request, m3}` | `{m4, account, by, works_with, waits_until_ms}` after saving, `{m4}` if the approval could not be saved, `{declined: true}` for a no, or `{used_up: true}` for an unusable request. |
 | `new-accept` | `{request}` | `{accepted: true}` on the first or a repeated acceptance; `over` if the approval has ended. Acceptance does not shorten the waiting time. |
 | `new-stop` | `{request}` or `{request, ended: true}` | `{}`. Stops the code; only `ended: true` also ends this request's saved approval. Send it when the account service says the request was declined, ended or is gone, not when merely closing the page. |
+| `leave` | `{}` | `{"left":"<account id>"}`. Confirms locally, then takes this computer out of its account, or ends its saved approval while it is still waiting. |
 
 `new-start` can refuse with `not_confirmed`, `too_many_codes` (with
 `detail.retry_after_s`), `in_other_account`, or `already_connected` (the last two
@@ -1804,6 +1805,23 @@ and, for a saved approval, `works_with` (entries of `{name, connected}`),
 `waits_until_ms` (Unix milliseconds or null) and `accepted`. The plain reply does
 not have these members. `connected` is true only while a connection to that
 computer is established.
+
+`ck callosum join leave` asks the person at this computer to verify it's them.
+It removes this computer from the account service, signs it out here, and ends
+its pairings with the account's devices as `unpair` would. An entry already gone
+at the service counts as removed. A running add-by-code exchange ends as well.
+While a saved approval waits, `leave` ends it without granting access and stops
+any pending enrollment for it. If that enrollment is already active, it is
+collected with its approved signing-key pin and then removed. `ck account`
+ends the add request itself at the account service.
+
+Exit 3 reports `not_confirmed` or `not_in_account`. If a last-approver warning
+appears after confirmation, run the command again to review it. Exit 4 means
+the operation cannot continue now; retry the same command. A confirmation
+lasts one day and only for that account and enrollment. Once the leave is
+finished, a retry returns the same `left` account so that `ck account` can
+finish its part after an interruption. Starting a new join replaces that
+answer, even if a new code has been shown but has no saved approval yet.
 
 ## Local device approvals: `callosum.device_approvals_read`, `callosum.device_approvals_watch`, `callosum.device_approval_answer`
 
@@ -3584,7 +3602,7 @@ The computer derives the caller from the session, not from parameters. A device
 is **current** if it is effectively verified, neither suspended nor removed, and
 not under a restore hold. A vault hold does not affect this surface.
 
-The six operations appear in an admitted session's catalog with the kinds below;
+The eight operations appear in an admitted session's catalog with the kinds below;
 the watch appears only when the session negotiated subscriptions. They are
 absent from other catalogs. A computer, app, development or unproven phone,
 simulator, or share session receives `fed_not_exposed`. An explicit profile
@@ -4454,9 +4472,11 @@ and a closed page counts as one. A row that nobody answers declines by itself wh
 
 **`callosum.computer_add_read`** (query) and **`callosum.computer_add_watch`** (watch) reply
 `{"offered": <boolean>, "adds": [<row>, …]}`, the newest first: what isn't over, and what ended
-within the last hour. Additions that another device of the account approved are listed while
-they're open, and for an hour after this computer saw them end. The watch sends the reply at
-once and again after each change.
+within the last hour. Additions that another device of the account approved are listed as well.
+One whose computer joined stays as long as the account service lists it, which is seven days,
+with `can_take_back: false`, so that an app can tell somebody who was away. One that ended
+otherwise stays for an hour after this computer saw it end. The watch sends the reply at once
+and again after each change.
 
 ```json
 {
@@ -4486,7 +4506,7 @@ once and again after each change.
 | `ends_at_ms` | only in `asking`: until then the question can be answered |
 | `works_at_ms` | from `approving` on: when it may start. In the past or missing means at once |
 | `can_take_back` | `true` until it has joined. After that it's removed like any computer |
-| `waiting_there` | `true` while it's in the account and has never connected: somebody still has to press "Continue" on it |
+| `waiting_there` | `true` while it's in the account and has never connected: somebody still has to press "Continue" on it. For an addition by another device, only once it's paired with this computer |
 | `computers` | the computers that get connected with it, without this one or the entry being replaced. In `asking` they are all that this computer can introduce now |
 | `introduction` | `accepted` if that computer lets this one introduce others, `asks_there` if it asks its own person first, missing if it isn't known |
 | `link` | from `added` on: `waiting`, `connected`, `asks_there`, `refused` with `reason`, or `needs_update` if that computer is too old to be introduced |
@@ -5197,6 +5217,7 @@ it.
 | `callosum.join_new_approval` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_new_accept` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_new_stop` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_leave` | Direct caller (`ck account`) | Never federated |
 | `callosum.devices_read` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.devices_watch` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.sharing_set` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |

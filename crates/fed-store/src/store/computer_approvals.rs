@@ -1051,7 +1051,7 @@ pub(super) fn cancel_add_request_tx(
 }
 
 impl FedStore {
-    /// An eligible pairing and its current person-approval key, if registered.
+    /// An eligible pairing, and the key with which its person approves, if registered.
     pub fn computer_approval_statement_key(
         &self,
         phone: PublicKey,
@@ -1125,7 +1125,7 @@ impl FedStore {
         Ok(result)
     }
 
-    /// `None` if the current enrollment wasn't made with a kept exchange;
+    /// `None` if the current enrollment didn't come from a saved approval by code;
     /// otherwise whether the person here pressed Continue for that exchange.
     pub fn companion_acceptance(&self, own: PublicKey) -> Result<Option<bool>, StoreError> {
         self.store.with_conn(|conn| {
@@ -1215,7 +1215,7 @@ impl FedStore {
     }
 
     /// Cancel only rows for this request, not others for the same enrollment.
-    /// The service only cancels before the computer joins. A statement that
+    /// The account service only cancels before the computer joins. A statement that
     /// arrives later cannot grant: the signed device list will never contain
     /// that enrollment. A computer already in the account cannot use this cancellation.
     pub fn computer_approvals_cancel_request(

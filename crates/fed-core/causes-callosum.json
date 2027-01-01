@@ -159,11 +159,44 @@
     {
       "code": "computer_add_unfinished",
       "group": "other",
-      "about": "This computer couldn't finish adding a computer by code. Reason is the step's short refusal or ending code.",
+      "about": "This computer couldn't finish adding a computer by code. Reason says why; code_unreadable: the text isn't a code; wrong_code: it didn't match; too_many_codes: too many attempts didn't work; no_answer: the new computer didn't answer in time; update_here: update this computer; update_there: update the new computer; in_other_account: the new computer reports another account; this_computer: the code belongs to this computer; not_enrolled: this computer isn't in an account; not_offered: the account can't add by code; not_connected: the account service couldn't be reached; busy: another addition is in progress; changed: review the updated details; over: the step is over; already_joined: use ordinary removal instead; declined: the addition was declined; not_stored: the new computer didn't save the approval; interrupted: this computer restarted before the other one saved the approval; ended: the approval ended before joining; add_not_found: there's no open request; enroll_limit: the account has too many devices; key_limit: the account has too many keys; account_deletion_pending: the account is scheduled for deletion; approval_unavailable: the service isn't taking approvals now; add_limit: too many additions; rate_limited: too many requests; challenge_limit: too many challenges; enrolled_elsewhere: the service knows the new computer in another account; enroll_conflict: the service already knows the computer in this account; key_retired: the new computer needs a new account key; service_refused: another failure at the account service.",
       "values": [
         {
           "name": "reason",
-          "type": "name"
+          "type": "choice",
+          "options": [
+            "code_unreadable",
+            "wrong_code",
+            "too_many_codes",
+            "no_answer",
+            "update_here",
+            "update_there",
+            "in_other_account",
+            "this_computer",
+            "not_enrolled",
+            "not_offered",
+            "not_connected",
+            "busy",
+            "changed",
+            "over",
+            "already_joined",
+            "declined",
+            "not_stored",
+            "interrupted",
+            "ended",
+            "add_not_found",
+            "enroll_limit",
+            "key_limit",
+            "account_deletion_pending",
+            "approval_unavailable",
+            "add_limit",
+            "rate_limited",
+            "challenge_limit",
+            "enrolled_elsewhere",
+            "enroll_conflict",
+            "key_retired",
+            "service_refused"
+          ]
         }
       ]
     },
@@ -1384,6 +1417,33 @@
       "code": "keep_work_in_new_account",
       "as": "sentence",
       "about": "Asked when a computer moves to a different account. Yes keeps its work and permissions for the new account."
+    },
+    {
+      "code": "leave_account_on_this_computer",
+      "as": "sentence",
+      "about": "Asked before taking this computer out of its account. Target is this computer's name. Warn when it is the main computer for others or the last device that can approve a new one.",
+      "values": [
+        {
+          "name": "last_approver",
+          "type": "choice",
+          "options": [
+            "yes",
+            "no"
+          ]
+        },
+        {
+          "name": "main",
+          "type": "choice",
+          "options": [
+            "yes",
+            "no"
+          ]
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
     },
     {
       "code": "pair_approved_computer",

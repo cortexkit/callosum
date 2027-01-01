@@ -20,6 +20,8 @@ pub(crate) enum Failure {
     Transport,
     /// A signed decision went out, and nothing says whether it counts.
     Unconfirmed,
+    ReviewRequired,
+    SelfRemovalNotFound,
     Refusal {
         code: String,
         status: u16,
@@ -33,6 +35,11 @@ impl std::fmt::Display for Failure {
         match self {
             Self::Unsent | Self::Transport => f.write_str("device approval transport failed"),
             Self::Unconfirmed => f.write_str(crate::device_approvals::UNCONFIRMED),
+            Self::ReviewRequired => write!(
+                f,
+                "invalid device approval context: A last-approver warning needs confirmation. {CONFIRM_SELF_AGAIN}"
+            ),
+            Self::SelfRemovalNotFound => f.write_str("device approval refused: removal_not_found (HTTP 404)"),
             Self::Refusal { code, status, .. } => {
                 write!(f, "device approval refused: {code} (HTTP {status})")
             }
@@ -237,6 +244,7 @@ fn is_stored(failure: &Failure) -> bool {
 fn is_no_usable_answer(failure: &Failure) -> bool {
     match failure {
         Failure::Unsent | Failure::Transport | Failure::Unconfirmed | Failure::Invalid(_) => true,
+        Failure::ReviewRequired | Failure::SelfRemovalNotFound => false,
         Failure::Refusal { code, status, .. } => {
             is_stored(failure) || (*status >= 500 && code != "activation_pending")
         }
@@ -625,7 +633,7 @@ pub(crate) fn removal_list(http: &Http, token: &str) -> Result<Vec<Value>, Failu
     }
 }
 
-fn check_self_challenge(
+pub(crate) fn check_self_challenge(
     http: &Http,
     account: &str,
     target: &ConfirmedTarget,
@@ -634,7 +642,10 @@ fn check_self_challenge(
         SELF_CHALLENGE,
         None,
         Some(&json!({"account":account,"target_roster":"rendezvous","target_device_id":target.id,"actor_key_id":"-","kind":"revoke"})),
-    )?;
+    ).map_err(|error| match &error {
+        Failure::Refusal { status: 404, code, .. } if code == "removal_not_found" => Failure::SelfRemovalNotFound,
+        _ => error,
+    })?;
     let c = reply.value;
     let transcript = c
         .build_self(account, &target.id, &target.ed25519)
@@ -643,7 +654,7 @@ fn check_self_challenge(
 }
 
 /// `None` means that the service has stored the removal without finishing it.
-fn self_revoke(
+pub(crate) fn self_revoke(
     http: &Http,
     device: &DeviceKeypair,
     account: &str,
@@ -653,9 +664,7 @@ fn self_revoke(
     for attempt in 0..2 {
         let (challenge_id, transcript, warns) = check_self_challenge(http, account, target)?;
         if warns && !warning_acknowledged {
-            return Err(invalid(format!(
-                "A last-approver warning needs confirmation. {CONFIRM_SELF_AGAIN}"
-            )));
+            return Err(Failure::ReviewRequired);
         }
         let result: Result<Reply<RemovalResult>, _> = http.request_signed(
             "v1/device/removals/self",
@@ -834,16 +843,9 @@ pub(crate) fn preview_self_removal(
     context: &crate::secret_ops::Context,
     target: ConfirmedTarget,
 ) -> Result<crate::secret_ops::SelfRemovalPreview, CliError> {
-    let device = context.secrets.keypair();
     let token = context.secrets.token().map_err(cli_error)?;
-    let (account, public) = removal_identity(context, &token)?;
-    let ed25519 = device
-        .require_cloud_signing_key()
-        .map_err(cli_error)?
-        .public_key_hex();
-    let (fingerprint, _) =
-        fingerprint_code("rendezvous", &public, &ed25519, Some(&public)).map_err(cli_error)?;
-    if target.id != public || target.ed25519 != ed25519 || target.fingerprint != fingerprint {
+    let (account, own) = own_removal_target(context, &token)?;
+    if target != own {
         return Err(cli_error(
             "self-removal preview requires this computer's exact public keys",
         ));
@@ -856,6 +858,29 @@ pub(crate) fn preview_self_removal(
         target,
         last_approver_warning,
     })
+}
+
+pub(crate) fn own_removal_target(
+    context: &crate::secret_ops::Context,
+    token: &str,
+) -> Result<(String, ConfirmedTarget), CliError> {
+    let (account, public) = removal_identity(context, token)?;
+    let ed25519 = context
+        .secrets
+        .keypair()
+        .require_cloud_signing_key()
+        .map_err(cli_error)?
+        .public_key_hex();
+    let (fingerprint, _) =
+        fingerprint_code("rendezvous", &public, &ed25519, Some(&public)).map_err(cli_error)?;
+    Ok((
+        account,
+        ConfirmedTarget {
+            id: public,
+            ed25519,
+            fingerprint,
+        },
+    ))
 }
 
 fn removal_identity(
@@ -964,12 +989,7 @@ pub(crate) fn daemon_remove(
             return Ok(json!({"state":"retiring"}));
         };
         // Only a finished removal of exactly this computer ends its sign-in.
-        if view.state == "removed"
-            && view.kind == "revoke"
-            && view.account == account
-            && view.target_roster == "rendezvous"
-            && view.target_device_id == public
-        {
+        if removed_this_computer(&view, &account, &public) {
             context.sign_out_now(
                 &cortexkit_fed_client::renewal::CheckedCredential {
                     account_id: account.clone(),
@@ -1000,4 +1020,12 @@ pub(crate) fn daemon_remove(
         view
     };
     serde_json::to_value(view).map_err(cli_error)
+}
+
+pub(crate) fn removed_this_computer(view: &RemovalView, account: &str, public: &str) -> bool {
+    view.state == "removed"
+        && view.kind == "revoke"
+        && view.account == account
+        && view.target_roster == "rendezvous"
+        && view.target_device_id == public
 }
