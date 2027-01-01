@@ -19,7 +19,7 @@ use crate::common::{
 };
 use fed_core::identity::DeviceKeypair;
 use serde_json::{json, Value};
-use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
+use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer, SubscribeOptions};
 use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::time::Instant;
 
@@ -270,6 +270,67 @@ async fn identity_read_returns_producer_real_vector() {
         health["metrics"]["settings_first_delivery"], "unstamped",
         "{health}"
     );
+}
+
+/// The service's own state of this computer comes through this module, as a paired app gets it.
+#[tokio::test]
+#[ignore = "builds sibling binaries and binds loopback ports"]
+async fn the_computers_state_comes_from_the_service() {
+    let rig = start_identity_rig().await;
+    let owner =
+        SubcConsumer::connect_local(&rig.daemon.connection_file, ConsumerOptions::default())
+            .await
+            .expect("connect over the daemon's same-user local endpoint");
+    let target = || RouteTarget::ManagementSurface {
+        module_id: "callosum".to_string(),
+    };
+    let identity = || BindIdentity::new("computer-read-e2e".to_string(), "session-1".to_string());
+    let request =
+        |method: &str| serde_json::to_vec(&json!({"method": method, "params": {}})).unwrap();
+    let parts_here = |reply: &Value| {
+        let computer = &reply["computer"];
+        assert_eq!(computer["schema"], "ck.computer/v1", "{reply}");
+        assert!(computer.get("op").is_none(), "{reply}");
+        assert!(computer["cortexkit"]["version"].is_string(), "{reply}");
+        let parts = computer["parts"].as_array().unwrap();
+        parts.iter().any(|part| part["module_id"] == "callosum")
+    };
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let reply = loop {
+        let options = CallOptions {
+            timeout: READ_TIMEOUT,
+            ..CallOptions::default()
+        };
+        match owner
+            .call(
+                target(),
+                identity(),
+                request("callosum.computer_read"),
+                options,
+            )
+            .await
+        {
+            Ok(reply) => break serde_json::from_slice::<Value>(&reply).unwrap(),
+            Err(error) => assert!(Instant::now() < deadline, "no state came: {error:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(parts_here(&reply), "{reply}");
+
+    let mut watch = owner
+        .subscribe(
+            target(),
+            identity(),
+            request("callosum.computer_watch"),
+            SubscribeOptions::default(),
+        )
+        .await
+        .expect("follow the computer's state");
+    let first = tokio::time::timeout(READ_TIMEOUT, watch.events().recv())
+        .await
+        .expect("the present state comes at once")
+        .expect("the watch ended");
+    assert!(parts_here(&serde_json::from_slice(&first).unwrap()));
 }
 
 /// With a damaged database the module can do nothing, but it has to say so. The
