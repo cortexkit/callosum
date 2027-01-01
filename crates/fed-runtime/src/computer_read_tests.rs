@@ -43,6 +43,11 @@ impl ComputerService for PretendService {
             json!({"schema": "ck.computer/v1", "parts": []}),
         ])))
     }
+
+    async fn computer_notes(&self, part: &str) -> Result<Value, ReadError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        (self.answer)().map(|_| json!({"op": "computer.notes", "part": part, "changelog": "New."}))
+    }
 }
 
 async fn ask(
@@ -103,6 +108,44 @@ async fn the_services_words_reach_the_app_unchanged() {
 }
 
 #[tokio::test]
+async fn the_notes_of_one_part_are_read_by_themselves() {
+    let service = PretendService::new(|| Ok(computer()));
+    let notes = async |params| {
+        ask(
+            Some(&service),
+            Some(&Principal::Direct),
+            false,
+            NOTES,
+            params,
+        )
+        .await
+        .0
+    };
+    let HandlerOutcome::Response(body) = notes(json!({"part": "aft"})).await else {
+        panic!("expected a reply");
+    };
+    let reply: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        reply,
+        json!({"notes": {"part": "aft", "changelog": "New."}})
+    );
+    for params in [
+        json!({}),
+        json!({"part": 1}),
+        json!({"part": "aft", "all": true}),
+        json!(["aft"]),
+        Value::Null,
+    ] {
+        let outcome = notes(params.clone()).await;
+        assert!(
+            matches!(outcome, HandlerOutcome::Error { ref code, .. } if code == "bad_request"),
+            "{params}: {outcome:?}"
+        );
+    }
+    assert_eq!(service.asked.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn nobody_else_and_no_other_question_reaches_the_service() {
     let service = PretendService::new(|| Ok(computer()));
     let own = Principal::Reserved {
@@ -111,7 +154,7 @@ async fn nobody_else_and_no_other_question_reaches_the_service() {
     let other = Principal::Reserved {
         module_id: "other-module".into(),
     };
-    for method in [READ, WATCH] {
+    for method in [READ, WATCH, NOTES] {
         for (caller, peer_bind, params, expected) in [
             (None, true, json!({}), "not_authorized"),
             (Some(&own), false, json!({}), "not_authorized"),

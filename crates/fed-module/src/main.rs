@@ -3036,7 +3036,7 @@ impl ModuleHandler for FedModuleHandler {
                 )
                 .await
             }
-            computer_read::READ | computer_read::WATCH => {
+            computer_read::READ | computer_read::WATCH | computer_read::NOTES => {
                 let peer_bind = self
                     .state
                     .restore_peer_routes
@@ -5119,6 +5119,7 @@ mod tests {
             (restore_status::TODO_SET, "mutate"),
             (computer_read::READ, "query"),
             (computer_read::WATCH, WATCH),
+            (computer_read::NOTES, "query"),
             (fed_module::DEVICE_NAMES_OPERATION, "query"),
             (ACCOUNT_READ_OPERATION, "query"),
             (PEER_KEYS_WATCH_OPERATION, WATCH),
@@ -5199,13 +5200,14 @@ mod tests {
         let declarations = manifest["provider_declarations"]["callosum"]["phone_operations"]
             .as_array()
             .unwrap();
-        assert_eq!(declarations.len(), 5);
+        assert_eq!(declarations.len(), 6);
         for name in [
             restore_status::READ,
             restore_status::WATCH,
             restore_status::TODO_SET,
             computer_read::READ,
             computer_read::WATCH,
+            computer_read::NOTES,
         ] {
             let declaration = declarations.iter().find(|row| row["name"] == name).unwrap();
             assert_eq!(declaration["surface"], "management");

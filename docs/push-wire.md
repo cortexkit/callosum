@@ -2824,11 +2824,11 @@ If the service is unreachable or too old to know the operation, the answer is
 at the module gets `not_authorized`. See the
 [samples](../test-vectors/restore-status-v1/README.md).
 
-#### How a computer is doing: `callosum.computer_read` and `callosum.computer_watch`
+#### How a computer is doing: `callosum.computer_read`, `computer_watch` and `computer_notes`
 
 An app reads over its own connection to a computer what the CortexKit service there says
 about it: CortexKit's version, its parts with their state and health, memory and processor
-use, and the updates that wait. The same callers as for the restore status get these two
+use, and the updates that wait. The same callers as for the restore status get these three
 queries, by declaration. They can be switched off on the computer.
 
 - `callosum.computer_read {}` returns `{"computer": {…}}`. The object is the service's
@@ -2838,14 +2838,18 @@ queries, by declaration. They can be switched off on the computer.
   has the form of the reply, complete, and the first one comes at once. Each open watch has
   one service subscription and ends with it, also when it can't keep up. Then subscribe
   again. Keep a watch open only while somebody looks at the page.
+- `callosum.computer_notes {part}` returns `{"notes": {…}}`, the service's `computer.notes`
+  reply for the part with that module id: what is new in the update that waits for it. The
+  other two leave these notes out because of their size. A phone asks when the person opens
+  the row of that part.
 
-Connected Devices may add members beside `computer`.
+Connected Devices may add members beside `computer` and `notes`.
 
 | Code | Meaning |
 | --- | --- |
 | `not_ready` | The service there doesn't answer at the moment. Ask again. |
 | `service_too_old` | CortexKit there is from before this read. It has to be updated on that computer once. |
-| `bad_request` | The params weren't an empty object. |
+| `bad_request` | The params don't have the form above. |
 | `not_authorized` | The caller may not ask. |
 
 The service's own refusals keep their `code`, `message` and optional `detail`. On the paired
@@ -5344,6 +5348,7 @@ it.
 | `callosum.restore_todo_set` | Direct caller or eligible paired app on a Callosum route; no presence check | By declaration only: release-proven phone or paired Alfonso |
 | `callosum.computer_read` | Direct caller or eligible paired app on a Callosum route; no presence check | By declaration only: release-proven phone or paired Alfonso |
 | `callosum.computer_watch` | Direct caller or eligible paired app on a Callosum route; no presence check | By declaration only: release-proven phone or paired Alfonso |
+| `callosum.computer_notes` | Direct caller or eligible paired app on a Callosum route; no presence check | By declaration only: release-proven phone or paired Alfonso |
 | `callosum.pairing_qr_open` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_watch` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_confirm` | Direct caller (`ck` terminal app) | Never federated |

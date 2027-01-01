@@ -1,6 +1,7 @@
 //! A paired app reads how this computer and its parts are doing, as the CortexKit service says it.
 
 use futures_util::StreamExt;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::future::Future;
 use subc_client_rs::{HandlerOutcome, RequestCtx};
@@ -11,8 +12,9 @@ use crate::restore_status::{error, may_ask, relay, status_bytes, ServiceError, S
 
 pub const READ: &str = "callosum.computer_read";
 pub const WATCH: &str = "callosum.computer_watch";
+pub const NOTES: &str = "callosum.computer_notes";
 
-const OPERATIONS: [(&str, &str, &str); 2] = [
+const OPERATIONS: [(&str, &str, &str); 3] = [
     (
         READ,
         "See how the computer is doing",
@@ -22,6 +24,11 @@ const OPERATIONS: [(&str, &str, &str); 2] = [
         WATCH,
         "Follow how the computer is doing",
         "See the same as it changes, for as long as the page is open.",
+    ),
+    (
+        NOTES,
+        "Read what's new in an update",
+        "Read what a waiting update of one part changes.",
     ),
 ];
 
@@ -44,7 +51,7 @@ pub fn phone_operations() -> impl Iterator<Item = Value> {
 }
 
 pub(crate) fn is_operation(module: &str, method: &str) -> bool {
-    module == "callosum" && matches!(method, READ | WATCH)
+    module == "callosum" && matches!(method, READ | WATCH | NOTES)
 }
 
 pub enum ReadError {
@@ -57,6 +64,14 @@ pub enum ReadError {
 pub trait ComputerService: Send + Sync {
     async fn computer_read(&self) -> Result<Value, ReadError>;
     async fn computer_watch(&self) -> Result<StatusStream, ReadError>;
+    /// What is new in the update that waits for this part.
+    async fn computer_notes(&self, part: &str) -> Result<Value, ReadError>;
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotesParams<'a> {
+    part: &'a str,
 }
 
 /// `peer_bind`: what [`crate::restore_status::is_restore_peer_bind`] said about the caller's
@@ -96,32 +111,44 @@ async fn serve<F: Future<Output = bool>>(
             "this read requires a direct caller or eligible paired app",
         );
     }
-    if !params.as_object().is_some_and(|params| params.is_empty()) {
+    let part = if method == NOTES && params.is_object() {
+        match NotesParams::deserialize(params) {
+            Ok(params) => Some(params.part),
+            Err(_) => return error("bad_request", "the params of this read are {part}"),
+        }
+    } else if params.as_object().is_some_and(|params| params.is_empty()) {
+        None
+    } else {
         return error("bad_request", "this read takes empty object params");
-    }
+    };
     let Some(service) = service else {
         return refusal(ReadError::Service(ServiceError::NotReady));
     };
-    if method == READ {
-        return match service.computer_read().await {
-            Ok(computer) => HandlerOutcome::Response(status_bytes(&reply(computer))),
+    let answer = match (part, method) {
+        (Some(part), _) => Some((service.computer_notes(part).await, "notes")),
+        (None, READ) => Some((service.computer_read().await, "computer")),
+        _ => None,
+    };
+    if let Some((answer, member)) = answer {
+        return match answer {
+            Ok(answer) => HandlerOutcome::Response(status_bytes(&reply(member, answer))),
             Err(err) => refusal(err),
         };
     }
     let open = async {
         let computers = service.computer_watch().await?;
-        Ok(Box::pin(computers.map(reply)) as StatusStream)
+        Ok(Box::pin(computers.map(|computer| reply("computer", computer))) as StatusStream)
     };
     relay(open, refusal, emit, cancelled).await
 }
 
 /// The service's words stay as they are. What Connected Devices itself has to say about the
 /// computer goes beside them.
-fn reply(mut computer: Value) -> Value {
-    if let Some(computer) = computer.as_object_mut() {
-        computer.remove("op");
+fn reply(member: &str, mut answer: Value) -> Value {
+    if let Some(answer) = answer.as_object_mut() {
+        answer.remove("op");
     }
-    json!({"computer": computer})
+    json!({member: answer})
 }
 
 fn refusal(err: ReadError) -> HandlerOutcome {
