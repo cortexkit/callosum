@@ -111,6 +111,7 @@ fn app_and_voucher(fixture: &Fixture) -> (PublicKey, PublicKey) {
         phone: false,
         app: true,
         computer: false,
+        one_app: false,
     };
     assert!(fixture
         .store

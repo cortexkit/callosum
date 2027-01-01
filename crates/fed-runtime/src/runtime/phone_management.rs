@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 mod capabilities;
+mod computer_approval;
 mod introduction;
 mod leave;
 mod mutations;
@@ -24,6 +25,7 @@ pub(crate) const RENAME: &str = "callosum.phone_rename";
 pub(crate) const INTRODUCE: &str = "callosum.phone_introduce";
 pub(crate) const UNPAIR: &str = "callosum.phone_unpair";
 pub(crate) const LEAVE: &str = "callosum.phone_leave";
+pub(crate) use super::computer_approval::{DELIVER, READY};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Operation {
@@ -34,9 +36,9 @@ pub(crate) enum Operation {
 
 fn kind(name: &str) -> Option<Operation> {
     Some(match name {
-        READ => Operation::Query,
+        READ | READY => Operation::Query,
         WATCH => Operation::Watch,
-        RENAME | INTRODUCE | UNPAIR | LEAVE => Operation::Mutation,
+        RENAME | INTRODUCE | UNPAIR | LEAVE | DELIVER => Operation::Mutation,
         _ => return None,
     })
 }
@@ -104,6 +106,8 @@ pub(super) fn project_catalog(
             json!({"name": INTRODUCE, "kind": "mutation"}),
             json!({"name": UNPAIR, "kind": "mutation"}),
             json!({"name": LEAVE, "kind": "mutation"}),
+            json!({"name": DELIVER, "kind": "mutation"}),
+            json!({"name": READY, "kind": "query"}),
         ];
         if subscriptions {
             operations.push(json!({"name": WATCH, "kind": "query", "delivery": "watch"}));
@@ -179,6 +183,9 @@ impl PhoneManagement {
     }
 
     pub(crate) async fn serve(&self, name: &str, body: &[u8]) -> DispatchOutcome {
+        if name == READY {
+            return self.computer_approval_ready(body).await;
+        }
         if name != READ {
             return DispatchOutcome::NotExposed;
         }

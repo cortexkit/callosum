@@ -2899,6 +2899,7 @@ mod authority;
 mod away;
 
 mod catalog;
+pub(crate) mod computer_approval;
 pub(crate) mod declared_operations;
 pub(crate) mod federated;
 mod sharing;
@@ -2919,6 +2920,7 @@ pub(crate) use declared_operations::{DeclarationFence, DeclarationGrants, Sessio
 pub use sharing::SharingRegistry;
 
 mod compaction;
+pub mod companion;
 use compaction::*;
 
 mod cpair_dial;
@@ -3005,6 +3007,7 @@ use fed_core::{session::exchange_hello_announcing, transport::initiate};
 #[cfg(test)]
 use session_preparation::*;
 
+pub mod computer_add;
 mod device_reads;
 pub(crate) mod device_removed;
 mod subscriptions;

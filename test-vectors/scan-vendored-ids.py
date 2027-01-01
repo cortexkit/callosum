@@ -156,6 +156,89 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # which serves the device-token renewal and device name routes.
 VENDORED_FILES: dict[str, dict[str, str]] = {
     **{
+        f"test-vectors/computer-add-ops-v1/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated computer-add operation samples)",
+            "source_path": (
+                "crates/fed-runtime/src/runtime/computer_add/tests.rs"
+                if name in ("cases.json", "rows.json")
+                else f"test-vectors/computer-add-ops-v1/{name}"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "90c128570307f491ef16a83309da1babc335acbd67dd92ef55bbf726e6ecf8f2",
+            "SHA256SUMS": "94b9f0d6fb8b482c74a05bfaf3291e062d07f0f17a107069388f543296f233ea",
+            "cases.json": "8881ab8e50a208b82efbfb1d2a20705813ff4923c3d0e82af708affd920ddef0",
+            "rows.json": "5fba93eea32047a0800693a3a4b89c0d72d0104f9469416aaf979e232760c177",
+        }.items()
+    },
+    **{
+        f"test-vectors/add-computer-service-v1/{name}": {
+            "sha256": sha256,
+            "source_repo": (
+                "cortexkit-cloud@1dde61cc (approving-computer recording excerpts)"
+                if name.endswith(".json") else "callosum"
+            ),
+            "source_path": (
+                f"recording bundle: {name}" if name.endswith(".json")
+                else f"test-vectors/add-computer-service-v1/{name}"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "ead22da9d01b95a794edad145960a87ab6a8bcb6c94bed44c7c4b74ec746d7b5",
+            "SHA256SUMS": "f464a468ab84240abe1f7447e2c38b8e951247ab3002c526ba6e283ed7a43a81",
+            "rendezvous.json": "1538d8ff8f99241d714c2b40917970fa6565a258ce4031b133b8e8e1225466c8",
+            "whole-way.json": "3d400101789d4f54b8a232d6e7dc39dccca55b0b421534b9d2afb4f43bfbbc5e",
+        }.items()
+    },
+    **{
+        f"test-vectors/add-computer-v1/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated add-computer-v1 samples)",
+            "source_path": (
+                "crates/add-computer/src/exchange_samples_tests.rs"
+                if name == "cases.json"
+                else f"test-vectors/add-computer-v1/{name}"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "aaf467c9cac2f86d248553f549307f4a0a0b1561eafa493514322f02a5426be0",
+            "SHA256SUMS": "fe2f7187eee9668daa107511cd5dc6243bde572632c4cb00cd8470ddb51529be",
+            "cases.json": "8238790d17334473ff002e98561e13a5b83b657e37ecfb035d7141567d2032c3",
+        }.items()
+    },
+    **{
+        f"test-vectors/own-alfonso-v1/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated own-alfonso-v1 samples)",
+            "source_path": {
+                "companion.json": "crates/fed-runtime/src/runtime/companion.rs",
+                "devices.json": "crates/fed-runtime/src/devices_read.rs",
+                "pairing.json": "crates/fed-runtime/src/runtime/remote_pair/kept_yes_tests.rs",
+            }.get(name, f"test-vectors/own-alfonso-v1/{name}"),
+        }
+        for name, sha256 in {
+            "README.md": "593bcd876cafa374761791a5f1cffb1afe07900587f146d8451cb490c4e5b7e9",
+            "SHA256SUMS": "b7a5232376e26d57afb71b050ce479676593d0766905d9bb44e52c3adeb295b3",
+            "companion.json": "2fad87727dbcdfbb2bed03a894c9a55690f5c3f242ffb7dc15adeffa9a33e18d",
+            "devices.json": "9b3b1f2cee610c8ed16638348d2de3f3486320ba1d877618752d9cfbea1aca8e",
+            "pairing.json": "93509a2adf95c8eb563f8c8995feaaeeb55346372d89b14ee39c21b3bb13b13e",
+        }.items()
+    },
+    **{
+        f"test-vectors/computer-approval-v1/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (synthetic computer approval vectors)",
+            "source_path": f"test-vectors/computer-approval-v1/{name}",
+        }
+        for name, sha256 in {
+            "README.md": "74bf8875a0c72e949994f56331037671fb3a366cb784d7f634bfe3316fa9791f",
+            "SHA256SUMS": "fb650f9c9ffa54e500c9db914cacee9cfd421186b6dbf9035b58097664efd276",
+            "control.json": "e4cacbb2622f88b8fdd1fee4e9fba7de4a9ab75bce6d33f7dbe3be04d1ff0ca2",
+            "ops.json": "884cc455f31410b26e0721956f1a1d0d81626bd1007094d9b87d201427088944",
+        }.items()
+    },
+    **{
         f"test-vectors/computer-link-v1/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (synthetic computer-link-v1 signer sample)",
@@ -742,6 +825,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "wrong-session-03-stale.json": "bd26a8f49c57ab4c829512f077c5ebea93d8846745f588ee96e2e1d4a7567f2b",
             "wrong-session-04-matched.json": "ca66880bc3d45177fac0fc448bdf1ea5eeb924042c3bf5437deb5c9846ad9cfa",
         }.items()
+    },
+    "test-vectors/pairing-qr-open-refusals-v1/README.md": {
+        "sha256": "2fdaff1492fc2559e2262d635733a9aeff3854a94702c2ec85005ddda0ffaa6e",
+        "source_repo": "callosum (production-generated pairing-qr-open-refusals-v1 vectors)",
+        "source_path": "test-vectors/pairing-qr-open-refusals-v1/README.md",
+    },
+    "test-vectors/pairing-qr-open-refusals-v1/SHA256SUMS": {
+        "sha256": "a2369790fff92312e3fc26af3c8b13efe5454172efdc1bfae9bd4c63884cef69",
+        "source_repo": "callosum (production-generated pairing-qr-open-refusals-v1 vectors)",
+        "source_path": "test-vectors/pairing-qr-open-refusals-v1/SHA256SUMS",
+    },
+    "test-vectors/pairing-qr-open-refusals-v1/cases.json": {
+        "sha256": "d8e2910c566b54e635940bd17824abda72d8fafa6e76a10aace9ef2e38fb09e5",
+        "source_repo": "callosum (production-generated pairing-qr-open-refusals-v1 vectors)",
+        "source_path": "test-vectors/pairing-qr-open-refusals-v1/cases.json",
     },
     "test-vectors/pairing-qr-ops-v1/README.md": {
         "sha256": "0e4f13b6a494696e1abbe9eadb315c5d4d8f68536080d37bad1d3d29de0671a5",

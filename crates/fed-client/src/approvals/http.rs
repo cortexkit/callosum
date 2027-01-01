@@ -519,13 +519,20 @@ impl Http {
 }
 
 pub(super) async fn read_json(response: &mut reqwest::Response) -> Result<Value, ApprovalError> {
+    read_bounded_json(response, MAX_REPLY_BYTES).await
+}
+
+pub(super) async fn read_bounded_json(
+    response: &mut reqwest::Response,
+    limit: usize,
+) -> Result<Value, ApprovalError> {
     let mut raw = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|_| ApprovalError::Transport)?
     {
-        if chunk.len() > MAX_REPLY_BYTES - raw.len() {
+        if chunk.len() > limit - raw.len() {
             return Err(ApprovalError::InvalidReply);
         }
         raw.extend_from_slice(&chunk);

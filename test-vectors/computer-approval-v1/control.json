@@ -1,0 +1,26 @@
+{
+  "account_signing_key": {
+    "key_id": "f157170f80416506",
+    "ed25519_pubkey_hex": "3ca7bf6ed35a7419e65565313c890a77fb1b345ee2e4e08db3925eb57c175ceb"
+  },
+  "frames": [
+    {
+      "name": "A computer was allowed",
+      "frame": "{\"type\":\"signed\",\"key_id\":\"f157170f80416506\",\"payload\":{\"type\":\"computer_added\",\"notice_id\":\"01MB6QCNA6ZRCKT20RTFVAFXD6\",\"add\":{\"account\":\"01K00000000000000000000013\",\"approved_at_ms\":\"1798743414085\",\"approved_by\":{\"device_id\":\"3f25647d842ccbbf9c4268dd6ecfa77e613af78bf00eee99af300fca1be0c548\",\"name\":\"Test approver\"},\"device_id\":\"b1d15b513029951e811115ffe62a614706554fb610b8295e889bc3bebdf4370e\",\"name\":\"Juniper studio\",\"network\":\"same\",\"platform\":\"macos\",\"request_id\":\"01MB6QCN9D4VMZDV001MA0JXH9\",\"state\":\"ready\",\"works_at_ms\":\"1798743414085\"},\"server_seq\":\"1\"},\"sig_hex\":\"eb4fd86eb368f2c56d58063802a36149889cd2afe55c32d28449fb4bb899700c49dd6af57282912dd3a35fddbb18985e7b0e36099daae8488d603e682f9ef208\"}",
+      "acknowledgement": {
+        "type": "computer_added_ack",
+        "seq": "3",
+        "notice_id": "01MB6QCNA6ZRCKT20RTFVAFXD6"
+      }
+    },
+    {
+      "name": "The permission was taken back",
+      "frame": "{\"type\":\"signed\",\"key_id\":\"f157170f80416506\",\"payload\":{\"type\":\"computer_added\",\"notice_id\":\"01MB6QCNA6ZRCKT20RTFVAFXD7\",\"add\":{\"account\":\"01K00000000000000000000013\",\"approved_at_ms\":\"1798743414085\",\"approved_by\":{\"device_id\":\"3f25647d842ccbbf9c4268dd6ecfa77e613af78bf00eee99af300fca1be0c548\",\"name\":\"Test approver\"},\"device_id\":\"b1d15b513029951e811115ffe62a614706554fb610b8295e889bc3bebdf4370e\",\"name\":\"Juniper studio\",\"network\":\"same\",\"platform\":\"macos\",\"request_id\":\"01MB6QCN9D4VMZDV001MA0JXH9\",\"state\":\"cancelled\",\"works_at_ms\":\"1798743414085\"},\"server_seq\":\"1000001\"},\"sig_hex\":\"93d4c69a4259a264a265886a2f5b763b12d0dfd856783812e68290de98f74d616ec516cf11566ba24223df2e9ec95b2cc4d144789a8fe574970bb567d5c1650a\"}",
+      "acknowledgement": {
+        "type": "computer_added_ack",
+        "seq": "4",
+        "notice_id": "01MB6QCNA6ZRCKT20RTFVAFXD7"
+      }
+    }
+  ]
+}

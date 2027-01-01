@@ -154,8 +154,26 @@ fn help_at_every_command_level_without_a_store() {
         ),
         ("devices removal-cancel", &["<removal>", "--store"]),
         (
+            "computer-add",
+            &["open|confirm|decline|read|take-back", "standard input"],
+        ),
+        (
+            "computer-add open",
+            &["standard input", "Never put the code on the command line"],
+        ),
+        (
             "join status",
-            &["[--with-waiting-date]", "activate_after_ms"],
+            &["--with-waiting-date", "activate_after_ms", "--with-new"],
+        ),
+        ("join new-start", &["standard input", "first message"]),
+        ("join new-code", &["four-digit finder", "private"]),
+        ("join new-message", &["first answer", "valid"]),
+        ("join new-approval", &["approval", "receipt"]),
+        ("join new-accept", &["accept", "waiting period"]),
+        ("join new-stop", &["ended", "account service"]),
+        (
+            "join leave",
+            &["Verify it's you", "run the same command again"],
         ),
         (
             "enroll",

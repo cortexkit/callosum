@@ -1,0 +1,964 @@
+[
+  {
+    "name": "Take and get message zero",
+    "request": {
+      "path": "/v1/device/adds/take",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODQ5NiIsInRva2VuX2lkIjoiMDFNQjZNU0ZLSFpDRU43UTg4UEVSMVA2U0EiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNTk3ZDY0YjFiMWU3MmRhNTU1MDNkMzM0MDJiYWYxNjkyY2Y3OTQ5NzNlOWM3MTVhMzkwM2VhNzY1ZTg5OTY2YyJ9.0gYy9qNox2YRUL6e8KjDKJWLnw_-MKVya2CNRrANlwo",
+        "content-type": "application/json"
+      },
+      "body": "{\"find\":\"8154\"}"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"request_id\":\"01MB6MSFM00SK0MGVFY3495WM4\",\"m0\":\"TTA\",\"expires_at_ms\":\"1798741288516\"}"
+    }
+  },
+  {
+    "name": "Take retry from the same device",
+    "request": {
+      "path": "/v1/device/adds/take",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODQ5NiIsInRva2VuX2lkIjoiMDFNQjZNU0ZLSFpDRU43UTg4UEVSMVA2U0EiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNTk3ZDY0YjFiMWU3MmRhNTU1MDNkMzM0MDJiYWYxNjkyY2Y3OTQ5NzNlOWM3MTVhMzkwM2VhNzY1ZTg5OTY2YyJ9.0gYy9qNox2YRUL6e8KjDKJWLnw_-MKVya2CNRrANlwo",
+        "content-type": "application/json"
+      },
+      "body": "{\"find\":\"8154\"}"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"request_id\":\"01MB6MSFM00SK0MGVFY3495WM4\",\"m0\":\"TTA\",\"expires_at_ms\":\"1798741288516\"}"
+    }
+  },
+  {
+    "name": "Take from another device",
+    "request": {
+      "path": "/v1/device/adds/take",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODUxMCIsInRva2VuX2lkIjoiMDFNQjZNU0ZLWVI5UDFBRjlUNUI3TkVYNTkiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiMDlmN2Y3Y2Y1NjhkMjBhMWViNjZkYjgyNTI3MmEyOWViYzQzN2NjZTI2NjQ2YjI3NjI1MGI4MGU2M2M4ZGM2ZCJ9.asb52yZ7UDAtL4IlNWlGv96afEEBdEqOqQdPtl8sH-U",
+        "content-type": "application/json"
+      },
+      "body": "{\"find\":\"8154\"}"
+    },
+    "reply": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"add_not_found\"}"
+    }
+  },
+  {
+    "name": "Approver sends message one",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFM00SK0MGVFY3495WM4/messages",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODQ5NiIsInRva2VuX2lkIjoiMDFNQjZNU0ZLSFpDRU43UTg4UEVSMVA2U0EiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNTk3ZDY0YjFiMWU3MmRhNTU1MDNkMzM0MDJiYWYxNjkyY2Y3OTQ5NzNlOWM3MTVhMzkwM2VhNzY1ZTg5OTY2YyJ9.0gYy9qNox2YRUL6e8KjDKJWLnw_-MKVya2CNRrANlwo",
+        "content-type": "application/json"
+      },
+      "body": "{\"n\":1,\"body\":\"TTE\"}"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"n\":1}"
+    }
+  },
+  {
+    "name": "Approver reads message two and network",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFM00SK0MGVFY3495WM4?after=0&wait_s=2",
+      "method": "GET",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODQ5NiIsInRva2VuX2lkIjoiMDFNQjZNU0ZLSFpDRU43UTg4UEVSMVA2U0EiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNTk3ZDY0YjFiMWU3MmRhNTU1MDNkMzM0MDJiYWYxNjkyY2Y3OTQ5NzNlOWM3MTVhMzkwM2VhNzY1ZTg5OTY2YyJ9.0gYy9qNox2YRUL6e8KjDKJWLnw_-MKVya2CNRrANlwo"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"request_id\":\"01MB6MSFM00SK0MGVFY3495WM4\",\"state\":\"taken\",\"expires_at_ms\":\"1798741288516\",\"messages\":[{\"n\":2,\"body\":\"TTI\"}],\"network\":{\"kind\":\"same\"}}"
+    }
+  },
+  {
+    "name": "Another device cannot read the exchange",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFM00SK0MGVFY3495WM4",
+      "method": "GET",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODUxMCIsInRva2VuX2lkIjoiMDFNQjZNU0ZLWVI5UDFBRjlUNUI3TkVYNTkiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiMDlmN2Y3Y2Y1NjhkMjBhMWViNjZkYjgyNTI3MmEyOWViYzQzN2NjZTI2NjQ2YjI3NjI1MGI4MGU2M2M4ZGM2ZCJ9.asb52yZ7UDAtL4IlNWlGv96afEEBdEqOqQdPtl8sH-U"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"add_not_found\"}"
+    }
+  },
+  {
+    "name": "Digits no longer recover message zero after one",
+    "request": {
+      "path": "/v1/device/adds/take",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODQ5NiIsInRva2VuX2lkIjoiMDFNQjZNU0ZLSFpDRU43UTg4UEVSMVA2U0EiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNTk3ZDY0YjFiMWU3MmRhNTU1MDNkMzM0MDJiYWYxNjkyY2Y3OTQ5NzNlOWM3MTVhMzkwM2VhNzY1ZTg5OTY2YyJ9.0gYy9qNox2YRUL6e8KjDKJWLnw_-MKVya2CNRrANlwo",
+        "content-type": "application/json"
+      },
+      "body": "{\"find\":\"8154\"}"
+    },
+    "reply": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"add_not_found\"}"
+    }
+  },
+  {
+    "name": "Challenge tied to message zero",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFM00SK0MGVFY3495WM4/challenge",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODQ5NiIsInRva2VuX2lkIjoiMDFNQjZNU0ZLSFpDRU43UTg4UEVSMVA2U0EiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNTk3ZDY0YjFiMWU3MmRhNTU1MDNkMzM0MDJiYWYxNjkyY2Y3OTQ5NzNlOWM3MTVhMzkwM2VhNzY1ZTg5OTY2YyJ9.0gYy9qNox2YRUL6e8KjDKJWLnw_-MKVya2CNRrANlwo",
+        "content-type": "application/json"
+      },
+      "body": "{\"action\":\"approve\",\"network\":\"same\",\"x25519_pubkey_hex\":\"b1d15b513029951e811115ffe62a614706554fb610b8295e889bc3bebdf4370e\",\"ed25519_pubkey_hex\":\"0d7550754e0800a5d237eef5826035766b9b3e5a15868a940ab289958788e3b0\",\"machine_ed25519_pubkey_hex\":\"ab7260f20edab8208990343f0b9954b20b42b0bd81c8256bebab0c70d41750cc\",\"platform\":\"macos\",\"name\":\"Juniper studio\"}"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"challenge_id\":\"00000000000000000000000001\",\"account\":\"01K00000000000000000000001\",\"request_id\":\"01MB6MSFM00SK0MGVFY3495WM4\",\"action\":\"approve\",\"name\":\"Juniper studio\",\"platform\":\"macos\",\"network\":\"same\",\"m0_sha256\":\"d3b51b8a86a1937eba493d5845ce65e7a4423a0baf6804c969839acc63369959\",\"expires_at_ms\":\"1798740988577\",\"wait_ms\":\"0\",\"nonce\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"lifecycle_generation\":\"1\",\"target_approval_fingerprint\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"approver_device_id\":\"597d64b1b1e72da55503d33402baf1692cf794973e9c715a3903ea765e89966c\",\"approver_generation\":\"1\",\"actor_key_id\":\"-\",\"transcript\":\"fake authority transcript\"}"
+    }
+  },
+  {
+    "name": "Approval before message four",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFM00SK0MGVFY3495WM4/approve",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODQ5NiIsInRva2VuX2lkIjoiMDFNQjZNU0ZLSFpDRU43UTg4UEVSMVA2U0EiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNTk3ZDY0YjFiMWU3MmRhNTU1MDNkMzM0MDJiYWYxNjkyY2Y3OTQ5NzNlOWM3MTVhMzkwM2VhNzY1ZTg5OTY2YyJ9.0gYy9qNox2YRUL6e8KjDKJWLnw_-MKVya2CNRrANlwo",
+        "content-type": "application/json"
+      },
+      "body": "{\"challenge_id\":\"00000000000000000000000001\",\"signature\":\"12121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212\"}"
+    },
+    "reply": {
+      "status": 409,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"add_conflict\"}"
+    }
+  },
+  {
+    "name": "Different bytes for three",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFM00SK0MGVFY3495WM4/messages",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODQ5NiIsInRva2VuX2lkIjoiMDFNQjZNU0ZLSFpDRU43UTg4UEVSMVA2U0EiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNTk3ZDY0YjFiMWU3MmRhNTU1MDNkMzM0MDJiYWYxNjkyY2Y3OTQ5NzNlOWM3MTVhMzkwM2VhNzY1ZTg5OTY2YyJ9.0gYy9qNox2YRUL6e8KjDKJWLnw_-MKVya2CNRrANlwo",
+        "content-type": "application/json"
+      },
+      "body": "{\"n\":3,\"body\":\"QQ\"}"
+    },
+    "reply": {
+      "status": 409,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"add_conflict\"}"
+    }
+  },
+  {
+    "name": "Lost desk update after approval",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFM00SK0MGVFY3495WM4/approve",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODQ5NiIsInRva2VuX2lkIjoiMDFNQjZNU0ZLSFpDRU43UTg4UEVSMVA2U0EiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNTk3ZDY0YjFiMWU3MmRhNTU1MDNkMzM0MDJiYWYxNjkyY2Y3OTQ5NzNlOWM3MTVhMzkwM2VhNzY1ZTg5OTY2YyJ9.0gYy9qNox2YRUL6e8KjDKJWLnw_-MKVya2CNRrANlwo",
+        "content-type": "application/json"
+      },
+      "body": "{\"challenge_id\":\"00000000000000000000000001\",\"signature\":\"12121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212\"}"
+    },
+    "reply": {
+      "status": 503,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json",
+        "retry-after": "5"
+      },
+      "body": "{\"error\":\"approval_unavailable\",\"retry_after_s\":5}"
+    }
+  },
+  {
+    "name": "Retry repairs the desk",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFM00SK0MGVFY3495WM4/approve",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODQ5NiIsInRva2VuX2lkIjoiMDFNQjZNU0ZLSFpDRU43UTg4UEVSMVA2U0EiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNTk3ZDY0YjFiMWU3MmRhNTU1MDNkMzM0MDJiYWYxNjkyY2Y3OTQ5NzNlOWM3MTVhMzkwM2VhNzY1ZTg5OTY2YyJ9.0gYy9qNox2YRUL6e8KjDKJWLnw_-MKVya2CNRrANlwo",
+        "content-type": "application/json"
+      },
+      "body": "{\"challenge_id\":\"00000000000000000000000001\",\"signature\":\"12121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212\"}"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"add\":{\"request_id\":\"01MB6MSFM00SK0MGVFY3495WM4\",\"account\":\"01K00000000000000000000001\",\"device_id\":\"b1d15b513029951e811115ffe62a614706554fb610b8295e889bc3bebdf4370e\",\"name\":\"Juniper studio\",\"platform\":\"macos\",\"network\":\"same\",\"state\":\"ready\",\"approved_at_ms\":\"1798740688598\",\"works_at_ms\":\"1798740688598\",\"approved_by\":{\"device_id\":\"597d64b1b1e72da55503d33402baf1692cf794973e9c715a3903ea765e89966c\",\"name\":\"Test approver\"}}}"
+    }
+  },
+  {
+    "name": "List the account adds",
+    "request": {
+      "path": "/v1/device/adds",
+      "method": "GET",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODUxMCIsInRva2VuX2lkIjoiMDFNQjZNU0ZLWVI5UDFBRjlUNUI3TkVYNTkiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiMDlmN2Y3Y2Y1NjhkMjBhMWViNjZkYjgyNTI3MmEyOWViYzQzN2NjZTI2NjQ2YjI3NjI1MGI4MGU2M2M4ZGM2ZCJ9.asb52yZ7UDAtL4IlNWlGv96afEEBdEqOqQdPtl8sH-U"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"adds\":[{\"request_id\":\"01MB6MSFM00SK0MGVFY3495WM4\",\"account\":\"01K00000000000000000000001\",\"device_id\":\"b1d15b513029951e811115ffe62a614706554fb610b8295e889bc3bebdf4370e\",\"name\":\"Juniper studio\",\"platform\":\"macos\",\"network\":\"same\",\"state\":\"ready\",\"approved_at_ms\":\"1798740688598\",\"works_at_ms\":\"1798740688598\",\"approved_by\":{\"device_id\":\"597d64b1b1e72da55503d33402baf1692cf794973e9c715a3903ea765e89966c\",\"name\":\"Test approver\"}}]}"
+    }
+  },
+  {
+    "name": "Cannot list adds when switched off",
+    "request": {
+      "path": "/v1/device/adds",
+      "method": "GET",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODUxMCIsInRva2VuX2lkIjoiMDFNQjZNU0ZLWVI5UDFBRjlUNUI3TkVYNTkiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiMDlmN2Y3Y2Y1NjhkMjBhMWViNjZkYjgyNTI3MmEyOWViYzQzN2NjZTI2NjQ2YjI3NjI1MGI4MGU2M2M4ZGM2ZCJ9.asb52yZ7UDAtL4IlNWlGv96afEEBdEqOqQdPtl8sH-U"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}"
+    }
+  },
+  {
+    "name": "Cancel with another device’s challenge",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFM00SK0MGVFY3495WM4/cancel",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODQ5NiIsInRva2VuX2lkIjoiMDFNQjZNU0ZLSFpDRU43UTg4UEVSMVA2U0EiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNTk3ZDY0YjFiMWU3MmRhNTU1MDNkMzM0MDJiYWYxNjkyY2Y3OTQ5NzNlOWM3MTVhMzkwM2VhNzY1ZTg5OTY2YyJ9.0gYy9qNox2YRUL6e8KjDKJWLnw_-MKVya2CNRrANlwo",
+        "content-type": "application/json"
+      },
+      "body": "{\"challenge_id\":\"00000000000000000000000002\",\"signature\":\"12121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212\"}"
+    },
+    "reply": {
+      "status": 409,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"challenge_expired\"}"
+    }
+  },
+  {
+    "name": "Cancel the approval",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFM00SK0MGVFY3495WM4/cancel",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODUxMCIsInRva2VuX2lkIjoiMDFNQjZNU0ZLWVI5UDFBRjlUNUI3TkVYNTkiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiMDlmN2Y3Y2Y1NjhkMjBhMWViNjZkYjgyNTI3MmEyOWViYzQzN2NjZTI2NjQ2YjI3NjI1MGI4MGU2M2M4ZGM2ZCJ9.asb52yZ7UDAtL4IlNWlGv96afEEBdEqOqQdPtl8sH-U",
+        "content-type": "application/json"
+      },
+      "body": "{\"challenge_id\":\"00000000000000000000000002\",\"signature\":\"12121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212\"}"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"add\":{\"request_id\":\"01MB6MSFM00SK0MGVFY3495WM4\",\"account\":\"01K00000000000000000000001\",\"device_id\":\"b1d15b513029951e811115ffe62a614706554fb610b8295e889bc3bebdf4370e\",\"name\":\"Juniper studio\",\"platform\":\"macos\",\"network\":\"same\",\"state\":\"cancelled\",\"approved_at_ms\":\"1798740688598\",\"works_at_ms\":\"1798740688598\",\"approved_by\":{\"device_id\":\"597d64b1b1e72da55503d33402baf1692cf794973e9c715a3903ea765e89966c\",\"name\":\"Test approver\"}}}"
+    }
+  },
+  {
+    "name": "Original approval replay after desk purge",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFM00SK0MGVFY3495WM4/approve",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODQ5NiIsInRva2VuX2lkIjoiMDFNQjZNU0ZLSFpDRU43UTg4UEVSMVA2U0EiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNTk3ZDY0YjFiMWU3MmRhNTU1MDNkMzM0MDJiYWYxNjkyY2Y3OTQ5NzNlOWM3MTVhMzkwM2VhNzY1ZTg5OTY2YyJ9.0gYy9qNox2YRUL6e8KjDKJWLnw_-MKVya2CNRrANlwo",
+        "content-type": "application/json"
+      },
+      "body": "{\"challenge_id\":\"00000000000000000000000001\",\"signature\":\"12121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212\"}"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"add\":{\"request_id\":\"01MB6MSFM00SK0MGVFY3495WM4\",\"account\":\"01K00000000000000000000001\",\"device_id\":\"b1d15b513029951e811115ffe62a614706554fb610b8295e889bc3bebdf4370e\",\"name\":\"Juniper studio\",\"platform\":\"macos\",\"network\":\"same\",\"state\":\"ready\",\"approved_at_ms\":\"1798740688598\",\"works_at_ms\":\"1798740688598\",\"approved_by\":{\"device_id\":\"597d64b1b1e72da55503d33402baf1692cf794973e9c715a3903ea765e89966c\",\"name\":\"Test approver\"}}}"
+    }
+  },
+  {
+    "name": "same IPv4",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFS2V3AT61S9QHPY3ZWW?after=0",
+      "method": "GET",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDMiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODY3MiIsInRva2VuX2lkIjoiMDFNQjZNU0ZTMThXVEpKNzkyMzBRU0VLWU0iLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNDFhY2M0ZDQxM2UxMjUyMjY2ODkyZjliZWY0ZjQ0YzYwM2IzMTkyMDQ1ZGIyMjU5ZTUxYmVlMWZkNjkyZDA1ZCJ9.Nbwn7h9hr_amJ2evR236zK3kxuo_ncVV5ePIAybh-ZY"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"request_id\":\"01MB6MSFS2V3AT61S9QHPY3ZWW\",\"state\":\"taken\",\"expires_at_ms\":\"1798741288677\",\"messages\":[{\"n\":2,\"body\":\"TTI\"}],\"network\":{\"kind\":\"same\"}}"
+    }
+  },
+  {
+    "name": "same IPv6 prefix",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFTYD82D0SQ3FXW92393?after=0",
+      "method": "GET",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDQiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODczMSIsInRva2VuX2lkIjoiMDFNQjZNU0ZUWFFZMVFBWkhIU1E3SERaR1AiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiMjUxZTZmYWNlZWYwY2Y1OWViMTQxOGY4MjlmNjVkMmU5YjZjN2U3ZWQ2OTM4NWFhOGJmYjExM2E0ZGE4N2U3NSJ9.llcwe1mSNXsnAUtc9al2TMW8yiLL_ykiyz-17zsDlvc"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"request_id\":\"01MB6MSFTYD82D0SQ3FXW92393\",\"state\":\"taken\",\"expires_at_ms\":\"1798741288737\",\"messages\":[{\"n\":2,\"body\":\"TTI\"}],\"network\":{\"kind\":\"same\"}}"
+    }
+  },
+  {
+    "name": "only the second IP family matches",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFWFM22M7VKKSZ232C02?after=0",
+      "method": "GET",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDUiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODc4MSIsInRva2VuX2lkIjoiMDFNQjZNU0ZXRUI5RTdKQk5QRDBCRUdXQVgiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiODNiMzZlNTNkMjIxOGRjNjU2MGY4MGZkMGUzODMyZmUzNjdhZWQzNzNhOTQ0ZmQ4ODEzMmYyYjIwMDhkZWE0ZiJ9.hn7fGgDRw7Yy0yuEmRKqIDFerVWQgu2mtLD7hXTH8NQ"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"request_id\":\"01MB6MSFWFM22M7VKKSZ232C02\",\"state\":\"taken\",\"expires_at_ms\":\"1798741288787\",\"messages\":[{\"n\":2,\"body\":\"TTI\"}],\"network\":{\"kind\":\"same\"}}"
+    }
+  },
+  {
+    "name": "different networks",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFY9JNH1NF8KY3PS877R?after=0",
+      "method": "GET",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDYiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODgzNCIsInRva2VuX2lkIjoiMDFNQjZNU0ZZN0hCU1Y2UERZRTNNNE1YNTYiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZWE3ZWRlZDEwMjk0ZTRkNGY0ZDY2MzhiNTRiNzM2OTc5YTY5MjYwNTViZjk3NTNhMDRhODg4Y2U1Mjc4ZDQ3NCJ9.e9m_81Cg1uttbHUjtIfciMoLaLt4dBBxMHF6-XbTvWY"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"request_id\":\"01MB6MSFY9JNH1NF8KY3PS877R\",\"state\":\"taken\",\"expires_at_ms\":\"1798741288845\",\"messages\":[{\"n\":2,\"body\":\"TTI\"}],\"network\":{\"kind\":\"other\",\"city\":\"Pine Lake\",\"country\":\"CA\"}}"
+    }
+  },
+  {
+    "name": "Server disagrees with same network",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFY9JNH1NF8KY3PS877R/challenge",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDYiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODgzNCIsInRva2VuX2lkIjoiMDFNQjZNU0ZZN0hCU1Y2UERZRTNNNE1YNTYiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZWE3ZWRlZDEwMjk0ZTRkNGY0ZDY2MzhiNTRiNzM2OTc5YTY5MjYwNTViZjk3NTNhMDRhODg4Y2U1Mjc4ZDQ3NCJ9.e9m_81Cg1uttbHUjtIfciMoLaLt4dBBxMHF6-XbTvWY",
+        "content-type": "application/json"
+      },
+      "body": "{\"action\":\"approve\",\"network\":\"same\",\"x25519_pubkey_hex\":\"b1d15b513029951e811115ffe62a614706554fb610b8295e889bc3bebdf4370e\",\"ed25519_pubkey_hex\":\"0d7550754e0800a5d237eef5826035766b9b3e5a15868a940ab289958788e3b0\",\"machine_ed25519_pubkey_hex\":\"ab7260f20edab8208990343f0b9954b20b42b0bd81c8256bebab0c70d41750cc\",\"platform\":\"macos\",\"name\":\"Juniper studio\"}"
+    },
+    "reply": {
+      "status": 409,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"network_differs\"}"
+    }
+  },
+  {
+    "name": "Allow the approver’s local proof",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFY9JNH1NF8KY3PS877R/challenge",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDYiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODgzNCIsInRva2VuX2lkIjoiMDFNQjZNU0ZZN0hCU1Y2UERZRTNNNE1YNTYiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZWE3ZWRlZDEwMjk0ZTRkNGY0ZDY2MzhiNTRiNzM2OTc5YTY5MjYwNTViZjk3NTNhMDRhODg4Y2U1Mjc4ZDQ3NCJ9.e9m_81Cg1uttbHUjtIfciMoLaLt4dBBxMHF6-XbTvWY",
+        "content-type": "application/json"
+      },
+      "body": "{\"action\":\"approve\",\"network\":\"same_proved\",\"x25519_pubkey_hex\":\"b1d15b513029951e811115ffe62a614706554fb610b8295e889bc3bebdf4370e\",\"ed25519_pubkey_hex\":\"0d7550754e0800a5d237eef5826035766b9b3e5a15868a940ab289958788e3b0\",\"machine_ed25519_pubkey_hex\":\"ab7260f20edab8208990343f0b9954b20b42b0bd81c8256bebab0c70d41750cc\",\"platform\":\"macos\",\"name\":\"Juniper studio\"}"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"challenge_id\":\"00000000000000000000000003\",\"account\":\"01K00000000000000000000006\",\"request_id\":\"01MB6MSFY9JNH1NF8KY3PS877R\",\"action\":\"approve\",\"name\":\"Juniper studio\",\"platform\":\"macos\",\"network\":\"same_proved\",\"m0_sha256\":\"d3b51b8a86a1937eba493d5845ce65e7a4423a0baf6804c969839acc63369959\",\"expires_at_ms\":\"1798740988866\",\"wait_ms\":\"0\",\"nonce\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"lifecycle_generation\":\"1\",\"target_approval_fingerprint\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"approver_device_id\":\"ea7eded10294e4d4f4d6638b54b736979a6926055bf9753a04a888ce5278d474\",\"approver_generation\":\"1\",\"actor_key_id\":\"-\",\"transcript\":\"fake authority transcript\"}"
+    }
+  },
+  {
+    "name": "Challenge for another network",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFY9JNH1NF8KY3PS877R/challenge",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDYiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODgzNCIsInRva2VuX2lkIjoiMDFNQjZNU0ZZN0hCU1Y2UERZRTNNNE1YNTYiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZWE3ZWRlZDEwMjk0ZTRkNGY0ZDY2MzhiNTRiNzM2OTc5YTY5MjYwNTViZjk3NTNhMDRhODg4Y2U1Mjc4ZDQ3NCJ9.e9m_81Cg1uttbHUjtIfciMoLaLt4dBBxMHF6-XbTvWY",
+        "content-type": "application/json"
+      },
+      "body": "{\"action\":\"approve\",\"network\":\"other\",\"x25519_pubkey_hex\":\"b1d15b513029951e811115ffe62a614706554fb610b8295e889bc3bebdf4370e\",\"ed25519_pubkey_hex\":\"0d7550754e0800a5d237eef5826035766b9b3e5a15868a940ab289958788e3b0\",\"machine_ed25519_pubkey_hex\":\"ab7260f20edab8208990343f0b9954b20b42b0bd81c8256bebab0c70d41750cc\",\"platform\":\"macos\",\"name\":\"Juniper studio\"}"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"challenge_id\":\"00000000000000000000000004\",\"account\":\"01K00000000000000000000006\",\"request_id\":\"01MB6MSFY9JNH1NF8KY3PS877R\",\"action\":\"approve\",\"name\":\"Juniper studio\",\"platform\":\"macos\",\"network\":\"other\",\"m0_sha256\":\"d3b51b8a86a1937eba493d5845ce65e7a4423a0baf6804c969839acc63369959\",\"expires_at_ms\":\"1798740988870\",\"wait_ms\":\"600000\",\"nonce\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"lifecycle_generation\":\"1\",\"target_approval_fingerprint\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"approver_device_id\":\"ea7eded10294e4d4f4d6638b54b736979a6926055bf9753a04a888ce5278d474\",\"approver_generation\":\"1\",\"actor_key_id\":\"-\",\"transcript\":\"fake authority transcript\"}"
+    }
+  },
+  {
+    "name": "Approve with a wait",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSFY9JNH1NF8KY3PS877R/approve",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDYiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODgzNCIsInRva2VuX2lkIjoiMDFNQjZNU0ZZN0hCU1Y2UERZRTNNNE1YNTYiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZWE3ZWRlZDEwMjk0ZTRkNGY0ZDY2MzhiNTRiNzM2OTc5YTY5MjYwNTViZjk3NTNhMDRhODg4Y2U1Mjc4ZDQ3NCJ9.e9m_81Cg1uttbHUjtIfciMoLaLt4dBBxMHF6-XbTvWY",
+        "content-type": "application/json"
+      },
+      "body": "{\"challenge_id\":\"00000000000000000000000004\",\"signature\":\"12121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212\"}"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"add\":{\"request_id\":\"01MB6MSFY9JNH1NF8KY3PS877R\",\"account\":\"01K00000000000000000000006\",\"device_id\":\"b1d15b513029951e811115ffe62a614706554fb610b8295e889bc3bebdf4370e\",\"name\":\"Juniper studio\",\"platform\":\"macos\",\"network\":\"other\",\"state\":\"waiting\",\"approved_at_ms\":\"1798740688880\",\"works_at_ms\":\"1798741288880\",\"approved_by\":{\"device_id\":\"ea7eded10294e4d4f4d6638b54b736979a6926055bf9753a04a888ce5278d474\",\"name\":\"Test approver\"}}}"
+    }
+  },
+  {
+    "name": "First approval after the desk expired",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSG1S1VY0JY030KAV631E/approve",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDciLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODkzOCIsInRva2VuX2lkIjoiMDFNQjZNU0cxR0RQMktEN1hWN1gwM1NKOVMiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiMWFiZjc3NDVhZTVjMGRjZTIxZGM1OWY2ODk5NzA5M2M0MTBmMWQ1NWRiY2ZmNzNiYTEyOTQ3OTQzZmJmM2U3YyJ9.N1qGFkjOqmOut5INvhlriLbJIsMlIP_K5o5H8mR5BAs",
+        "content-type": "application/json"
+      },
+      "body": "{\"challenge_id\":\"00000000000000000000000005\",\"signature\":\"12121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212\"}"
+    },
+    "reply": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"add_not_found\"}"
+    }
+  },
+  {
+    "name": "Approver declines",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSG430SYWNGBYDHH342GH/decline",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDciLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODkzOCIsInRva2VuX2lkIjoiMDFNQjZNU0cxR0RQMktEN1hWN1gwM1NKOVMiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiMWFiZjc3NDVhZTVjMGRjZTIxZGM1OWY2ODk5NzA5M2M0MTBmMWQ1NWRiY2ZmNzNiYTEyOTQ3OTQzZmJmM2U3YyJ9.N1qGFkjOqmOut5INvhlriLbJIsMlIP_K5o5H8mR5BAs"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 204,
+      "headers": {
+        "cache-control": "no-store"
+      },
+      "body": ""
+    }
+  },
+  {
+    "name": "Cannot decline an expired request",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSG1S1VY0JY030KAV631E/decline",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDciLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4ODkzOCIsInRva2VuX2lkIjoiMDFNQjZNU0cxR0RQMktEN1hWN1gwM1NKOVMiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiMWFiZjc3NDVhZTVjMGRjZTIxZGM1OWY2ODk5NzA5M2M0MTBmMWQ1NWRiY2ZmNzNiYTEyOTQ3OTQzZmJmM2U3YyJ9.N1qGFkjOqmOut5INvhlriLbJIsMlIP_K5o5H8mR5BAs"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"add_not_found\"}"
+    }
+  },
+  {
+    "name": "Take refused: enroll_limit",
+    "request": {
+      "path": "/v1/device/adds/take",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDgiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4OTIxMyIsInRva2VuX2lkIjoiMDFNQjZNU0c5WUFRMUZLUVpHU1ZFV1haQ00iLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZTA0YTI4OTE0MzliYmJjMTJmZjBkOWNmY2MwMjY5Mzk3ZGEwOTJkYTBlN2NjZmQ5NjAwNGIwZDA1MmIxNzMyZiJ9.u2kQX2WBUYuqQVmz67hbWdLOT7K1rkE0kW5HpYorccQ",
+        "content-type": "application/json"
+      },
+      "body": "{\"find\":\"4507\"}"
+    },
+    "reply": {
+      "status": 409,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"enroll_limit\"}"
+    }
+  },
+  {
+    "name": "Take refused: key_limit",
+    "request": {
+      "path": "/v1/device/adds/take",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDgiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4OTIxMyIsInRva2VuX2lkIjoiMDFNQjZNU0c5WUFRMUZLUVpHU1ZFV1haQ00iLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZTA0YTI4OTE0MzliYmJjMTJmZjBkOWNmY2MwMjY5Mzk3ZGEwOTJkYTBlN2NjZmQ5NjAwNGIwZDA1MmIxNzMyZiJ9.u2kQX2WBUYuqQVmz67hbWdLOT7K1rkE0kW5HpYorccQ",
+        "content-type": "application/json"
+      },
+      "body": "{\"find\":\"4507\"}"
+    },
+    "reply": {
+      "status": 409,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"key_limit\"}"
+    }
+  },
+  {
+    "name": "Take refused: account_deletion_pending",
+    "request": {
+      "path": "/v1/device/adds/take",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDgiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4OTIxMyIsInRva2VuX2lkIjoiMDFNQjZNU0c5WUFRMUZLUVpHU1ZFV1haQ00iLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZTA0YTI4OTE0MzliYmJjMTJmZjBkOWNmY2MwMjY5Mzk3ZGEwOTJkYTBlN2NjZmQ5NjAwNGIwZDA1MmIxNzMyZiJ9.u2kQX2WBUYuqQVmz67hbWdLOT7K1rkE0kW5HpYorccQ",
+        "content-type": "application/json"
+      },
+      "body": "{\"find\":\"4507\"}"
+    },
+    "reply": {
+      "status": 409,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"account_deletion_pending\"}"
+    }
+  },
+  {
+    "name": "Take refused: device_approval_required",
+    "request": {
+      "path": "/v1/device/adds/take",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDgiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4OTIxMyIsInRva2VuX2lkIjoiMDFNQjZNU0c5WUFRMUZLUVpHU1ZFV1haQ00iLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZTA0YTI4OTE0MzliYmJjMTJmZjBkOWNmY2MwMjY5Mzk3ZGEwOTJkYTBlN2NjZmQ5NjAwNGIwZDA1MmIxNzMyZiJ9.u2kQX2WBUYuqQVmz67hbWdLOT7K1rkE0kW5HpYorccQ",
+        "content-type": "application/json"
+      },
+      "body": "{\"find\":\"4507\"}"
+    },
+    "reply": {
+      "status": 403,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"device_approval_required\"}"
+    }
+  },
+  {
+    "name": "Take refused: approval_unavailable",
+    "request": {
+      "path": "/v1/device/adds/take",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDgiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4OTIxMyIsInRva2VuX2lkIjoiMDFNQjZNU0c5WUFRMUZLUVpHU1ZFV1haQ00iLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZTA0YTI4OTE0MzliYmJjMTJmZjBkOWNmY2MwMjY5Mzk3ZGEwOTJkYTBlN2NjZmQ5NjAwNGIwZDA1MmIxNzMyZiJ9.u2kQX2WBUYuqQVmz67hbWdLOT7K1rkE0kW5HpYorccQ",
+        "content-type": "application/json"
+      },
+      "body": "{\"find\":\"4507\"}"
+    },
+    "reply": {
+      "status": 503,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json",
+        "retry-after": "60"
+      },
+      "body": "{\"error\":\"approval_unavailable\",\"retry_after_s\":60}"
+    }
+  },
+  {
+    "name": "Device look-up limit",
+    "request": {
+      "path": "/v1/device/adds/take",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDgiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4OTIxMyIsInRva2VuX2lkIjoiMDFNQjZNU0c5WUFRMUZLUVpHU1ZFV1haQ00iLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZTA0YTI4OTE0MzliYmJjMTJmZjBkOWNmY2MwMjY5Mzk3ZGEwOTJkYTBlN2NjZmQ5NjAwNGIwZDA1MmIxNzMyZiJ9.u2kQX2WBUYuqQVmz67hbWdLOT7K1rkE0kW5HpYorccQ",
+        "content-type": "application/json"
+      },
+      "body": "{\"find\":\"4507\"}"
+    },
+    "reply": {
+      "status": 429,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json",
+        "retry-after": "3600"
+      },
+      "body": "{\"error\":\"rate_limited\",\"retry_after_s\":3600}"
+    }
+  },
+  {
+    "name": "Account look-up limit from a third device",
+    "request": {
+      "path": "/v1/device/adds/take",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDgiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4OTIzNyIsInRva2VuX2lkIjoiMDFNQjZNU0dBUEEwWTlQREZHMFZXRTRLNUUiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiNmZmMWViODk3YWI2NjQ5OTQwMjRlMjZlNzA1Njg4OTI3OWM5MjMxOGQ1NmFlYWVhMTY2ZGFiN2EwZmIwMWMzOCJ9.o2FIQVMNzEYjMrxFowmkL8Nc1fLa31nL2O59pzwOgFk",
+        "content-type": "application/json"
+      },
+      "body": "{\"find\":\"4507\"}"
+    },
+    "reply": {
+      "status": 429,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json",
+        "retry-after": "3600"
+      },
+      "body": "{\"error\":\"rate_limited\",\"retry_after_s\":3600}"
+    }
+  },
+  {
+    "name": "Challenge refused: enrolled_elsewhere",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSGSJJ34CQ1RBTXC7CMM8/challenge",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4OTcwNiIsInRva2VuX2lkIjoiMDFNQjZNU0dTQlJNSEVUVFlFN1pHRjJBQ1giLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiODgxNjViM2Y3Y2Y5N2I3MGFmMjM4OTk1ZWQ4ZDIyMjU4YjBkODE0ZTRlZGQyZTk5MjRiNTM0ZDc1YzZkNjIwNiJ9.VRXdVozKWapNEY-ry5_3UZ2EY6bXAy-ggZ6A4d9pXxA",
+        "content-type": "application/json"
+      },
+      "body": "{\"action\":\"approve\",\"network\":\"same\",\"x25519_pubkey_hex\":\"b1d15b513029951e811115ffe62a614706554fb610b8295e889bc3bebdf4370e\",\"ed25519_pubkey_hex\":\"0d7550754e0800a5d237eef5826035766b9b3e5a15868a940ab289958788e3b0\",\"machine_ed25519_pubkey_hex\":\"ab7260f20edab8208990343f0b9954b20b42b0bd81c8256bebab0c70d41750cc\",\"platform\":\"macos\",\"name\":\"Juniper studio\"}"
+    },
+    "reply": {
+      "status": 409,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"enrolled_elsewhere\"}"
+    }
+  },
+  {
+    "name": "Challenge refused: enroll_conflict",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSGSJJ34CQ1RBTXC7CMM8/challenge",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4OTcwNiIsInRva2VuX2lkIjoiMDFNQjZNU0dTQlJNSEVUVFlFN1pHRjJBQ1giLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiODgxNjViM2Y3Y2Y5N2I3MGFmMjM4OTk1ZWQ4ZDIyMjU4YjBkODE0ZTRlZGQyZTk5MjRiNTM0ZDc1YzZkNjIwNiJ9.VRXdVozKWapNEY-ry5_3UZ2EY6bXAy-ggZ6A4d9pXxA",
+        "content-type": "application/json"
+      },
+      "body": "{\"action\":\"approve\",\"network\":\"same\",\"x25519_pubkey_hex\":\"b1d15b513029951e811115ffe62a614706554fb610b8295e889bc3bebdf4370e\",\"ed25519_pubkey_hex\":\"0d7550754e0800a5d237eef5826035766b9b3e5a15868a940ab289958788e3b0\",\"machine_ed25519_pubkey_hex\":\"ab7260f20edab8208990343f0b9954b20b42b0bd81c8256bebab0c70d41750cc\",\"platform\":\"macos\",\"name\":\"Juniper studio\"}"
+    },
+    "reply": {
+      "status": 409,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"enroll_conflict\"}"
+    }
+  },
+  {
+    "name": "Challenge refused: key_retired",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSGSJJ34CQ1RBTXC7CMM8/challenge",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4OTcwNiIsInRva2VuX2lkIjoiMDFNQjZNU0dTQlJNSEVUVFlFN1pHRjJBQ1giLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiODgxNjViM2Y3Y2Y5N2I3MGFmMjM4OTk1ZWQ4ZDIyMjU4YjBkODE0ZTRlZGQyZTk5MjRiNTM0ZDc1YzZkNjIwNiJ9.VRXdVozKWapNEY-ry5_3UZ2EY6bXAy-ggZ6A4d9pXxA",
+        "content-type": "application/json"
+      },
+      "body": "{\"action\":\"approve\",\"network\":\"same\",\"x25519_pubkey_hex\":\"b1d15b513029951e811115ffe62a614706554fb610b8295e889bc3bebdf4370e\",\"ed25519_pubkey_hex\":\"0d7550754e0800a5d237eef5826035766b9b3e5a15868a940ab289958788e3b0\",\"machine_ed25519_pubkey_hex\":\"ab7260f20edab8208990343f0b9954b20b42b0bd81c8256bebab0c70d41750cc\",\"platform\":\"macos\",\"name\":\"Juniper studio\"}"
+    },
+    "reply": {
+      "status": 409,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"key_retired\"}"
+    }
+  },
+  {
+    "name": "Challenge refused: add_limit",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSGSJJ34CQ1RBTXC7CMM8/challenge",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4OTcwNiIsInRva2VuX2lkIjoiMDFNQjZNU0dTQlJNSEVUVFlFN1pHRjJBQ1giLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiODgxNjViM2Y3Y2Y5N2I3MGFmMjM4OTk1ZWQ4ZDIyMjU4YjBkODE0ZTRlZGQyZTk5MjRiNTM0ZDc1YzZkNjIwNiJ9.VRXdVozKWapNEY-ry5_3UZ2EY6bXAy-ggZ6A4d9pXxA",
+        "content-type": "application/json"
+      },
+      "body": "{\"action\":\"approve\",\"network\":\"same\",\"x25519_pubkey_hex\":\"b1d15b513029951e811115ffe62a614706554fb610b8295e889bc3bebdf4370e\",\"ed25519_pubkey_hex\":\"0d7550754e0800a5d237eef5826035766b9b3e5a15868a940ab289958788e3b0\",\"machine_ed25519_pubkey_hex\":\"ab7260f20edab8208990343f0b9954b20b42b0bd81c8256bebab0c70d41750cc\",\"platform\":\"macos\",\"name\":\"Juniper studio\"}"
+    },
+    "reply": {
+      "status": 429,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json",
+        "retry-after": "7200"
+      },
+      "body": "{\"error\":\"add_limit\",\"retry_after_s\":7200}"
+    }
+  },
+  {
+    "name": "Challenge refused: challenge_limit",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSGSJJ34CQ1RBTXC7CMM8/challenge",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4OTcwNiIsInRva2VuX2lkIjoiMDFNQjZNU0dTQlJNSEVUVFlFN1pHRjJBQ1giLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiODgxNjViM2Y3Y2Y5N2I3MGFmMjM4OTk1ZWQ4ZDIyMjU4YjBkODE0ZTRlZGQyZTk5MjRiNTM0ZDc1YzZkNjIwNiJ9.VRXdVozKWapNEY-ry5_3UZ2EY6bXAy-ggZ6A4d9pXxA",
+        "content-type": "application/json"
+      },
+      "body": "{\"action\":\"approve\",\"network\":\"same\",\"x25519_pubkey_hex\":\"b1d15b513029951e811115ffe62a614706554fb610b8295e889bc3bebdf4370e\",\"ed25519_pubkey_hex\":\"0d7550754e0800a5d237eef5826035766b9b3e5a15868a940ab289958788e3b0\",\"machine_ed25519_pubkey_hex\":\"ab7260f20edab8208990343f0b9954b20b42b0bd81c8256bebab0c70d41750cc\",\"platform\":\"macos\",\"name\":\"Juniper studio\"}"
+    },
+    "reply": {
+      "status": 429,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json",
+        "retry-after": "30"
+      },
+      "body": "{\"error\":\"challenge_limit\",\"retry_after_s\":30}"
+    }
+  },
+  {
+    "name": "Challenge refused: rate_limited",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSGSJJ34CQ1RBTXC7CMM8/challenge",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4OTcwNiIsInRva2VuX2lkIjoiMDFNQjZNU0dTQlJNSEVUVFlFN1pHRjJBQ1giLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiODgxNjViM2Y3Y2Y5N2I3MGFmMjM4OTk1ZWQ4ZDIyMjU4YjBkODE0ZTRlZGQyZTk5MjRiNTM0ZDc1YzZkNjIwNiJ9.VRXdVozKWapNEY-ry5_3UZ2EY6bXAy-ggZ6A4d9pXxA",
+        "content-type": "application/json"
+      },
+      "body": "{\"action\":\"approve\",\"network\":\"same\",\"x25519_pubkey_hex\":\"b1d15b513029951e811115ffe62a614706554fb610b8295e889bc3bebdf4370e\",\"ed25519_pubkey_hex\":\"0d7550754e0800a5d237eef5826035766b9b3e5a15868a940ab289958788e3b0\",\"machine_ed25519_pubkey_hex\":\"ab7260f20edab8208990343f0b9954b20b42b0bd81c8256bebab0c70d41750cc\",\"platform\":\"macos\",\"name\":\"Juniper studio\"}"
+    },
+    "reply": {
+      "status": 429,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json",
+        "retry-after": "10"
+      },
+      "body": "{\"error\":\"rate_limited\",\"retry_after_s\":10}"
+    }
+  },
+  {
+    "name": "Approval signature refused",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSGSJJ34CQ1RBTXC7CMM8/approve",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTEiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4OTcwNiIsInRva2VuX2lkIjoiMDFNQjZNU0dTQlJNSEVUVFlFN1pHRjJBQ1giLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiODgxNjViM2Y3Y2Y5N2I3MGFmMjM4OTk1ZWQ4ZDIyMjU4YjBkODE0ZTRlZGQyZTk5MjRiNTM0ZDc1YzZkNjIwNiJ9.VRXdVozKWapNEY-ry5_3UZ2EY6bXAy-ggZ6A4d9pXxA",
+        "content-type": "application/json"
+      },
+      "body": "{\"challenge_id\":\"00000000000000000000000006\",\"signature\":\"12121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212\"}"
+    },
+    "reply": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"signature_invalid\"}"
+    }
+  },
+  {
+    "name": "Invalid device token",
+    "request": {
+      "path": "/v1/device/adds/take",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer not-a-device-token",
+        "content-type": "application/json"
+      },
+      "body": "{\"find\":\"4433\"}"
+    },
+    "reply": {
+      "status": 401,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"auth_failed\"}"
+    }
+  },
+  {
+    "name": "Account not in allowlist",
+    "request": {
+      "path": "/v1/device/adds/take",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTIiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4OTc4NCIsInRva2VuX2lkIjoiMDFNQjZNU0dWU1oxV0VNOTY4WDQyUkMwUjUiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiOTFjNTdiNTdmNDdlNDFmYzcwNDQ3NjE0NWJlOTkyZDgwOTEzNjIzN2RjOTdlOWE4ODJkZDg3NWNhZTEyYjE3MSJ9.50JrqyXBC_ryL7hKVr9Wa3bm_WaPcbox9amUO5Ugs1A",
+        "content-type": "application/json"
+      },
+      "body": "{\"find\":\"4433\"}"
+    },
+    "reply": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}"
+    }
+  },
+  {
+    "name": "Duplicate JSON member",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSGVTAYXRAPEVY5NWZFWV/messages",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTIiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4OTc4NCIsInRva2VuX2lkIjoiMDFNQjZNU0dWU1oxV0VNOTY4WDQyUkMwUjUiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiOTFjNTdiNTdmNDdlNDFmYzcwNDQ3NjE0NWJlOTkyZDgwOTEzNjIzN2RjOTdlOWE4ODJkZDg3NWNhZTEyYjE3MSJ9.50JrqyXBC_ryL7hKVr9Wa3bm_WaPcbox9amUO5Ugs1A",
+        "content-type": "application/json"
+      },
+      "body": "{\"n\":1,\"n\":1,\"body\":\"QQ\"}"
+    },
+    "reply": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"bad_request\"}"
+    }
+  },
+  {
+    "name": "Noncanonical base64url",
+    "request": {
+      "path": "/v1/device/adds/01MB6MSGVTAYXRAPEVY5NWZFWV/messages",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTIiLCJleHBpcmVzX2F0X21zIjoiMTgwNjUxNjY4OTc4NCIsInRva2VuX2lkIjoiMDFNQjZNU0dWU1oxV0VNOTY4WDQyUkMwUjUiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiOTFjNTdiNTdmNDdlNDFmYzcwNDQ3NjE0NWJlOTkyZDgwOTEzNjIzN2RjOTdlOWE4ODJkZDg3NWNhZTEyYjE3MSJ9.50JrqyXBC_ryL7hKVr9Wa3bm_WaPcbox9amUO5Ugs1A",
+        "content-type": "application/json"
+      },
+      "body": "{\"n\":1,\"body\":\"QR\"}"
+    },
+    "reply": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"bad_request\"}"
+    }
+  }
+]

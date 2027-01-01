@@ -25,19 +25,19 @@ use std::{
 };
 use subc_client_rs::{ConsumerOptions, SubcConsumer};
 
-mod phone;
+pub(super) mod phone;
 
 const WAIT: Duration = Duration::from_secs(60);
 
 /// A computer, as the others pair it.
-struct Computer {
-    key: DeviceKeypair,
-    machine_id: String,
-    name: &'static str,
+pub(super) struct Computer {
+    pub(super) key: DeviceKeypair,
+    pub(super) machine_id: String,
+    pub(super) name: &'static str,
 }
 
 impl Computer {
-    fn new(name: &'static str) -> Self {
+    pub(super) fn new(name: &'static str) -> Self {
         Self {
             key: DeviceKeypair::generate().unwrap(),
             machine_id: uuid::Uuid::new_v4().simple().to_string(),
@@ -45,11 +45,11 @@ impl Computer {
         }
     }
 
-    fn public(&self) -> PublicKey {
+    pub(super) fn public(&self) -> PublicKey {
         self.key.public()
     }
 
-    fn fingerprint(&self) -> String {
+    pub(super) fn fingerprint(&self) -> String {
         self.public().fingerprint()
     }
 
@@ -67,7 +67,7 @@ fn sql(store: &Path, statement: &str, params: impl rusqlite::Params) {
 }
 
 /// What a pairing by code leaves behind, before the daemon starts.
-fn seed_pairings(store: &Path, own: &Computer, peers: &[&Computer]) {
+pub(super) fn seed_pairings(store: &Path, own: &Computer, peers: &[&Computer]) {
     std::fs::write(
         store.parent().unwrap().parent().unwrap().join("machine-id"),
         format!("{}\n", own.machine_id),
@@ -84,7 +84,7 @@ fn seed_pairings(store: &Path, own: &Computer, peers: &[&Computer]) {
     }
 }
 
-fn first_pairing(store: &Path, peer: PublicKey) {
+pub(super) fn first_pairing(store: &Path, peer: PublicKey) {
     sql(
         store,
         "UPDATE roster SET ceremony_counter = 1 WHERE peer_pubkey_hex = ?1",
@@ -233,7 +233,12 @@ fn approval_params(question: &Value, approval: &SigningKey) -> Value {
     })
 }
 
-fn seed_approval(store: &Path, peer: PublicKey, key: &SigningKey, voucher: Option<PublicKey>) {
+pub(super) fn seed_approval(
+    store: &Path,
+    peer: PublicKey,
+    key: &SigningKey,
+    voucher: Option<PublicKey>,
+) {
     sql(
         store,
         "INSERT INTO consent_keys (peer_pubkey_hex, pairing_id, public_key, registered_ms,

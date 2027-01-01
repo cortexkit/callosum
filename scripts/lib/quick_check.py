@@ -52,7 +52,8 @@ PROVIDER_PATHS = (
 # Shared vectors are read by tests by relative path rather than through Cargo,
 # so a vector edit selects nothing by itself. Run the consuming crates in full.
 VECTOR_PREFIX = "test-vectors/"
-VECTOR_CRATES = ("fed-core", *PROGRAM_CRATES, "fed-client", "app-stdio")
+VECTOR_CRATES = ("fed-core", *PROGRAM_CRATES, "fed-client", "app-stdio", "add-computer")
+TEST_FEATURES = {"crates/add-computer": ("--features", "verify")}
 
 
 def workspace_members(root):
@@ -149,7 +150,8 @@ def plan(paths, root, members):
         elif ("--lib",) in selected:
             selected = {s for s in selected if s[:1] != ("--lib",) or len(s) == 1}
         for selection in sorted(selected):
-            commands.append(["cargo", "test", "--locked", "-p", members[directory], *selection])
+            commands.append(["cargo", "test", "--locked", "-p", members[directory],
+                             *TEST_FEATURES.get(directory, ()), *selection])
     return e2e, commands
 
 

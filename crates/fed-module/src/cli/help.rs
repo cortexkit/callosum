@@ -36,6 +36,13 @@ impl Help {
                 | "join copy"
                 | "join cancel"
                 | "join accept-new-key"
+                | "join new-start"
+                | "join new-code"
+                | "join new-message"
+                | "join new-approval"
+                | "join new-accept"
+                | "join new-stop"
+                | "join leave"
                 | "rename"
                 | "peer access"
                 | "unpair"
@@ -138,17 +145,24 @@ website.
   --account-key-id <key-label>     Use this label for the account signing key.
   --account-key-pubkey <hex>       Use this account signing public key in hexadecimal."),
         ("withdraw", _) => ("withdraw", "\n\nWithdraw this computer's pending enrollment. Connected Devices must be running."),
+        ("computer-add", "open") => ("computer-add open", "\n\nRead {\"code\": \"…\"} on standard input and prepare the approval question. Never put the code on the command line."),
+        ("computer-add", "confirm") => ("computer-add confirm", "\n\nRead the reviewed request, network and computer fingerprints on standard input and ask once to approve adding it."),
+        ("computer-add", "decline") => ("computer-add decline", "\n\nRead {\"request\": \"…\"} on standard input and decline an open question."),
+        ("computer-add", "read") => ("computer-add read", "\n\nRead {} on standard input and print the additions this computer knows about."),
+        ("computer-add", "take-back") => ("computer-add take-back", "\n\nRead {\"request\": \"…\"} on standard input and take back the approval before the other computer joins."),
+        ("computer-add", _) => ("computer-add", " <open|confirm|decline|read|take-back>\n\nAdd a computer from this one. Commands take JSON on standard input and print JSON on standard output. Exit 3 means refused; 4 means unavailable."),
         ("join", "material") => ("join material", "\n\nRead {\"machine_key_id\"} as JSON on standard input, then stage and print this computer's\npublic keys, platform, sealing key and capabilities for ck account, before it opens the\nsign-in page. Prints one JSON object."),
         ("join", "proofs") => ("join proofs", "\n\nRead a computer join challenge as JSON on standard input and print this computer's two\npossession proofs. Signs only over this computer's own keys and staged material, and only\nbeside the account machine key the material was staged for."),
         ("join", "adopt") => ("join adopt", "\n\nRead a registered computer join as JSON on standard input and save this computer's half\nas its pending enrollment. Accepts only a join its proofs were made for."),
         ("join", "enroll") => ("join enroll", "\n\nRead {\"account_token\", \"signin_context\"} as JSON on standard input and enroll only\nConnected Devices, on a computer whose account key works already. Both values are secret\nand appear nowhere else. Prints {\"state\": \"active\"}, or {\"state\": \"pending\"} with the\n12-digit code to compare. join status goes on from there, and join cancel stops it."),
-        ("join", "status") => ("join status", " [--with-waiting-date]
+        ("join", "status") => ("join status", " [--with-waiting-date | --with-new]
 
 Check this computer's join once, collecting its credential if the join is approved.
 Prints {\"state\": \"none\" | \"pending\" | \"active\"}; a join that ended exits 3.
 
   --with-waiting-date     Include the last known activate_after_ms (Unix milliseconds as
-                          a decimal string) if pending and the local service supports it."),
+                          a decimal string) if pending and the local service supports it.
+  --with-new             Include the confirmation and connection status for adding by code."),
         ("join", "copy") => ("join copy", "\n\nPrint the optional device-copy header for ck account as a JSON object. Reads no standard input."),
         ("join", "cancel") => ("join cancel", " [--enrollment <id>]
 
@@ -159,7 +173,14 @@ the join ended only here because nothing could tell how it stands in the cloud.
   --enrollment <id>       Stop only the join saved under this id. If another request waits,
                           nothing changes and the command exits 3."),
         ("join", "accept-new-key") => ("join accept-new-key", "\n\nAccept another signing key of your account. An account's key never changes by itself, so\nrun this only if CortexKit support tells you to. Asks you to verify it's you, then\nfinishes this computer's saved join. Works only while this computer\nis signed out. Prints what join status prints."),
-        ("join", _) => ("join", " <material|proofs|adopt|enroll|status|cancel|accept-new-key>
+        ("join", "new-start") => ("join new-start", "\n\nRead the request and this computer's information as JSON from standard input. Ask for\nconfirmation when required, then print the first message and the public join material."),
+        ("join", "new-code") => ("join new-code", "\n\nRead the request and the four-digit finder as JSON from standard input. Print the\none-use code and its expiry. Keep this reply private."),
+        ("join", "new-message") => ("join new-message", "\n\nRead the request and the first answer as JSON from standard input. Use up the code\nand print the reply if the answer is valid."),
+        ("join", "new-approval") => ("join new-approval", "\n\nRead the request and the decision as JSON from standard input. Save the approval\nbefore printing its receipt."),
+        ("join", "new-accept") => ("join new-accept", "\n\nRead the request as JSON from standard input and accept its saved approval on this\ncomputer. This does not shorten a waiting period."),
+        ("join", "new-stop") => ("join new-stop", "\n\nRead the request as JSON from standard input and stop its code. Set ended to true only\nwhen the account service says that the request has ended."),
+        ("join", "leave") => ("join leave", "\n\nRead {} as JSON from standard input. Verify it's you, then take this computer out of\nits account and end its pairings with the account's devices. If it's still waiting\nto join, stop its approval instead. Prints {\"left\": \"<account id>\"}.\nIf it exits 4, run the same command again to continue."),
+        ("join", _) => ("join", " <command>
 
 Give ck account this computer's half when it adds this computer to an account in one step.
 JSON in on standard input (material, proofs, adopt, enroll) and out on standard output. Exit
@@ -174,7 +195,14 @@ Commands:
   copy          Print the optional device-copy header for ck account.
   cancel        Stop the join and discard its staged key.
   accept-new-key
-                Accept another signing key of your account. Only if support tells you to."),
+                 Accept another signing key of your account. Only if support tells you to.
+  new-start      Start adding this computer by code.
+  new-code       Read the one-use code to show on this computer.
+  new-message    Take the first answer to the code.
+  new-approval   Save the decision to add this computer.
+  new-accept     Accept the decision here and let the devices connect when ready.
+  new-stop       End this computer's code.
+  leave          Take this computer out of its account or stop its pending approval."),
         ("pair", _) => ("pair", " --qr --class <phone|sim|app> [--group <group>]
        ck callosum pair --qr --attest <fingerprint>
        ck callosum pair --computer <name-or-fingerprint> [--allow | --no-allow]
@@ -187,9 +215,9 @@ Enter the four words that the phone shows, then approve the pairing on this comp
                                the device can use what modules offer to such devices.
   --attest <fingerprint>       Verify the release build on an already paired phone.
   --computer <name-or-fingerprint>  Pair with another computer by name or fingerprint.
-                               Both computers show a code. If it's the same, this command
-                               asks whether the other computer may also add your phones,
-                               Alfonso and your other computers to this computer. The new
+                               Run it on both. This command first asks whether the other
+                               computer may also add your phones, Alfonso and your other
+                               computers to this computer. Then both show a code. The new
                                computer is then also paired with this one's other
                                computers, without a code; see ck callosum introduce --help.
   --allow                      With --computer: answer that question with yes. The
@@ -454,6 +482,7 @@ Everyday commands:
 More commands:
   add-peer      Record an unverified device by public key without granting access.
   audit         Show the latest records of device calls.
+  computer-add  Add another computer to your account by code.
   enroll        Add this computer to your account from saved sign-in files.
   fingerprint   Show this computer's fingerprint.
   join          Used by ck account when it adds this computer to your account.

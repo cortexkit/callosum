@@ -207,7 +207,8 @@ async fn emitted_hello_hub_is_computer_only_and_failed_identity_reads_keep_the_a
                     crate::store::RemotePairPermission {
                         phone: true,
                         app: true,
-                        computer: true
+                        computer: true,
+                        one_app: false,
                     }
                 )
                 .unwrap());

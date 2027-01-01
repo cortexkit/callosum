@@ -55,6 +55,7 @@ struct State {
     staged_key: Option<PublicKey>,
     active_key: Option<PublicKey>,
     failed_replacement: Option<String>,
+    expect_terminal_discard: bool,
     fail_one_renewal_write: bool,
     renew_writes: Vec<String>,
     events: Vec<&'static str>,
@@ -140,10 +141,10 @@ impl EnrollmentStore for Memory {
     }
     fn delete_pending(&self) -> Result<(), StoreError> {
         let mut state = self.0.lock().unwrap();
-        // The pending record goes only after the credential is installed. The
-        // transition journal may still exist here: it is removed last, so a
-        // restart can still clear this exact pending record.
-        assert!(state.active.is_some());
+        // A successful collection deletes the record only after installing
+        // its credential. A separately asserted terminal refusal discards it.
+        let terminal = std::mem::take(&mut state.expect_terminal_discard);
+        assert!(state.active.is_some() || terminal);
         state.pending = None;
         state.events.push("delete pending");
         Ok(())
@@ -825,6 +826,7 @@ async fn a_collected_reply_is_installed_only_with_a_proven_account_key() {
             control_url: format!("http://{}", listener.local_addr().unwrap()),
             push_seal_pubkey_hex: None,
             join: false,
+            add_computer_pin: None,
         })
         .unwrap();
         store.write_pending(&saved).unwrap();
@@ -873,6 +875,42 @@ async fn a_collected_reply_is_installed_only_with_a_proven_account_key() {
                 ..
             }))
         ));
+
+        // A valid certificate proves what the service says, but it does not
+        // replace the signing key authenticated by the approving device.
+        let mut pending = PendingEnrollment::decode(&saved, false).unwrap();
+        pending.add_computer_pin = Some(AccountSigningKeyPin {
+            key_id: pin().key_id,
+            ed25519_pubkey_hex: "ab".repeat(32),
+        });
+        store
+            .write_pending(&serde_json::to_vec(&pending).unwrap())
+            .unwrap();
+        store.0.lock().unwrap().expect_terminal_discard = true;
+        let (polled, _) = tokio::join!(client.poll(None, 0), async {
+            let line = answer_until_collect(&listener, &ready).await;
+            exchange(
+                &listener,
+                &line,
+                "staged",
+                certified(reply.clone(), "account-key-test-1"),
+            )
+            .await
+        });
+        assert!(matches!(
+            polled,
+            Err(EnrollmentError::AccountKeyMismatch { .. })
+        ));
+        {
+            let state = store.0.lock().unwrap();
+            assert!(
+                state.pending.is_none() && state.active.is_none() && state.transition.is_none()
+            );
+        }
+        pending.add_computer_pin = Some(pin());
+        store
+            .write_pending(&serde_json::to_vec(&pending).unwrap())
+            .unwrap();
 
         let (polled, _) = tokio::join!(client.poll(None, 0), async {
             let line = answer_until_collect(&listener, &ready).await;
@@ -1698,6 +1736,7 @@ async fn terminal_poll_discards_the_staged_sealing_key() {
             control_url: format!("http://{}", listener.local_addr().unwrap()),
             push_seal_pubkey_hex: Some(key.clone()),
             join: false,
+            add_computer_pin: None,
         };
         store
             .write_pending(&serde_json::to_vec(&pending).unwrap())
@@ -1734,6 +1773,7 @@ async fn adopt_acknowledges_only_the_same_enrollment_under_its_id() {
         control_url: "http://127.0.0.1:9".into(),
         push_seal_pubkey_hex: None,
         join: false,
+        add_computer_pin: None,
     };
     assert!(!client.adopt(pending.clone()).await.unwrap());
     assert!(client.adopt(pending.clone()).await.unwrap());
@@ -1894,6 +1934,7 @@ fn members_added_by_a_newer_version_are_ignored_in_a_saved_request() {
         control_url: "http://127.0.0.1:9".into(),
         push_seal_pubkey_hex: None,
         join: false,
+        add_computer_pin: None,
     })
     .unwrap();
     for place in [
@@ -1982,6 +2023,7 @@ async fn withdraw_ends_a_sign_in_only_if_its_key_is_certainly_gone() {
             control_url: "http://127.0.0.1:9".into(),
             push_seal_pubkey_hex: Some(key.clone()),
             join: false,
+            add_computer_pin: None,
         };
         store
             .write_pending(&serde_json::to_vec(&pending).unwrap())
@@ -2231,6 +2273,7 @@ fn pending_poll_fixture(listener: &TcpListener) -> (EnrollmentClient, Arc<Memory
         control_url: format!("http://{}", listener.local_addr().unwrap()),
         push_seal_pubkey_hex: None,
         join: false,
+        add_computer_pin: None,
     };
     let store = Arc::new(Memory::default());
     store.0.lock().unwrap().active = Some((token(&device, EXPIRY, "current"), pin()));
@@ -2304,6 +2347,7 @@ async fn assert_pending_preserved_on_transient_refusal(stale_challenges: bool) {
             control_url: url,
             push_seal_pubkey_hex: None,
             join: false,
+            add_computer_pin: None,
         })
         .unwrap();
         let ready = view(&device, true);

@@ -24,6 +24,7 @@ MEMBERS = {
     "crates/fed-client": "cortexkit-fed-client",
     "crates/winnet": "winnet",
     "crates/app-stdio": "fed-app-stdio",
+    "crates/add-computer": "cortexkit-add-computer",
 }
 
 
@@ -108,14 +109,17 @@ class SelectionTests(unittest.TestCase):
     def test_manifest_supersedes_module_filter(self):
         _, commands = plan(["Cargo.toml", "crates/fed-core/src/catalog.rs"])
         self.assertEqual(commands, [["cargo", "test", "--locked", "-p", crate]
-                                    for crate in MEMBERS.values()])
+                                    for crate in MEMBERS.values() if crate != "cortexkit-add-computer"]
+                         + [["cargo", "test", "--locked", "-p", "cortexkit-add-computer",
+                             "--features", "verify"]])
 
     def test_each_member_manifest_selects_its_owner(self):
         for directory, package in MEMBERS.items():
             with self.subTest(directory=directory):
                 e2e, commands = plan([directory + "/Cargo.toml"])
                 self.assertTrue(e2e)
-                self.assertIn(["cargo", "test", "--locked", "-p", package], commands)
+                features = ["--features", "verify"] if package == "cortexkit-add-computer" else []
+                self.assertIn(["cargo", "test", "--locked", "-p", package, *features], commands)
 
     def test_unclassified_member_uses_metadata_package_name(self):
         e2e, commands = quick.plan(["examples/new-crate/README.md"], ROOT,
@@ -163,6 +167,7 @@ class SelectionTests(unittest.TestCase):
         # These crates read test-vectors/ at test time, so editing a fixture can
         # break a test that no Rust change selected.
         for path in ("test-vectors/rdv-wire/vectors.json", "test-vectors/scan-vendored-ids.py",
+                     "test-vectors/add-computer-v1/cases.json",
                      "test-vectors/room2-fed-exposure-carriage.json",
                      "test-vectors/device-approval-server/enroll-flow.json"):
             with self.subTest(path=path):
@@ -171,7 +176,9 @@ class SelectionTests(unittest.TestCase):
                                           *(["cargo", "test", "--locked", "-p", crate]
                                             for crate in quick.PROGRAM_CRATES),
                                           ["cargo", "test", "--locked", "-p", "cortexkit-fed-client"],
-                                          ["cargo", "test", "--locked", "-p", "fed-app-stdio"]]))
+                                          ["cargo", "test", "--locked", "-p", "fed-app-stdio"],
+                                          ["cargo", "test", "--locked", "-p", "cortexkit-add-computer",
+                                           "--features", "verify"]]))
 
     def test_vector_policy_includes_all_literal_rust_consumers(self):
         consumers = {directory for directory in MEMBERS

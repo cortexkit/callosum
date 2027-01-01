@@ -128,6 +128,7 @@ impl Rig {
                     phone: true,
                     app: false,
                     computer: false,
+                    one_app: false,
                 },
             )
             .unwrap();
@@ -1935,11 +1936,13 @@ async fn remote_pair_live_and_status_grants_include_stored_machine_id() {
                         phone: true,
                         app: false,
                         computer: false,
+                        one_app: false,
                     },
                     crate::store::RemotePairPermission {
                         phone: false,
                         app: true,
                         computer: false,
+                        one_app: false,
                     },
                 )
                 .unwrap();
@@ -2098,11 +2101,13 @@ async fn ordinary_dial_after_app_grant(recover_status: bool) {
                 phone: true,
                 app: false,
                 computer: false,
+                one_app: false,
             },
             crate::store::RemotePairPermission {
                 phone: false,
                 app: true,
                 computer: false,
+                one_app: false,
             },
         )
         .unwrap();

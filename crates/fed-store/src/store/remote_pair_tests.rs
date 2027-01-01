@@ -16,7 +16,8 @@ fn enable(fixture: &Fixture, confirmer: PublicKey, generation: u64) {
             RemotePairPermission {
                 phone: true,
                 app: false,
-                computer: false
+                computer: false,
+                one_app: false,
             }
         )
         .unwrap());
@@ -673,6 +674,50 @@ fn trust_import_replaying_a_retirement_drops_the_peers_remote_pair_rows() {
     assert_eq!(remaining, 0);
 }
 
+#[test]
+fn one_app_permission_travels_with_trust_but_is_off_in_an_older_document() {
+    let rig = FirstAppRig::new();
+    rig.pair(rig.laptop, "typed", false);
+    with_write_transaction(&rig.store, |tx| {
+        grant_one_app_tx(tx, &rig.laptop.to_hex(), true)
+    })
+    .unwrap();
+    let backup = rig.fixture.dir.join("one-app-backup");
+    std::fs::create_dir(&backup).unwrap();
+    let copy = backup.join("store.db");
+    rusqlite::Connection::open(&rig.path)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+        .unwrap();
+    let artifact = export_trust_document(&copy).unwrap();
+    let mut legacy: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
+    legacy.schema_version = COMPUTER_APPROVALS_SCHEMA - 1;
+    for row in legacy.tables.get_mut("remote_pair_permissions").unwrap() {
+        row.remove("one_app").unwrap();
+        row.remove("one_app_without_hold").unwrap();
+    }
+    legacy.digest = trust_digest(&legacy).unwrap();
+    for (name, doc, expected) in [
+        ("current", artifact.bytes, (true, true)),
+        (
+            "older",
+            serde_json::to_vec(&legacy).unwrap(),
+            (false, false),
+        ),
+    ] {
+        let target = rig.fixture.dir.join(name);
+        std::fs::create_dir(&target).unwrap();
+        import_trust_document(&doc, &target, None).unwrap();
+        let restored = rusqlite::Connection::open(target.join("store.db")).unwrap();
+        let (app, one_app, without_hold): (bool, bool, bool) = restored.query_row(
+            "SELECT app, one_app, one_app_without_hold FROM remote_pair_permissions WHERE peer_pubkey_hex = ?1",
+            [rig.laptop.to_hex()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert!(app);
+        assert_eq!((one_app, without_hold), expected);
+    }
+}
+
 /// A server with two other computers, two apps and a phone in its account.
 struct FirstAppRig {
     fixture: Fixture,
@@ -781,7 +826,8 @@ impl FirstAppRig {
                 RemotePairPermission {
                     phone: true,
                     app,
-                    computer: false
+                    computer: false,
+                    one_app: false,
                 },
             )
             .unwrap());
@@ -810,7 +856,7 @@ impl FirstAppRig {
         } else {
             Class::App
         };
-        let row = self
+        let opened = self
             .store
             .remote_pair_open(RemotePairOpen {
                 own: self.fixture.local.public(),
@@ -826,8 +872,12 @@ impl FirstAppRig {
                 profile: self.store.remote_pair_profile(class).unwrap(),
                 id: [self.windows.get(); 16],
             })
-            .unwrap()
-            .expect("the computer may add this device");
+            .unwrap();
+        let row = match opened {
+            Ok(row) => row,
+            Err(wire::OpenRefusal::Plain(code)) => return Err(code),
+            Err(refusal) => panic!("unexpected open refusal: {refusal:?}"),
+        };
         assert!(self.store.remote_pair_claim(row.wire, "owner").unwrap());
         assert!(self.store.remote_pair_consume(row.wire, "owner").unwrap());
         let transcript = [7; 32];
@@ -951,6 +1001,97 @@ fn an_app_added_through_another_computer_starts_with_the_vault_hold() {
         !rig.held_after_adding(rig.laptop, rig.apps[1]),
         "the other computer's app doesn't use it up"
     );
+}
+
+#[test]
+fn one_app_allows_one_live_app_including_the_same_app_again() {
+    for without_hold in [false, true] {
+        let rig = FirstAppRig::new();
+        rig.pair(rig.laptop, "typed", false);
+        assert!(
+            !rig.store
+                .remote_pair_permission(rig.laptop)
+                .unwrap()
+                .unwrap()
+                .1
+                .one_app
+        );
+        with_write_transaction(&rig.store, |tx| {
+            grant_one_app_tx(tx, &rig.laptop.to_hex(), without_hold)
+        })
+        .unwrap();
+        assert_eq!(
+            rig.try_add(rig.laptop, rig.phone, false),
+            Err(RefusalCode::NotAllowed)
+        );
+        let db = rusqlite::Connection::open(&rig.path).unwrap();
+        db.execute(
+            "INSERT INTO trust_restore_unconfirmed (peer_pubkey_hex, restored_at_ms) VALUES (?1, 0)",
+            [&rig.laptop.to_hex()],
+        ).unwrap();
+        assert_eq!(
+            rig.try_add(rig.laptop, rig.apps[0], false),
+            Err(RefusalCode::NotPaired)
+        );
+        db.execute("DELETE FROM trust_restore_unconfirmed", [])
+            .unwrap();
+        assert_eq!(
+            rig.held_after_adding(rig.laptop, rig.apps[0]),
+            !without_hold
+        );
+        let signing_key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+        let key = crate::approval_public_key::ApprovalKey::parse(
+            signing_key
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes(),
+        )
+        .unwrap();
+        let generation = rig
+            .store
+            .remote_pair_computer_generation(rig.laptop)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            rig.store.approval_key_vouch(
+                rig.laptop,
+                generation,
+                [3; 16],
+                *rig.apps[0].as_bytes(),
+                Some(&key),
+                || true,
+            ),
+            Ok(Some(fed_core::approval_key::Outcome::Stored { .. }))
+        ));
+        assert_eq!(
+            rig.try_add(rig.laptop, rig.apps[1], false),
+            Err(RefusalCode::NotAllowed)
+        );
+        assert_eq!(
+            rig.held_after_adding(rig.laptop, rig.apps[0]),
+            !without_hold
+        );
+        rdv_cli_unpair_device(&rig.path, rig.apps[0]).unwrap();
+        assert_eq!(
+            rig.held_after_adding(rig.laptop, rig.apps[1]),
+            !without_hold
+        );
+        rig.allow_apps(rig.laptop, true);
+        assert!(
+            !rig.store
+                .remote_pair_permission(rig.laptop)
+                .unwrap()
+                .unwrap()
+                .1
+                .one_app
+        );
+        assert!(rig.held_after_adding(rig.laptop, rig.apps[0]));
+        rig.allow_apps(rig.laptop, false);
+        assert_eq!(
+            rig.try_add(rig.laptop, rig.apps[0], false),
+            Err(RefusalCode::NotAllowed)
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

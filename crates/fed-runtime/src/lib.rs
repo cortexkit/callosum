@@ -54,6 +54,7 @@ pub const PAIRING_COMPUTER_CONFIRM_OPERATION: &str = "callosum.pairing_computer_
 pub const PAIRING_CANCEL_OPERATION: &str = "callosum.pairing_cancel";
 pub const REMOTE_PAIRING_OPEN_OPERATION: &str = "callosum.remote_pairing_open";
 pub const APPROVAL_KEY_CONFIRM_OPERATION: &str = "callosum.approval_key_confirm";
+pub const COMPANION_AUTHORIZE_OPERATION: &str = "callosum.companion_authorize";
 pub const REMOTE_PAIRING_WATCH_OPERATION: &str = "callosum.remote_pairing_watch";
 pub const REMOTE_PAIRING_CONFIRM_OPERATION: &str = "callosum.remote_pairing_confirm";
 pub const REMOTE_PAIRING_CANCEL_OPERATION: &str = "callosum.remote_pairing_cancel";
@@ -136,6 +137,7 @@ use fed_base::lock_poison;
 pub mod management_watch;
 pub mod notice;
 pub mod pair_join;
+pub use pair_join::new_computer_join;
 pub mod paired_devices_read;
 pub mod pairing_qr;
 pub mod peer_keys;

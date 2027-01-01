@@ -430,6 +430,10 @@ type AsyncStage = (
 );
 
 impl RemotePairHub {
+    pub(crate) fn approval_runtime(&self) -> Option<Arc<crate::runtime::RendezvousRuntime>> {
+        self.grant_publisher.runtime()
+    }
+
     async fn admit_leg(
         &self,
         window: &Arc<TargetWindow>,

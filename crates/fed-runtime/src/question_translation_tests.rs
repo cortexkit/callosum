@@ -77,11 +77,15 @@ fn question_phrases_render_the_same_english() {
                 );
             }
         }
+        if phrase.code == "leave_account_on_this_computer" {
+            assert!(rendered.chars().count() <= 200, "{rendered}");
+        }
     }
     let fixed = [
         "accept_new_account_key",
         "keep_work_in_new_account",
         "set_local_approval_key_on_computers",
+        "show_add_computer_code",
         "start_as_new_computer",
         "use_shared_permissions_before_sync",
     ];
@@ -93,6 +97,7 @@ fn question_phrases_render_the_same_english() {
         );
     }
     for code in [
+        "add_computer_to_account",
         "allow_device_actions",
         "allow_device_sign_ins_and_keys",
         "allow_named_computer_to_add_devices",
@@ -106,12 +111,14 @@ fn question_phrases_render_the_same_english() {
         "join_device_to_account",
         "keep_account_device",
         "keep_replaced_computer",
+        "leave_account_on_this_computer",
         "pair_computer",
         "pair_computer_replacing",
         "pair_computer_replacing_and_add_devices_and_computers",
         "pair_computer_replacing_with_alfonso_and_add_computers",
         "pair_device_with_computers",
-        "pair_introduced_computer",
+        "pair_approved_computer",
+        "pair_introduced_computer_with_alfonso",
         "pair_qr_device",
         "record_phone_release_build",
         "remove_account_device",
@@ -135,6 +142,9 @@ fn question_samples(name: &str) -> Vec<Question> {
     let key = "0123456789abcdef0123456789abcdef";
     let mut cases = vec![
         crate::pair_join::accept_new_key_question(),
+        crate::new_computer_join::start_question(),
+        crate::pair_join::join_leave::question(name, true, true),
+        crate::pair_join::join_leave::question("Studio", false, false),
         crate::fleet_carrier::command_question(),
         crate::fleet_carrier::account_move_question(),
         start_anew_question(),
@@ -188,6 +198,7 @@ fn question_samples(name: &str) -> Vec<Question> {
     cases.extend(remote::confirmer::question_samples(name));
     cases.extend(remote::introduce::question_samples(name));
     cases.extend(runtime::device_access::question_samples(name));
+    cases.extend(runtime::computer_add::question_samples(name));
     cases
 }
 

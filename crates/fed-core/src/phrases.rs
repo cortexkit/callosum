@@ -54,6 +54,15 @@ pub static PHRASES: &[Phrase] = &[
         "The no: wait until one of the person's other computers is on."),
     Phrase::new("what_can_happen", "label",
         "Stands before the risk of the yes."),
+    Phrase::new("show_add_computer_code", "sentence",
+        "Asked before showing a code on a computer that is not known to be fresh. Yes shows a code someone can use to add this computer to an account."),
+    Phrase::new("leave_account_on_this_computer", "sentence",
+        "Asked before taking this computer out of its account. Target is this computer's name. Warn when it is the main computer for others or the last device that can approve a new one.")
+        .with_values(&[
+            Spec::new("target", ValueType::Name),
+            Spec::choice("main", &["yes", "no"]),
+            Spec::choice("last_approver", &["yes", "no"]),
+        ]),
     Phrase::new("accept_new_account_key", "sentence",
         "Asked when the CortexKit account presents another signing key. Yes trusts that key on this computer; the warning tells the person when it is safe to do so."),
     Phrase::new("allow_alfonso_to_answer_approvals", "sentence",
@@ -133,6 +142,14 @@ pub static PHRASES: &[Phrase] = &[
     Phrase::new("introduce_two_computers", "sentence",
         "Asked when the person wants two already paired computers to pair with each other. Yes has this computer vouch for them both; left and right are their names." )
         .with_values(&[Spec::new("left", ValueType::Name), Spec::new("right", ValueType::Name)]),
+    Phrase::new("add_computer_to_account", "sentence",
+        "Asked before adding and pairing a computer by code. Name is the new computer. Scope says if it works with just this computer or more; others counts the additional computers when scope is more. Another network adds a ten-minute wait. Replaces names a pairing that this one ends, when replacement is yes.")
+        .with_values(&[
+            Spec::new("name", ValueType::Name), Spec::new("others", ValueType::Count).optional(),
+            Spec::choice("scope", &["this_only", "more"]),
+            Spec::choice("network", &["same", "other"]), Spec::choice("replacement", &["no", "yes"]),
+            Spec::new("replaces", ValueType::Name).optional(),
+        ]),
     Phrase::new("join_computer_to_account", "sentence",
         "Asked when approving a computer's request to join and connect to other devices. Yes gives it both kinds of access. Device is its name and platform is the operating system text as displayed, with known systems shown by their usual names.")
         .with_values(&[Spec::new("device", ValueType::Name), Spec::new("platform", ValueType::Name)]),
@@ -189,8 +206,14 @@ pub static PHRASES: &[Phrase] = &[
             Spec::choice("class", &["phone", "app"]), Spec::new("device", ValueType::Name), Spec::new("key", ValueType::Name),
             Spec::new("computers", ValueType::Names),
         ]),
-    Phrase::new("pair_introduced_computer", "sentence",
-        "Asked on receiving a request from a computer that vouches for another one. Yes pairs with target, the new computer's name, whose displayed short key fingerprint is key. Introducer is the name of the computer vouching for it. Here says whether local_computer, this computer's name, is supplied.")
+    Phrase::new("pair_approved_computer", "sentence",
+        "Asked when a phone allowed a computer that was declined or unpaired here before. Yes pairs with target, the computer's name, whose displayed short fingerprint is key, and also lets it bring its own Alfonso. Introducer is the phone's name. Here says whether local_computer, this computer's name, is supplied.")
+        .with_values(&[
+            Spec::choice("here", &["named", "this_computer"]), Spec::new("local_computer", ValueType::Name).optional(),
+            Spec::new("target", ValueType::Name), Spec::new("key", ValueType::Name), Spec::new("introducer", ValueType::Name),
+        ]),
+    Phrase::new("pair_introduced_computer_with_alfonso", "sentence",
+        "Asked on receiving a request from a computer that vouches for another one. Yes pairs with target and also lets it bring its own Alfonso. Key is the target's displayed short key fingerprint. Introducer vouches for it. Here says whether local_computer, this computer's name, is supplied.")
         .with_values(&[
             Spec::choice("here", &["named", "this_computer"]), Spec::new("local_computer", ValueType::Name).optional(),
             Spec::new("target", ValueType::Name), Spec::new("key", ValueType::Name), Spec::new("introducer", ValueType::Name),

@@ -24,7 +24,8 @@ pub(super) fn allow(fixture: &Fixture) -> PublicKey {
             crate::store::RemotePairPermission {
                 phone: false,
                 app: true,
-                computer: false
+                computer: false,
+                one_app: false,
             },
         )
         .unwrap());

@@ -52,14 +52,20 @@ fn an_accepted_introduction_pairs_only_on_the_commit() {
     assert_eq!(
         introduced[c.as_bytes()],
         IntroducedBy {
+            kind: IntroducerKind::Computer,
             fingerprint: a.fingerprint(),
-            name: Some("computer 0a".into())
+            name: Some("computer 0a".into()),
+            waiting_there: false,
         }
     );
     assert_eq!(
         rig.store().remote_pair_permission(c).unwrap().unwrap().1,
-        RemotePairPermission::default(),
-        "an introduced computer may add nothing"
+        RemotePairPermission {
+            app: true,
+            one_app: true,
+            ..Default::default()
+        },
+        "an introducer with app permission vouches for the new computer's own app only"
     );
     assert!(
         rig.store()
@@ -74,6 +80,17 @@ fn an_accepted_introduction_pairs_only_on_the_commit() {
     let again = rig.commit(at);
     assert_eq!((again.state, again.granted), (State::Paired, None));
     assert_eq!(rig.generation(c), generation);
+
+    let (rig, _, c, at) = receiver_with(PairingAllows {
+        remote_pairing: false,
+        introductions: true,
+    });
+    assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+    assert_eq!(rig.commit(at).granted, Some(c));
+    assert_eq!(
+        rig.store().remote_pair_permission(c).unwrap().unwrap().1,
+        RemotePairPermission::default()
+    );
 }
 
 #[test]
@@ -92,6 +109,14 @@ fn without_the_permission_a_person_decides() {
         assert_eq!(question.introducer_name, "computer 0a");
         assert_eq!(rig.answer(at, QuestionAnswer::Yes), State::Accepted);
         assert_eq!(rig.commit(at).granted, Some(c));
+        assert_eq!(
+            rig.store().remote_pair_permission(c).unwrap().unwrap().1,
+            RemotePairPermission {
+                app: true,
+                one_app: true,
+                ..Default::default()
+            }
+        );
     }
 }
 
@@ -1376,7 +1401,8 @@ fn a_pairing_by_code_replaces_an_introduction_that_crosses_it() {
                 RemotePairPermission {
                     phone: true,
                     app: true,
-                    computer: true
+                    computer: true,
+                    one_app: false,
                 }
             )
         );

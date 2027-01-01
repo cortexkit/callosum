@@ -29,6 +29,22 @@ pub enum TargetKind {
     Phone,
 }
 
+/// A workflow advertised in the device record's `CK-Account-Features` header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountFeature {
+    RemovalsOther,
+    AddComputer,
+}
+
+impl AccountFeature {
+    fn token(self) -> &'static str {
+        match self {
+            Self::RemovalsOther => "removals-other",
+            Self::AddComputer => "add-computer",
+        }
+    }
+}
+
 pub struct Target<'a> {
     pub account: &'a str,
     pub x25519_pubkey_hex: &'a str,
@@ -147,8 +163,13 @@ impl RemovalClient {
         })
     }
 
-    /// A 200 on the record route shows support only by its feature header; the body is unused.
+    /// Does this account support the desktop removal workflow?
     pub async fn service_support(&self, bearer: &str) -> Reply<bool> {
+        self.supports(bearer, AccountFeature::RemovalsOther).await
+    }
+
+    /// A 200 on the record route shows support only by its feature header; the body is unused.
+    pub async fn supports(&self, bearer: &str, feature: AccountFeature) -> Reply<bool> {
         self.send(
             Route::Record,
             self.device_request(Route::Record, bearer),
@@ -157,7 +178,7 @@ impl RemovalClient {
                     value.to_str().ok().is_some_and(|tokens| {
                         tokens
                             .split(',')
-                            .any(|token| token.trim_matches([' ', '\t']) == "removals-other")
+                            .any(|token| token.trim_matches([' ', '\t']) == feature.token())
                     })
                 }))
             },

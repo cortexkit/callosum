@@ -24,6 +24,40 @@ macro_rules! define_causes {
 pub const WORK_NOT_CONFIRMED_TEXT: &str = "This computer is in another account than before. Its Fonsos can't use saved keys and permissions until you allow it.";
 pub const WORK_NOT_CONFIRMED_COMMAND: &str = "ck callosum use-shared-permissions";
 
+pub const COMPUTER_ADD_UNFINISHED_REASONS: &[&str] = &[
+    "code_unreadable",
+    "wrong_code",
+    "too_many_codes",
+    "no_answer",
+    "update_here",
+    "update_there",
+    "in_other_account",
+    "this_computer",
+    "not_enrolled",
+    "not_offered",
+    "not_connected",
+    "busy",
+    "changed",
+    "over",
+    "already_joined",
+    "declined",
+    "not_stored",
+    "interrupted",
+    "ended",
+    "add_not_found",
+    "enroll_limit",
+    "key_limit",
+    "account_deletion_pending",
+    "approval_unavailable",
+    "add_limit",
+    "rate_limited",
+    "challenge_limit",
+    "enrolled_elsewhere",
+    "enroll_conflict",
+    "key_retired",
+    "service_refused",
+];
+
 fn with_optional(cause: Cause, key: &str, value: Option<Value>) -> Cause {
     match value {
         Some(value) => cause.with_value(key, value),
@@ -45,6 +79,18 @@ define_causes! {
         ], |cause| {
             with_optional(cause, "since", since.map(Value::time))
         };
+    add_computer_already_connected() => SIGN_IN,
+        "This computer is in your account and already works with other computers.";
+    add_computer_in_other_account() => SIGN_IN,
+        "This computer is in an account already. Take it out of that account first.";
+    add_computer_not_confirmed() => PERMISSION,
+        "No code was shown because nobody confirmed on this computer.";
+    add_computer_over() => NOT_FOUND,
+        "This request to add a computer has ended.";
+    add_computer_too_many_codes() => LIMIT,
+        "Too many codes were used up without adding this computer. Try again after the wait.";
+    add_computer_waiting() => WAIT,
+        "An approval to add this computer is still waiting. Finish it before starting another code.";
     address_unusable(address: &str, why: &str) => SETTINGS,
         "Connected Devices can't accept direct connections at the address in its settings. Devices connect through the account meanwhile.",
         [
@@ -71,6 +117,27 @@ define_causes! {
         "Connected Devices couldn't check its own state, so nothing is known about it.";
     check_unfinished() => OTHER,
         "A check of Connected Devices' data couldn't be done this time. Nothing is known to be wrong.";
+    computer_add_unfinished(reason: &str) => OTHER,
+        "This computer couldn't finish adding a computer by code. Reason says why; \
+        code_unreadable: the text isn't a code; wrong_code: it didn't match; \
+        too_many_codes: too many attempts didn't work; no_answer: the new computer didn't answer in time; \
+        update_here: update this computer; update_there: update the new computer; \
+        in_other_account: the new computer reports another account; this_computer: the code belongs to this computer; \
+        not_enrolled: this computer isn't in an account; not_offered: the account can't add by code; \
+        not_connected: the account service couldn't be reached; busy: another addition is in progress; \
+        changed: review the updated details; over: the step is over; already_joined: use ordinary removal instead; \
+        declined: the addition was declined; not_stored: the new computer didn't save the approval; \
+        interrupted: this computer restarted before the other one saved the approval; ended: the approval ended before joining; \
+        add_not_found: there's no open request; enroll_limit: the account has too many devices; \
+        key_limit: the account has too many keys; account_deletion_pending: the account is scheduled for deletion; \
+        approval_unavailable: the service isn't taking approvals now; add_limit: too many additions; \
+        rate_limited: too many requests; challenge_limit: too many challenges; \
+        enrolled_elsewhere: the service knows the new computer in another account; \
+        enroll_conflict: the service already knows the computer in this account; \
+        key_retired: the new computer needs a new account key; service_refused: another failure at the account service.",
+        [StaticValueSpec::choice("reason", COMPUTER_ADD_UNFINISHED_REASONS)], |cause| {
+            cause.with_value("reason", Value::choice(reason))
+        };
     code_expired() => INPUT,
         "The pairing code is too old, or a newer one has replaced it.";
     code_not_from_account() => NOT_FOUND,
@@ -81,6 +148,12 @@ define_causes! {
         "What was scanned isn't a pairing code.";
     codes_differ() => PERMISSION,
         "The two devices computed different codes. Somebody may have got in between. Nothing was paired.";
+    companion_not_accepted() => WAIT,
+        "Continue on this computer to finish adding it to the account before signing in to Alfonso.";
+    companion_not_added_by_code() => SIGN_IN,
+        "This computer wasn't added with a code. Sign in to Alfonso as usual.";
+    companion_not_allowed() => SIGN_IN,
+        "The account couldn't add this computer's Alfonso without approval. Sign in to Alfonso as usual.";
     computer_away(target: Value, since: Option<u64>) => CONNECTION,
         "The computer can't be reached. Whether it's off, asleep or offline can't be known from here.",
         [
@@ -99,6 +172,11 @@ define_causes! {
         };
     computer_lists_failed() => UPDATE,
         "Two paired computers couldn't exchange the lists of what they offer each other, so something of the other computer can be missing here.";
+    computer_waiting_for_continue(target: Value) => PERMISSION,
+        "Somebody has to press ‘Continue’ on the computer before it can connect.",
+        [StaticValueSpec::thing("target", "computer")], |cause| {
+            cause.with_value("target", target)
+        };
     computer_needs_permission(target: Value) => PERMISSION,
         "The target computer doesn't let this computer add devices of that kind.",
         [

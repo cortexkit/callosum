@@ -2838,6 +2838,97 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         version: FLEET_SEEN_SIGNER_SCHEMA,
         statements: "ALTER TABLE fleet_containers_seen ADD COLUMN signer_fingerprint TEXT;",
     },
+    // Not harmless: an older program would read the one-app permission as
+    // permission to add any number of apps. Undo must restore the earlier store.
+    Migration {
+        version: COMPUTER_APPROVALS_SCHEMA,
+        statements: "
+            ALTER TABLE remote_pair_permissions ADD COLUMN one_app INTEGER NOT NULL DEFAULT 0
+                CHECK (one_app IN (0, 1) AND (one_app = 0 OR app = 1));
+            ALTER TABLE remote_pair_permissions ADD COLUMN one_app_without_hold INTEGER NOT NULL DEFAULT 0
+                CHECK (one_app_without_hold IN (0, 1) AND (one_app_without_hold = 0 OR one_app = 1));
+            ALTER TABLE introduced_computers ADD COLUMN introducer_kind TEXT NOT NULL DEFAULT 'computer'
+                CHECK (introducer_kind IN ('computer', 'phone', 'approval'));
+            CREATE TABLE computer_approvals (
+                approval_id TEXT NOT NULL,
+                device_key TEXT NOT NULL,
+                device_class TEXT NOT NULL CHECK (device_class IN ('computer', 'phone')),
+                ed25519 TEXT,
+                machine_key TEXT,
+                machine_id TEXT,
+                name TEXT NOT NULL,
+                run TEXT NOT NULL,
+                account_binding TEXT NOT NULL,
+                request TEXT,
+                own_enrollment_id TEXT,
+                enrollment_id TEXT,
+                approver_key TEXT NOT NULL,
+                approver_name TEXT NOT NULL,
+                approver_class TEXT NOT NULL CHECK (approver_class IN ('computer', 'phone')),
+                approver_generation INTEGER,
+                source TEXT NOT NULL CHECK (source IN ('exchange_new', 'exchange_approver', 'statement')),
+                replaces TEXT,
+                received_ms INTEGER NOT NULL,
+                delay_ms INTEGER NOT NULL,
+                effective_ms INTEGER NOT NULL,
+                expires_ms INTEGER NOT NULL,
+                pinned_ed25519 TEXT,
+                pinned_enrollment_id TEXT,
+                pinned_lineage TEXT,
+                pinned_roster_version INTEGER,
+                proof_kind TEXT,
+                proof_key BLOB,
+                person_said_yes INTEGER NOT NULL DEFAULT 0,
+                accepted_ms INTEGER,
+                state TEXT NOT NULL DEFAULT 'waiting' CHECK (state IN ('waiting', 'granted', 'refused')),
+                reason TEXT,
+                ended_ms INTEGER,
+                PRIMARY KEY (approval_id, device_key)
+            );
+            CREATE INDEX computer_approvals_waiting ON computer_approvals(effective_ms)
+                WHERE state = 'waiting';
+            CREATE TRIGGER computer_approvals_roster_delete AFTER DELETE ON roster BEGIN
+                UPDATE computer_approvals SET state = 'refused', reason = 'ended',
+                    ended_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+                WHERE state = 'waiting' AND (device_key = OLD.peer_pubkey_hex
+                    OR (approver_class = 'phone' AND approver_key = OLD.peer_pubkey_hex));
+            END;
+        ",
+    },
+    Migration {
+        version: NEW_COMPUTER_JOIN_SCHEMA,
+        statements: "
+            ALTER TABLE computer_approvals ADD COLUMN new_join_material TEXT;
+            ALTER TABLE computer_approvals ADD COLUMN new_join_ended INTEGER NOT NULL DEFAULT 0;
+            CREATE TABLE new_computer_guesses (used_ms INTEGER NOT NULL);
+        ",
+    },
+    Migration {
+        version: COMPUTER_ADD_SCHEMA,
+        statements: "
+            CREATE TABLE computer_add_runs (
+                run BLOB NOT NULL PRIMARY KEY CHECK (length(run) = 32),
+                tried_ms INTEGER NOT NULL,
+                answered INTEGER NOT NULL DEFAULT 0 CHECK (answered IN (0, 1))
+            ) WITHOUT ROWID;
+            CREATE INDEX computer_add_unanswered ON computer_add_runs(tried_ms)
+                WHERE answered = 0;
+            CREATE TABLE computer_add_journal (
+                request TEXT NOT NULL PRIMARY KEY,
+                account_binding TEXT NOT NULL,
+                opened_ms INTEGER NOT NULL,
+                ended_ms INTEGER,
+                row BLOB NOT NULL,
+                approval_body BLOB
+            ) WITHOUT ROWID;
+            CREATE INDEX computer_add_journal_account ON computer_add_journal(account_binding, opened_ms);
+            CREATE INDEX computer_add_journal_end ON computer_add_journal(ended_ms)
+                WHERE ended_ms IS NOT NULL;
+            CREATE TABLE computer_add_introduced (
+                approval_id TEXT NOT NULL PRIMARY KEY CHECK (length(approval_id) = 32)
+            ) WITHOUT ROWID;
+        ",
+    },
 ];
 
 /// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store
@@ -2886,9 +2977,23 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
         version: FLEET_SEEN_SIGNER_SCHEMA,
         because: "Older programs name the columns they write and never change which container a row describes. If they insert a row, the signer is unknown until a newer program sees the signed container. The column explains status and changes no permission decision.",
     },
+    HarmlessStep {
+        version: NEW_COMPUTER_JOIN_SCHEMA,
+        because: "Older programs have no codes for adding this computer, so they need neither the count of guesses nor the request's details, and they ignore the approvals. Nothing here grants trust by itself.",
+    },
+    HarmlessStep {
+        version: COMPUTER_ADD_SCHEMA,
+        because: "Older programs ignore the additions of this computer and neither start nor finish one. A newer program picks an unfinished one up again and asks the account service how it ended. The tables grant no trust.",
+    },
 ];
 
 pub(super) const CHAIN: MarkedChain<'static> = MarkedChain::new(MIGRATIONS, HARMLESS);
+
+/// Whether a program from before the given step can go on after it.
+#[cfg(test)]
+pub(super) fn harmless(version: u32) -> bool {
+    HARMLESS.iter().any(|step| step.version == version)
+}
 
 /// The chain of a program from before the given step.
 #[cfg(test)]

@@ -1,4 +1,12 @@
 # What Connected Devices asks in the system's verification window.
+show_add_computer_code = Show the code for adding this computer to an account?
+leave_account_on_this_computer = Take "{ $target }" out of your account? It loses the shared sign-ins and keys, and its pairings end.{ $main ->
+    [yes] { " " }It's the main computer of your others.
+   *[no] { "" }
+    }{ $last_approver ->
+    [yes] { " " }Afterwards, no device can approve a new one.
+   *[no] { "" }
+    }
 accept_new_account_key = Accept the new signing key of your CortexKit account on this computer? Say yes only if CortexKit support asked you to. Otherwise somebody may be pretending to be the account service.
 allow_alfonso_to_answer_approvals = Let Alfonso on this computer answer approvals from "{ $target }"?
 allow_device_actions = Let "{ $device }" { $availability ->
@@ -93,6 +101,19 @@ give_group_operation = Give the "{ $group }" group { $grant ->
     }
     }.
 introduce_two_computers = Pair "{ $left }" and "{ $right }" with each other? This computer then vouches for each of them. They share like computers you pair by hand.
+add_computer_to_account = Add "{ $name }"? It can use your sign-ins and keys, and works with this computer{ $scope ->
+        [more] { $others ->
+            [one] { " " }and one other
+           *[other] { " " }and { $others } others
+        }
+       *[this_only] { "" }
+    }.{ $network ->
+        [other] { " " }It isn't on your network, so it has to wait ten minutes.
+       *[same] { "" }
+    }{ $replacement ->
+        [yes] { " " }It replaces "{ $replaces }".
+       *[no] { "" }
+    }
 join_computer_to_account = Let the computer "{ $device }" ({ $platform }) join your account and connect to your other devices?
 join_device_to_account = Let "{ $device }" ({ $platform }) join your account?
 keep_account_device = { $request ->
@@ -174,10 +195,14 @@ pair_device_with_listed_computers = Give { $class ->
     [phone] Each still has to confirm sign-ins and keys.
    *[app] Each may still have to confirm sign-ins and keys.
     }
-pair_introduced_computer = Pair { $here ->
+pair_approved_computer = Pair { $here ->
     [named] "{ $local_computer }"
    *[this_computer] this computer
-    } with "{ $target }" (key { $key })? "{ $introducer }" vouches for it. It shares like a computer you pair by hand.
+    } with "{ $target }" (key { $key })? "{ $introducer }" allowed it. The new one shares like one you pair by hand, and may bring its own Alfonso.
+pair_introduced_computer_with_alfonso = Pair { $here ->
+    [named] "{ $local_computer }"
+   *[this_computer] this computer
+    } with "{ $target }" (key { $key })? "{ $introducer }" vouches for it. The new one shares like one you pair by hand, and may bring its own Alfonso.
 pair_qr_device = Pair "{ $device }" (key { $key }) as { $class ->
     [app] an app
     [sim] a simulated phone

@@ -242,7 +242,14 @@ impl FedStore {
         )?;
         write_fields(tx, fields)?;
         if account.is_some() {
-            stamp_sign_in(tx)?;
+            let stamp = new_sign_in_stamp();
+            write_fields(
+                tx,
+                &[
+                    (SIGN_IN_STAMP, stamp.clone()),
+                    (crate::pair_join::LEAVE_SIGN_IN_FIELD, stamp),
+                ],
+            )?;
         }
         super::shared_permissions::end_by_sign_in(
             tx,
@@ -385,6 +392,16 @@ impl FedStore {
         reserve: Option<&str>,
         release: Option<&str>,
     ) -> Result<(), StoreError> {
+        self.publish_join_material_with_result(attempt, reserve, release, false)
+    }
+
+    pub fn publish_join_material_with_result(
+        &self,
+        attempt: serde_json::Value,
+        reserve: Option<&str>,
+        release: Option<&str>,
+        keep_result: bool,
+    ) -> Result<(), StoreError> {
         with_write_transaction(self, |tx| {
             if let Some(public) = release {
                 tx.execute(
@@ -399,13 +416,14 @@ impl FedStore {
                     [public],
                 )?;
             }
-            write_fields(
-                tx,
-                &[
-                    (crate::pair_join::ATTEMPT_FIELD, attempt),
-                    (crate::pair_join::RESULT_FIELD, serde_json::Value::Null),
-                ],
-            )
+            write_fields(tx, &[(crate::pair_join::ATTEMPT_FIELD, attempt)])?;
+            if !keep_result {
+                write_fields(
+                    tx,
+                    &[(crate::pair_join::RESULT_FIELD, serde_json::Value::Null)],
+                )?;
+            }
+            Ok(())
         })
     }
 
@@ -516,11 +534,8 @@ fn clear_sign_out_records(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 
 /// A pending operator answer must not cross a sign-out and sign-in, even if the account at
 /// both ends is the same. Renewal does not change this stamp.
-fn stamp_sign_in(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    write_fields(
-        conn,
-        &[(SIGN_IN_STAMP, uuid::Uuid::new_v4().to_string().into())],
-    )
+fn new_sign_in_stamp() -> serde_json::Value {
+    uuid::Uuid::new_v4().to_string().into()
 }
 
 /// Replace the public account state with the record of why it ended.
@@ -541,8 +556,10 @@ fn record_sign_out(
         conn.execute("DELETE FROM fed_enrollment_state WHERE name = ?1", [join])?;
     }
     clear_sign_out_records(conn)?;
-    stamp_sign_in(conn)?;
-    write_fields(conn, &[(name, record)])
+    write_fields(
+        conn,
+        &[(SIGN_IN_STAMP, new_sign_in_stamp()), (name, record)],
+    )
 }
 
 pub(super) fn write_fields(

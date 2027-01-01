@@ -29,6 +29,192 @@ use subc_protocol::{MachineId, Principal};
 const STALE: &str = "fed_operator_confirmation_stale";
 const ROUTE: (u16, u32) = (7, 3);
 
+#[tokio::test]
+async fn added_alfonso_calls_only_use_the_current_one_app_pairing() {
+    let laptop = Laptop::new();
+    let rig = &laptop.rig;
+    let store = &rig.fixture.store;
+    let target = rig.confirmer.public();
+    let (generation, before) = store.remote_pair_permission(target).unwrap().unwrap();
+    let allowed = crate::store::RemotePairPermission {
+        app: true,
+        one_app: true,
+        ..before
+    };
+    let mut cases = Vec::new();
+    let mut app = json!({"device_key": laptop.app().to_hex(), "request_id": "21".repeat(16),
+        "added": true, "computer": target.fingerprint()});
+    let mut key = approval_key_tests::request(rig);
+    key["added"] = json!(true);
+    let add_call = |params: Value, route: Option<CancellationToken>, allowed| async move {
+        crate::remote_pairing_batch::open(
+            &rig.hub,
+            route.map(|route| AppRoute::new(ROUTE, route)),
+            serde_json::from_value(params).unwrap(),
+            allowed,
+            |_| -> std::future::Ready<_> { panic!("added batch opened a question") },
+            None,
+            pending(),
+        )
+        .await
+    };
+    let key_call = |params: Value, route: Option<CancellationToken>, allowed| async move {
+        approval_key::confirm_with_access(
+            Some(&rig.hub),
+            route,
+            &params,
+            (ROUTE, allowed),
+            |_| -> std::future::Ready<_> { panic!("added key opened a question") },
+            pending(),
+        )
+        .await
+    };
+    let save = |cases: &mut Vec<Value>, name, op, params: &Value, outcome: HandlerOutcome| {
+        let reply = match outcome {
+            HandlerOutcome::Response(body) => {
+                let mut value: Value = serde_json::from_slice(&body).unwrap();
+                if op == BATCH_OPEN {
+                    // Batch credentials and the fixture's local computer key
+                    // change between runs. Check the key before substituting it.
+                    assert_eq!(value["confirmer_key"], rig.fixture.local.public().to_hex());
+                    value["batch_id"] = json!("a1".repeat(16));
+                    value["capability"] = json!("b2".repeat(32));
+                    value["confirmer_key"] =
+                        json!("bc8a298d0aa534f658f2f372a135e3eafa68521e2e6d202eba4f6716b91f1139");
+                }
+                value
+            }
+            HandlerOutcome::Error { code, message } => json!({"code": code, "message": message}),
+            HandlerOutcome::ErrorWithDetail {
+                code,
+                message,
+                detail,
+            } => json!({"code": code, "message": message, "detail": detail}),
+            other => panic!("expected a terminal reply: {other:?}"),
+        };
+        cases.push(json!({"name": name, "method": op, "params": params, "reply": reply}));
+    };
+    let result = add_call(app.clone(), Some(laptop.route.clone()), true).await;
+    assert_eq!(code(&result), STALE);
+    save(
+        &mut cases,
+        "no one-app permission",
+        BATCH_OPEN,
+        &app,
+        result,
+    );
+    assert_eq!(
+        code(&key_call(key.clone(), Some(laptop.route.clone()), true).await),
+        STALE
+    );
+    assert!(store
+        .remote_pair_permission_set(target, generation, before, allowed)
+        .unwrap());
+
+    let result = add_call(app.clone(), Some(laptop.route.clone()), true).await;
+    assert_eq!(code(&result), "fed_peer_unreachable");
+    save(
+        &mut cases,
+        "one-app computer is offline",
+        BATCH_OPEN,
+        &app,
+        result,
+    );
+    assert_eq!(
+        code(&key_call(key.clone(), Some(laptop.route.clone()), true).await),
+        "fed_peer_unreachable"
+    );
+    let mut link = laptop.connect(&rig.confirmer).await;
+
+    let ended = CancellationToken::new();
+    ended.cancel();
+    for (route, widening) in [
+        (None, true),
+        (Some(ended), true),
+        (Some(laptop.route.clone()), false),
+    ] {
+        assert_eq!(
+            code(&add_call(app.clone(), route.clone(), widening).await),
+            STALE
+        );
+        assert_eq!(code(&key_call(key.clone(), route, widening).await), STALE);
+    }
+    laptop.levels.set(SafetyLevel::Locked);
+    assert_eq!(
+        code(&add_call(app.clone(), Some(laptop.route.clone()), true).await),
+        STALE
+    );
+    assert_eq!(
+        code(&key_call(key.clone(), Some(laptop.route.clone()), true).await),
+        STALE
+    );
+    laptop.levels.set(SafetyLevel::Balanced);
+
+    let result = add_call(app.clone(), Some(laptop.route.clone()), true).await;
+    assert!(matches!(result, HandlerOutcome::Response(_)), "{result:?}");
+    save(
+        &mut cases,
+        "pair the approved computer's app",
+        BATCH_OPEN,
+        &app,
+        result,
+    );
+    let (result, ()) = tokio::join!(
+        key_call(key.clone(), Some(laptop.route.clone()), true),
+        laptop.store_key(&mut link),
+    );
+    assert!(matches!(result, HandlerOutcome::Response(_)), "{result:?}");
+    save(
+        &mut cases,
+        "accept the app's approval key",
+        APPROVAL_KEY_CONFIRM_OPERATION,
+        &key,
+        result,
+    );
+
+    let mut other = app.clone();
+    other["device_key"] = json!(laptop.other_app.to_hex());
+    assert_eq!(
+        code(&add_call(other, Some(laptop.route.clone()), true).await),
+        STALE
+    );
+    let mut other = key.clone();
+    other["device_key"] = json!(laptop.other_app.to_hex());
+    assert_eq!(
+        code(&key_call(other, Some(laptop.route.clone()), true).await),
+        STALE
+    );
+    app["window_id"] = json!(1);
+    assert!(serde_json::from_value::<b::BatchOpenParams>(app.clone()).is_err());
+    app.as_object_mut().unwrap().remove("window_id");
+    key["window_id"] = json!(1);
+    assert_eq!(
+        code(&key_call(key.clone(), Some(laptop.route.clone()), true).await),
+        "fed_bad_request"
+    );
+    key.as_object_mut().unwrap().remove("window_id");
+    laptop.unpair(target);
+    assert_eq!(
+        code(&add_call(app, Some(laptop.route.clone()), true).await),
+        STALE
+    );
+    assert_eq!(
+        code(&key_call(key, Some(laptop.route.clone()), true).await),
+        STALE
+    );
+
+    let output = serde_json::to_string_pretty(&json!({"cases": cases})).unwrap() + "\n";
+    if let Some(path) = std::env::var_os("WRITE_OWN_ALFONSO_PAIRING_VECTORS") {
+        std::fs::write(path, output).unwrap();
+    } else {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test-vectors/own-alfonso-v1/pairing.json"
+        );
+        assert_eq!(output, std::fs::read_to_string(path).unwrap());
+    }
+}
+
 /// The daemon's answer about the safety level, as the test sets it.
 struct Levels {
     answer: Mutex<Result<ConfigSafetyLevelsResponse, String>>,

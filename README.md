@@ -14,6 +14,9 @@ notifications work across all of them.
 
 ## Crates
 
+- `crates/add-computer` ([`cortexkit-add-computer`](https://crates.io/crates/cortexkit-add-computer)):
+  the one-code authenticated exchange and signed statements for adding a computer.
+
 - `crates/fed-core` ([`cortexkit-fed-core`](https://crates.io/crates/cortexkit-fed-core)):
   the protocol core. Noise sessions, the frame codec, pairing codes and
   rendezvous message types, with no network or storage.

@@ -100,12 +100,16 @@ pub struct Context {
     /// joins an account (`pair_join`). Absent until the daemon's vault route is set.
     pub(crate) vault: Option<Arc<dyn crate::subc::LocalManagementCall>>,
     pub(crate) join_poll_floor: std::sync::Mutex<Option<crate::pair_join::PollFloor>>,
+    pub(crate) new_computer_join: std::sync::Mutex<crate::new_computer_join::State>,
+    pub(crate) new_computer_connection: Option<NewComputerConnection>,
     pub(crate) signing_keys: Option<Arc<dyn SigningKeyList>>,
     renewal: Arc<Renewal>,
     // Enrollment, login and withdrawal share staged state. Serialize local
     // operations so one invocation cannot publish or delete another's journal.
-    pub(crate) writer: tokio::sync::Mutex<()>,
+    pub(crate) writer: Arc<tokio::sync::Mutex<()>>,
 }
+
+type NewComputerConnection = Arc<dyn Fn(fed_core::identity::PublicKey) -> bool + Send + Sync>;
 
 /// How long a local operation waits for the service to say whether this computer is still in
 /// its account. A person is waiting in front of it.
@@ -142,6 +146,8 @@ impl Context {
             store_path,
             vault: None,
             join_poll_floor: Default::default(),
+            new_computer_join: Default::default(),
+            new_computer_connection: None,
             signing_keys: None,
             renewal,
             writer: Default::default(),
@@ -150,6 +156,14 @@ impl Context {
 
     pub fn with_vault(mut self, vault: Arc<dyn crate::subc::LocalManagementCall>) -> Self {
         self.vault = Some(vault);
+        self
+    }
+
+    pub fn with_new_computer_connections(
+        mut self,
+        connected: impl Fn(fed_core::identity::PublicKey) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.new_computer_connection = Some(Arc::new(connected));
         self
     }
 
@@ -236,6 +250,9 @@ impl Context {
         }
         if crate::pair_join::is_operation(operation) {
             return crate::pair_join::handle(self, operation, params).await;
+        }
+        if crate::new_computer_join::is_step(operation) {
+            return crate::new_computer_join::handle(self, operation, params).await;
         }
         if operation == REMOVE {
             let removal: RemovalParams = match serde_json::from_value(params.clone()) {

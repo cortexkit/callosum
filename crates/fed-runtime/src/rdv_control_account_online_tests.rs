@@ -67,7 +67,7 @@ impl Setup {
         let (steps, mut script) = mpsc::unbounded_channel();
         let (connected, connections) = mpsc::unbounded_channel();
         tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            while let Ok(stream) = accept_control_session(&listener).await {
                 let mut socket = accept_hdr_async(stream, negotiate_rdv_subprotocol)
                     .await
                     .unwrap();
@@ -552,10 +552,7 @@ async fn removal_other_list_rejects_repeated_keys_in_a_stored_snapshot() {
         .store
         .qr_select_credential(Some(&root.join("device-token.json")), unix_now_ms())
         .unwrap();
-    let host = CallosumControl {
-        shared: &shared,
-        runtime: &runtime,
-    };
+    let host = CallosumControl::new(&shared, &runtime);
     let row = seen(desk(), "Desk", true, 4);
     let mut duplicate = row.clone();
     duplicate.ed25519_pubkey_hex = "55".repeat(32);

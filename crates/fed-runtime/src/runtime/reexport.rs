@@ -418,6 +418,31 @@ impl ReexportHandler {
             }
             _ => return outcome,
         };
+        let code = match &outcome {
+            HandlerOutcome::Error { code, .. } | HandlerOutcome::ErrorWithDetail { code, .. } => {
+                code.as_str()
+            }
+            _ => "",
+        };
+        if matches!(code, "fed_peer_away" | "fed_partition") {
+            if let Some((peer, _)) = self.admission.reconnect_authority.as_ref() {
+                let (store, peer) = (Arc::clone(&self.store), *peer);
+                if matches!(
+                    run_blocking("read waiting computer approval", move || store
+                        .computer_approval_waiting_there(peer))
+                    .await,
+                    Ok(Ok(true))
+                ) {
+                    cause = Some(causes::asked_by(
+                        causes::computer_waiting_for_continue(causes::target(
+                            &self.peer_fp,
+                            Some(&self.peer_name),
+                        )),
+                        self.this_computer.clone(),
+                    ));
+                }
+            }
+        }
         if let (Some((peer, _)), Some(causes::Value::Thing { id, .. })) = (
             self.admission.reconnect_authority.as_ref(),
             cause

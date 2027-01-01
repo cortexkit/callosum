@@ -1770,6 +1770,62 @@ another sign-in over the join.
   asks nothing if no key is kept for the saved join's account. On a computer that
   is signed in it is refused with `already_joined`.
 
+## Adding this computer by code
+
+These steps require a direct local caller and are never federated. `ck account`
+uses `ck callosum join new-*` with one JSON object on standard input and one on
+standard output. `request` is a canonical Universally Unique Lexicographically
+Sortable Identifier (ULID). The messages are base64url without
+padding; see [Adding a computer with one code](add-computer-wire.md).
+
+| Step | Input | Reply |
+| --- | --- | --- |
+| `new-start` | `{request, machine_key_id, machine_public_key, name, system, connect_only}` | `{m0, material}` with the same public material as `join material`. Starts a fresh code, replacing an earlier one unless an approval is still waiting. Asks the person to verify before showing a code unless the computer is known to be fresh. |
+| `new-code` | `{request, find}` with the four digits the service uses to find the request | `{digits, qr, expires_at_ms}`. The twelve digits and QR text are private while the code lives. |
+| `new-message` | `{request, m1}` | `{m2}` if the answer matched, otherwise `{used_up: true}`. An answer uses up both forms of the code, even when it fails. |
+| `new-approval` | `{request, m3}` | `{m4, account, by, works_with, waits_until_ms}` after saving, `{m4}` if the approval could not be saved, `{declined: true}` for a no, or `{used_up: true}` for an unusable request. |
+| `new-accept` | `{request}` | `{accepted: true}` on the first or a repeated acceptance; `over` if the approval has ended. Acceptance does not shorten the waiting time. |
+| `new-stop` | `{request}` or `{request, ended: true}` | `{}`. Stops the code; only `ended: true` also ends this request's saved approval. Send it when the account service says the request was declined, ended or is gone, not when merely closing the page. |
+| `leave` | `{}` | `{"left":"<account id>"}`. Confirms locally, then takes this computer out of its account, or ends its saved approval while it is still waiting. |
+
+`new-start` asks the person at this computer once, unless the computer is known to be new.
+That yes also covers the next codes, when one was used up or got old: each has to start
+within a minute after the one before ended, and an hour after the yes it's asked again.
+A saved approval or `leave` ends it. `new-start` can refuse with `not_confirmed`, `too_many_codes` (with
+`detail.retry_after_s`), `in_other_account`, or `already_connected` (the last two
+with `detail.account_id`). A waiting sign-in with the same keys does not stop
+the code. With `connect_only`, the computer is already in its account; the
+exchange can add pairings but never enrolls it again.
+
+`join proofs` takes `request` for the add-by-code path. `join adopt` still has its
+ordinary input shape: the enrollment id must be the approved request, and the
+account and collected signing key must match the saved approval. Neither step
+uses an ended approval. The credential can be collected before `new-accept`,
+but no pairings or sharing are granted before acceptance and the waiting time.
+
+`join status --with-new` sends `{"with_new":true}` and adds `new_needs_confirm`
+and, for a saved approval, `works_with` (entries of `{name, connected}`),
+`waits_until_ms` (Unix milliseconds or null) and `accepted`. The plain reply does
+not have these members. `connected` is true only while a connection to that
+computer is established.
+
+`ck callosum join leave` asks the person at this computer to verify it's them.
+It removes this computer from the account service, signs it out here, and ends
+its pairings with the account's devices as `unpair` would. An entry already gone
+at the service counts as removed. A running add-by-code exchange ends as well.
+While a saved approval waits, `leave` ends it without granting access and stops
+any pending enrollment for it. If that enrollment is already active, it is
+collected with its approved signing-key pin and then removed. `ck account`
+ends the add request itself at the account service.
+
+Exit 3 reports `not_confirmed` or `not_in_account`. If a last-approver warning
+appears after confirmation, run the command again to review it. Exit 4 means
+the operation cannot continue now; retry the same command. A confirmation
+lasts one day and only for that account and enrollment. Once the leave is
+finished, a retry returns the same `left` account so that `ck account` can
+finish its part after an interruption. Starting a new join replaces that
+answer, even if a new code has been shown but has no saved approval yet.
+
 ## Local device approvals: `callosum.device_approvals_read`, `callosum.device_approvals_watch`, `callosum.device_approval_answer`
 
 These operations require the daemon-stamped direct caller and are never
@@ -3549,7 +3605,7 @@ The computer derives the caller from the session, not from parameters. A device
 is **current** if it is effectively verified, neither suspended nor removed, and
 not under a restore hold. A vault hold does not affect this surface.
 
-The six operations appear in an admitted session's catalog with the kinds below;
+The eight operations appear in an admitted session's catalog with the kinds below;
 the watch appears only when the session negotiated subscriptions. They are
 absent from other catalogs. A computer, app, development or unproven phone,
 simulator, or share session receives `fed_not_exposed`. An explicit profile
@@ -3565,12 +3621,52 @@ nothing about another copy of the effect.
 | `callosum.computer_page_watch` | watch | `{}` |
 | `callosum.phone_rename` | mutate | `{"name":"Studio"}` |
 | `callosum.phone_introduce` | mutate | `{"left":"<fingerprint>","right":"<fingerprint>"}` |
+| `callosum.computer_approval_deliver` | mutate | `{"statements":"<JSON array as text>"}` |
+| `callosum.computer_approval_ready` | query | `{}` |
 | `callosum.phone_unpair` | mutate | `{"fingerprint":"<fingerprint>","pairing_id":"<id>"}` with optional `approval` |
 | `callosum.phone_leave` | mutate | `{"pairing_id":"<id>"}` |
 
 [`test-vectors/computer-page-v1/`](../test-vectors/computer-page-v1/) contains
 recorded requests and outcomes, including the first watch notice, approval
 bytes, and readback after a lost unpair reply.
+
+### A phone tells this computer about an addition
+
+`callosum.computer_approval_ready` returns `{"ready":true}` or
+`{"ready":false,"reason":"no_approval_key"}`. The other false reasons are
+`app_only` (this computer takes access changes only from its own app) and
+`pairing` (this pairing cannot authorize an addition). This is separate from
+`callosum.consent_key_status`; that reply is unchanged.
+On v0.1.17, a phone with no explicit exposure for `callosum` gets `fed_unknown_module`
+when it calls this operation, not a `ready` reply.
+
+`callosum.computer_approval_deliver` takes the array of signed statements as a
+JSON string, in the form of [the phone's statement](add-computer-wire.md#5-the-statement-of-a-phone).
+Only a current phone on its own verified session may call it, without any
+operation list. The signed statement has to name that phone as approver and
+match this computer and its current pairing with the phone. A statement that
+cannot be checked for this recipient is refused as `fed_bad_request`.
+
+- `{"state":"granted"}`: this computer has accepted the pairing.
+- `{"state":"waiting","reason":"time","works_at_ms":1798744014085}`: it
+  cannot work here before this Unix time in milliseconds. Other waiting reasons
+  are `account` (the computer isn't in this computer's account list yet) and
+  `person` (somebody needs to answer here); they omit `works_at_ms`.
+- `{"state":"refused","reason":"expired"}`: this decision will not grant.
+  The other reasons are `ended`, `removed`, `changed`, and
+  `machine_already_paired`.
+
+The same statement again reads the current answer without starting the wait
+over. This computer reads copies carried by the account service the same way;
+the carrier's identity does not authorize an addition.
+
+The local device inventory (`callosum.devices_read` and its watch) omits
+`adding` unless there are waiting additions to show. It is an array of
+`{"name","state":"waiting","reason","allowed_by"}` with `works_at_ms` for
+`time`. A computer added this way has `introduced_by.kind` set to `phone` or
+`approval`; an ordinary introduction keeps its existing fields. The optional
+`waiting_there: true` says that an approved computer has not connected yet:
+someone has to press **Continue** on that computer.
 
 ### Page snapshot and watch
 
@@ -4192,6 +4288,55 @@ applies. It also applies where the system has no prompt (`confirmed_with:
 app's grant carries `"vault_hold": "none_first_app_allowed_by_pairing"` in its
 detail.
 
+#### Each computer's own Alfonso after adding by code
+
+When two computers pair through the add-computer exchange or a phone's
+statement, each lets the other add its own Alfonso. A computer that accepts
+an introduction also gives this permission if a person answered the question
+here, or if it accepted on the word of an introducer that may add apps here.
+The introduction question that gives the permission says, “It may bring its
+own Alfonso.” Pairing by six digits doesn't give this permission.
+
+`callosum.devices_read` shows the permission as `remote_pairing.one_app: true`,
+beside the usual `confirm_classes` containing `app`; other replies omit it.
+The computer can vouch for the app's approval key as usual but can add only
+one app at a time here. The same app can pair again. A different app is refused
+with `not_allowed` until the first is no longer paired here. Turning `app` on by
+hand replaces the narrow permission with permission for apps in general;
+turning it off removes both. The permission ends with the computer's pairing.
+An app added on the exchange, a phone's statement or a locally answered
+introduction starts without the vault hold. Automatic introductions that only
+rest on the introducer's permission don't lift it. An unconfirmed pairing after
+a restore can't use this permission.
+
+`callosum.companion_authorize` (mutate) takes exactly `{device_key, ed25519_key}`,
+the app's two public keys as 64 hex digits each. Only a live route stamped
+`operator_app: alfonso-desktop` may call it. If this computer joined through the
+exchange and the person pressed Continue, Connected Devices asks the account
+service to authorize the app. It asks nobody and replies with
+`{companion_authorization, expires_at_ms}`; the expiry is a decimal string in
+Unix milliseconds. The app uses that short-lived authorization to enroll in
+place of the account token. Connected Devices never saves or logs it. The
+refusals `not_added_by_code` and `companion_not_allowed` mean to sign in to
+Alfonso as usual. `not_accepted` means to finish adding this computer by
+pressing Continue. Other account-service refusals use `fed_companion_refused`
+with a `detail.reason` when the service supplied one.
+
+Once the app is enrolled, it can use `added: true` in the stamped-app form of
+`callosum.remote_pairing_batch_open` and in `callosum.approval_key_confirm`.
+Both take `computer`, the target's full 32-hex fingerprint. In batch open,
+`computer` is allowed only with `added: true`. `added` and `window_id` are
+mutually exclusive, as are `added` and `confirm`. The two operations ask
+nobody if the current pairing gives `one_app`, its caller is the stamped
+Alfonso and names its live account app, and this computer allows the access
+change and isn't Locked. A different app isn't accepted in place of its known
+Alfonso. If the approval doesn't cover the call, it refuses with
+`fed_operator_confirmation_stale`. If that pairing qualifies but the computer
+isn't connected, it refuses with `fed_peer_unreachable` and
+`detail.retryable: true`; wait for `callosum.devices_watch` to show the computer
+connected before retrying. Without `added` or `window_id` the question is as
+before.
+
 #### One question for a computer and Alfonso
 
 Before Alfonso on this computer can work with another computer, three things are
@@ -4286,6 +4431,131 @@ a computer window's sessions get `bye {code:"fed_pairing_expired"}`, and a
 pending QR session sends the phone the same. A window that already ended is
 left as it is. An id that names neither kind receives `fed_pairing_not_found`.
 Cancelling only narrows access, so it needs no prompt.
+
+## Adding a computer from this one: `callosum.computer_add_open`, `computer_add_confirm`, `computer_add_decline`, `computer_add_read`, `computer_add_watch`, `computer_add_take_back`
+
+A new computer shows a code, and the person enters it here. This computer is then the
+approving device of [add-computer-wire](add-computer-wire.md): it runs the exchange,
+approves at the account service, pairs with the new computer and introduces it to the
+computers that the question named. A program shows the pages and asks for the steps. It
+keeps nothing: it can be closed at any moment, and `computer_add_read` tells it later where
+everything stands. The capability `computer-add/v1` in `capabilities.provides` says that
+these operations are there, and `offered` whether the account may use them.
+
+The new computer's own page doesn't come from here. `ck account login --pair --json --new`
+shows the code there and `ck account devices accept --json` is its "Continue".
+
+Direct callers only (Alfonso on this computer, `ck`), never federated.
+
+**`callosum.computer_add_open`** (mutate) takes `{"code": "<text>"}`, exactly what the person
+typed or pasted: twelve digits with any spaces and hyphens, or the text of the QR code. It
+looks the request up, runs the exchange as far as the question and replies with the row
+below in the step `asking`. That takes up to 40 seconds. It uses the code up, whatever comes
+of it, so a program never repeats it by itself. The same code again while its row stands
+returns that row. Another code ends a row that is still `asking`, with a no to that
+computer. In the steps `deciding` and `approving` it's refused as `busy`.
+
+**`callosum.computer_add_confirm`** (mutate) takes what the person saw:
+`{"request": "<ULID>", "network": "same" | "other", "computers": ["<32 hex>", …], "replaces": "<32 hex>"}`,
+`replaces` only if the row has it. `computers` are the fingerprints of all rows in
+`computers`, in any order. If something differs by now, it's refused as `changed` with the
+new row in `detail.add`, and nobody is asked. Otherwise the daemon asks once, with the kind
+`enrollment`:
+`Add "<name>"? It can use your sign-ins and keys, and works with this computer and <n> others.`
+With no others it ends the first sentence about access after `this computer`; with one it says
+`and one other`.
+From another network it adds `It isn't on your network, so it has to wait ten minutes.`, and with
+`replaces` `It replaces "<old name>".` That one yes covers the account, this computer and the
+others; no signature asks again. The reply is the row in the step `deciding` or a later one, as
+soon as the person said yes. The same request again returns the row and asks nobody.
+
+**`callosum.computer_add_decline`** (mutate) takes `{"request"}` and replies `{}`. It's the no,
+and a closed page counts as one. A row that nobody answers declines by itself when
+`ends_at_ms` is reached.
+
+**`callosum.computer_add_read`** (query) and **`callosum.computer_add_watch`** (watch) reply
+`{"offered": <boolean>, "adds": [<row>, …]}`, the newest first: what isn't over, and what ended
+within the last hour. Additions that another device of the account approved are listed as well.
+One whose computer joined stays as long as the account service lists it, which is seven days,
+with `can_take_back: false`, so that an app can tell somebody who was away. One that ended
+otherwise stays for an hour after this computer saw it end. The watch sends the reply at once
+and again after each change.
+
+```json
+{
+  "request": "01J…",
+  "step": "added",
+  "fingerprint": "<32 hex>",
+  "name": "Test Mac",
+  "platform": "macos",
+  "in_account": false,
+  "approved_by": {"name": "mac-studio", "this_computer": true},
+  "network": {"kind": "other", "city": "Frankfurt am Main", "country": "DE"},
+  "ends_at_ms": 1798740799000,
+  "approved_at_ms": 1798740799000,
+  "works_at_ms": 1798741399000,
+  "can_take_back": true,
+  "waiting_there": true,
+  "computers": [
+    {"fingerprint": "<32 hex>", "name": "server", "connected": true, "introduction": "accepted", "link": "waiting"}
+  ],
+  "replaces": {"fingerprint": "<32 hex>", "name": "Test Mac"}
+}
+```
+
+| Member | |
+|---|---|
+| `step` | `asking`: the question stands. `deciding`: the yes is on its way to the new computer. `approving`: the new computer has stored it, and the account service is being told; this goes on across restarts. `added`: it's in the account or may join. `taking_back`, `taken_back`. `failed`, with `reason` |
+| `fingerprint` | the new computer, as the device list names it. Use this to open its removal: its `name` is the new computer's own choice |
+| `in_account` | `true` if it's a computer of this account already that only gets connected |
+| `network` | `kind` is `same` or `other`. `city` and `country` are the service's guess and can be missing |
+| `ends_at_ms` | only in `asking`: until then the question can be answered |
+| `approved_at_ms` | from `approving` on: when somebody said yes |
+| `works_at_ms` | from `approving` on: when it may start. In the past or missing means at once |
+| `can_take_back` | `true` until it has joined. After that it's removed like any computer |
+| `waiting_there` | `true` while it's in the account and has never connected: somebody still has to press "Continue" on it. For an addition by another device, only once it's paired with this computer |
+| `computers` | the computers that get connected with it, without this one or the entry being replaced. In `asking` they are all that this computer can introduce now |
+| `introduction` | `accepted` if that computer lets this one introduce others, `asks_there` if it asks its own person first, missing if it isn't known |
+| `link` | from `added` on: `waiting`, `connected`, `asks_there`, `refused` with `reason`, or `needs_update` if that computer is too old to be introduced |
+| `replaces` | the earlier entry of the same computer that ends with it |
+
+Rows of other devices' additions have no `computers` and no `replaces`. New steps, members and
+reasons may come; a reader shows an unknown step as "in progress" and an unknown reason with
+the row's `message`.
+
+**`callosum.computer_add_take_back`** (mutate) takes `{"request"}` and replies with the row in
+`taking_back` or `taken_back`. It works for additions of other devices, too. It asks nobody,
+because it only takes access away. This computer ends what it stored at once and tells the
+service until that has answered. When the computer has joined meanwhile, the reply is
+`already_joined`, and the ordinary removal applies.
+
+**Refusals.** The code is `fed_computer_add_refused` with `detail.reason`, except for malformed
+params (`fed_bad_request`), another caller (`fed_not_authorized`), a start in progress
+(`fed_not_ready`), a no or a missing confirmation (`fed_operator_confirmation_refused`, the row
+stays `asking`) and the safety level (`fed_operator_app_only`). `detail.retry_after_s` is there
+when a time is known, and `detail.causes` as everywhere.
+
+| `reason` | |
+|---|---|
+| `code_unreadable` | not twelve digits and no such QR text. Nothing was used up |
+| `wrong_code` | the digits didn't match. The new computer shows new ones |
+| `too_many_codes` | ten runs without a result in an hour or thirty in a day |
+| `no_answer` | the new computer didn't answer in time |
+| `update_here`, `update_there` | the two versions don't fit, and which of them is older |
+| `in_other_account` | the new computer belongs to another account |
+| `this_computer` | the code is this computer's own |
+| `not_enrolled`, `not_offered` | this computer isn't in an account; the account can't use this yet |
+| `not_connected` | the account service can't be reached |
+| `busy` | another addition is at `deciding` or `approving` |
+| `changed` | see `computer_add_confirm` |
+| `over` | there's no such row any more, or it's past that step |
+| `already_joined` | see `computer_add_take_back` |
+| the account service's code | `add_not_found`, `enroll_limit`, `key_limit`, `account_deletion_pending`, `approval_unavailable`, `add_limit`, `enrolled_elsewhere`, `enroll_conflict`, `key_retired`, `rate_limited` and others, as it sends them |
+
+A `failed` row's `reason` is one of these, or `declined` (no here), `not_stored` (no receipt within
+60 seconds, or it said that it couldn't store it), `interrupted` (this computer restarted before the
+receipt) or `ended` (the approval ended before it joined, for example because the approving
+device was removed). In all of them the new computer has no access.
 
 ## Local remote pairing
 
@@ -4431,7 +4701,8 @@ by itself, without this operation.
 a computer to which another one was introduced. Only `reserved:callosum` may call it:
 the service asks questions only on behalf of a caller's route, so Callosum opens
 one to itself. Its params name the introduction, and the question is made from the
-store: `Pair "<this computer>" with "<name>" (key <4 hex> <4 hex>)? "<name>" vouches for it. It shares like a computer you pair by hand.`
+store: `Pair "<this computer>" with "<name>" (key <4 hex> <4 hex>)? "<name>" vouches for it. The new one shares like one you pair by hand, and may bring its own Alfonso.`
+For a computer that a phone allowed, the second sentence is `"<phone>" allowed it.`
 The service asks at this computer and on every paired device that may answer, except
 those that the introducing computer itself added here (`confirmed_devices` in
 `callosum.devices_read`) or for whose approval key it vouched: with a permission for apps
@@ -4493,7 +4764,9 @@ optional `window_id` runs the operation without a question on the person's yes t
 the pairing with B in that window, or refuses with
 `fed_operator_confirmation_stale`: see
 [One question for a computer and Alfonso](#one-question-for-a-computer-and-alfonso).
-Both together are `fed_bad_request`.
+Alternatively, `added: true` runs on the approval that paired this computer with
+B: see [Each computer's own Alfonso after adding by code](#each-computers-own-alfonso-after-adding-by-code).
+Sending more than one of `confirm`, `window_id`, and `added` is `fed_bad_request`.
 
 Before prompting, A refuses an unstamped route (`fed_operator_app_only`), D
 not being a live approved account device (`fed_not_enrolled`), B not being a
@@ -4739,6 +5012,8 @@ not admit a caller as D.
    its only target, whatever else is connected, and starts without a question on
    the person's yes to that pairing: see
    [One question for a computer and Alfonso](#one-question-for-a-computer-and-alfonso).
+   Alternatively, the stamped shape takes `added: true` with `computer` as its
+   sole target: see [Each computer's own Alfonso after adding by code](#each-computers-own-alfonso-after-adding-by-code).
    Neither shape takes a class, target list or prompt text.
    The question names only the computers that take part. Before it, show the
    person which ones don't: the paired computers that aren't connected, and
@@ -4915,6 +5190,12 @@ it.
 | `callosum.leaf_bridge_open` | `reserved:ckbus` only | Never federated |
 | `callosum.peer_keys_read` | Any local caller; params ignored; vault-only key kinds, `class` and `pairing_id` only for `reserved:claustrum`; bus seal key only for `reserved:ckbus`, `reserved:claustrum` and `reserved:engram` | Never federated |
 | `callosum.peer_keys_watch` | Any local caller; same filtering as `callosum.peer_keys_read`; params ignored | Never federated |
+| `callosum.computer_add_open` | Direct caller (desktop app, `ck`) | Never federated |
+| `callosum.computer_add_confirm` | Direct caller (desktop app, `ck`), with operator confirmation | Never federated |
+| `callosum.computer_add_decline` | Direct caller (desktop app, `ck`) | Never federated |
+| `callosum.computer_add_read` | Direct caller (desktop app, `ck`) | Never federated |
+| `callosum.computer_add_watch` | Direct caller (desktop app, `ck`) | Never federated |
+| `callosum.computer_add_take_back` | Direct caller (desktop app, `ck`) | Never federated |
 | `callosum.device_approvals_read` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.device_approvals_watch` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.device_approval_answer` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
@@ -4937,6 +5218,13 @@ it.
 | `callosum.join_status` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_cancel` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_accept_new_key` | Direct caller (`ck` commands) | Never federated |
+| `callosum.join_new_start` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_new_code` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_new_message` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_new_approval` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_new_accept` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_new_stop` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_leave` | Direct caller (`ck account`) | Never federated |
 | `callosum.devices_read` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.devices_watch` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.sharing_set` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
@@ -4962,10 +5250,16 @@ it.
 | `callosum.unpair` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.start_anew` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.pairing_computer_open` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.computer_add_open` | Direct caller (Alfonso on this computer, `ck`) | Never federated |
+| `callosum.computer_add_confirm` | Direct caller (Alfonso on this computer, `ck`) | Never federated |
+| `callosum.computer_add_decline` | Direct caller (Alfonso on this computer, `ck`) | Never federated |
+| `callosum.computer_add_read` | Direct caller (Alfonso on this computer, `ck`) | Never federated |
+| `callosum.computer_add_watch` | Direct caller (Alfonso on this computer, `ck`) | Never federated |
+| `callosum.computer_add_take_back` | Direct caller (Alfonso on this computer, `ck`) | Never federated |
 | `callosum.pairing_computer_watch` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.pairing_computer_confirm` | Direct caller (`ck` terminal app, desktop app, `ck` commands); `app` only on a stamped trusted-app route | Never federated |
 | `callosum.remote_pairing_open` | Direct caller | Never federated |
-| `callosum.remote_pairing_batch_open` | Direct caller or stamped trusted app; stamped trusted app only for `{device_key, request_id, window_id?}` | Never federated |
+| `callosum.remote_pairing_batch_open` | Direct caller or stamped trusted app; only the stamped app can use `device_key` | Never federated |
 | `callosum.remote_pairing_batch_watch` | Direct caller or stamped trusted app | Never federated |
 | `callosum.remote_pairing_batch_cancel` | Direct caller or stamped trusted app | Never federated |
 | `callosum.remote_pairing_offer_watch` | Stamped trusted app with a batch capability | Owned phone/app peer session only; see fed-wire §3.10 |
@@ -4980,6 +5274,7 @@ it.
 | `callosum.introduce_ask` | `reserved:callosum` | Never federated |
 | `callosum.introduce_confirm_local` | `reserved:callosum` | Never federated |
 | `callosum.approval_key_confirm` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
+| `callosum.companion_authorize` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.local_approval_key_register` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.vault_approval_key_register` | `reserved:claustrum` | Never federated |
 | `callosum.vault_approval_key_remove` | `reserved:claustrum` | Never federated |
@@ -5072,6 +5367,8 @@ caller. A local call answers `fed_bad_request`, as an unknown method does.
 | --- | --- | --- |
 | `callosum.consent_key_register` | None | Peers only: a roster phone whose current session has the release-build mark (fed-wire.md §3.6.1), without an exposure entry (§8.3). A phone with an Android proof also sends the key's certificates in `chain`; no other phone may |
 | `callosum.consent_key_status` | None | Peers only: a current app pairing, or a phone that may call `callosum.consent_key_register` |
+| `callosum.computer_approval_deliver` | None | A current verified phone, on its own session only; never forwarded or re-exported |
+| `callosum.computer_approval_ready` | None | A current verified phone, on its own session only; never forwarded or re-exported |
 | `callosum.consent_key_remove` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over the device's own session; never forwarded or re-exported |
 | `callosum.tap_key_register` | None | Peers only: the same caller rule as `callosum.consent_key_status`. An Android phone also sends the key's certificates in `chain`; no other device may ([A second key that signs without asking](#a-second-key-that-signs-without-asking)) |
 | `callosum.tap_key_status` | None | Peers only: the same caller rule as `callosum.consent_key_status` |

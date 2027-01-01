@@ -27,7 +27,9 @@ run_gate operator-test-daemon build_operator_test_daemon || :
 # The update that people get: the last public version makes the store and the settings,
 # and this version goes on with them.
 update_suite=()
-if [[ -n "${CALLOSUM_PREVIOUS_ROOT:-}" ]]; then
+if [[ -n "${CALLOSUM_E2E_ONLY:-}" && " $CALLOSUM_E2E_ONLY " != *" update_from_public "* ]]; then
+    : # Building the last public version takes minutes, and no suite here needs it.
+elif [[ -n "${CALLOSUM_PREVIOUS_ROOT:-}" ]]; then
     export CALLOSUM_PREVIOUS_PROGRAM="$PWD/target/previous/debug/ck-callosum"
     run_gate previous-program cargo build --locked --manifest-path "$CALLOSUM_PREVIOUS_ROOT/Cargo.toml" \
         --target-dir "$PWD/target/previous" -p fed-module --bin ck-callosum || :
@@ -92,7 +94,7 @@ for suite in fed_wire_conformance_smoke fed_wire_conformance_refusals \
     provider_route_binds identity_read_e2e fleet_share_relay rig_ports qr_pairing reference_leaf \
     desktop_approval fed_wire_conformance_origin_smoke fed_wire_conformance_origin_14 \
     fed_wire_conformance_origin_14b fed_wire_conformance_origin_14c share_coexistence remote_pairing introduce restart_catalog \
-    first_day ${update_suite[@]+"${update_suite[@]}"}; do
+    first_day add_computer ${update_suite[@]+"${update_suite[@]}"}; do
     spawn "$suite" cargo test --locked -p fed-module --test it -- --ignored "${suite}::"
 done
 wait

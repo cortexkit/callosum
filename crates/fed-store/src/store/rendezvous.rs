@@ -69,6 +69,7 @@ pub struct DeviceMetadata {
     pub platform: Option<String>,
     pub pairing: Option<&'static str>,
     pub confirm_classes: Vec<&'static str>,
+    pub one_app: bool,
     pub confirmed_devices: Vec<String>,
     pub vault_held: bool,
     pub pairing_release_build: bool,
@@ -410,7 +411,7 @@ impl FedStore {
                    AND r.device_class = 'computer'",
             )?;
             let mut permission = snapshot.prepare_cached(
-                "SELECT p.phone, p.app, p.computer FROM remote_pair_permissions p JOIN roster r USING (peer_pubkey_hex)
+                "SELECT p.phone, p.app, p.computer, p.one_app FROM remote_pair_permissions p JOIN roster r USING (peer_pubkey_hex)
                  WHERE p.peer_pubkey_hex = ?1 AND p.pairing_generation = r.ceremony_counter",
             )?;
             let mut confirmed = snapshot.prepare_cached(
@@ -448,15 +449,18 @@ impl FedStore {
                                 "granted_here"
                             }
                         });
+                    let (phone, app, computer, one_app) = permission.query_row([&hex], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?, row.get::<_, bool>(3)?)))
+                        .optional()?.unwrap_or_default();
+                    let needs_pairing_again = listed.contains_key(&hex) && ended_by_return.contains(&hex);
+                    let computer_pairing_generation = super::remote_pair::verified_generation(
+                        &snapshot, *peer, "computer",
+                    )?;
                     Ok(DeviceMetadata {
                         key: *peer,
                         platform,
                         pairing,
-                        confirm_classes: {
-                            let (phone, app, computer) = permission.query_row([&hex], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?)))
-                                .optional()?.unwrap_or_default();
-                            [phone.then_some("phone"), app.then_some("app"), computer.then_some("computer")].into_iter().flatten().collect()
-                        },
+                        confirm_classes: [phone.then_some("phone"), app.then_some("app"), computer.then_some("computer")].into_iter().flatten().collect(),
+                        one_app: one_app && computer_pairing_generation.is_some() && !needs_pairing_again,
                         confirmed_devices: {
                             let keys = confirmed.query_map([&hex], |row| row.get::<_, String>(0))?
                                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -468,11 +472,8 @@ impl FedStore {
                             .map(|proof| proof.state),
                         app_version: super::app_version::seen_conn(&snapshot, &hex)?,
                         account_joined_ms,
-                        needs_pairing_again: listed.contains_key(&hex)
-                            && ended_by_return.contains(&hex),
-                        computer_pairing_generation: super::remote_pair::verified_generation(
-                            &snapshot, *peer, "computer",
-                        )?,
+                        needs_pairing_again,
+                        computer_pairing_generation,
                     })
                 })
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -764,6 +765,7 @@ impl FedStore {
             .collect::<Result<Vec<_>, _>>()?;
         let present = rows.iter().map(|(pubkey, ..)| *pubkey).collect::<Vec<_>>();
         let mut renamed_store = false;
+        let mut approvals_woke = false;
         let applied = with_registry_write_transaction(self, None, |tx| {
             peer_account::refuse_former_list(tx, binding)?;
             let mut reset = Vec::new();
@@ -789,6 +791,7 @@ impl FedStore {
             pairing::snapshot(tx, rows, names, binding, own.zip(own_enrollment_id))?;
             if pairing::binding_matches(tx, binding)? {
                 shared_permissions::note_device_list(tx, retained.is_empty())?;
+                approvals_woke = super::computer_approvals::any_waiting_conn(tx)?;
             }
             let own_name = own
                 .filter(|own| present.contains(own))
@@ -874,6 +877,9 @@ impl FedStore {
         })?;
         if renamed_store {
             self.name_only_this_instance();
+        }
+        if approvals_woke {
+            self.management_signals.introductions_changed();
         }
         Ok(applied)
     }

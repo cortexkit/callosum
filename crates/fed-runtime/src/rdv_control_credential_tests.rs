@@ -114,6 +114,7 @@ fn approval_pending(device: &DeviceKeypair) -> crate::rdv_pending::PendingEnroll
         control_url: "https://rdv.example/".into(),
         push_seal_pubkey_hex: Some(x),
         join: false,
+        add_computer_pin: None,
     }
 }
 
@@ -1001,10 +1002,7 @@ async fn device_copy_control_requests_and_outcomes() {
         let token = device_token(&shared.keypair, REMOVED_ACCOUNT, FIRST_SIGN_IN);
         secrets.publish_sign_in(token.clone(), key.pin()).unwrap();
         let config = shared.profile.rendezvous.as_ref().unwrap();
-        let host = CallosumControl {
-            shared: &shared,
-            runtime: &runtime,
-        };
+        let host = CallosumControl::new(&shared, &runtime);
         let clock = &shared.shutdown;
         let header = case["request"]["ck-device-copy"].as_str();
         let client = ControlClient::new(

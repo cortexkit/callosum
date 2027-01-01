@@ -288,7 +288,7 @@ fn old_device_display(holder: PublicKey, name: &str) -> OldDevice {
     }
 }
 
-fn replacement_holder(
+pub(super) fn replacement_holder(
     conn: &rusqlite::Connection,
     peer: PublicKey,
     machine_id: &MachineId,
@@ -310,6 +310,45 @@ fn replacement_holder(
             _ => CpairMachineHolder::Ineligible,
         },
     ))
+}
+
+/// Retire the holder after the caller has checked its identity and fenced its
+/// sessions. Failure must roll back this retirement and the new grant together.
+pub(super) fn retire_replaced_computer_tx(
+    tx: &rusqlite::Transaction<'_>,
+    journal: &mut RetirementJournal<'_>,
+    data_dir: &Path,
+    old: PublicKey,
+) -> rusqlite::Result<bool> {
+    let (outcome, renamed) =
+        retire_roster_entry_tx(tx, journal, data_dir, &old.to_hex(), None, false, true)
+            .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;
+    if outcome != RosterRetirementOutcome::Retired {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(renamed)
+}
+
+pub(super) fn repair_uncommitted_replacement(
+    store: &FedStore,
+    journal: &mut File,
+    old: PublicKey,
+    line: serde_json::Value,
+) -> Result<(), StoreError> {
+    let old = old.to_hex();
+    let committed = store
+        .store
+        .with_conn(|conn| retirement_committed(conn, &old, &line))?;
+    if !committed {
+        append_locked_roster_retirement_journal(
+            journal,
+            &RosterJournalEntry::Repair {
+                peer_pubkey_hex: old,
+                at_ms: now_unix_ms(),
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn cpair_window_conn(
@@ -1212,20 +1251,7 @@ impl FedStore {
                 // Every error from here must roll back, not just end the window:
                 // the old pairing and the grant are one SQLite transaction.
                 replaced = Some(old);
-                let (outcome, name_changed) = retire_roster_entry_tx(
-                    tx,
-                    &mut retirement,
-                    self.data_dir(),
-                    &old.to_hex(),
-                    None,
-                    false,
-                    true,
-                )
-                .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;
-                if outcome != RosterRetirementOutcome::Retired {
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
-                renamed = name_changed;
+                renamed = retire_replaced_computer_tx(tx, &mut retirement, self.data_dir(), old)?;
                 cpair_audit(
                     tx,
                     &row,
@@ -1349,22 +1375,7 @@ impl FedStore {
             Ok(granted) => granted,
             Err(error) => {
                 if let Some((old, line)) = replaced.zip(started) {
-                    let old = old.to_hex();
-                    let repaired = self
-                        .store
-                        .with_conn(|conn| retirement_committed(conn, &old, &line))
-                        .and_then(|committed| {
-                            if !committed {
-                                append_locked_roster_retirement_journal(
-                                    &mut journal,
-                                    &RosterJournalEntry::Repair {
-                                        peer_pubkey_hex: old,
-                                        at_ms: now_unix_ms(),
-                                    },
-                                )?;
-                            }
-                            Ok(())
-                        });
+                    let repaired = repair_uncommitted_replacement(self, &mut journal, old, line);
                     if let Err(failure) = repaired {
                         tracing::warn!(target: "store", error = %failure,
                             "could not settle the retirement of a computer pairing that failed");

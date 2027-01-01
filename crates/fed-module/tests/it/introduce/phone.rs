@@ -186,7 +186,7 @@ impl Rig {
     }
 }
 
-pub(super) async fn dial(
+pub(crate) async fn dial(
     daemon: &DaemonRig,
     address: &str,
     studio: &Computer,
@@ -237,7 +237,7 @@ async fn report_link_to_studio(
     link
 }
 
-async fn request(
+pub(crate) async fn request(
     peer: &mut ConformancePeer,
     seq: u64,
     method: &str,
@@ -256,7 +256,7 @@ async fn request(
     .await;
 }
 
-async fn terminal(peer: &mut ConformancePeer, seq: u64) -> (CallFrameKind, Value) {
+pub(crate) async fn terminal(peer: &mut ConformancePeer, seq: u64) -> (CallFrameKind, Value) {
     let response = frame(peer, |header| matches!(header, FedHeader::CallFrame { effect, last: true, .. } if effect.seq == seq)).await;
     let FedHeader::CallFrame { kind, .. } = response.header else {
         unreachable!()

@@ -116,6 +116,50 @@ HTTPS. It also works behind an antivirus program or a company network that
 inspects encrypted connections, if that program's or network's certificate is on
 the computer's own certificate list.
 
+### Add a new computer with one code
+
+If one of your devices is in your account already, a new computer needs no sign-in.
+CortexKit's setup on the new computer shows a picture to scan and 12 digits. Then:
+
+1. Scan the picture with Alfonso on your phone, or type the digits on another computer:
+   in Alfonso, or with `ck account devices add <12 digits>` in a terminal.
+2. Your device says which computer it is and what it will get. Confirm once.
+3. Press **Continue** on the new computer, or run `ck account devices accept` there.
+   Look at the account first: until you do this, the new computer connects with nobody.
+
+The new computer is then in your account and paired with the device that allowed it
+and with your other computers, usually without another question on those. Alfonso on the new computer
+shows their Fonsos without being paired by itself. A computer that is switched off
+connects when it's on again.
+
+**The code** works once and for ten minutes; then the new computer shows another one.
+After a wrong code it also shows a new one.
+
+**If the new computer is in another network,** it starts to work after ten minutes.
+Until then none of your computers accepts it, and you can take it back on the device
+that allowed it, or on the new one. Your other devices get a notice. Never confirm a code
+that somebody sent you: it could be for their computer, which would then get your sign-ins
+and keys.
+
+**To undo it on the new computer,** run `ck account devices leave` there. It asks you to
+verify it's you, takes the computer out of the account and ends its pairings. If it
+breaks off, for example because the network is gone, run it again.
+
+What can keep a computer from connecting:
+
+- **Another computer doesn't let the approving one add computers.** It asks you there
+  once, as described in [Pair a new computer with all your computers](#pair-a-new-computer-with-all-your-computers).
+  If your phone allowed the new computer, a computer can also be set to take such
+  changes only from its own Alfonso app; then it isn't connected by this.
+- **Another computer has an older Connected Devices.** With 0.1.18 it connects, but Alfonso
+  on the new computer doesn't show its Fonsos until you update it. An older one may
+  need an update before it connects at all.
+- **The new computer was paired with one of them before.** If you unpaired it there or said
+  no to it, that computer asks you first.
+
+This way appears once your account supports it. Until then, and whenever you have no
+other device at hand, sign in as described above.
+
 ### Pair a phone with a QR code
 
 On the computer, run:
@@ -160,24 +204,23 @@ Both computers must be enrolled in the same account. On one of them, run:
 ck callosum pair --computer <name or fingerprint>
 ```
 
-The command waits for the other computer to take part. It then shows a
-comparison code and lists what the other computer can use here once it's paired.
-Then it asks `Do they match? [y/n]:`. Answer `y` only if the code matches the one
-on the other computer.
-
-The command then asks whether the other computer may also add your phones,
-Alfonso and your other computers to this computer:
+Then do the same on the other computer, because neither one starts the pairing on
+the other. The command first asks whether the other computer may also add your
+phones, Alfonso and your other computers to this computer:
 
 ```text
 Let "Ada's laptop" also add your phones, Alfonso and your other computers to this computer?
-This computer is then also paired with the other computers of "Ada's laptop", if it has any.
 You need this to use this computer from Alfonso there, and to confirm things for it. [y/n]:
 ```
 
-The second line is there only if this computer has no other computers yet. If it has
-some, the command lists them instead, because the other computer is paired with them,
-too. If you answer `n`, the computers still pair, but the other one can't add any
+If you answer `n`, the computers still pair, but the other one can't add any
 device here. To answer in advance, add `--allow` or `--no-allow` to the command.
+
+The command then waits for the other computer to take part. It shows a comparison
+code and lists what the other computer can use here once it's paired, and which
+other computers are then paired as well. Then it asks `Do they match? [y/n]:`.
+Answer `y` only if the code matches the one on the other computer. Answer within two
+minutes; otherwise the pairing expires, and you start again on both computers.
 
 At the end, verify it's you when this computer asks. That question repeats what
 the other computer may add, and nothing is paired without your confirmation.
@@ -1046,12 +1089,12 @@ reach each other directly. Applies after restart.
 
 ### `/audit/max_records`
 
-Default: `500000`; range: `1000` to `100000000`. The number of call records at which old
+Default: `500000`; range: `1000` to `100000000`. The number of audit records at which old
 entries start being pruned. Applies without restarting.
 
 ### `/devices/calls_at_once`
 
-Default: `64`. The maximum number of simultaneous calls per device connection.
+Default: `64`. How many requests of one device connection can run at the same time.
 
 ### `/devices/live_watches`
 
@@ -1059,16 +1102,16 @@ Default: `16`. The maximum number of live watches per device connection.
 
 ### `/devices/max_message_mb`
 
-Default: `16`. The maximum call or reply size in megabytes (1,048,576 bytes each).
+Default: `16`. The maximum size of a request or a reply in megabytes (1,048,576 bytes each).
 
 ### `/devices/call_time_limit_minutes`
 
-Default: `5`. The time limit in minutes for a call without a shorter deadline.
+Default: `5`. The time limit in minutes for a request that sets no shorter one.
 
 ### `/devices/reconnect_grace_seconds`
 
-Default: `90`. Seconds a device has to resume its connection before waiting
-calls fail.
+Default: `90`. Seconds a device has to resume a lost connection before
+waiting requests fail.
 
 ### `/devices/change_records_keep_hours`
 

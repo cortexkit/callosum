@@ -532,6 +532,82 @@ impl PairMetadata {
     }
 }
 
+/// The approver's network decision, not a location guessed by the service.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddComputerNetwork {
+    Same,
+    SameProved,
+    Other,
+}
+
+impl AddComputerNetwork {
+    pub fn wait_ms(self) -> u64 {
+        match self {
+            Self::Same | Self::SameProved => 0,
+            Self::Other => 600_000,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Same => "same",
+            Self::SameProved => "same_proved",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddComputerAction {
+    Approve,
+    Cancel,
+}
+
+/// A computer's add or cancellation line. The caller binds these fields to the exchange or
+/// to the add being cancelled. The computer's actor key id and the issuer are fixed.
+pub struct AddComputerTranscript {
+    pub action: AddComputerAction,
+    pub account: Ulid,
+    pub lifecycle_generation: Decimal,
+    pub request_id: Ulid,
+    pub m0_sha256: Hex32,
+    pub target_approval_fingerprint: Hex32,
+    pub metadata_sha256: Hex32,
+    pub network: AddComputerNetwork,
+    pub approver_device_id: X25519PublicKey,
+    pub approver_generation: PositiveDecimal,
+    pub challenge: Challenge,
+}
+
+impl AddComputerTranscript {
+    pub fn build(&self) -> Transcript {
+        let tag = match self.action {
+            AddComputerAction::Approve => "ck-device-add-v1",
+            AddComputerAction::Cancel => "ck-device-add-cancel-v1",
+        };
+        transcript(&[
+            tag,
+            "account.cortexkit.io",
+            &self.account.0,
+            &self.lifecycle_generation.0.to_string(),
+            &self.request_id.0,
+            &self.m0_sha256.0,
+            &self.target_approval_fingerprint.0,
+            &self.metadata_sha256.0,
+            self.network.as_str(),
+            &self.network.wait_ms().to_string(),
+            &self.approver_device_id.0 .0,
+            &self.approver_generation.0 .0.to_string(),
+            "-",
+            &self.challenge.id.0,
+            &self.challenge.nonce.0,
+            &self.challenge.expires_at_ms.0.to_string(),
+        ])
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PairProofTag {
     /// Signed by the account machine key, which the vault holds.

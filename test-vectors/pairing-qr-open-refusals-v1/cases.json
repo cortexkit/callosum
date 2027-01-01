@@ -1,0 +1,111 @@
+{
+  "cases": [
+    {
+      "id": "not-in-account",
+      "outcome": {
+        "error": {
+          "code": "fed_target_unavailable",
+          "detail": {
+            "causes": [
+              {
+                "code": "not_in_account",
+                "group": "sign_in"
+              }
+            ]
+          },
+          "message": "this computer isn't in your CortexKit account yet; add it first with ck account login --pair"
+        }
+      },
+      "request": {
+        "method": "callosum.pairing_qr_open",
+        "params": {
+          "class": "phone"
+        }
+      }
+    },
+    {
+      "id": "device-list-missing",
+      "outcome": {
+        "error": {
+          "code": "fed_target_unavailable",
+          "detail": {
+            "causes": [
+              {
+                "code": "device_list_missing",
+                "group": "wait"
+              }
+            ]
+          },
+          "message": "Connected Devices hasn't read your account's device list yet; check the internet connection and try again in a moment"
+        }
+      },
+      "request": {
+        "method": "callosum.pairing_qr_open",
+        "params": {
+          "class": "phone"
+        }
+      }
+    },
+    {
+      "id": "nobody-can-connect",
+      "outcome": {
+        "error": {
+          "code": "fed_target_unavailable",
+          "detail": {
+            "causes": [
+              {
+                "code": "nobody_can_connect",
+                "group": "connection"
+              }
+            ]
+          },
+          "message": "a phone can't reach this computer now: it has no local address that accepts connections, and it isn't connected to your account"
+        }
+      },
+      "request": {
+        "method": "callosum.pairing_qr_open",
+        "params": {
+          "class": "phone"
+        }
+      }
+    },
+    {
+      "id": "any-other-failure",
+      "outcome": {
+        "error": {
+          "code": "fed_target_unavailable",
+          "detail": {
+            "causes": [
+              {
+                "code": "pairing_failed",
+                "group": "defect"
+              }
+            ]
+          },
+          "message": "storage backend: pairing invariant: refused"
+        }
+      },
+      "request": {
+        "method": "callosum.pairing_qr_open",
+        "params": {
+          "class": "phone"
+        }
+      }
+    },
+    {
+      "id": "still-starting",
+      "outcome": {
+        "error": {
+          "code": "fed_not_ready",
+          "message": "QR pairing isn't ready yet"
+        }
+      },
+      "request": {
+        "method": "callosum.pairing_qr_open",
+        "params": {
+          "class": "phone"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "cases": [
+    {
+      "name": "desktop apps",
+      "remote_pairing": {
+        "confirm_classes": [
+          "app"
+        ],
+        "confirmed_devices": []
+      }
+    },
+    {
+      "name": "own Alfonso",
+      "remote_pairing": {
+        "confirm_classes": [
+          "app"
+        ],
+        "confirmed_devices": [],
+        "one_app": true
+      }
+    }
+  ]
+}

@@ -269,6 +269,12 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.device_names", "reserved:cingulate"),
         ("callosum.account_read", "any local caller"),
         ("callosum.account_devices_read", "direct caller"),
+        ("callosum.computer_add_open", "direct caller"),
+        ("callosum.computer_add_confirm", "direct caller"),
+        ("callosum.computer_add_decline", "direct caller"),
+        ("callosum.computer_add_read", "direct caller"),
+        ("callosum.computer_add_watch", "direct caller"),
+        ("callosum.computer_add_take_back", "direct caller"),
         (
             "callosum.fleet_keybook_read",
             "nonce-verified `fleet-guard/v1` module, reserved:cingulate or reserved:entorhinal",
@@ -342,6 +348,13 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.join_copy", "direct caller"),
         ("callosum.join_cancel", "direct caller"),
         ("callosum.join_accept_new_key", "direct caller"),
+        ("callosum.join_new_start", "direct caller"),
+        ("callosum.join_new_code", "direct caller"),
+        ("callosum.join_new_message", "direct caller"),
+        ("callosum.join_new_approval", "direct caller"),
+        ("callosum.join_new_accept", "direct caller"),
+        ("callosum.join_new_stop", "direct caller"),
+        ("callosum.join_leave", "direct caller"),
         ("callosum.devices_read", "direct caller"),
         ("callosum.devices_watch", "direct caller"),
         ("callosum.sharing_set", "direct caller"),
@@ -377,6 +390,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.pairing_cancel", "direct caller"),
         ("callosum.remote_pairing_open", "direct caller"),
         ("callosum.approval_key_confirm", "trusted desktop route"),
+        ("callosum.companion_authorize", "trusted desktop route"),
         (
             "callosum.local_approval_key_register",
             "trusted desktop route",
@@ -504,6 +518,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
             let names_shared_caller = body.contains("caller.as_ref()")
                 || body.contains("caller.clone()")
                 || ((pattern == "fed_module::APPROVAL_KEY_CONFIRM_OPERATION"
+                    || pattern == "fed_runtime::COMPANION_AUTHORIZE_OPERATION"
                     || pattern.starts_with("fed_module::tap_key::LOCAL_REGISTER|")
                     || pattern.starts_with("fed_module::local_approval_key::REGISTER|"))
                     && body.contains("app_route,"));
@@ -530,6 +545,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 // The ceremony operations each authorize the caller first
                 // (computer_pairing::open, watch, confirm and cancel).
                 || body.contains("computer_pairing::authorize(")
+                || body.contains("computer_add_surface::authorize(")
                 || body.contains("computer_pairing::open(")
                 || body.contains("computer_pairing::watch(")
                 || body.contains("computer_pairing::confirm(")
@@ -537,6 +553,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("remote_pairing::handle(")
                 || body.contains("remote_pairing_batch::handle(")
                 || body.contains("remote_pair_runtime::handle_approval_key_confirm(")
+                || body.contains("companion::handle(")
                 // Admits only this module itself, before it reads the params.
                 || body.contains("introduce::handle_ask(")
                 || body.contains("introduction_question::handle(")
@@ -556,6 +573,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                     && body.contains("removal_other_surface::handle_value("))
                 // Authorizes the caller before it reads the params.
                 || body.contains("pair_join::accept_new_key(")
+                || body.contains("new_computer_join::start(")
                 || body.contains("paired_devices_read::handle_value(")
                 || body.contains("paired_devices_read::handle_watch_value(")
                 || body.contains("remote_providers::handle_value(")
@@ -627,6 +645,13 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "pair_join::COPY" => "callosum.join_copy",
                 "pair_join::CANCEL" => "callosum.join_cancel",
                 "pair_join::ACCEPT_NEW_KEY" => "callosum.join_accept_new_key",
+                "fed_module::new_computer_join::START" => "callosum.join_new_start",
+                "fed_module::new_computer_join::CODE" => "callosum.join_new_code",
+                "fed_module::new_computer_join::MESSAGE" => "callosum.join_new_message",
+                "fed_module::new_computer_join::APPROVAL" => "callosum.join_new_approval",
+                "fed_module::new_computer_join::ACCEPT" => "callosum.join_new_accept",
+                "fed_module::new_computer_join::STOP" => "callosum.join_new_stop",
+                "pair_join::join_leave::LEAVE" => "callosum.join_leave",
 
                 "DEVICES_READ_OPERATION" => "callosum.devices_read",
                 "DEVICES_WATCH_OPERATION" => "callosum.devices_watch",
@@ -651,11 +676,18 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "PAIRING_CANDIDATES_WATCH_OPERATION" => "callosum.pairing_candidates_watch",
                 "UNPAIR_OPERATION" => "callosum.unpair",
                 "PAIRING_COMPUTER_OPEN_OPERATION" => "callosum.pairing_computer_open",
+                "computer_add::OPEN" => "callosum.computer_add_open",
+                "computer_add::CONFIRM" => "callosum.computer_add_confirm",
+                "computer_add::DECLINE" => "callosum.computer_add_decline",
+                "computer_add::READ" => "callosum.computer_add_read",
+                "computer_add::WATCH" => "callosum.computer_add_watch",
+                "computer_add::TAKE_BACK" => "callosum.computer_add_take_back",
                 "PAIRING_COMPUTER_WATCH_OPERATION" => "callosum.pairing_computer_watch",
                 "PAIRING_COMPUTER_CONFIRM_OPERATION" => "callosum.pairing_computer_confirm",
                 "PAIRING_CANCEL_OPERATION" => "callosum.pairing_cancel",
                 "REMOTE_PAIRING_OPEN_OPERATION" => "callosum.remote_pairing_open",
                 "fed_module::APPROVAL_KEY_CONFIRM_OPERATION" => "callosum.approval_key_confirm",
+                "fed_runtime::COMPANION_AUTHORIZE_OPERATION" => "callosum.companion_authorize",
                 "fed_module::local_approval_key::REGISTER" => {
                     "callosum.local_approval_key_register"
                 }

@@ -18,10 +18,8 @@ pub const ANDROID_PROOF_FORMAT: &str = "android-key-attestation";
 /// Most certificates in the chain of an Android proof. Real chains have 3 to 5.
 pub const MAX_ANDROID_CHAIN: usize = 10;
 
-/// The 32 bytes that a proof must cover: `SHA-256(label || h)`, where `h` is
-/// the handshake hash of the connection, or for an approval key and a second key
-/// the phone's connection key. Each use has its own label, so a proof made for
-/// one can't serve for another.
+/// The 32 bytes that a proof must cover. Each use has its own label, so a
+/// proof made for one can't serve for another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProofChallenge([u8; 32]);
 
@@ -29,6 +27,12 @@ impl ProofChallenge {
     /// For `pairing_attestation` in a pairing by QR code (§3.6).
     pub fn qr_pairing(handshake_hash: &[u8]) -> Self {
         Self::new(b"ckpair-attest-v1", handshake_hash)
+    }
+
+    /// For an add-computer approval. The exchange has already hashed its
+    /// transcript with the add-computer label to produce `challenge`.
+    pub fn add_computer(challenge: [u8; 32]) -> Self {
+        Self(challenge)
     }
 
     /// For `pairing_attestation` in a remote pairing (§3.10).

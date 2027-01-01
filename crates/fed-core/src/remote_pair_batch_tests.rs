@@ -202,6 +202,8 @@ fn operations() -> Value {
         device_key: DEVICE_KEY,
         request_id: REQUEST,
         window_id: None,
+        added: None,
+        computer: None,
     }));
     let paired_open = BatchOpenParams::PairedDevice(PairedDeviceOpenParams {
         device: fingerprint(DEVICE_KEY),

@@ -397,6 +397,8 @@ pub enum ClientMessage {
     DeviceJoinedAck(DeviceJoinedAck),
     #[serde(rename = "device_approval_ack")]
     DeviceApprovalAck(DeviceApprovalAck),
+    #[serde(rename = "computer_added_ack")]
+    ComputerAddedAck(super::ComputerAddedAck),
     #[serde(rename = "device_removal_ack")]
     DeviceRemovalAck(DeviceRemovalAck),
     #[serde(rename = "device_merge_ack")]
@@ -585,6 +587,8 @@ pub enum SignedPayload {
     DeviceApprovalPending(DeviceApprovalPending),
     #[serde(rename = "device_approval_resolved")]
     DeviceApprovalResolved(DeviceApprovalResolved),
+    #[serde(rename = "computer_added")]
+    ComputerAdded(super::ComputerAdded),
     #[serde(rename = "device_removal_pending")]
     DeviceRemovalPending(DeviceRemovalPending),
     #[serde(rename = "device_removal_resolved")]
@@ -973,6 +977,7 @@ impl SignedPayload {
             Self::DeviceJoinedReceipt(_) | Self::ResyncRequired(_) => {}
             Self::DeviceApprovalPending(n) => n.validate()?,
             Self::DeviceApprovalResolved(n) => n.validate()?,
+            Self::ComputerAdded(n) => n.validate()?,
             Self::DeviceRemovalPending(n) => n.validate()?,
             Self::DeviceRemovalResolved(n) => n.validate()?,
             Self::DeviceMergePending(n) => n.validate()?,
@@ -1094,6 +1099,7 @@ impl ClientMessage {
             }
             Self::ConnectAccept(accept) => validate_candidates(&accept.candidates)?,
             Self::DeviceApprovalAck(ack) => ack.validate()?,
+            Self::ComputerAddedAck(ack) => ack.validate()?,
             Self::DeviceRemovalAck(ack) => ack.validate()?,
             Self::DeviceMergeAck(ack) => ack.validate()?,
             Self::AccountDeletionAck(ack) => ack.validate()?,

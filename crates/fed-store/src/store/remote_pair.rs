@@ -6,6 +6,8 @@ use std::{collections::HashMap, num::NonZeroU64, time::Duration};
 pub struct RemotePairPermission {
     pub phone: bool,
     pub app: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub one_app: bool,
     /// Introduce other computers (fed-wire §3.12).
     pub computer: bool,
 }
@@ -91,10 +93,10 @@ pub struct RemotePairDevice {
     /// New whenever the device joins the account again. The supersession
     /// generation isn't kept, because it also rises when the device changes its
     /// addresses, which mustn't end an attempt.
-    enrollment_id: String,
+    pub(super) enrollment_id: String,
 }
 
-fn registered_device(
+pub(super) fn registered_device(
     conn: &rusqlite::Connection,
     key: PublicKey,
 ) -> rusqlite::Result<Option<RemotePairDevice>> {
@@ -179,9 +181,9 @@ pub(super) fn permission_conn(
     generation: u64,
 ) -> rusqlite::Result<RemotePairPermission> {
     Ok(conn.query_row(
-        "SELECT phone, app, computer FROM remote_pair_permissions WHERE peer_pubkey_hex = ?1 AND pairing_generation = ?2",
+        "SELECT phone, app, computer, one_app FROM remote_pair_permissions WHERE peer_pubkey_hex = ?1 AND pairing_generation = ?2",
         rusqlite::params![peer_hex, sql_integer(generation)?],
-        |row| Ok(RemotePairPermission { phone: row.get(0)?, app: row.get(1)?, computer: row.get(2)? }),
+        |row| Ok(RemotePairPermission { phone: row.get(0)?, app: row.get(1)?, computer: row.get(2)?, one_app: row.get(3)? }),
     ).optional()?.unwrap_or_default())
 }
 
@@ -202,22 +204,184 @@ fn allow_confirmer(
     key: PublicKey,
     generation: u64,
     class: Class,
-) -> rusqlite::Result<Result<(), RefusalCode>> {
+    device: PublicKey,
+) -> rusqlite::Result<Result<bool, RefusalCode>> {
     if verified_generation(conn, key, "computer")? != Some(generation)
         || pairing::live_device(conn, key)?.is_none()
     {
         return Ok(Err(RefusalCode::NotPaired));
     }
-    if !permission_conn(conn, &key.to_hex(), generation)?.allows(class) {
+    let hex = key.to_hex();
+    let permission = permission_conn(conn, &hex, generation)?;
+    if !permission.allows(class) {
         return Ok(Err(RefusalCode::NotAllowed));
     }
-    Ok(Ok(()))
+    if class != Class::App || !permission.one_app {
+        return Ok(Ok(false));
+    }
+    if super::introduce::held_after_restore(conn, &hex)? {
+        return Ok(Err(RefusalCode::NotPaired));
+    }
+    let occupied = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM remote_pair_grants g JOIN roster r USING (peer_pubkey_hex)
+             WHERE g.confirmer = ?1 AND g.peer_pubkey_hex <> ?2
+                 AND g.pairing_generation = r.ceremony_counter AND r.device_class = 'app'
+                 AND r.provenance = ?3 AND r.gone_from_account = 0)",
+        rusqlite::params![
+            hex,
+            device.to_hex(),
+            super::roster::encode_provenance(Provenance::Local(LocalTrust::Verified))
+        ],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if occupied {
+        return Ok(Err(RefusalCode::NotAllowed));
+    }
+    let without_hold = conn.query_row(
+        "SELECT one_app_without_hold FROM remote_pair_permissions WHERE peer_pubkey_hex = ?1",
+        [&hex],
+        |row| row.get(0),
+    )?;
+    Ok(Ok(without_hold))
+}
+
+/// Allow this computer to add its own app (Alfonso) in the pairing just granted.
+pub(super) fn grant_one_app_tx(
+    tx: &rusqlite::Transaction<'_>,
+    hex: &str,
+    without_hold: bool,
+) -> rusqlite::Result<()> {
+    let before = super::consent_key::voucher_before(tx, hex)?;
+    tx.execute(
+        "INSERT INTO remote_pair_permissions
+             (peer_pubkey_hex, pairing_generation, phone, app, computer, one_app, one_app_without_hold)
+         SELECT peer_pubkey_hex, ceremony_counter, 0, 1, 0, 1, ?2
+         FROM roster WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![hex, without_hold],
+    )?;
+    super::consent_key::voucher_after(tx, hex, before)
+}
+
+pub(super) struct ApprovedRemoteDevice<'a> {
+    pub device: PublicKey,
+    pub class: Class,
+    pub lineage: Option<&'a str>,
+    pub roster_version: u64,
+    pub ended: bool,
+    pub stored_device: Option<(PublicKey, &'a str)>,
+    pub group: Option<String>,
+    pub proof: super::android_proof::PhoneProof<'a>,
+    pub confirmer: PublicKey,
+    pub without_hold: bool,
+    pub now: u64,
+}
+
+/// Write a remote device grant after the caller has checked its live approval
+/// or confirmed window, using the same snapshot as this write.
+pub(super) fn write_approved_remote_device_tx(
+    tx: &rusqlite::Transaction<'_>,
+    journal: &mut File,
+    data_dir: &Path,
+    grant: ApprovedRemoteDevice<'_>,
+) -> rusqlite::Result<Option<u64>> {
+    let hex = grant.device.to_hex();
+    // The device's old row can still name an enrollment in a former account.
+    let saved = pairing::saved_pairing(tx, grant.device)?;
+    let replaces = pairing::takes_over_row(tx, &hex, saved)?;
+    let adopted =
+        !replaces || pairing::adopt_enrollment(tx, &hex, grant.roster_version, grant.lineage)?;
+    let granted = adopted
+        && roster_cli_compare_and_grant_tx(
+            tx,
+            &hex,
+            grant.lineage,
+            grant.roster_version,
+            None,
+            false,
+        )
+        .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;
+    if !granted {
+        return Ok(None);
+    }
+    note_known_retirement_tx(tx, journal, data_dir, &hex)?;
+    tx.execute(
+        "UPDATE roster SET device_class = ?2 WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![hex, grant.class.as_str()],
+    )?;
+    if grant.class == Class::Phone {
+        super::android_proof::record_proof_conn(tx, grant.device, grant.proof, grant.now)?;
+    }
+    if let Some((own, name)) = grant.stored_device {
+        if grant.ended {
+            super::paired_devices::forget_replaced_device(tx, grant.device)?;
+        }
+        super::paired_devices::record_paired_device(
+            tx,
+            own,
+            PairedDevice {
+                public_key: grant.device,
+                name: name.to_owned(),
+                address: None,
+                bind_session: String::new(),
+                permission_group: grant.group,
+            },
+        )?;
+    }
+    let generation = tx.query_row(
+        "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
+        [&hex],
+        |row| sql_unsigned(row, 0),
+    )?;
+    tx.execute(
+        "INSERT INTO remote_pair_grants (peer_pubkey_hex, pairing_generation, confirmer, vault_held)
+         VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![hex, sql_integer(generation)?, grant.confirmer.to_hex(), !grant.without_hold],
+    )?;
+    Ok(Some(generation))
 }
 
 impl FedStore {
     /// The account device rule used for the trusted desktop route.
     pub fn remote_pair_account_app(&self, device: PublicKey) -> Result<bool, StoreError> {
         self.store.with_conn(|conn| account_app_conn(conn, device))
+    }
+
+    /// Find a current pairing whose approval permits the local desktop app.
+    pub(crate) fn added_app_target(
+        &self,
+        fingerprint: &str,
+        app: PublicKey,
+        previous_app: Option<PublicKey>,
+    ) -> Result<Option<(PublicKey, u64)>, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            if !account_app_conn(&tx, app)? {
+                return Ok(None);
+            }
+            if let Some(previous) = previous_app.filter(|previous| *previous != app) {
+                if account_app_conn(&tx, previous)? {
+                    return Ok(None);
+                }
+            }
+            for (peer, entry) in super::roster::roster_entries_conn(&tx)? {
+                if peer.fingerprint() != fingerprint {
+                    continue;
+                }
+                let hex = peer.to_hex();
+                let Some((generation, permission)) = computer_permission_conn(&tx, peer)? else {
+                    return Ok(None);
+                };
+                if permission.one_app
+                    && pairing::live_device(&tx, peer)?.is_some()
+                    && !super::introduce::held_after_restore(&tx, &hex)?
+                    && !super::cpair::computer_pairing_ended_by_rejoin(&tx, &hex, Some(&entry))?
+                {
+                    return Ok(Some((peer, generation)));
+                }
+                return Ok(None);
+            }
+            Ok(None)
+        })
     }
 
     pub fn remote_pair_computer_generation(
@@ -269,11 +433,12 @@ impl FedStore {
             let hex = peer.to_hex();
             let before = super::consent_key::voucher_before(tx, &hex)?;
             tx.execute(
-                "INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app, computer)
-                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+                "INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app, computer, one_app)
+                  VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
                  pairing_generation = excluded.pairing_generation, phone = excluded.phone, app = excluded.app,
-                 computer = excluded.computer",
-                rusqlite::params![hex, sql_integer(generation)?, permission.phone, permission.app, permission.computer],
+                  computer = excluded.computer, one_app = excluded.one_app,
+                  one_app_without_hold = CASE WHEN excluded.one_app = 1 THEN one_app_without_hold ELSE 0 END",
+                rusqlite::params![hex, sql_integer(generation)?, permission.phone, permission.app, permission.computer, permission.one_app],
             )?;
             super::consent_key::voucher_after(tx, &hex, before)?;
             Ok((true, true))
@@ -281,7 +446,7 @@ impl FedStore {
         if saved && changed {
             // Without this, allowing apps again would also bring back what the
             // withdrawn permission had ended.
-            if !(expected.app && permission.app) {
+            if !(expected.app && permission.app) || (expected.one_app && !permission.one_app) {
                 first_apps.remove(&peer);
             }
             drop(first_apps);
@@ -595,6 +760,7 @@ impl FedStore {
                 request.confirmer,
                 request.confirmer_generation,
                 request.class,
+                request.device,
             )? {
                 return Ok(Err(refusal(code)));
             }
@@ -875,14 +1041,16 @@ impl FedStore {
             if !owned || grant.session_id != window.session_id || !live() {
                 return Ok((Err(RefusalCode::Expired), false));
             }
-            if let Err(refusal) = allow_confirmer(
+            let allowed_without_hold = match allow_confirmer(
                 tx,
                 window.confirmer,
                 window.confirmer_generation,
                 window.class,
+                window.device.key,
             )? {
-                return Ok((Err(refusal), false));
-            }
+                Ok(without_hold) => without_hold,
+                Err(refusal) => return Ok((Err(refusal), false)),
+            };
             let Some(device) = registered_device(tx, grant.authenticated_key)?.filter(|device| {
                 device.key == window.device.key
                     && device.enrollment_id == window.device.enrollment_id
@@ -912,74 +1080,34 @@ impl FedStore {
             } else {
                 None
             };
-            // The device's old row can still name its enrollment in a former
-            // account. The same rows are taken over as for a pairing by QR
-            // code.
-            let saved = pairing::saved_pairing(tx, device.key)?;
-            let replaces = pairing::takes_over_row(tx, &peer_hex, saved)?;
-            let adopted = !replaces
-                || pairing::adopt_enrollment(
-                    tx,
-                    &peer_hex,
-                    window.roster_version,
-                    window.lineage.as_deref(),
-                )?;
-            let granted = adopted
-                && roster_cli_compare_and_grant_tx(
-                    tx,
-                    &peer_hex,
-                    window.lineage.as_deref(),
-                    window.roster_version,
-                    None,
-                    false,
-                )
-                .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;
-            if !granted {
-                return Ok((Err(RefusalCode::NotAccountDevice), false));
-            }
-            note_known_retirement_tx(tx, &mut journal, self.data_dir(), &peer_hex)?;
-            tx.execute(
-                "UPDATE roster SET device_class = ?2 WHERE peer_pubkey_hex = ?1",
-                rusqlite::params![peer_hex, window.class.as_str()],
-            )?;
-            if window.class == Class::Phone {
-                super::android_proof::record_proof_conn(
-                    tx,
-                    device.key,
-                    super::android_proof::PhoneProof::from_kinds(
+            without_hold = allowed_without_hold || starts_without_hold(&first_apps, window);
+            let Some(generation) = write_approved_remote_device_tx(
+                tx,
+                &mut journal,
+                self.data_dir(),
+                ApprovedRemoteDevice {
+                    device: device.key,
+                    class: window.class,
+                    lineage: window.lineage.as_deref(),
+                    roster_version: window.roster_version,
+                    ended,
+                    stored_device: grant.stored_device,
+                    group: match kept.as_ref().and_then(|kept| kept.group.clone()) {
+                        Some(group) => group,
+                        None => window.profile.as_ref().map(|profile| profile.name.clone()),
+                    },
+                    proof: super::android_proof::PhoneProof::from_kinds(
                         grant.attestation,
                         grant.android_proof,
                     ),
+                    confirmer: window.confirmer,
+                    without_hold,
                     now,
-                )?;
-            }
-            if let Some((own, name)) = grant.stored_device {
-                if ended {
-                    super::paired_devices::forget_replaced_device(tx, device.key)?;
-                }
-                super::paired_devices::record_paired_device(
-                    tx,
-                    own,
-                    PairedDevice {
-                        public_key: device.key,
-                        name: name.to_owned(),
-                        address: None,
-                        bind_session: String::new(),
-                        permission_group: match kept.as_ref().and_then(|kept| kept.group.clone()) {
-                            Some(group) => group,
-                            None => window.profile.as_ref().map(|profile| profile.name.clone()),
-                        },
-                    },
-                )?;
-            }
-            let generation: u64 = tx.query_row(
-                "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
-                [&peer_hex],
-                |row| sql_unsigned(row, 0),
-            )?;
-            without_hold = starts_without_hold(&first_apps, window);
-            tx.execute("INSERT INTO remote_pair_grants (peer_pubkey_hex, pairing_generation, confirmer, vault_held)
-                VALUES (?1, ?2, ?3, ?4)", rusqlite::params![peer_hex, sql_integer(generation)?, window.confirmer.to_hex(), !without_hold])?;
+                },
+            )?
+            else {
+                return Ok((Err(RefusalCode::NotAccountDevice), false));
+            };
             audit(tx, window, "granted", false, without_hold, now)?;
             let pairing = pairing_id(self.incarnation(), generation);
             if let Some(kept) = &kept {

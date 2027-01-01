@@ -30,6 +30,36 @@
       ]
     },
     {
+      "code": "add_computer_already_connected",
+      "group": "sign_in",
+      "about": "This computer is in your account and already works with other computers."
+    },
+    {
+      "code": "add_computer_in_other_account",
+      "group": "sign_in",
+      "about": "This computer is in an account already. Take it out of that account first."
+    },
+    {
+      "code": "add_computer_not_confirmed",
+      "group": "permission",
+      "about": "No code was shown because nobody confirmed on this computer."
+    },
+    {
+      "code": "add_computer_over",
+      "group": "not_found",
+      "about": "This request to add a computer has ended."
+    },
+    {
+      "code": "add_computer_too_many_codes",
+      "group": "limit",
+      "about": "Too many codes were used up without adding this computer. Try again after the wait."
+    },
+    {
+      "code": "add_computer_waiting",
+      "group": "wait",
+      "about": "An approval to add this computer is still waiting. Finish it before starting another code."
+    },
+    {
       "code": "address_unusable",
       "group": "settings",
       "about": "Connected Devices can't accept direct connections at the address in its settings. Devices connect through the account meanwhile.",
@@ -112,6 +142,65 @@
       "about": "The two devices computed different codes. Somebody may have got in between. Nothing was paired."
     },
     {
+      "code": "companion_not_accepted",
+      "group": "wait",
+      "about": "Continue on this computer to finish adding it to the account before signing in to Alfonso."
+    },
+    {
+      "code": "companion_not_added_by_code",
+      "group": "sign_in",
+      "about": "This computer wasn't added with a code. Sign in to Alfonso as usual."
+    },
+    {
+      "code": "companion_not_allowed",
+      "group": "sign_in",
+      "about": "The account couldn't add this computer's Alfonso without approval. Sign in to Alfonso as usual."
+    },
+    {
+      "code": "computer_add_unfinished",
+      "group": "other",
+      "about": "This computer couldn't finish adding a computer by code. Reason says why; code_unreadable: the text isn't a code; wrong_code: it didn't match; too_many_codes: too many attempts didn't work; no_answer: the new computer didn't answer in time; update_here: update this computer; update_there: update the new computer; in_other_account: the new computer reports another account; this_computer: the code belongs to this computer; not_enrolled: this computer isn't in an account; not_offered: the account can't add by code; not_connected: the account service couldn't be reached; busy: another addition is in progress; changed: review the updated details; over: the step is over; already_joined: use ordinary removal instead; declined: the addition was declined; not_stored: the new computer didn't save the approval; interrupted: this computer restarted before the other one saved the approval; ended: the approval ended before joining; add_not_found: there's no open request; enroll_limit: the account has too many devices; key_limit: the account has too many keys; account_deletion_pending: the account is scheduled for deletion; approval_unavailable: the service isn't taking approvals now; add_limit: too many additions; rate_limited: too many requests; challenge_limit: too many challenges; enrolled_elsewhere: the service knows the new computer in another account; enroll_conflict: the service already knows the computer in this account; key_retired: the new computer needs a new account key; service_refused: another failure at the account service.",
+      "values": [
+        {
+          "name": "reason",
+          "type": "choice",
+          "options": [
+            "code_unreadable",
+            "wrong_code",
+            "too_many_codes",
+            "no_answer",
+            "update_here",
+            "update_there",
+            "in_other_account",
+            "this_computer",
+            "not_enrolled",
+            "not_offered",
+            "not_connected",
+            "busy",
+            "changed",
+            "over",
+            "already_joined",
+            "declined",
+            "not_stored",
+            "interrupted",
+            "ended",
+            "add_not_found",
+            "enroll_limit",
+            "key_limit",
+            "account_deletion_pending",
+            "approval_unavailable",
+            "add_limit",
+            "rate_limited",
+            "challenge_limit",
+            "enrolled_elsewhere",
+            "enroll_conflict",
+            "key_retired",
+            "service_refused"
+          ]
+        }
+      ]
+    },
+    {
       "code": "computer_away",
       "group": "connection",
       "about": "The computer can't be reached. Whether it's off, asleep or offline can't be known from here.",
@@ -189,6 +278,18 @@
       "code": "computer_restarting",
       "group": "wait",
       "about": "The computer said that CortexKit restarts there. It comes back within a minute.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "computer_waiting_for_continue",
+      "group": "permission",
+      "about": "Somebody has to press ‘Continue’ on the computer before it can connect.",
       "values": [
         {
           "name": "target",
@@ -825,6 +926,51 @@
       "about": "Asked when the CortexKit account presents another signing key. Yes trusts that key on this computer; the warning tells the person when it is safe to do so."
     },
     {
+      "code": "add_computer_to_account",
+      "as": "sentence",
+      "about": "Asked before adding and pairing a computer by code. Name is the new computer. Scope says if it works with just this computer or more; others counts the additional computers when scope is more. Another network adds a ten-minute wait. Replaces names a pairing that this one ends, when replacement is yes.",
+      "values": [
+        {
+          "name": "name",
+          "type": "name"
+        },
+        {
+          "name": "network",
+          "type": "choice",
+          "options": [
+            "same",
+            "other"
+          ]
+        },
+        {
+          "name": "others",
+          "type": "count",
+          "optional": true
+        },
+        {
+          "name": "replacement",
+          "type": "choice",
+          "options": [
+            "no",
+            "yes"
+          ]
+        },
+        {
+          "name": "replaces",
+          "type": "name",
+          "optional": true
+        },
+        {
+          "name": "scope",
+          "type": "choice",
+          "options": [
+            "this_only",
+            "more"
+          ]
+        }
+      ]
+    },
+    {
       "code": "allow_alfonso_to_answer_approvals",
       "as": "sentence",
       "about": "Asked before Alfonso can answer another computer's approval requests. Yes lets Alfonso on this computer answer them; target is the name of the computer that sends the requests.",
@@ -1273,6 +1419,65 @@
       "about": "Asked when a computer moves to a different account. Yes keeps its work and permissions for the new account."
     },
     {
+      "code": "leave_account_on_this_computer",
+      "as": "sentence",
+      "about": "Asked before taking this computer out of its account. Target is this computer's name. Warn when it is the main computer for others or the last device that can approve a new one.",
+      "values": [
+        {
+          "name": "last_approver",
+          "type": "choice",
+          "options": [
+            "yes",
+            "no"
+          ]
+        },
+        {
+          "name": "main",
+          "type": "choice",
+          "options": [
+            "yes",
+            "no"
+          ]
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "pair_approved_computer",
+      "as": "sentence",
+      "about": "Asked when a phone allowed a computer that was declined or unpaired here before. Yes pairs with target, the computer's name, whose displayed short fingerprint is key, and also lets it bring its own Alfonso. Introducer is the phone's name. Here says whether local_computer, this computer's name, is supplied.",
+      "values": [
+        {
+          "name": "here",
+          "type": "choice",
+          "options": [
+            "named",
+            "this_computer"
+          ]
+        },
+        {
+          "name": "introducer",
+          "type": "name"
+        },
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "local_computer",
+          "type": "name",
+          "optional": true
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
       "code": "pair_computer",
       "as": "sentence",
       "about": "Asked before two computers pair. Yes pairs with the named target computer and short fingerprint key, only if the digits shown match. Access says what else the pairing allows, including whether the target may add computers with the same sharing; answers says whether Alfonso can answer confirmations on the target. Introduces says whether the question includes the target pairing with the person's other computers; others is their count.",
@@ -1511,9 +1716,9 @@
       ]
     },
     {
-      "code": "pair_introduced_computer",
+      "code": "pair_introduced_computer_with_alfonso",
       "as": "sentence",
-      "about": "Asked on receiving a request from a computer that vouches for another one. Yes pairs with target, the new computer's name, whose displayed short key fingerprint is key. Introducer is the name of the computer vouching for it. Here says whether local_computer, this computer's name, is supplied.",
+      "about": "Asked on receiving a request from a computer that vouches for another one. Yes pairs with target and also lets it bring its own Alfonso. Key is the target's displayed short key fingerprint. Introducer vouches for it. Here says whether local_computer, this computer's name, is supplied.",
       "values": [
         {
           "name": "here",
@@ -1743,6 +1948,11 @@
       "code": "set_local_approval_key_on_computers",
       "as": "sentence",
       "about": "Asked before Alfonso gains a new approval key on a computer that is paired with other computers. Yes also lets what the person allows with the key count on those computers that let this computer add apps."
+    },
+    {
+      "code": "show_add_computer_code",
+      "as": "sentence",
+      "about": "Asked before showing a code on a computer that is not known to be fresh. Yes shows a code someone can use to add this computer to an account."
     },
     {
       "code": "start_as_new_computer",

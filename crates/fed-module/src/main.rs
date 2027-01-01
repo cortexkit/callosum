@@ -39,7 +39,6 @@ use fed_module::rdv_control::{
     StartupListener,
 };
 use fed_module::rdv_relay::relay_control_channel;
-use fed_module::runtime::device_access;
 #[cfg(test)]
 use fed_module::runtime::PeerKeys;
 use fed_module::runtime::{
@@ -47,6 +46,7 @@ use fed_module::runtime::{
     spawn_audit_retention_task, spawn_catalog_hub, spawn_share_maintenance, AuthorityDomains,
     HealthState, RendezvousHealth, RendezvousRuntime, Shared,
 };
+use fed_module::runtime::{computer_add, device_access};
 use fed_module::runtime::{hub_leave, hub_move};
 use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
@@ -74,6 +74,7 @@ use fed_module::{
 };
 use fed_runtime::{removal_other, restore_status};
 mod approval_service;
+mod computer_add_surface;
 mod local_service;
 mod management_request_pools;
 mod push_submit;
@@ -325,6 +326,7 @@ const MANAGEMENT_WATCHES: &[&str] = &[
     PEER_KEYS_WATCH_OPERATION,
     REMOTE_PROVIDERS_WATCH_OPERATION,
     PAIRING_COMPUTER_WATCH_OPERATION,
+    computer_add::WATCH,
     fed_module::remote_pairing_batch::BATCH_WATCH,
     fed_module::remote_pairing_batch::OFFER_WATCH,
     REPLACEMENT_WATCH_OPERATION,
@@ -465,6 +467,7 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
         provided_capabilities.push(removal_other_surface::CAPABILITY.into());
     }
     provided_capabilities.push("account-move-asked/v1".into());
+    provided_capabilities.push(computer_add::CAPABILITY.into());
     let mut manifest = ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
         .ready(false)
         .display_name(Some("Connected Devices".to_owned()))
@@ -740,6 +743,41 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
+                    name: fed_module::new_computer_join::START.to_string(),
+                    description: Some("Starts adding this computer by code; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: fed_module::new_computer_join::CODE.to_string(),
+                    description: Some("Returns this computer's one-use code; direct operator only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: fed_module::new_computer_join::MESSAGE.to_string(),
+                    description: Some("Takes the first answer to this computer's code; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: fed_module::new_computer_join::APPROVAL.to_string(),
+                    description: Some("Stores the decision to add this computer; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: fed_module::new_computer_join::ACCEPT.to_string(),
+                    description: Some("Accepts the decision on this computer; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: fed_module::new_computer_join::STOP.to_string(),
+                    description: Some("Ends this computer's one-use code; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: pair_join::join_leave::LEAVE.to_string(),
+                    description: Some("Takes this computer out of its account or ends its pending approval; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: device_approvals::READ.to_string(),
                     description: Some("Reads pending enrollment and removal approvals from the cloud; direct operator only.".into()),
                     kind: ManagementOperationKind::Query,
@@ -850,6 +888,11 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
+                    name: fed_runtime::COMPANION_AUTHORIZE_OPERATION.into(),
+                    description: Some("Asks the account to enroll this computer's Alfonso without another confirmation; trusted desktop only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: fed_module::local_approval_key::REGISTER.into(),
                     description: Some("Registers the trusted desktop's approval key on this computer after operator confirmation.".into()),
                     kind: ManagementOperationKind::Mutate,
@@ -892,7 +935,7 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
             ].into_iter().chain(fed_module::remote_pairing::OPERATIONS.iter().chain(fed_module::remote_pairing_batch::OPERATIONS).map(|&(name, description, mutate)| ManagementOperation {
                 name: name.into(), description: Some(description.into()),
                 kind: if mutate { ManagementOperationKind::Mutate } else { ManagementOperationKind::Query },
-            })).chain(restore_status::operations()).chain(removal_other_surface::operations()).collect(),
+            })).chain(restore_status::operations()).chain(removal_other_surface::operations()).chain(computer_add_surface::operations()).collect(),
             config_schema: serde_json::json!({ "type": "object" }),
             observability: vec![],
             identity_scope: vec![],
@@ -1135,6 +1178,7 @@ async fn run_module(
         pairing_qr: std::sync::OnceLock::new(),
         device_approvals: std::sync::OnceLock::new(),
         removal_other: Default::default(),
+        computer_add: Default::default(),
         secret_commands: std::sync::OnceLock::new(),
         local_pairing: std::sync::OnceLock::new(),
         cpair: std::sync::OnceLock::new(),
@@ -1418,6 +1462,7 @@ async fn run_module(
     }
     if let (Some(config), Some(renewal)) = (profile.rendezvous.as_ref(), renewal.as_ref()) {
         if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
+            let connection_state = Arc::downgrade(&handler_state);
             let context = secret_ops::Context::new(
                 Arc::clone(&secrets),
                 device_key_path.clone(),
@@ -1427,6 +1472,16 @@ async fn run_module(
                 Arc::clone(renewal),
             )?
             .with_vault(Arc::clone(&dispatch) as Arc<dyn fed_module::subc::LocalManagementCall>)
+            .with_new_computer_connections(move |key| {
+                connection_state.upgrade().is_some_and(|state| {
+                    state
+                        .peer_keys
+                        .lock()
+                        .ok()
+                        .and_then(|runtime| runtime.clone())
+                        .is_some_and(|runtime| runtime.peer_connection(key).connected)
+                })
+            })
             .with_signing_keys(
                 handler_state
                     .module_handle
@@ -1730,6 +1785,11 @@ async fn run_module(
         shutdown: shutdown.clone(),
     });
     let _ = handler_state.cpair.set(Arc::clone(&cpair));
+    let _ = handler_state.computer_add.set(computer_add::Hub::start(
+        Arc::clone(&rendezvous_runtime),
+        secrets.clone(),
+        shutdown.clone(),
+    ));
     router
         .remote_pairing()
         .configure(fed_module::cpair_runtime::CpairConfig {
@@ -2221,6 +2281,7 @@ struct FedModuleHandlerState {
     pairing_qr: std::sync::OnceLock<Arc<fed_module::pairing_qr::PairingQr>>,
     device_approvals: std::sync::OnceLock<device_approvals::Cloud>,
     removal_other: std::sync::OnceLock<Arc<removal_other::RemovalOther>>,
+    computer_add: std::sync::OnceLock<Arc<computer_add::Hub>>,
     secret_commands: std::sync::OnceLock<Arc<secret_ops::Context>>,
     /// Computer pairing candidates and unpair, set once the profile and
     /// store paths are known.
@@ -2703,6 +2764,14 @@ impl ModuleHandler for FedModuleHandler {
                             fed_module::pairing_qr::system_computer_name,
                         )
                         .await
+                    );
+                }
+                Ok(request) if computer_add::OPERATIONS.contains(&request.method.as_str()) => {
+                    finish!(
+                        request.method,
+                        computer_add_surface::authorize(caller.as_ref())
+                            .err()
+                            .unwrap_or_else(computer_add_surface::not_ready)
                     );
                 }
                 Ok(request)
@@ -3217,6 +3286,31 @@ impl ModuleHandler for FedModuleHandler {
                 )
                 .await
             }
+            computer_add::OPEN
+            | computer_add::CONFIRM
+            | computer_add::DECLINE
+            | computer_add::READ
+            | computer_add::WATCH
+            | computer_add::TAKE_BACK => {
+                if let Err(refusal) = computer_add_surface::authorize(caller.as_ref()) {
+                    finish!(operation, refusal);
+                }
+                if matches!(
+                    operation.as_str(),
+                    computer_add::OPEN | computer_add::CONFIRM
+                ) && !allow_widening
+                {
+                    finish!(operation, computer_add::app_only());
+                }
+                computer_add_surface::handle_value(
+                    self.state.computer_add.get(),
+                    self.state.module_handle.get(),
+                    &operation,
+                    &request.value["params"],
+                    &ctx,
+                )
+                .await
+            }
             PAIRING_COMPUTER_WATCH_OPERATION => {
                 // The SDK serves a watch as a held request: emit StreamData
                 // until the terminal state, then StreamEnd. Unsubscribe and
@@ -3287,7 +3381,7 @@ impl ModuleHandler for FedModuleHandler {
                 fed_module::remote_pairing_batch::handle(
                     hub.as_ref(),
                     caller.as_ref(),
-                    app_route,
+                    (app_route, allow_widening),
                     &request.method,
                     &body,
                     self.state.module_handle.get(),
@@ -3330,10 +3424,25 @@ impl ModuleHandler for FedModuleHandler {
                     });
                 fed_module::remote_pair_runtime::handle_approval_key_confirm(
                     hub.as_ref(),
-                    app_route,
+                    (app_route, allow_widening),
                     &request.value["params"],
                     self.state.module_handle.get(),
                     &ctx,
+                )
+                .await
+            }
+            fed_runtime::COMPANION_AUTHORIZE_OPERATION => {
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .ok()
+                    .and_then(|runtime| runtime.clone());
+                fed_runtime::runtime::companion::handle(
+                    runtime.as_deref(),
+                    app_route,
+                    &request.value["params"],
+                    ctx.cancelled(),
                 )
                 .await
             }
@@ -3542,7 +3651,12 @@ impl ModuleHandler for FedModuleHandler {
             | pair_join::ENROLL
             | pair_join::STATUS
             | pair_join::COPY
-            | pair_join::CANCEL => {
+            | pair_join::CANCEL
+            | fed_module::new_computer_join::CODE
+            | fed_module::new_computer_join::MESSAGE
+            | fed_module::new_computer_join::APPROVAL
+            | fed_module::new_computer_join::ACCEPT
+            | fed_module::new_computer_join::STOP => {
                 secret_ops::handle(
                     self.state.secret_commands.get().cloned(),
                     &request.method,
@@ -3550,6 +3664,32 @@ impl ModuleHandler for FedModuleHandler {
                     request.value,
                 )
                 .await
+            }
+            fed_module::new_computer_join::START | pair_join::join_leave::LEAVE => {
+                let route = ctx.route_handle();
+                let context = self.state.secret_commands.get().cloned();
+                let operator = |summary: fed_runtime::trust_confirmation::Question| async move {
+                    let Some(handle) = self.state.module_handle.get() else {
+                        return Err(subc_client_rs::OperatorConfirmError::PresenceUnavailable);
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = ctx.cancelled() => Err(subc_client_rs::OperatorConfirmError::OperationInvalid),
+                        answer = handle.ask_operator(summary.enrollment(), &route) => answer.map(drop),
+                    }
+                };
+                if request.method == pair_join::join_leave::LEAVE {
+                    pair_join::join_leave::leave(context, caller.as_ref(), &request.value, operator)
+                        .await
+                } else {
+                    fed_module::new_computer_join::start(
+                        context,
+                        caller.as_ref(),
+                        &request.value,
+                        operator,
+                    )
+                    .await
+                }
             }
             secret_ops::REMOVAL_CANCEL => {
                 let route = ctx.route_handle();
@@ -4888,6 +5028,7 @@ mod tests {
         expected.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY);
         expected.push(removal_other_surface::CAPABILITY);
         expected.push("account-move-asked/v1");
+        expected.push("computer-add/v1");
         let provides = &wire["capabilities"]["provides"];
         assert_eq!(provides, &json!(expected));
         assert!(!provides
@@ -4965,6 +5106,13 @@ mod tests {
             (secret_ops::REMOVE, "mutate"),
             (secret_ops::REMOVAL_CANCEL, "mutate"),
             (secret_ops::WITHDRAW, "mutate"),
+            (fed_module::new_computer_join::START, "mutate"),
+            (fed_module::new_computer_join::CODE, "query"),
+            (fed_module::new_computer_join::MESSAGE, "mutate"),
+            (fed_module::new_computer_join::APPROVAL, "mutate"),
+            (fed_module::new_computer_join::ACCEPT, "mutate"),
+            (fed_module::new_computer_join::STOP, "mutate"),
+            (pair_join::join_leave::LEAVE, "mutate"),
             (device_approvals::READ, "query"),
             (device_approvals::WATCH, WATCH),
             (device_approvals::ANSWER, "mutate"),
@@ -4986,6 +5134,12 @@ mod tests {
             (fleet_carrier::RECOVERY_PREVIEW, "query"),
             (fleet_carrier::RECOVERY_OVERRIDE, "mutate"),
             (PAIRING_COMPUTER_OPEN_OPERATION, "mutate"),
+            (computer_add::OPEN, "mutate"),
+            (computer_add::CONFIRM, "mutate"),
+            (computer_add::DECLINE, "mutate"),
+            (computer_add::READ, "query"),
+            (computer_add::WATCH, WATCH),
+            (computer_add::TAKE_BACK, "mutate"),
             (PAIRING_COMPUTER_WATCH_OPERATION, WATCH),
             (PAIRING_COMPUTER_CONFIRM_OPERATION, "mutate"),
             (PAIRING_CANCEL_OPERATION, "mutate"),
@@ -5422,6 +5576,7 @@ mod tests {
             pairing_qr: std::sync::OnceLock::new(),
             device_approvals: std::sync::OnceLock::new(),
             removal_other: Default::default(),
+            computer_add: Default::default(),
             secret_commands: std::sync::OnceLock::new(),
             local_pairing: std::sync::OnceLock::new(),
             cpair: std::sync::OnceLock::new(),
@@ -5702,6 +5857,25 @@ mod tests {
             "reserved:prefrontal",
             "fed_not_authorized",
         ));
+        for operation in computer_add::OPERATIONS {
+            let params = json!({"code": shadow_param});
+            calls.push((
+                prefrontal,
+                body(operation, params.clone()),
+                "fed_not_authorized",
+            ));
+            expected.push((operation, "reserved:prefrontal", "fed_not_authorized"));
+            let direct_outcome = if matches!(operation, computer_add::OPEN | computer_add::CONFIRM)
+            {
+                "fed_operator_app_only"
+            } else {
+                "fed_not_ready"
+            };
+            calls.push((direct, body(operation, params.clone()), direct_outcome));
+            expected.push((operation, "direct", direct_outcome));
+            calls.push((app, body(operation, params), "fed_not_ready"));
+            expected.push((operation, "direct", "fed_not_ready"));
+        }
         for (index, (route, body, outcome)) in calls.into_iter().enumerate() {
             if index == apply_app_only {
                 use subc_client_rs::config::{ConfigStatus, ConfigView};
@@ -5826,6 +6000,7 @@ mod tests {
                 pairing_qr: std::sync::OnceLock::new(),
                 device_approvals: std::sync::OnceLock::new(),
                 removal_other: Default::default(),
+                computer_add: Default::default(),
                 secret_commands: std::sync::OnceLock::new(),
                 local_pairing: std::sync::OnceLock::new(),
                 cpair: std::sync::OnceLock::new(),

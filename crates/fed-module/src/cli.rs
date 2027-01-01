@@ -17,6 +17,7 @@ use fed_core::time::now_ms as unix_now_ms;
 use serde_json::Value;
 use subc_protocol::MachineId;
 
+mod computer_add;
 pub(crate) mod computer_pair;
 mod device_approval_ops;
 mod help;
@@ -182,6 +183,7 @@ fn dispatch(args: &[OsString], json: bool) -> Result<(), CliError> {
         "introduce" => introduce::run(args),
         "unpair" => unpair_device::run(args, json),
         "join" => join::run(args),
+        "computer-add" => computer_add::run(args),
         "rename" => join::run_rename(args),
         "roster" => cmd_roster(args),
         "trust" => cmd_trust(args),

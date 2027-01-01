@@ -275,7 +275,7 @@ fn permission_question(
 ) -> crate::trust_confirmation::Question {
     use cortexkit_causes::Value as Word;
     let phones = after.phone && !before.phone;
-    let desktops = after.app && !before.app;
+    let desktops = after.app && (!before.app || (before.one_app && !after.one_app));
     let computers = after.computer && !before.computer;
     let Some(name) = name else {
         return unnamed_permission_question(&fingerprint[..8], before, after);
@@ -333,7 +333,8 @@ fn unnamed_permission_question(
     after: RemotePairPermission,
 ) -> crate::trust_confirmation::Question {
     use cortexkit_causes::Value as Word;
-    let adds_devices = (after.phone && !before.phone) || (after.app && !before.app);
+    let adds_devices = (after.phone && !before.phone)
+        || (after.app && (!before.app || (before.one_app && !after.one_app)));
     let adds_computers = after.computer && !before.computer;
     let (kind, classes) = match (after.phone, after.app) {
         (true, true) => ("phones_and_desktops", "phones and desktop apps"),
@@ -371,6 +372,7 @@ pub(crate) fn question_samples(long: &str) -> Vec<crate::trust_confirmation::Que
         phone: false,
         app: false,
         computer: false,
+        one_app: false,
     };
     let mut cases = vec![
         vault_hold_question(None, key),
@@ -381,6 +383,7 @@ pub(crate) fn question_samples(long: &str) -> Vec<crate::trust_confirmation::Que
             phone: mask & 1 != 0,
             app: mask & 2 != 0,
             computer: mask & 4 != 0,
+            one_app: false,
         };
         cases.push(permission_question(
             Some(if mask == 1 { "Studio" } else { long }),
@@ -607,9 +610,10 @@ where
                 phone: params.phone,
                 app: params.app,
                 computer: params.computer.unwrap_or(expected.computer),
+                one_app: false,
             };
             let widens = (permission.phone && !expected.phone)
-                || (permission.app && !expected.app)
+                || (permission.app && (!expected.app || expected.one_app))
                 || (permission.computer && !expected.computer);
             if widens {
                 if !allow_widening {

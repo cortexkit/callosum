@@ -533,6 +533,7 @@ async fn account_deletion_computer_advertises_approval_but_not_deletion() {
         serde_json::json!([
             "alpha",
             "approval-rows-v1",
+            "computer-added-v1",
             "device-approval-v1",
             "fed-serve",
             "z-other"

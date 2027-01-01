@@ -39,6 +39,13 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         "proofs" => (PROOFS, true),
         "adopt" => (ADOPT, true),
         "enroll" => (ENROLL, true),
+        "new-start" => (crate::new_computer_join::START, true),
+        "new-code" => (crate::new_computer_join::CODE, true),
+        "new-message" => (crate::new_computer_join::MESSAGE, true),
+        "new-approval" => (crate::new_computer_join::APPROVAL, true),
+        "new-accept" => (crate::new_computer_join::ACCEPT, true),
+        "new-stop" => (crate::new_computer_join::STOP, true),
+        "leave" => (crate::pair_join::join_leave::LEAVE, true),
         "status" => {
             return status_with(rest, request_management, &mut std::io::stdout().lock());
         }
@@ -50,7 +57,17 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         other => return Err(CliError::usage(format!("unknown join step '{other}'"))),
     };
     no_extra_arguments(rest.first())?;
-    let reply = request(method, reads_input);
+    let reply = request(method, reads_input).map_err(|mut body| {
+        use crate::pair_join::join_leave::{LEAVE, RETRY};
+        if method == LEAVE
+            && join_step_exit_for(&body.code) == EXIT_UNAVAILABLE
+            && !body.message.ends_with(RETRY)
+        {
+            body.message.push(' ');
+            body.message.push_str(RETRY);
+        }
+        body
+    });
     finish(reply, &mut std::io::stdout().lock())
 }
 
@@ -61,6 +78,10 @@ fn status_with(
 ) -> Result<(), CliError> {
     let reply = match args.split_first() {
         None => request(STATUS, json!({})),
+        Some((flag, rest)) if flag == "--with-new" => {
+            no_extra_arguments(rest.first())?;
+            request(STATUS, json!({"with_new": true}))
+        }
         Some((flag, rest)) if flag == "--with-waiting-date" => {
             no_extra_arguments(rest.first())?;
             match request(STATUS, json!({"with_waiting_date": true})) {
@@ -174,7 +195,10 @@ fn runtime() -> Result<tokio::runtime::Runtime, subc_protocol::ErrorBody> {
         .map_err(|error| subc_protocol::ErrorBody::new("fed_target_unavailable", error.to_string()))
 }
 
-fn request_management(method: &str, params: Value) -> Result<Value, subc_protocol::ErrorBody> {
+pub(super) fn request_management(
+    method: &str,
+    params: Value,
+) -> Result<Value, subc_protocol::ErrorBody> {
     runtime()?.block_on(async {
         let consumer = subc_client_rs::SubcConsumer::connect_default(
             subc_client_rs::ConsumerOptions::default(),
@@ -194,7 +218,7 @@ fn request_management(method: &str, params: Value) -> Result<Value, subc_protoco
     })
 }
 
-fn read_input(input: impl Read) -> Result<Value, String> {
+pub(super) fn read_input(input: impl Read) -> Result<Value, String> {
     let mut bytes = Vec::new();
     input
         .take(MAX_INPUT_BYTES + 1)
@@ -216,13 +240,21 @@ fn finish(
     reply: Result<Value, subc_protocol::ErrorBody>,
     output: &mut impl Write,
 ) -> Result<(), CliError> {
+    finish_with(reply, output, |body| join_step_exit_for(&body.code))
+}
+
+pub(super) fn finish_with(
+    reply: Result<Value, subc_protocol::ErrorBody>,
+    output: &mut impl Write,
+    exit_for: impl FnOnce(&subc_protocol::ErrorBody) -> u8,
+) -> Result<(), CliError> {
     let write_failed = |error: std::io::Error| CliError::new(EXIT_UNAVAILABLE, error.to_string());
     match reply {
         Ok(value) => writeln!(output, "{value}")
             .and_then(|_| output.flush())
             .map_err(write_failed),
         Err(body) => {
-            let exit = join_step_exit_for(&body.code);
+            let exit = exit_for(&body);
             let mut error = json!({"code": body.code, "message": body.message});
             if let Some(detail) = &body.detail {
                 error["detail"] = detail.clone();

@@ -266,6 +266,17 @@ jobs:
             exit 1
           fi
 
+      # The unoptimized library tests of fed-runtime have more than 128 MiB of
+      # code, which is as far as a direct call reaches on this processor. GNU ld
+      # then fails with "relocation truncated to fit"; the linker that comes with
+      # Rust adds the missing jumps.
+      - name: Use Rust's own linker
+        if: matrix.target == 'linux-arm64'
+        run: |
+          linker="$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld"
+          test -x "$linker/ld.lld"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-B$linker -Clink-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
       - name: Test
         run: cargo test --locked --workspace --all-targets --no-fail-fast
 

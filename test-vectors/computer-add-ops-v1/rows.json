@@ -1,0 +1,216 @@
+{
+  "questions": {
+    "one_other_and_a_replacement": {
+      "message": "Add \"North Studio\"? It can use your sign-ins and keys, and works with this computer and one other. It replaces \"Old North Studio\".",
+      "words": {
+        "code": "add_computer_to_account",
+        "values": {
+          "name": "North Studio",
+          "network": "same",
+          "others": 1,
+          "replacement": "yes",
+          "replaces": "Old North Studio",
+          "scope": "more"
+        }
+      }
+    },
+    "several_others_from_another_network": {
+      "message": "Add \"North Studio\"? It can use your sign-ins and keys, and works with this computer and 3 others. It isn't on your network, so it has to wait ten minutes.",
+      "words": {
+        "code": "add_computer_to_account",
+        "values": {
+          "name": "North Studio",
+          "network": "other",
+          "others": 3,
+          "replacement": "no",
+          "scope": "more"
+        }
+      }
+    },
+    "this_computer_only": {
+      "message": "Add \"North Studio\"? It can use your sign-ins and keys, and works with this computer.",
+      "words": {
+        "code": "add_computer_to_account",
+        "values": {
+          "name": "North Studio",
+          "network": "same",
+          "replacement": "no",
+          "scope": "this_only"
+        }
+      }
+    }
+  },
+  "rows": {
+    "added_by_another_device": {
+      "approved_at_ms": 1798740799000,
+      "approved_by": {
+        "name": "Pocket phone",
+        "this_computer": false
+      },
+      "can_take_back": true,
+      "fingerprint": "de1349c105ffe29ab10b68492986aa6c",
+      "in_account": false,
+      "name": "North Studio",
+      "network": {
+        "kind": "other"
+      },
+      "platform": "linux",
+      "request": "01J00000000000000000000002",
+      "step": "added",
+      "waiting_there": false,
+      "works_at_ms": 1798741399000
+    },
+    "added_with_every_link": {
+      "approved_at_ms": 1798740799000,
+      "approved_by": {
+        "name": "Willow Studio",
+        "this_computer": true
+      },
+      "can_take_back": false,
+      "computers": [
+        {
+          "connected": false,
+          "fingerprint": "8a83665f3798727f14f92ad0e6c99fda",
+          "link": "waiting",
+          "name": "Desk"
+        },
+        {
+          "connected": true,
+          "fingerprint": "0d6ba19b62531ccb0deb8804313eca28",
+          "link": "connected",
+          "name": "Kitchen"
+        },
+        {
+          "connected": true,
+          "fingerprint": "deb0e38ced1e41de6f92e70e80c418d2",
+          "link": "asks_there",
+          "name": "Workshop"
+        },
+        {
+          "connected": true,
+          "fingerprint": "b235d9133396f6aa4f6e6a6d6c6cc16b",
+          "link": "refused",
+          "name": "Attic",
+          "reason": "machine_already_paired"
+        },
+        {
+          "connected": true,
+          "fingerprint": "22af5eb7a99e9a167adafc9b1c22f688",
+          "link": "needs_update",
+          "name": "Garage"
+        }
+      ],
+      "fingerprint": "de1349c105ffe29ab10b68492986aa6c",
+      "in_account": false,
+      "name": "North Studio",
+      "network": {
+        "kind": "same"
+      },
+      "platform": "macos",
+      "request": "01J00000000000000000000002",
+      "step": "added",
+      "waiting_there": true,
+      "works_at_ms": 1798740799000
+    },
+    "asking_for_a_computer_in_the_account": {
+      "approved_by": {
+        "name": "Willow Studio",
+        "this_computer": true
+      },
+      "can_take_back": false,
+      "computers": [],
+      "ends_at_ms": 1798740799000,
+      "fingerprint": "de1349c105ffe29ab10b68492986aa6c",
+      "in_account": true,
+      "name": "North Studio",
+      "network": {
+        "kind": "same"
+      },
+      "platform": "macos",
+      "request": "01J00000000000000000000002",
+      "step": "asking",
+      "waiting_there": false
+    },
+    "asking_from_an_unknown_place": {
+      "approved_by": {
+        "name": "Willow Studio",
+        "this_computer": true
+      },
+      "can_take_back": false,
+      "computers": [],
+      "ends_at_ms": 1798740799000,
+      "fingerprint": "de1349c105ffe29ab10b68492986aa6c",
+      "in_account": false,
+      "name": "North Studio",
+      "network": {
+        "kind": "other"
+      },
+      "platform": "macos",
+      "request": "01J00000000000000000000002",
+      "step": "asking",
+      "waiting_there": false
+    },
+    "asking_in_the_same_network": {
+      "approved_by": {
+        "name": "Willow Studio",
+        "this_computer": true
+      },
+      "can_take_back": false,
+      "computers": [],
+      "ends_at_ms": 1798740799000,
+      "fingerprint": "de1349c105ffe29ab10b68492986aa6c",
+      "in_account": false,
+      "name": "North Studio",
+      "network": {
+        "kind": "same"
+      },
+      "platform": "macos",
+      "request": "01J00000000000000000000002",
+      "step": "asking",
+      "waiting_there": false
+    },
+    "asking_with_three_computers_and_a_replacement": {
+      "approved_by": {
+        "name": "Willow Studio",
+        "this_computer": true
+      },
+      "can_take_back": false,
+      "computers": [
+        {
+          "connected": true,
+          "fingerprint": "8a83665f3798727f14f92ad0e6c99fda",
+          "introduction": "accepted",
+          "name": "Desk"
+        },
+        {
+          "connected": true,
+          "fingerprint": "0d6ba19b62531ccb0deb8804313eca28",
+          "introduction": "asks_there",
+          "name": "Kitchen"
+        },
+        {
+          "connected": false,
+          "fingerprint": "deb0e38ced1e41de6f92e70e80c418d2",
+          "name": "Workshop"
+        }
+      ],
+      "ends_at_ms": 1798740799000,
+      "fingerprint": "de1349c105ffe29ab10b68492986aa6c",
+      "in_account": false,
+      "name": "North Studio",
+      "network": {
+        "city": "Pine Lake",
+        "country": "CA",
+        "kind": "other"
+      },
+      "platform": "macos",
+      "replaces": {
+        "fingerprint": "ca02a7bbd898b4cdf99e60c923abcf11",
+        "name": "Old North Studio"
+      },
+      "request": "01J00000000000000000000002",
+      "step": "asking",
+      "waiting_there": false
+    }
+  }
+}
