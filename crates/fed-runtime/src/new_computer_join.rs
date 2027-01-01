@@ -868,7 +868,10 @@ async fn accept(context: &Arc<Context>, value: Value) -> Result<Value, JoinError
             .computer_approval_accept(saved.rows[0].id, now_ms)
             .map_err(|_| store_unavailable())?
         {
-            ApprovalAcceptance::Accepted => Ok(json!({"accepted": true})),
+            ApprovalAcceptance::Accepted => {
+                tracing::info!(target: "add-computer", request = %params.request, "the person accepted here that this computer was added to an account");
+                Ok(json!({"accepted": true}))
+            }
             ApprovalAcceptance::Over => Err(over()),
         }
     })
