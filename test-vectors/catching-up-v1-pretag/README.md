@@ -4,6 +4,9 @@
 `callosum.devices_watch` (Connected Devices 0.1.22 and later). The rest of `self` is left
 out. The member is missing whenever the computer doesn't wait; `not_waiting` shows that.
 
+`began` is always `returned` so far. For another word, say only that this computer waits for the
+others, not that it was away.
+
 `waits_for` can have a computer without `name`, and it's empty until the account's list has
 arrived. Treat a `because` that you don't know like `off`.
 

@@ -2122,7 +2122,9 @@ broke off. See `test-vectors/own-app-state-v1`.
 until it has heard from the others, or until the person goes on without them
 ([how it ends](#when-caught-up-comes-after-a-removal)). Meanwhile this computer doesn't use
 the permissions that the person gave for all computers, because one of them may have been
-taken away on another computer. `since_ms` is the time of the return. `waits_for` names computers
+taken away on another computer. `began` says how the waiting began: `returned` after a return to the
+account. Another word can come; then don't say that the computer was away. `since_ms` is when
+it began. `waits_for` names computers
 with `fingerprint` and, if the account has one, `name`. If `one_is_enough`, an answer from
 any one of them ends the waiting; otherwise all of them have to answer. It's `[]` until the
 account's list has arrived. `because` says what holds the answer up:

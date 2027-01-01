@@ -485,6 +485,7 @@ fn catching_up(
         "off"
     };
     serde_json::json!({
+        "began": "returned",
         "since_ms": wait.since_ms,
         "one_is_enough": wait.one_is_enough,
         "waits_for": waits_for,
