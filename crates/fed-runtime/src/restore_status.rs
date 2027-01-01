@@ -51,6 +51,7 @@ pub fn declaration() -> Value {
             "title": title, "description": description})
         })
         .chain(crate::computer_read::phone_operations())
+        .chain(crate::computer_update::phone_operations())
         .collect();
     json!({"version": 1, "phone_operations": operations})
 }
@@ -77,7 +78,7 @@ pub trait RestoreService: Send + Sync {
     async fn restore_todo(&self, id: &str, done: bool) -> Result<(), ServiceError>;
 }
 
-fn is_self(principal: Option<&Principal>) -> bool {
+pub(crate) fn is_self(principal: Option<&Principal>) -> bool {
     matches!(principal, Some(Principal::Reserved { module_id }) if module_id == "callosum")
 }
 

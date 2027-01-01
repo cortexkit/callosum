@@ -373,6 +373,9 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.computer_read", "direct caller or eligible paired app on a callosum route"),
         ("callosum.computer_watch", "direct caller or eligible paired app on a callosum route"),
         ("callosum.computer_notes", "direct caller or eligible paired app on a callosum route"),
+        ("callosum.computer_update_accept", "eligible paired phone or app on a callosum route"),
+        ("callosum.computer_update_start", "eligible paired phone or app on a callosum route"),
+        ("callosum.computer_update_withdraw", "eligible paired phone or app on a callosum route"),
         ("callosum.own_declared_operations_read", "none"),
         ("callosum.own_declared_operations_watch", "none"),
         ("callosum.own_proof_read", "none"),
@@ -537,6 +540,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("device_access::handle_watch(")
                 || body.contains("restore_status::handle(")
                 || body.contains("computer_read::handle(")
+                || body.contains("computer_update::handle(")
                 || body.contains("hub::read(")
                 || body.contains("hub::watch(")
                 || body.contains("hub::set(")
@@ -675,6 +679,9 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "computer_read::READ" => "callosum.computer_read",
                 "computer_read::WATCH" => "callosum.computer_watch",
                 "computer_read::NOTES" => "callosum.computer_notes",
+                "computer_update::ACCEPT" => "callosum.computer_update_accept",
+                "computer_update::START" => "callosum.computer_update_start",
+                "computer_update::WITHDRAW" => "callosum.computer_update_withdraw",
                 "PAIRING_QR_OPEN_OPERATION" => "callosum.pairing_qr_open",
                 "PAIRING_QR_WATCH_OPERATION" => "callosum.pairing_qr_watch",
                 "PAIRING_QR_CONFIRM_OPERATION" => "callosum.pairing_qr_confirm",
@@ -797,6 +804,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         } else if operation.starts_with("callosum.remote_pairing_offer_") {
             "owned phone/app peer session only"
         } else if operation.starts_with("callosum.restore_")
+            || operation.starts_with("callosum.computer_update_")
             || matches!(
                 *operation,
                 "callosum.computer_read" | "callosum.computer_watch" | "callosum.computer_notes"
