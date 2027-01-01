@@ -996,6 +996,10 @@ fn companion_acceptance_matches_the_current_signed_enrollment() {
         ApprovalAcceptance::Accepted
     );
     assert_eq!(store.companion_acceptance(own).unwrap(), Some(true));
+    assert_eq!(store.companion_offer(own).unwrap(), Some(true));
+    store.companion_refused(own).unwrap();
+    assert_eq!(store.companion_offer(own).unwrap(), None);
+    assert_eq!(store.companion_acceptance(own).unwrap(), Some(true));
     current(LATER, 2);
     assert_eq!(store.companion_acceptance(own).unwrap(), None);
 }

@@ -410,6 +410,15 @@ impl RendezvousRuntime {
         if let Some(account_joined_ms) = own_account_joined_ms {
             own["account_joined_ms"] = serde_json::json!(account_joined_ms);
         }
+        // So that Alfonso asks for its own way in only where it can get one: it has to open
+        // its keys for that, and a locked keyring then asks the person for a password.
+        if let Some(accepted) = self
+            .shared
+            .store
+            .companion_offer(self.shared.keypair.public())?
+        {
+            own["own_app"] = serde_json::json!(if accepted { "ready" } else { "continue" });
+        }
         let mut reply = self.hub_projection(&hub.role, true)?;
         reply["devices"] = serde_json::json!(devices);
         let adding = super::computer_approval::adding(&self.shared.store)?;

@@ -642,6 +642,22 @@ fn set_state_tx(
     .map(|n| n != 0)
 }
 
+/// The enrollment of this computer for which the account refused an app of its own.
+const COMPANION_REFUSED: &str = "companion_refused";
+
+fn companion_acceptance_conn(
+    tx: &rusqlite::Transaction<'_>,
+    enrollment_id: &str,
+) -> rusqlite::Result<Option<bool>> {
+    tx.query_row(
+        "SELECT MAX(a.accepted_ms IS NOT NULL) FROM computer_approvals a
+         JOIN qr_account_snapshot s ON s.id = 1 AND s.binding = a.account_binding
+         WHERE a.source = 'exchange_new' AND a.request = ?1 AND a.state <> 'refused'",
+        [enrollment_id],
+        |row| row.get(0),
+    )
+}
+
 /// Conditions that are common to an evaluator pass and an introduction using
 /// this approval. Record the first sighting even if the person or timer is not
 /// ready yet, so a later enrollment cannot inherit the earlier decision.
@@ -1149,17 +1165,37 @@ impl FedStore {
     pub fn companion_acceptance(&self, own: PublicKey) -> Result<Option<bool>, StoreError> {
         self.store.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
+            match super::pairing::own_enrollment_on_bound_list(&tx, own)? {
+                Some(enrollment_id) => companion_acceptance_conn(&tx, &enrollment_id),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// [`Self::companion_acceptance`], but `None` as well once the account has said that
+    /// this enrollment can't bring in an app any more.
+    pub fn companion_offer(&self, own: PublicKey) -> Result<Option<bool>, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
             let Some(enrollment_id) = super::pairing::own_enrollment_on_bound_list(&tx, own)?
             else {
                 return Ok(None);
             };
-            tx.query_row(
-                "SELECT MAX(a.accepted_ms IS NOT NULL) FROM computer_approvals a
-                 JOIN qr_account_snapshot s ON s.id = 1 AND s.binding = a.account_binding
-                 WHERE a.source = 'exchange_new' AND a.request = ?1 AND a.state <> 'refused'",
-                [&enrollment_id],
-                |row| row.get(0),
-            )
+            let refused = super::enrollment::read_field(&tx, COMPANION_REFUSED)?;
+            if refused.as_ref().and_then(|id| id.as_str()) == Some(enrollment_id.as_str()) {
+                return Ok(None);
+            }
+            companion_acceptance_conn(&tx, &enrollment_id)
+        })
+    }
+
+    /// The account allows one app for each computer, once, and has refused another.
+    pub fn companion_refused(&self, own: PublicKey) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| {
+            if let Some(enrollment_id) = super::pairing::own_enrollment_on_bound_list(tx, own)? {
+                super::enrollment::write_fields(tx, &[(COMPANION_REFUSED, enrollment_id.into())])?;
+            }
+            Ok(())
         })
     }
 

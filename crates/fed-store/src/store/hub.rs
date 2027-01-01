@@ -89,20 +89,15 @@ fn chosen_fingerprint(snapshot: &rusqlite::Connection) -> Result<Option<String>,
         .map_err(hub_cli_read_error)
 }
 
-/// Whether removing this computer can leave another one without its hub. Each computer
-/// starts as its own hub, so one that says it uses another hub doesn't count. A computer
-/// that hasn't said which one it uses does.
+/// Whether removing this computer leaves another one that used its hub. One that uses
+/// another hub, or has never connected here, doesn't count.
 pub fn hub_cli_has_paired_computer(path: &Path) -> Result<bool, StoreError> {
-    let conn = pairing_cli::open_daemon_migrated_store_read_only(path)?;
-    let snapshot = conn.unchecked_transaction().map_err(hub_cli_read_error)?;
-    let own = own_fingerprint(&snapshot).map_err(hub_cli_read_error)?;
-    snapshot
+    pairing_cli::open_daemon_migrated_store_read_only(path)?
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM roster r WHERE r.device_class = 'computer'
-                 AND NOT EXISTS (SELECT 1 FROM hub_peer_choices c
-                                 WHERE c.peer_key_hex = r.peer_pubkey_hex
-                                   AND c.fingerprint IS NOT ?1))",
-            [own],
+            "SELECT EXISTS (SELECT 1 FROM roster r JOIN hub_joined j
+                                ON j.peer_key_hex = r.peer_pubkey_hex
+                            WHERE r.device_class = 'computer')",
+            [],
             |row| row.get(0),
         )
         .map_err(hub_cli_read_error)

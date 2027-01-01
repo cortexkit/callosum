@@ -1,0 +1,15 @@
+{
+  "added_and_continue_not_pressed": {
+    "self": {
+      "own_app": "continue"
+    }
+  },
+  "app_may_ask": {
+    "self": {
+      "own_app": "ready"
+    }
+  },
+  "not_added_by_code_or_no_app_allowed": {
+    "self": {}
+  }
+}

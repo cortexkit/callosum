@@ -1383,24 +1383,15 @@ fn an_introduction_of_a_returned_computer_waits_for_the_accounts_list() {
 }
 
 #[test]
-fn only_computers_that_can_use_this_hub_count_as_left_without_it() {
-    let (a, c) = (key(0x0a), key(0x0c));
-    let rig = Rig::new(&[a, c]);
-    assert!(!rig.removal_can_leave_others_without_hub());
+fn only_computers_that_joined_this_hub_count_as_left_without_it() {
+    let a = key(0x0a);
+    let rig = Rig::new(&[a]);
     rig.pair_by_code(a, &machine(0xa0), ALL);
-    assert!(
-        rig.removal_can_leave_others_without_hub(),
-        "it hasn't said which hub it uses"
-    );
-    let says = |hub: PublicKey| {
-        rig.sql(
-            "INSERT OR REPLACE INTO hub_peer_choices (peer_key_hex, fingerprint) VALUES (?1, ?2)",
-            &[&a.to_hex(), &hub.fingerprint()],
-        );
-    };
-    says(a);
     assert!(!rig.removal_can_leave_others_without_hub());
-    says(rig.own());
+    rig.sql(
+        "INSERT INTO hub_joined (peer_key_hex) VALUES (?1)",
+        &[&a.to_hex()],
+    );
     assert!(rig.removal_can_leave_others_without_hub());
 }
 
