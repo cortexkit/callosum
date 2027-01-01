@@ -459,8 +459,11 @@ pub fn system_computer_name() -> Option<String> {
 }
 
 fn shown_system_name(hostname: &str) -> Option<String> {
-    // macOS adds the ending for the local network; it isn't part of the name.
-    let mut name = safe_label(hostname.strip_suffix(".local").unwrap_or(hostname));
+    // What follows the first dot is the network, such as `.local` on macOS or a long
+    // internal domain on a rented server. An address as a name has no such part.
+    let (label, _) = hostname.split_once('.').unwrap_or((hostname, ""));
+    let numeric = !label.is_empty() && label.bytes().all(|byte| byte.is_ascii_digit());
+    let mut name = safe_label(if numeric { hostname } else { label });
     while name.len() > 64 {
         name.pop();
     }
@@ -1239,7 +1242,8 @@ mod tests {
     fn the_systems_name_counts_only_if_it_names_this_computer() {
         let shown = shown_system_name;
         assert_eq!(shown("Adas-Laptop.local").as_deref(), Some("Adas-Laptop"));
-        assert_eq!(shown("web.example.com").as_deref(), Some("web.example.com"));
+        assert_eq!(shown("web.example.com").as_deref(), Some("web"));
+        assert_eq!(shown("10.0.0.7").as_deref(), Some("10.0.0.7"));
         assert_eq!(shown(&"n".repeat(70)), Some("n".repeat(64)));
         for nameless in [
             "",
