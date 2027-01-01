@@ -48,6 +48,9 @@ pub struct Reports {
     binding: Option<String>,
     devices: HashMap<PublicKey, Report>,
     as_of_ms: Option<u64>,
+    /// The connection to the account service is looked for or has just begun, and it hasn't
+    /// sent the device list yet. What is stored can be out of date.
+    awaits_list: bool,
 }
 
 impl Reports {
@@ -73,6 +76,7 @@ impl AccountOnline {
     pub fn replace(&self, binding: Option<&str>, rows: &[RegistryRow], received_at_ms: u64) {
         self.edit(|reports| {
             reports.belong_to(binding);
+            reports.awaits_list = false;
             reports.as_of_ms = Some(received_at_ms);
             reports.devices = rows
                 .iter()
@@ -106,7 +110,16 @@ impl AccountOnline {
 
     /// Forgets everything, because the connection that reported it has ended.
     pub fn clear(&self) {
-        self.edit(|reports| reports.devices.clear());
+        self.edit(|reports| {
+            reports.devices.clear();
+            reports.awaits_list = true;
+        });
+    }
+
+    /// Whether this run of the program still waits for the account's device list, after its
+    /// start or since the connection was lost. False if it never looks for one.
+    pub fn awaits_list(&self) -> bool {
+        self.0.borrow().awaits_list
     }
 
     /// The reports for the account with this binding; empty if the known ones

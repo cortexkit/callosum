@@ -112,6 +112,9 @@ where
             JoinError::Unavailable(step, message) => {
                 JoinError::Unavailable(step, format!("{message} {RETRY}"))
             }
+            JoinError::Service(step, message, detail) if detail["http_status"] != 429 => {
+                JoinError::Service(step, format!("{message} {RETRY}"), detail)
+            }
             other => other,
         }),
     )
@@ -459,6 +462,30 @@ async fn settle_pending(
     }
 }
 
+/// The service's own answer, so that the log names it and `ck account` can say how long to wait.
+fn not_left(error: removal::Failure) -> JoinError {
+    let removal::Failure::Refusal {
+        code,
+        status,
+        retry,
+    } = &error
+    else {
+        return JoinStep::Leave.unavailable(error);
+    };
+    let retry_after_s = (*retry > 0).then_some(*retry);
+    let message = match (status, retry_after_s) {
+        (429, Some(seconds)) => format!(
+            "There were too many tries. Try again in {} minutes.",
+            seconds.div_ceil(60).max(2)
+        ),
+        _ => error.to_string(),
+    };
+    let detail = json!({
+        "cloud_code": code, "http_status": status, "retry_after_s": retry_after_s,
+    });
+    JoinError::Service(JoinStep::Leave, message, detail)
+}
+
 async fn main_computer(context: &Arc<Context>) -> Result<bool, JoinError> {
     let path = context.store_path.clone();
     let own = context.secrets.keypair().public().fingerprint();
@@ -494,7 +521,7 @@ async fn preview(
         match removal::check_self_challenge(&http, &account, &target) {
             Ok((_, _, warning)) => Ok(warning),
             Err(removal::Failure::SelfRemovalNotFound) => Ok(false),
-            Err(error) => Err(JoinStep::Leave.unavailable(error)),
+            Err(error) => Err(not_left(error)),
         }
     })
     .await
@@ -554,7 +581,7 @@ async fn remove_member(context: &Arc<Context>, record: &mut Leave) -> Result<(),
             }
             _ => Err(JoinStep::Leave.unavailable("The service has not confirmed the removal yet.")),
         },
-        Err(error) => Err(JoinStep::Leave.unavailable(error)),
+        Err(error) => Err(not_left(error)),
     }
 }
 

@@ -3608,6 +3608,7 @@ mod join_flow {
                         || Some(true),
                         |_| Some(()),
                         |_| {},
+                        |_| {},
                     )
                     .unwrap();
                 assert!(store
@@ -5683,7 +5684,7 @@ mod join_flow {
             };
             let server = Server::new(vec![
                 check(&own),
-                check(&own).refusal(503, "approval_unavailable"),
+                check(&own).refusal(429, "rate_limited").retry(421),
                 check(&other),
                 check(&other).last_approver("true"),
                 check(&other).last_approver("true"),
@@ -5701,9 +5702,16 @@ mod join_flow {
             assert_eq!(code, REFUSED);
             assert_eq!(refusal["detail"]["reason"], "not_in_account");
             sign_in(&h, token(&device, ACCOUNT, TOKEN_ID));
+            let (code, refusal) = leave_call(&h, Some(true)).await.unwrap_err();
+            assert_eq!(code, "fed_target_unavailable");
             assert_eq!(
-                leave_call(&h, Some(true)).await.unwrap_err().0,
-                "fed_target_unavailable"
+                refusal,
+                json!({
+                    "message": "There were too many tries. Try again in 8 minutes.",
+                    "detail": {
+                        "cloud_code": "rate_limited", "http_status": 429, "retry_after_s": 421,
+                    },
+                })
             );
             sign_in(&h, token(&device, OTHER_ACCOUNT, TOKEN_ID));
             let (code, refusal) = leave_call(&h, Some(true)).await.unwrap_err();

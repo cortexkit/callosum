@@ -642,6 +642,22 @@ fn set_state_tx(
     .map(|n| n != 0)
 }
 
+/// The enrollment of this computer for which the account refused an app of its own.
+const COMPANION_REFUSED: &str = "companion_refused";
+
+fn companion_acceptance_conn(
+    tx: &rusqlite::Transaction<'_>,
+    enrollment_id: &str,
+) -> rusqlite::Result<Option<bool>> {
+    tx.query_row(
+        "SELECT MAX(a.accepted_ms IS NOT NULL) FROM computer_approvals a
+         JOIN qr_account_snapshot s ON s.id = 1 AND s.binding = a.account_binding
+         WHERE a.source = 'exchange_new' AND a.request = ?1 AND a.state <> 'refused'",
+        [enrollment_id],
+        |row| row.get(0),
+    )
+}
+
 /// Conditions that are common to an evaluator pass and an introduction using
 /// this approval. Record the first sighting even if the person or timer is not
 /// ready yet, so a later enrollment cannot inherit the earlier decision.
@@ -689,6 +705,11 @@ fn checked_pins_tx(
     let Some(ed25519) = ed25519 else {
         return Ok(Err(Waiting(Account)));
     };
+    // Ids of enrollments sort by time: the list still shows the one before this approval.
+    if matches!((&device.enrollment_id, &pins.enrollment_id), (Some(expected), Some(listed)) if listed < expected)
+    {
+        return Ok(Err(Waiting(Account)));
+    }
     if device
         .ed25519
         .is_some_and(|expected| hex::encode(expected) != ed25519)
@@ -743,6 +764,8 @@ fn own_enrollment_state(
     let own = PublicKey::from_hex(&own).map_err(|_| rusqlite::Error::InvalidQuery)?;
     Ok(match pairing::own_enrollment_on_bound_list(tx, own)? {
         Some(enrollment_id) if enrollment_id == *expected => None,
+        // The saved list is from before this computer joined again; the new one is on its way.
+        Some(enrollment_id) if enrollment_id < *expected => Some(waiting),
         Some(_) => Some(ApprovalState::Refused(ApprovalReason::Changed)),
         None => Some(waiting),
     })
@@ -756,6 +779,7 @@ enum Decision {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decide_tx<H>(
     tx: &rusqlite::Transaction<'_>,
     saved: &Saved,
@@ -764,6 +788,7 @@ fn decide_tx<H>(
     lock_idle: &impl Fn(PublicKey) -> Option<H>,
     guard: &mut Option<H>,
     journal_readable: bool,
+    awaits_list: bool,
 ) -> rusqlite::Result<Decision> {
     use introduce::MachineIdHolder;
     use ApprovalReason::*;
@@ -795,6 +820,11 @@ fn decide_tx<H>(
             return state(Refused(Ended));
         }
     }
+    // A pairing that is saved here can be over: the device can have left the account and come
+    // back while this computer was off. Only the account's list tells.
+    if awaits_list && saved.pins.is_none() && pairing::bound(tx)? {
+        return state(Waiting(Account));
+    }
     let class = saved.device.class;
     let entry = roster::roster_entry_conn(tx, &hex)?;
     let ended = match class {
@@ -820,7 +850,19 @@ fn decide_tx<H>(
         );
     }
     if rdv_is_tombstoned_conn(tx, &hex)? {
-        return state(Refused(Removed));
+        // A computer that left the account and is added again still counts as removed until
+        // the account lists it again. This approval is for the new enrollment, so it waits.
+        let ended = saved.pins.is_some()
+            || super::rendezvous::rdv_removal_covers_enrollment_conn(
+                tx,
+                &hex,
+                saved.device.enrollment_id.as_deref(),
+            )?;
+        return state(if ended {
+            Refused(Removed)
+        } else {
+            Waiting(Account)
+        });
     }
     let pins = match checked_pins_tx(tx, saved)? {
         Ok(pins) => pins,
@@ -1037,6 +1079,40 @@ fn audit_grant_tx(
     Ok(())
 }
 
+/// This computer is no longer in the account that it was added to by code. Otherwise a code
+/// that it shows later would be refused because of the old approval.
+pub(super) fn end_new_computer_join_tx(
+    tx: &rusqlite::Connection,
+    account: &str,
+) -> rusqlite::Result<usize> {
+    cancel_approvals_tx(
+        tx,
+        "source = 'exchange_new' AND json_extract(new_join_material, '$.account') = ?2",
+        &[&account],
+    )
+}
+
+/// `condition` counts its parameters from `?2`.
+fn cancel_approvals_tx(
+    tx: &rusqlite::Connection,
+    condition: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> rusqlite::Result<usize> {
+    let now = sql_integer(now_unix_ms())?;
+    let mut all: Vec<&dyn rusqlite::ToSql> = vec![&now];
+    all.extend(params);
+    tx.execute(
+        &format!("UPDATE computer_approvals
+                  SET state = CASE WHEN state = 'waiting' THEN 'refused' ELSE state END,
+                      reason = CASE WHEN state = 'waiting' THEN 'cancelled' ELSE reason END,
+                      ended_ms = CASE WHEN state = 'waiting' THEN ?1 ELSE ended_ms END,
+                      new_join_ended = CASE WHEN source = 'exchange_new' THEN 1 ELSE new_join_ended END
+                  WHERE {condition} AND (state = 'waiting' OR
+                      (source = 'exchange_new' AND new_join_material IS NOT NULL AND new_join_ended = 0))"),
+        all.as_slice(),
+    )
+}
+
 pub(super) fn cancel_add_request_tx(
     tx: &rusqlite::Transaction<'_>,
     request: &str,
@@ -1130,17 +1206,37 @@ impl FedStore {
     pub fn companion_acceptance(&self, own: PublicKey) -> Result<Option<bool>, StoreError> {
         self.store.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
+            match super::pairing::own_enrollment_on_bound_list(&tx, own)? {
+                Some(enrollment_id) => companion_acceptance_conn(&tx, &enrollment_id),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// [`Self::companion_acceptance`], but `None` as well once the account has said that
+    /// this enrollment can't bring in an app any more.
+    pub fn companion_offer(&self, own: PublicKey) -> Result<Option<bool>, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
             let Some(enrollment_id) = super::pairing::own_enrollment_on_bound_list(&tx, own)?
             else {
                 return Ok(None);
             };
-            tx.query_row(
-                "SELECT MAX(a.accepted_ms IS NOT NULL) FROM computer_approvals a
-                 JOIN qr_account_snapshot s ON s.id = 1 AND s.binding = a.account_binding
-                 WHERE a.source = 'exchange_new' AND a.request = ?1 AND a.state <> 'refused'",
-                [&enrollment_id],
-                |row| row.get(0),
-            )
+            let refused = super::enrollment::read_field(&tx, COMPANION_REFUSED)?;
+            if refused.as_ref().and_then(|id| id.as_str()) == Some(enrollment_id.as_str()) {
+                return Ok(None);
+            }
+            companion_acceptance_conn(&tx, &enrollment_id)
+        })
+    }
+
+    /// The account allows one app for each computer, once, and has refused another.
+    pub fn companion_refused(&self, own: PublicKey) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| {
+            if let Some(enrollment_id) = super::pairing::own_enrollment_on_bound_list(tx, own)? {
+                super::enrollment::write_fields(tx, &[(COMPANION_REFUSED, enrollment_id.into())])?;
+            }
+            Ok(())
         })
     }
 
@@ -1211,7 +1307,7 @@ impl FedStore {
     }
 
     pub fn computer_approval_cancel(&self, id: [u8; 16]) -> Result<usize, StoreError> {
-        self.cancel_approvals("approval_id = ?1", &hex::encode(id))
+        self.cancel_approvals("approval_id = ?2", &hex::encode(id))
     }
 
     /// Cancel only rows for this request, not others for the same enrollment.
@@ -1243,21 +1339,12 @@ impl FedStore {
     }
 
     pub fn new_computer_join_end(&self, request: &str) -> Result<usize, StoreError> {
-        self.cancel_approvals("request = ?1 AND source = 'exchange_new'", request)
+        self.cancel_approvals("request = ?2 AND source = 'exchange_new'", request)
     }
 
     fn cancel_approvals(&self, condition: &str, id: &str) -> Result<usize, StoreError> {
         let changed = with_maybe_write_transaction(self, |tx| {
-            let changed = tx.execute(
-                &format!("UPDATE computer_approvals
-                          SET state = CASE WHEN state = 'waiting' THEN 'refused' ELSE state END,
-                              reason = CASE WHEN state = 'waiting' THEN 'cancelled' ELSE reason END,
-                              ended_ms = CASE WHEN state = 'waiting' THEN ?2 ELSE ended_ms END,
-                              new_join_ended = CASE WHEN source = 'exchange_new' THEN 1 ELSE new_join_ended END
-                          WHERE {condition} AND (state = 'waiting' OR
-                              (source = 'exchange_new' AND new_join_material IS NOT NULL AND new_join_ended = 0))"),
-                rusqlite::params![id, sql_integer(now_unix_ms())?],
-            )?;
+            let changed = cancel_approvals_tx(tx, condition, &[&id])?;
             Ok((changed, changed != 0))
         })?;
         if changed != 0 {
@@ -1389,6 +1476,7 @@ impl FedStore {
         phone_allowed: impl Fn() -> Option<bool>,
         lock_idle: impl Fn(PublicKey) -> Option<H>,
         withdraw: impl Fn(PublicKey),
+        granted: impl Fn(PublicKey),
     ) -> Result<(), StoreError> {
         let rows = self.computer_approvals_waiting()?;
         let mut first_error = None;
@@ -1401,14 +1489,19 @@ impl FedStore {
                 &lock_idle,
                 &withdraw,
             );
-            if let Err(error) = result {
-                first_error.get_or_insert(error);
+            match result {
+                Ok(true) => granted(row.device),
+                Ok(false) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
         }
         with_maybe_write_transaction(self, |tx| Ok(((), sweep_tx(tx, clock())?)))?;
         first_error.map_or(Ok(()), Err)
     }
 
+    /// Whether this made a new pairing.
     fn evaluate_approval_row<H>(
         &self,
         own: PublicKey,
@@ -1417,7 +1510,7 @@ impl FedStore {
         phone_allowed: &impl Fn() -> Option<bool>,
         lock_idle: &impl Fn(PublicKey) -> Option<H>,
         withdraw: &impl Fn(PublicKey),
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let _vault = self
             .remote_vault_fence
             .lock()
@@ -1449,6 +1542,7 @@ impl FedStore {
                 lock_idle,
                 &mut guard,
                 journal_readable,
+                self.management_signals.account_online.awaits_list(),
             )? {
                 Decision::State(next) => state = next,
                 Decision::Grant { pins, replace } => {
@@ -1516,7 +1610,7 @@ impl FedStore {
             }
         }
         match result {
-            Ok(false) => Ok(()),
+            Ok(false) => Ok(false),
             Ok(true) => {
                 if renamed {
                     self.name_only_this_instance();
@@ -1529,7 +1623,7 @@ impl FedStore {
                 self.management_signals.notify_device_configuration();
                 // This only compacts evidence for a grant that has committed.
                 let _ = pairing_roster_repair(&mut journal, self.data_dir(), &hex, clock());
-                Ok(())
+                Ok(true)
             }
             Err(error) => Err(error),
         }

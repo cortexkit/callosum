@@ -75,7 +75,14 @@ fn save(rig: &Rig, approval: &ComputerApproval, now: u64) -> SaveApproval {
 
 fn evaluate(rig: &Rig, now: u64) {
     rig.store()
-        .computer_approvals_evaluate(rig.own(), || now, || Some(true), |_| Some(()), |_| {})
+        .computer_approvals_evaluate(
+            rig.own(),
+            || now,
+            || Some(true),
+            |_| Some(()),
+            |_| {},
+            |_| {},
+        )
         .unwrap();
 }
 
@@ -316,6 +323,93 @@ fn new_computer_join_waits_for_its_own_enrollment() {
         store.computer_approval_accept(next.id, || at).unwrap(),
         ApprovalAcceptance::Accepted
     );
+
+    // Added once more. Continue is pressed before the list with the new enrollment is here.
+    const LAST: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAZ";
+    let again = ComputerApproval {
+        id: [3; 16],
+        request: Some(LAST.into()),
+        ..next
+    };
+    assert!(matches!(
+        store
+            .new_computer_save_approval(own, &again, &material, LAST, now)
+            .unwrap(),
+        SaveApproval::Stored(_)
+    ));
+    store.computer_approval_accept(again.id, || now).unwrap();
+    evaluate(&rig, at);
+    assert_eq!(
+        state(&rig, 3),
+        ApprovalState::Waiting(ApprovalReason::Account)
+    );
+    registry(3, Some(LAST));
+    evaluate(&rig, at);
+    assert_eq!(state(&rig, 3), ApprovalState::Granted);
+}
+
+/// Both computers of a pairing that is made again would otherwise pause after the goodbye.
+#[test]
+fn a_computer_that_is_being_added_again_hears_no_goodbye() {
+    let peer = key(0x48);
+    let rig = Rig::new(&[peer]);
+    let store = rig.store();
+    list(&rig, &[(peer, "linux", REQUEST)]);
+    let now = now_unix_ms();
+    rig.pair_by_code(peer, &machine(0x48), PairingAllows::default());
+    super::super::pairing_cli::unpair_device_unmarked(store, peer).unwrap();
+    assert!(store.may_send_unpaired_goodbye(peer, now).unwrap());
+    let pending = approval(&rig, 4, peer, 0x48);
+    assert!(matches!(save(&rig, &pending, now), SaveApproval::Stored(_)));
+    assert!(!store.may_send_unpaired_goodbye(peer, now).unwrap());
+    let granted = std::cell::RefCell::new(Vec::new());
+    store
+        .computer_approvals_evaluate(
+            rig.own(),
+            || now,
+            || Some(true),
+            |_| Some(()),
+            |_| {},
+            |device| granted.borrow_mut().push(device),
+        )
+        .unwrap();
+    assert!(rig.paired(peer));
+    assert_eq!(*granted.borrow(), [peer]);
+}
+
+/// A phone removes a computer on which nobody has pressed Continue yet.
+#[test]
+fn leaving_the_account_ends_the_approval_that_a_computer_was_added_with() {
+    let peer = key(0x47);
+    let rig = Rig::new(&[]);
+    let (own, store) = (rig.own(), rig.store());
+    let mut pending = approval(&rig, 3, peer, 0x47);
+    pending.source = ApprovalSource::ExchangeNew;
+    pending.approver = peer;
+    let material = crate::store::NewComputerJoin {
+        account: LATER.into(),
+        pin: fed_core::rdv::AccountSigningKeyPair::from_seed("key", [7; 32]).pin(),
+        machine_key_id: "machine:1".into(),
+        machine_public_key: "ab".repeat(32),
+        name: "Incoming computer".into(),
+        connect_only: false,
+    };
+    let now = now_unix_ms();
+    assert!(matches!(
+        store
+            .new_computer_save_approval(own, &pending, &material, REQUEST, now)
+            .unwrap(),
+        SaveApproval::Stored(_)
+    ));
+    let waits = || store.new_computer_saved(None, now).unwrap().is_some();
+    store.record_removed_computer(REQUEST, now).unwrap();
+    assert!(waits(), "another account says nothing about this approval");
+    store.record_removed_computer(LATER, now).unwrap();
+    assert!(!waits());
+    assert_eq!(
+        store.computer_approval_accept(pending.id, || now).unwrap(),
+        ApprovalAcceptance::Over
+    );
 }
 
 fn statement(
@@ -387,7 +481,14 @@ fn acceptance_and_time_are_independent_across_restart_and_clock_rollback() {
         }
     };
     rig.store()
-        .computer_approvals_evaluate(rig.own(), clock, || Some(true), |_| Some(()), |_| {})
+        .computer_approvals_evaluate(
+            rig.own(),
+            clock,
+            || Some(true),
+            |_| Some(()),
+            |_| {},
+            |_| {},
+        )
         .unwrap();
     assert_eq!(state(&rig, 1), ApprovalState::Waiting(ApprovalReason::Time));
     assert!(!rig.paired(peer));
@@ -604,6 +705,7 @@ fn unpair_and_grant_serialize_and_a_repeat_cannot_grant_again() {
                             || Some(true),
                             |_| Some(()),
                             |_| {},
+                            |_| {},
                         )
                         .unwrap();
                 } else {
@@ -667,6 +769,7 @@ fn replacement_requires_the_named_pairing_and_its_idle_guard() {
                     idle.then_some(())
                 },
                 |key| withdrawn.set(Some(key)),
+                |_| {},
             )
             .unwrap();
         if names_holder && idle {
@@ -726,7 +829,7 @@ fn missing_list_waits_but_removal_reenrollment_and_changed_keys_refuse() {
             (d, "macos", REQUEST),
         ],
     );
-    rig.tombstone(b);
+    rig.left(b, REQUEST, Some(1));
     rig.sql(
         "UPDATE rdv_registry_approval_keys SET ed25519_pubkey_hex = ?2 WHERE peer_pubkey_hex = ?1",
         &[&d.to_hex(), &"11".repeat(32)],
@@ -749,6 +852,56 @@ fn missing_list_waits_but_removal_reenrollment_and_changed_keys_refuse() {
     for peer in [b, c, d] {
         assert!(!rig.paired(peer));
     }
+}
+
+#[test]
+fn a_computer_that_left_and_is_added_again_waits_until_the_account_lists_it() {
+    let (again, banned) = (key(0x65), key(0x66));
+    let rig = Rig::new(&[]);
+    let now = now_unix_ms();
+    rig.left(again, LATER, Some(1));
+    rig.left(banned, LATER, None);
+    save(&rig, &approval(&rig, 30, again, 30), now);
+    save(&rig, &approval(&rig, 31, banned, 31), now);
+    evaluate(&rig, now);
+    assert_eq!(
+        state(&rig, 30),
+        ApprovalState::Waiting(ApprovalReason::Account)
+    );
+    assert_eq!(
+        state(&rig, 31),
+        ApprovalState::Refused(ApprovalReason::Removed),
+        "no later enrollment ends a permanent removal"
+    );
+    rig.listed_again(again, REQUEST, 2, &hex::encode(ed25519()));
+    evaluate(&rig, now + 1);
+    assert_eq!(state(&rig, 30), ApprovalState::Granted);
+    assert!(rig.paired(again));
+    assert!(!rig.paired(banned));
+}
+
+#[test]
+fn an_old_pairing_doesnt_answer_an_approval_before_the_accounts_list_is_here() {
+    let peer = key(0x67);
+    let rig = Rig::new(&[]);
+    let now = now_unix_ms();
+    list(&rig, &[(peer, "macos", LATER)]);
+    rig.pair_by_code(peer, &machine(32), PairingAllows::default());
+    // This computer was off while the other one left and was added again.
+    rig.awaits_account_list();
+    save(&rig, &approval(&rig, 32, peer, 32), now);
+    evaluate(&rig, now);
+    assert_eq!(
+        state(&rig, 32),
+        ApprovalState::Waiting(ApprovalReason::Account)
+    );
+    rig.left(peer, LATER, Some(1));
+    rig.listed_again(peer, REQUEST, 2, &hex::encode(ed25519()));
+    assert!(!rig.paired(peer));
+    rig.has_account_list();
+    evaluate(&rig, now + 1);
+    assert_eq!(state(&rig, 32), ApprovalState::Granted);
+    assert!(rig.paired(peer));
 }
 
 #[test]
@@ -812,7 +965,14 @@ fn a_store_error_rolls_back_the_grant_and_a_second_approval_does_not_pair_again(
     );
     let error = rig
         .store()
-        .computer_approvals_evaluate(rig.own(), || now, || Some(true), |_| Some(()), |_| {})
+        .computer_approvals_evaluate(
+            rig.own(),
+            || now,
+            || Some(true),
+            |_| Some(()),
+            |_| {},
+            |_| {},
+        )
         .unwrap_err();
     assert!(error.to_string().contains("injected grant write failure"));
     assert_eq!(
@@ -945,6 +1105,10 @@ fn companion_acceptance_matches_the_current_signed_enrollment() {
         store.computer_approval_accept(pending.id, || now).unwrap(),
         ApprovalAcceptance::Accepted
     );
+    assert_eq!(store.companion_acceptance(own).unwrap(), Some(true));
+    assert_eq!(store.companion_offer(own).unwrap(), Some(true));
+    store.companion_refused(own).unwrap();
+    assert_eq!(store.companion_offer(own).unwrap(), None);
     assert_eq!(store.companion_acceptance(own).unwrap(), Some(true));
     current(LATER, 2);
     assert_eq!(store.companion_acceptance(own).unwrap(), None);

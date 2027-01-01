@@ -446,6 +446,41 @@ fn a_persons_yes_outlives_the_permission_but_not_a_rejoin() {
 }
 
 #[test]
+fn an_introduction_waits_a_moment_for_a_computer_that_comes_back() {
+    let account: State = State::Waiting(Waiting::Account);
+    let ed25519 = "22".repeat(32);
+    // The introducer knows already that it is back. This computer hears it a moment later.
+    let (rig, a, c, at) = receiver();
+    rig.permission(a, at.generation, true);
+    rig.left(c, "enrollment-1", Some(1));
+    assert_eq!(rig.open(at, c, &machine(0xc0)), account);
+    rig.listed_again(c, "enrollment-2", 2, &ed25519);
+    assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+    assert_eq!(rig.commit(at).granted, Some(c));
+
+    // An introduction from before a removal doesn't last until a later return.
+    let (rig, a, c, at) = receiver();
+    rig.permission(a, at.generation, true);
+    rig.left(c, "enrollment-1", Some(1));
+    assert_eq!(rig.open(at, c, &machine(0xc0)), account);
+    let later = now_unix_ms() + 2 * 60 * 1000;
+    assert_eq!(
+        rig.store().introductions_evaluate(later).unwrap(),
+        [(at, refused(Refused::Removed))]
+    );
+    rig.listed_again(c, "enrollment-2", 2, &ed25519);
+    assert_eq!(rig.commit(at).state, refused(Refused::Removed));
+
+    let (rig, _, c, at) = receiver();
+    rig.left(c, "enrollment-1", None);
+    assert_eq!(
+        rig.open(at, c, &machine(0xc0)),
+        refused(Refused::Removed),
+        "a permanent removal never ends"
+    );
+}
+
+#[test]
 fn unpairing_by_hand_marks_the_computer_and_a_code_clears_it() {
     let (rig, _, c, at) = receiver();
     rig.open(at, c, &machine(0xc0));
@@ -1304,6 +1339,60 @@ fn guarded_phone_introduction_distinguishes_unreadable_store_from_failed_commit(
     rig.sql("DROP TRIGGER fail_introduction_commit", &[]);
     let new = request().unwrap();
     assert_eq!(store.introduction_running(b, c).unwrap(), Some(new));
+}
+
+/// The introducer was told first that C is back. This computer had paired C before, and was
+/// off when C left, or only when it came back.
+#[test]
+fn an_introduction_of_a_returned_computer_waits_for_the_accounts_list() {
+    let account: State = State::Waiting(Waiting::Account);
+    for knows_the_removal in [false, true] {
+        let (rig, a, c, at) = receiver();
+        rig.permission(a, at.generation, true);
+        let before = rig.pair_by_code(c, &machine(0xc0), PairingAllows::default());
+        if knows_the_removal {
+            rig.left(c, "enrollment-1", Some(1));
+            rig.sql(
+                "UPDATE roster SET gone_from_account = 1 WHERE peer_pubkey_hex = ?1",
+                &[&c.to_hex()],
+            );
+        }
+        rig.awaits_account_list();
+        assert_eq!(
+            rig.open(at, c, &machine(0xc0)),
+            account,
+            "the pairing that is saved here is over"
+        );
+        if !knows_the_removal {
+            rig.left(c, "enrollment-1", Some(1));
+        }
+        rig.listed_again(c, "enrollment-2", 2, &"22".repeat(32));
+        rig.has_account_list();
+        assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+        assert_eq!(rig.commit(at).granted, Some(c));
+        assert!(rig.generation(c) > before);
+    }
+
+    // A pairing that the list doesn't end still counts.
+    let (rig, _, c, at) = receiver();
+    rig.pair_by_code(c, &machine(0xc0), PairingAllows::default());
+    rig.awaits_account_list();
+    assert_eq!(rig.open(at, c, &machine(0xc0)), account);
+    rig.has_account_list();
+    assert_eq!(rig.open(at, c, &machine(0xc0)), State::Paired);
+}
+
+#[test]
+fn only_computers_that_joined_this_hub_count_as_left_without_it() {
+    let a = key(0x0a);
+    let rig = Rig::new(&[a]);
+    rig.pair_by_code(a, &machine(0xa0), ALL);
+    assert!(!rig.removal_can_leave_others_without_hub());
+    rig.sql(
+        "INSERT INTO hub_joined (peer_key_hex) VALUES (?1)",
+        &[&a.to_hex()],
+    );
+    assert!(rig.removal_can_leave_others_without_hub());
 }
 
 /// The person confirmed only the pairing by code, and that one is over.

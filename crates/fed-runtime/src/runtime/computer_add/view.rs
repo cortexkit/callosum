@@ -185,12 +185,20 @@ impl Hub {
     }
 
     fn never_connected(&self, key: PublicKey) -> bool {
+        // A computer that was paired before, left and was added again hasn't connected with
+        // its new pairing yet.
+        let pairing = self
+            .store()
+            .paired_device_snapshot(key)
+            .ok()
+            .flatten()
+            .map(|device| device.ceremony_counter);
         let unseen = self
             .runtime
             .shared
             .health
             .peer_entry(key)
-            .is_none_or(|peer| peer.last_seen_ms().is_none());
+            .is_none_or(|peer| peer.pairing_counter != pairing || peer.last_seen_ms().is_none());
         if !unseen {
             return false;
         }
@@ -313,7 +321,8 @@ impl Hub {
             }
             match &saved.work {
                 Work::Introduce(approved) | Work::Linked(approved) => {
-                    self.project_links(&mut row, approved)?;
+                    let granted = matches!(saved.work, Work::Linked(_));
+                    self.project_links(&mut row, approved, granted)?;
                     if let Ok(key) = PublicKey::from_hex(&approved.review.about.device_key) {
                         row.waiting_there &= self.never_connected(key);
                     }
@@ -416,7 +425,9 @@ impl Hub {
         }
     }
 
-    fn project_links(&self, row: &mut Row, approved: &Approved) -> Result<()> {
+    /// Until this approval is granted, a pairing and a link that are still saved belong to an
+    /// earlier addition of the same computer.
+    fn project_links(&self, row: &mut Row, approved: &Approved, granted: bool) -> Result<()> {
         let Some(computers) = row
             .computers
             .as_mut()
@@ -441,6 +452,10 @@ impl Hub {
         for (column, confirmed) in computers.iter_mut().zip(&approved.review.computers) {
             let key = PublicKey::from_hex(&confirmed.paired.device_key).map_err(|_| failure())?;
             column.connected = self.connected(key);
+            if !granted {
+                (column.link, column.reason) = (Some("waiting".into()), None);
+                continue;
+            }
             let current = self
                 .store()
                 .paired_device_snapshot(key)

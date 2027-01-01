@@ -843,7 +843,7 @@ mod tests {
             }
         }
 
-        // Only a computer that stays can become the main computer.
+        // Only a computer that stays and used this one as its main computer misses it.
         for (pairs_one, expected) in [
             (false, ""),
             (true, "This computer is your main computer. Without it your computers share no rooms, Fonso moves or memories. Run `ck hub move <a computer that stays>` first.\n"),
@@ -854,14 +854,21 @@ mod tests {
                     .store
                     .roster_upsert(laptop, crate::roster::RosterEntry::local(crate::roster::LocalTrust::Verified, 1))
                     .unwrap();
-                let changed = rusqlite::Connection::open(&fixture.path)
-                    .unwrap()
+                let store = rusqlite::Connection::open(&fixture.path).unwrap();
+                let changed = store
                     .execute(
                         "UPDATE roster SET device_class = 'computer' WHERE peer_pubkey_hex = ?1",
                         [laptop.to_hex()],
                     )
                     .unwrap();
                 assert_eq!(changed, 1);
+                // It uses this computer's hub.
+                store
+                    .execute(
+                        "INSERT INTO hub_joined (peer_key_hex) VALUES (?1)",
+                        [laptop.to_hex()],
+                    )
+                    .unwrap();
             }
             let refused = Ops::new(vec![preview(true)]);
             let mut notices = Vec::new();

@@ -40,6 +40,20 @@ fn not_accepted() -> HandlerOutcome {
     )
 }
 
+/// The account won't allow an app here any more, so `devices_read` stops offering it. If that
+/// can't be saved, the app only asks once more.
+async fn remember_refusal(shared: &std::sync::Arc<super::Shared>) {
+    let shared = std::sync::Arc::clone(shared);
+    let saved = run_blocking("companion refusal", move || {
+        shared.store.companion_refused(shared.keypair.public())
+    })
+    .await;
+    if !matches!(saved, Ok(Ok(()))) {
+        tracing::warn!(target: "runtime",
+            "could not save that the account allows no app of this computer any more");
+    }
+}
+
 fn finish(result: Result<CompanionAuthorization, Failure>) -> HandlerOutcome {
     match result {
         Ok(reply) => HandlerOutcome::Response(serde_json::to_vec(&reply).expect("serialize reply")),
@@ -145,12 +159,18 @@ pub async fn handle(
         match current {
             Ok(Ok((_, None))) => not_added_by_code(),
             Ok(Ok((_, Some(false)))) => not_accepted(),
-            Ok(Ok((Some(token), Some(true)))) => finish(
-                client
+            Ok(Ok((Some(token), Some(true)))) => {
+                let result = client
                     .companion(&token, device, ed25519, platform)
                     .await
-                    .result,
-            ),
+                    .result;
+                if let Err(Failure::Refused(refused)) = &result {
+                    if refused.kind == RefusalKind::CompanionNotAllowed {
+                        remember_refusal(&runtime.shared).await;
+                    }
+                }
+                finish(result)
+            }
             _ => error("fed_not_ready", "the account connection is not ready"),
         }
     };

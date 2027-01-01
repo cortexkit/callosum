@@ -2929,6 +2929,37 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             ) WITHOUT ROWID;
         ",
     },
+    // An introduction that still waits for the account's device list rests on nothing that a
+    // removal or the reset after a return could take away. It is decided with the new list.
+    Migration {
+        version: WAITING_INTRODUCTIONS_SCHEMA,
+        statements: "
+            DROP TRIGGER introductions_roster_withdrawn;
+            CREATE TRIGGER introductions_roster_withdrawn
+            AFTER UPDATE OF provenance, gone_from_account ON roster
+            WHEN (OLD.provenance IS NOT NEW.provenance
+                    AND OLD.ceremony_counter IS NEW.ceremony_counter)
+                OR (OLD.gone_from_account = 0 AND NEW.gone_from_account = 1) BEGIN
+                UPDATE introductions_made SET ended = 'ended' WHERE ended IS NULL
+                    AND (left_key = OLD.peer_pubkey_hex OR right_key = OLD.peer_pubkey_hex);
+                UPDATE introductions_received SET state = 'refused',
+                        reason = CASE WHEN device_key = OLD.peer_pubkey_hex THEN 'removed' ELSE 'ended' END
+                    WHERE state != 'refused' AND (introducer_key = OLD.peer_pubkey_hex
+                        OR (device_key = OLD.peer_pubkey_hex
+                            AND NOT (state = 'waiting' AND pinned = 0)));
+            END;
+            DROP TRIGGER introductions_tombstone;
+            CREATE TRIGGER introductions_tombstone AFTER INSERT ON rdv_tombstones BEGIN
+                UPDATE introductions_made SET ended = 'ended' WHERE ended IS NULL
+                    AND (left_key = NEW.x25519_pubkey_hex OR right_key = NEW.x25519_pubkey_hex);
+                UPDATE introductions_received SET state = 'refused',
+                        reason = CASE WHEN device_key = NEW.x25519_pubkey_hex THEN 'removed' ELSE 'ended' END
+                    WHERE state != 'refused' AND (introducer_key = NEW.x25519_pubkey_hex
+                        OR (device_key = NEW.x25519_pubkey_hex
+                            AND NOT (state = 'waiting' AND pinned = 0)));
+            END;
+        ",
+    },
 ];
 
 /// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store
@@ -2984,6 +3015,10 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
     HarmlessStep {
         version: COMPUTER_ADD_SCHEMA,
         because: "Older programs ignore the additions of this computer and neither start nor finish one. A newer program picks an unfinished one up again and asks the account service how it ended. The tables grant no trust.",
+    },
+    HarmlessStep {
+        version: WAITING_INTRODUCTIONS_SCHEMA,
+        because: "Older programs decide a waiting introduction themselves the next time they look at it, and a removed computer stays refused there. The changed triggers only leave it undecided until then, and grant no trust.",
     },
 ];
 

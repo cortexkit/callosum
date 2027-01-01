@@ -1155,14 +1155,17 @@ mod tests {
     #[tokio::test]
     async fn push_submit_connect_and_non_200_mapping() {
         let root = temp_dir("submit-mapping");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}/v1/ws", listener.local_addr().unwrap());
-        drop(listener);
+        // The port is taken but nobody listens on it, so the connection is refused. A port that
+        // was let go could be given to another test's server meanwhile.
+        let silent = tokio::net::TcpSocket::new_v4().unwrap();
+        silent.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let url = format!("ws://{}/v1/ws", silent.local_addr().unwrap());
         let reader = test_push_device_reader(&url, &root);
         assert_eq!(
             response_value(handle(Some(&reader), Some(&caller()), &body(params())).await),
             json!({"ok":false,"error":"rendezvous_unavailable","retryable":true})
         );
+        drop(silent);
         drop(reader);
         let (url, task) = push_device_stub("400 Bad Request", b"{}".to_vec()).await;
         let reader = test_push_device_reader(&url, &root);

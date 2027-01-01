@@ -26,6 +26,8 @@ const MAX_LIVE_PER_INTRODUCER: i64 = 50;
 /// The most rows, ended ones included, kept for one introducer. Without it, an
 /// introducer that opens and cancels in a loop would fill the store.
 const MAX_ROWS_PER_INTRODUCER: i64 = 500;
+/// How long an introduction waits for the account to list a removed computer again.
+const RETURN_WAIT_MS: u64 = 2 * 60 * 1000;
 
 /// Names one introduction on a computer that is introduced: the introducer,
 /// the pairing with it, and the id that it chose.
@@ -1028,26 +1030,63 @@ fn evaluate_tx(
     tx: &rusqlite::Transaction<'_>,
     row: &mut Received,
     now: u64,
+    awaits_list: bool,
 ) -> rusqlite::Result<()> {
     if matches!(row.state, State::Refused(_) | State::Paired) {
         return Ok(());
     }
-    let state = decide_tx(tx, row)?;
+    let state = decide_tx(tx, row, now, awaits_list)?;
     set_state_tx(tx, row, state, now)
 }
 
-fn decide_tx(tx: &rusqlite::Transaction<'_>, row: &mut Received) -> rusqlite::Result<State> {
+/// Whether a computer that is removed here now can still have come back: it can stand in the
+/// introducer's device list already and not yet in the one here. That takes moments, so an
+/// older introduction was made before the removal and ends with it.
+fn may_be_listed_again_tx(
+    tx: &rusqlite::Transaction<'_>,
+    row: &Received,
+    now: u64,
+) -> rusqlite::Result<bool> {
+    let hex = row.device.to_hex();
+    if row.pins.is_some() || super::rendezvous::rdv_removal_is_permanent_conn(tx, &hex)? {
+        return Ok(false);
+    }
+    let (key, generation, id) = row.at.params()?;
+    let opened = tx.query_row(
+        "SELECT opened_ms FROM introductions_received
+         WHERE introducer_key = ?1 AND introducer_generation = ?2 AND introduction_id = ?3",
+        rusqlite::params![key, generation, id],
+        |row| sql_unsigned(row, 0),
+    )?;
+    Ok(now.abs_diff(opened) < RETURN_WAIT_MS)
+}
+
+fn decide_tx(
+    tx: &rusqlite::Transaction<'_>,
+    row: &mut Received,
+    now: u64,
+    awaits_list: bool,
+) -> rusqlite::Result<State> {
     if working_computer(tx, row.at.introducer)?.map(|working| working.generation)
         != Some(row.at.generation)
     {
         return Ok(State::Refused(Refused::Ended));
+    }
+    // The computer can have left the account and come back while this one was off. Then even
+    // a pairing that is saved here is over, and only the account's list tells.
+    if awaits_list && row.pins.is_none() && pairing::bound(tx)? {
+        return Ok(State::Waiting(Waiting::Account));
     }
     let hex = row.device.to_hex();
     if working_computer(tx, row.device)?.is_some() {
         return Ok(State::Paired);
     }
     if rdv_is_tombstoned_conn(tx, &hex)? {
-        return Ok(State::Refused(Refused::Removed));
+        return Ok(if may_be_listed_again_tx(tx, row, now)? {
+            State::Waiting(Waiting::Account)
+        } else {
+            State::Refused(Refused::Removed)
+        });
     }
     let entry = super::roster::roster_entry_conn(tx, &hex)?;
     // A device that is known here as something else, revoked, or trusted
@@ -1265,6 +1304,7 @@ impl FedStore {
         machine_id: &MachineId,
         now: u64,
     ) -> Result<State, StoreError> {
+        let awaits_list = self.management_signals.account_online.awaits_list();
         let state = with_write_transaction(self, |tx| {
             sweep_tx(tx, now)?;
             if let Some(mut row) = received_conn(tx, &at)? {
@@ -1274,7 +1314,7 @@ impl FedStore {
                     }
                     return Ok(State::Refused(Refused::Changed));
                 }
-                evaluate_tx(tx, &mut row, now)?;
+                evaluate_tx(tx, &mut row, now, awaits_list)?;
                 return Ok(row.state);
             }
             if device == own
@@ -1307,7 +1347,7 @@ impl FedStore {
                 ],
             )?;
             let mut row = received_conn(tx, &at)?.ok_or(rusqlite::Error::InvalidQuery)?;
-            evaluate_tx(tx, &mut row, now)?;
+            evaluate_tx(tx, &mut row, now, awaits_list)?;
             Ok(row.state)
         })?;
         self.management_signals.introductions_changed();
@@ -1317,6 +1357,7 @@ impl FedStore {
     /// Decide every undecided introduction again, and return the state of each
     /// one that is stored.
     pub fn introductions_evaluate(&self, now: u64) -> Result<Vec<(ReceivedId, State)>, StoreError> {
+        let awaits_list = self.management_signals.account_online.awaits_list();
         with_maybe_write_transaction(self, |tx| {
             let mut rows = tx
                 .prepare_cached(concat!(
@@ -1329,7 +1370,7 @@ impl FedStore {
             let mut changed = false;
             for row in &mut rows {
                 let (state, pinned) = (row.state, row.pins.is_some());
-                evaluate_tx(tx, row, now)?;
+                evaluate_tx(tx, row, now, awaits_list)?;
                 changed |= row.state != state || row.pins.is_some() != pinned;
             }
             Ok((
@@ -1397,12 +1438,13 @@ impl FedStore {
         at: ReceivedId,
         now: u64,
     ) -> Result<Option<IntroductionQuestion>, StoreError> {
+        let awaits_list = self.management_signals.account_online.awaits_list();
         with_write_transaction(self, |tx| {
             sweep_tx(tx, now)?;
             let Some(mut row) = received_conn(tx, &at)? else {
                 return Ok(None);
             };
-            evaluate_tx(tx, &mut row, now)?;
+            evaluate_tx(tx, &mut row, now, awaits_list)?;
             if !matches!(
                 row.state,
                 State::Waiting(Waiting::Person | Waiting::Surface)
@@ -1431,6 +1473,7 @@ impl FedStore {
         answer: QuestionAnswer,
         now: u64,
     ) -> Result<State, StoreError> {
+        let awaits_list = self.management_signals.account_online.awaits_list();
         let state = with_write_transaction(self, |tx| {
             if answer != QuestionAnswer::Unasked {
                 tx.execute(
@@ -1441,7 +1484,7 @@ impl FedStore {
             let Some(mut row) = received_conn(tx, &at)? else {
                 return Ok(State::Refused(Refused::Unknown));
             };
-            evaluate_tx(tx, &mut row, now)?;
+            evaluate_tx(tx, &mut row, now, awaits_list)?;
             if !matches!(
                 row.state,
                 State::Waiting(Waiting::Person | Waiting::Surface)
@@ -1460,7 +1503,7 @@ impl FedStore {
                     )?;
                     row.person_said_yes = true;
                     clear_mark_tx(tx, &hex)?;
-                    evaluate_tx(tx, &mut row, now)?;
+                    evaluate_tx(tx, &mut row, now, awaits_list)?;
                 }
                 QuestionAnswer::No => {
                     mark_tx(tx, &hex, now)?;
@@ -1488,6 +1531,7 @@ impl FedStore {
         at: ReceivedId,
         now: u64,
     ) -> Result<Commit, StoreError> {
+        let awaits_list = self.management_signals.account_online.awaits_list();
         let mut journal = lock_roster_retirement_journal(self.data_dir())?;
         let mut renamed = false;
         let commit = with_hello_pairing_transaction(self, |tx| {
@@ -1503,7 +1547,7 @@ impl FedStore {
                 return Ok(only(State::Refused(Refused::Unknown)));
             };
             let accepted = row.state == State::Accepted;
-            evaluate_tx(tx, &mut row, now)?;
+            evaluate_tx(tx, &mut row, now, awaits_list)?;
             // Only what was agreed before the commit counts, and only if it
             // still holds.
             if !accepted || row.state != State::Accepted {

@@ -143,7 +143,7 @@ impl Moves {
             .file_name()
             .ok_or_else(|| invalid("the store has no file name"))?;
         let mut names = Vec::from([db_name.to_owned()]);
-        for suffix in ["-wal", "-shm"] {
+        for suffix in ["-wal", "-shm", "-journal"] {
             let mut name = db_name.to_owned();
             name.push(suffix);
             names.push(name);

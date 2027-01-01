@@ -270,6 +270,7 @@ const FLEET_SEEN_SIGNER_SCHEMA: u32 = 129;
 const COMPUTER_APPROVALS_SCHEMA: u32 = 130;
 const NEW_COMPUTER_JOIN_SCHEMA: u32 = 131;
 const COMPUTER_ADD_SCHEMA: u32 = 132;
+const WAITING_INTRODUCTIONS_SCHEMA: u32 = 133;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 

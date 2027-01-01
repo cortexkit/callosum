@@ -601,6 +601,92 @@ mod tests {
     }
 
     #[test]
+    fn self_says_when_this_computers_own_app_may_join() {
+        use crate::store::{
+            ApprovalDevice, ApprovalDeviceClass, ApprovalSource, ComputerApproval, SaveApproval,
+        };
+        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let own = f.local.public();
+        let fixture = InventoryFixture::with_store(
+            "devices-own-app",
+            f.phone,
+            Arc::clone(&f.store),
+            Arc::clone(&f.local),
+        );
+        let binding = f.store.qr_account_binding().unwrap().unwrap();
+        f.store
+            .rdv_apply_authoritative_registry_snapshot_retaining(
+                &[(own, &[][..], Some(1), Some(OWN_ULID), false)],
+                1,
+                &[],
+                &[(own, "Desk")],
+                Some(&binding),
+                &[],
+                Some(own),
+                Some(OWN_ULID),
+                None,
+                &Default::default(),
+            )
+            .unwrap();
+        let read = || {
+            let own = fixture.runtime.devices_read().unwrap()["self"].clone();
+            json!({"self": own.get("own_app").map_or(json!({}), |state| json!({"own_app": state}))})
+        };
+        let signed_in = read();
+        let approver = fed_core::identity::DeviceKeypair::generate().unwrap();
+        let approval = ComputerApproval {
+            id: [7; 16],
+            run: [7; 32],
+            account_binding: binding,
+            request: Some(OWN_ULID.into()),
+            approver: approver.public(),
+            approver_name: "Laptop".into(),
+            approver_class: ApprovalDeviceClass::Computer,
+            source: ApprovalSource::ExchangeNew,
+            effective_after_ms: 0,
+            devices: vec![ApprovalDevice {
+                key: approver.public(),
+                class: ApprovalDeviceClass::Computer,
+                ed25519: Some([7; 32]),
+                machine_id: Some(subc_protocol::MachineId::parse(&"12".repeat(16)).unwrap()),
+                name: "Laptop".into(),
+                machine_key: None,
+                enrollment_id: None,
+                replaces: None,
+                phone_proof: None,
+            }],
+        };
+        let now = fed_core::time::now_ms;
+        assert!(matches!(
+            f.store
+                .computer_approval_save(own, &approval, now, || Some(true))
+                .unwrap(),
+            SaveApproval::Stored(_)
+        ));
+        let added = read();
+        f.store.computer_approval_accept(approval.id, now).unwrap();
+        let accepted = read();
+        f.store.companion_refused(own).unwrap();
+        assert_eq!(read(), signed_in);
+
+        let samples = json!({
+            "not_added_by_code_or_no_app_allowed": signed_in,
+            "added_and_continue_not_pressed": added,
+            "app_may_ask": accepted,
+        });
+        let output = format!("{}\n", serde_json::to_string_pretty(&samples).unwrap());
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test-vectors/own-app-state-v1/cases.json"
+        );
+        if std::env::var_os("WRITE_OWN_APP_STATE_VECTORS").is_some() {
+            std::fs::write(path, output).unwrap();
+        } else {
+            assert_eq!(output, std::fs::read_to_string(path).unwrap());
+        }
+    }
+
+    #[test]
     fn self_join_time_prefers_own_list_row_then_active_credential_join_record() {
         let f = crate::runtime::qr_pairing_tests::Fixture::new();
         let own = f.local.public();

@@ -1820,7 +1820,10 @@ ends the add request itself at the account service.
 
 Exit 3 reports `not_confirmed` or `not_in_account`. If a last-approver warning
 appears after confirmation, run the command again to review it. Exit 4 means
-the operation cannot continue now; retry the same command. A confirmation
+the operation cannot continue now; retry the same command. If that is an answer
+of the account service, the refusal has `detail` with its `cloud_code`, the
+`http_status` and `retry_after_s` (seconds, or null), for example `rate_limited`
+after too many tries in an hour. A confirmation
 lasts one day and only for that account and enrollment. Once the leave is
 finished, a retry returns the same `left` account so that `ck account` can
 finish its part after an interruption. Starting a new join replaces that
@@ -2079,6 +2082,15 @@ it draws beside it. Otherwise it is the account device list name for that
 fingerprint, filtered for display the same way as the top-level
 `unpaired_hub.name`. The member is omitted when neither names it; unlike
 `unpaired_hub.name`, it never falls back to the fingerprint.
+
+`self.own_app` says whether Alfonso on this computer may join the account by
+itself with `callosum.companion_authorize` (see "Each computer's own Alfonso
+after adding by code"). Read it before that call, which needs the app's keys:
+`continue` while nobody has pressed Continue here yet, `ready` when the app can
+ask. It is omitted when this computer wasn't added with a code, and once the
+account has answered `companion_not_allowed` for this stay in the account. It
+stays `ready` after a successful call, so that the app can repeat a join that
+broke off. See `test-vectors/own-app-state-v1`.
 
 When two computers each chose themselves as hub and disagree, a client can
 compare when they joined the account: the one that joined later has the larger
@@ -2832,7 +2844,8 @@ top-level `hub`, `unpaired_hub` or `self`, has changed since the last notice.
 When a conflict ends, the next snapshot omits
 its `hub_conflict` member. When macOS's refusal of the local network appears or
 ends, the next snapshot adds or omits `self.local_network` and its
-`self.local_network_name`, and in the same way `self.identity_in_use_elsewhere`. Changes to only
+`self.local_network_name`, and in the same way `self.identity_in_use_elsewhere`
+and `self.own_app`. Changes to only
 `since_unix_ms`, `last_seen_unix_ms` or `subscriptions_live` send nothing on
 their own, but every notice carries their current values. Notices are at
 least one second apart, so changes inside that second arrive as one
@@ -4316,7 +4329,10 @@ exchange and the person pressed Continue, Connected Devices asks the account
 service to authorize the app. It asks nobody and replies with
 `{companion_authorization, expires_at_ms}`; the expiry is a decimal string in
 Unix milliseconds. The app uses that short-lived authorization to enroll in
-place of the account token. Connected Devices never saves or logs it. The
+place of the account token. It is good only for the account that this computer
+is in: read that from `callosum.account_read` before the call and again before
+enrolling, and start over if it changed. Connected Devices never saves or logs
+the authorization. The
 refusals `not_added_by_code` and `companion_not_allowed` mean to sign in to
 Alfonso as usual. `not_accepted` means to finish adding this computer by
 pressing Continue. Other account-service refusals use `fed_companion_refused`

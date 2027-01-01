@@ -283,6 +283,9 @@ enum JoinError {
     Refused(RefusalReason, String, Option<Value>),
     /// The vault, the store or the cloud did not answer; retrying may succeed.
     Unavailable(JoinStep, String),
+    /// The account service answered with a refusal. Its code, the HTTP status and the time to
+    /// wait are reported beside the message.
+    Service(JoinStep, String, Value),
 }
 
 #[derive(Clone, Copy)]
@@ -431,6 +434,16 @@ fn outcome(operation: &'static str, result: Result<Value, JoinError>) -> Handler
                 message,
             }
         }
+        Err(JoinError::Service(step, message, detail)) => {
+            tracing::warn!(target: "secret-source", operation_code = operation, step_code = step.label(),
+                cloud_code = detail["cloud_code"].as_str(), http_status = detail["http_status"].as_u64(),
+                "The account service refused a join operation");
+            HandlerOutcome::ErrorWithDetail {
+                code: "fed_target_unavailable".into(),
+                message,
+                detail,
+            }
+        }
     }
 }
 
@@ -444,14 +457,20 @@ pub(crate) async fn in_flight(context: &Arc<Context>) -> Result<bool, String> {
     })
     .await
     .map_err(|error| match error {
-        JoinError::Refused(_, message, _) | JoinError::Unavailable(_, message) => message,
+        JoinError::Refused(_, message, _)
+        | JoinError::Unavailable(_, message)
+        | JoinError::Service(_, message, _) => message,
     })?;
     if attempt.is_some() {
         return Ok(true);
     }
     match saved_request(context, &client(context)).await {
         Ok(saved) => Ok(saved.is_some_and(|saved| saved.is_join())),
-        Err(JoinError::Refused(_, message, _) | JoinError::Unavailable(_, message)) => Err(message),
+        Err(
+            JoinError::Refused(_, message, _)
+            | JoinError::Unavailable(_, message)
+            | JoinError::Service(_, message, _),
+        ) => Err(message),
     }
 }
 
@@ -1457,6 +1476,9 @@ async fn cancel(context: &Arc<Context>, only: Option<&str>) -> Result<Value, Joi
             Err(JoinError::Refused(..)) => saved_request_id(context).await?,
             Err(JoinError::Unavailable(step, message)) => {
                 return Err(JoinError::Unavailable(*step, message.clone()))
+            }
+            Err(JoinError::Service(step, message, detail)) => {
+                return Err(JoinError::Service(*step, message.clone(), detail.clone()))
             }
         };
         if waiting.as_deref() != Some(only) {
