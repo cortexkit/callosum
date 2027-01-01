@@ -293,7 +293,8 @@ fn needs_confirmation(was_in_account: bool, has_pairing: bool, fonso: Option<boo
 }
 
 async fn fonso_ever_lived(_context: &Context) -> Option<bool> {
-    // Without an answer from the local registry, don't treat the computer as fresh.
+    // Agents and Projects has no call for this yet. Until it does, a person is asked
+    // even on a computer that is really new.
     None
 }
 
