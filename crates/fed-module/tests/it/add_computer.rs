@@ -995,7 +995,7 @@ async fn typed_digits_on_the_same_network() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires CALLOSUM_OPERATOR_TEST_DAEMON built with subc-core/test-support"]
 async fn a_computer_that_left_is_added_again_and_connects() {
-    let rig = Rig::start(false, true, None).await;
+    let mut rig = Rig::start(false, true, None).await;
     let first = Exchange::start(&rig, DeviceKeypair::generate().unwrap()).await;
     approve(&rig, &first, false).await;
     first.adopt(&rig).await;
@@ -1005,6 +1005,7 @@ async fn a_computer_that_left_is_added_again_and_connects() {
     let key = text(&first.material, "x25519_pubkey_hex");
     let original = rig.service.registry_row(key).expect("N's first enrollment");
     assert_eq!(rig.join("leave", json!({})).await, json!({"left":ACCOUNT}));
+    rig.baseline = [&rig.s1, &rig.s2, &rig.n].map(|host| host.questions().len());
 
     // The device identity stays on N. The account machine key was retired with
     // the first enrollment, so the new sign-in supplies a fresh one.
@@ -1057,6 +1058,7 @@ async fn a_computer_that_left_is_added_again_and_connects() {
     );
     second.accept(&rig).await;
     rig.finish(&second).await;
+    rig.questions(1, 0, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
