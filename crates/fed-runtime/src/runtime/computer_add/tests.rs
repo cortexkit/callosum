@@ -610,6 +610,9 @@ fn check_vectors(
                     *member = match key.as_str() {
                         "ends_at_ms" => json!(1_798_740_799_000u64),
                         "works_at_ms" => json!(1_798_741_399_000u64),
+                        "approved_at_ms" => json!(1_798_740_799_000u64),
+                        // The made-up computer has other keys each time.
+                        "fingerprint" => json!("21".repeat(16)),
                         _ => normalize(std::mem::take(member)),
                     };
                 }
@@ -682,6 +685,125 @@ fn check_vectors(
         std::fs::write(workspace.join(path), output).unwrap();
     } else {
         let path = workspace.join("test-vectors/computer-add-ops-v1-pretag/cases.json");
+        assert_eq!(output, std::fs::read_to_string(path).unwrap());
+    }
+}
+
+/// Rows with several computers, which the exchange above doesn't have. The type of
+/// the rows and the questions are the program's; what differs between them is set here.
+#[tokio::test]
+async fn rows_with_other_computers_match_their_samples() {
+    const FILE: &str = "test-vectors/computer-add-ops-v1-pretag/rows.json";
+    let computer = |byte: &str, name: &str, introduction| Computer {
+        paired: exchange::PairedComputer {
+            device_key: byte.repeat(32),
+            machine_id: byte.repeat(16),
+            name: name.into(),
+        },
+        generation: 1,
+        introduction,
+    };
+    let mut about = about();
+    about.device_key = "21".repeat(32);
+    let several = Review {
+        about,
+        network: cloud::Network::Other {
+            city: Some("Pine Lake".into()),
+            country: Some("CA".into()),
+        }
+        .into(),
+        computers: vec![
+            computer("31", "Desk", Some(Introduction::Accepted)),
+            computer("32", "Kitchen", Some(Introduction::AsksThere)),
+            computer("33", "Workshop", None),
+        ],
+        replaces: Some(computer("34", "Old North Studio", None)),
+    };
+    let alone = Review {
+        network: cloud::Network::Same.into(),
+        computers: Vec::new(),
+        replaces: None,
+        ..several.clone()
+    };
+    let rig = Rig::start(true).await;
+    let hub = rig.hub();
+    let row = |review: &Review| {
+        let mut row = test_result(hub.asking_row(REQUEST, review, 1_798_740_799_000));
+        row.approved_by.name = "Willow Studio".into();
+        for computer in row.computers.iter_mut().flatten() {
+            computer.connected = computer.introduction.is_some();
+        }
+        row
+    };
+
+    let mut nowhere = alone.clone();
+    nowhere.network.kind = NetworkKind::Other;
+    let mut member = row(&alone);
+    member.in_account = true;
+    let mut added = row(&Review {
+        computers: ["Desk", "Kitchen", "Workshop", "Attic", "Garage"]
+            .iter()
+            .zip(["31", "32", "33", "35", "36"])
+            .map(|(name, byte)| computer(byte, name, Some(Introduction::Accepted)))
+            .collect(),
+        ..alone.clone()
+    });
+    added.set_step(Step::Added);
+    added.works_at_ms = Some(1_798_740_799_000);
+    added.approved_at_ms = Some(1_798_740_799_000);
+    added.waiting_there = true;
+    let links = [
+        ("waiting", false, None),
+        ("connected", true, None),
+        ("asks_there", true, None),
+        ("refused", true, Some("machine_already_paired")),
+        ("needs_update", true, None),
+    ];
+    for (row, (link, connected, reason)) in added.computers.iter_mut().flatten().zip(links) {
+        row.introduction = None;
+        row.connected = connected;
+        row.link = Some(link.into());
+        row.reason = reason.map(str::to_owned);
+    }
+    let from_a_phone: cloud::AddView = serde_json::from_value(json!({
+        "request_id": REQUEST, "account": ACCOUNT, "device_id": "21".repeat(32),
+        "name": "North Studio", "platform": "linux", "network": "other", "state": "waiting",
+        "approved_at_ms": "1798740799000", "works_at_ms": "1798741399000",
+        "approved_by": { "device_id": "37".repeat(32), "name": "Pocket phone" },
+    }))
+    .unwrap();
+
+    let two = Review {
+        network: cloud::Network::Same.into(),
+        computers: several.computers[..1].to_vec(),
+        ..several.clone()
+    };
+    let ask = |review: &Review| {
+        let question = words::question(review);
+        json!({"message": question.english(), "words": question.words()})
+    };
+    let samples = json!({
+        "rows": {
+            "asking_with_three_computers_and_a_replacement": row(&several),
+            "asking_in_the_same_network": row(&alone),
+            "asking_from_an_unknown_place": row(&nowhere),
+            "asking_for_a_computer_in_the_account": member,
+            "added_with_every_link": added,
+            "added_by_another_device": Row::from_add(&from_a_phone, &"38".repeat(32)),
+        },
+        "questions": {
+            "this_computer_only": ask(&alone),
+            "one_other_and_a_replacement": ask(&two),
+            "several_others_from_another_network": ask(&Review { replaces: None, ..several }),
+        },
+    });
+    let output = format!("{}\n", serde_json::to_string_pretty(&samples).unwrap());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(FILE);
+    if std::env::var_os("COMPUTER_ADD_ROWS_RECORD").is_some() {
+        std::fs::write(path, output).unwrap();
+    } else {
         assert_eq!(output, std::fs::read_to_string(path).unwrap());
     }
 }
@@ -1146,6 +1268,40 @@ async fn take_back_another_devices_addition_only_before_joining() {
     let second = rig.hub();
     assert_eq!(test_result(second.read().await)["adds"], json!([]));
     second.stop.cancel();
+}
+
+/// Somebody who was away still hears of a computer that joined meanwhile, also after
+/// a restart, for as long as the account service lists it.
+#[tokio::test]
+async fn an_addition_by_another_device_stays_listed_after_joining() {
+    let rig = Rig::start(false).await;
+    rig.offer_from_another_device();
+    rig.script.lock().unwrap().approved.as_mut().unwrap()["state"] = json!("joined");
+    for _ in 0..2 {
+        let hub = rig.hub();
+        let row = test_result(hub.read().await)["adds"][0].clone();
+        assert_eq!(row["step"], "added");
+        assert_eq!(row["approved_by"]["this_computer"], false);
+        assert_eq!(row["can_take_back"], false);
+        assert_eq!(row["waiting_there"], false);
+
+        let mut live = hub.serial.lock().await;
+        let seen = live.remote.get_mut(REQUEST).unwrap();
+        seen.ended = Some(now_ms() - 6 * 24 * 3_600_000);
+        live.observe(Vec::new());
+        assert!(live.remote.contains_key(REQUEST));
+        live.observe_list(Vec::new());
+        assert!(!live.remote.contains_key(REQUEST));
+        drop(live);
+        hub.stop.cancel();
+    }
+
+    // One that this computer approved is shown by its own record only.
+    let own = rig.runtime.shared.keypair.public().to_hex();
+    rig.script.lock().unwrap().approved.as_mut().unwrap()["approved_by"]["device_id"] = json!(own);
+    let hub = rig.hub();
+    assert_eq!(test_result(hub.read().await)["adds"], json!([]));
+    hub.stop.cancel();
 }
 
 #[tokio::test]

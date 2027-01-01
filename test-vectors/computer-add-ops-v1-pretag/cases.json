@@ -3,7 +3,7 @@
     {
       "cli": {
         "exit": 0,
-        "stdout": "{\"approved_by\":{\"name\":\"This computer\",\"this_computer\":true},\"can_take_back\":false,\"computers\":[],\"ends_at_ms\":1798740799000,\"in_account\":false,\"name\":\"North Studio\",\"network\":{\"city\":\"Pine Lake\",\"country\":\"CA\",\"kind\":\"other\"},\"platform\":\"macos\",\"request\":\"01J00000000000000000000002\",\"step\":\"asking\",\"waiting_there\":false}\n",
+        "stdout": "{\"approved_by\":{\"name\":\"This computer\",\"this_computer\":true},\"can_take_back\":false,\"computers\":[],\"ends_at_ms\":1798740799000,\"fingerprint\":\"21212121212121212121212121212121\",\"in_account\":false,\"name\":\"North Studio\",\"network\":{\"city\":\"Pine Lake\",\"country\":\"CA\",\"kind\":\"other\"},\"platform\":\"macos\",\"request\":\"01J00000000000000000000002\",\"step\":\"asking\",\"waiting_there\":false}\n",
         "step": "open"
       },
       "method": "callosum.computer_add_open",
@@ -18,6 +18,7 @@
         "can_take_back": false,
         "computers": [],
         "ends_at_ms": 1798740799000,
+        "fingerprint": "21212121212121212121212121212121",
         "in_account": false,
         "name": "North Studio",
         "network": {
@@ -34,7 +35,7 @@
     {
       "cli": {
         "exit": 0,
-        "stdout": "{\"approved_by\":{\"name\":\"This computer\",\"this_computer\":true},\"can_take_back\":false,\"computers\":[],\"in_account\":false,\"name\":\"North Studio\",\"network\":{\"city\":\"Pine Lake\",\"country\":\"CA\",\"kind\":\"other\"},\"platform\":\"macos\",\"request\":\"01J00000000000000000000002\",\"step\":\"deciding\",\"waiting_there\":false}\n",
+        "stdout": "{\"approved_by\":{\"name\":\"This computer\",\"this_computer\":true},\"can_take_back\":false,\"computers\":[],\"fingerprint\":\"21212121212121212121212121212121\",\"in_account\":false,\"name\":\"North Studio\",\"network\":{\"city\":\"Pine Lake\",\"country\":\"CA\",\"kind\":\"other\"},\"platform\":\"macos\",\"request\":\"01J00000000000000000000002\",\"step\":\"deciding\",\"waiting_there\":false}\n",
         "step": "confirm"
       },
       "method": "callosum.computer_add_confirm",
@@ -50,6 +51,7 @@
         },
         "can_take_back": false,
         "computers": [],
+        "fingerprint": "21212121212121212121212121212121",
         "in_account": false,
         "name": "North Studio",
         "network": {
@@ -78,7 +80,7 @@
     {
       "cli": {
         "exit": 0,
-        "stdout": "{\"adds\":[{\"approved_by\":{\"name\":\"This computer\",\"this_computer\":true},\"can_take_back\":true,\"computers\":[],\"in_account\":false,\"name\":\"North Studio\",\"network\":{\"city\":\"Pine Lake\",\"country\":\"CA\",\"kind\":\"other\"},\"platform\":\"macos\",\"request\":\"01J00000000000000000000002\",\"step\":\"added\",\"waiting_there\":false,\"works_at_ms\":1798741399000}],\"offered\":true}\n",
+        "stdout": "{\"adds\":[{\"approved_at_ms\":1798740799000,\"approved_by\":{\"name\":\"This computer\",\"this_computer\":true},\"can_take_back\":true,\"computers\":[],\"fingerprint\":\"21212121212121212121212121212121\",\"in_account\":false,\"name\":\"North Studio\",\"network\":{\"city\":\"Pine Lake\",\"country\":\"CA\",\"kind\":\"other\"},\"platform\":\"macos\",\"request\":\"01J00000000000000000000002\",\"step\":\"added\",\"waiting_there\":false,\"works_at_ms\":1798741399000}],\"offered\":true}\n",
         "step": "read"
       },
       "method": "callosum.computer_add_read",
@@ -86,12 +88,14 @@
       "response": {
         "adds": [
           {
+            "approved_at_ms": 1798740799000,
             "approved_by": {
               "name": "This computer",
               "this_computer": true
             },
             "can_take_back": true,
             "computers": [],
+            "fingerprint": "21212121212121212121212121212121",
             "in_account": false,
             "name": "North Studio",
             "network": {
@@ -116,12 +120,14 @@
       "response": {
         "adds": [
           {
+            "approved_at_ms": 1798740799000,
             "approved_by": {
               "name": "This computer",
               "this_computer": true
             },
             "can_take_back": true,
             "computers": [],
+            "fingerprint": "21212121212121212121212121212121",
             "in_account": false,
             "name": "North Studio",
             "network": {
@@ -142,7 +148,7 @@
     {
       "cli": {
         "exit": 0,
-        "stdout": "{\"approved_by\":{\"name\":\"This computer\",\"this_computer\":true},\"can_take_back\":false,\"computers\":[],\"in_account\":false,\"name\":\"North Studio\",\"network\":{\"city\":\"Pine Lake\",\"country\":\"CA\",\"kind\":\"other\"},\"platform\":\"macos\",\"request\":\"01J00000000000000000000002\",\"step\":\"taking_back\",\"waiting_there\":false,\"works_at_ms\":1798741399000}\n",
+        "stdout": "{\"approved_at_ms\":1798740799000,\"approved_by\":{\"name\":\"This computer\",\"this_computer\":true},\"can_take_back\":false,\"computers\":[],\"fingerprint\":\"21212121212121212121212121212121\",\"in_account\":false,\"name\":\"North Studio\",\"network\":{\"city\":\"Pine Lake\",\"country\":\"CA\",\"kind\":\"other\"},\"platform\":\"macos\",\"request\":\"01J00000000000000000000002\",\"step\":\"taking_back\",\"waiting_there\":false,\"works_at_ms\":1798741399000}\n",
         "step": "take-back"
       },
       "method": "callosum.computer_add_take_back",
@@ -150,12 +156,14 @@
         "request": "01J00000000000000000000002"
       },
       "response": {
+        "approved_at_ms": 1798740799000,
         "approved_by": {
           "name": "This computer",
           "this_computer": true
         },
         "can_take_back": false,
         "computers": [],
+        "fingerprint": "21212121212121212121212121212121",
         "in_account": false,
         "name": "North Studio",
         "network": {
@@ -172,7 +180,7 @@
     }
   ],
   "question": {
-    "message": "Add \"North Studio\"? It can use your sign-ins and keys, and works with this computer. It isn't on your network, so it starts in ten minutes.",
+    "message": "Add \"North Studio\"? It can use your sign-ins and keys, and works with this computer. It isn't on your network, so it has to wait ten minutes.",
     "words": {
       "code": "add_computer_to_account",
       "values": {
@@ -476,6 +484,7 @@
               "can_take_back": false,
               "computers": [],
               "ends_at_ms": 1798740799000,
+              "fingerprint": "21212121212121212121212121212121",
               "in_account": false,
               "name": "North Studio",
               "network": {
@@ -502,7 +511,7 @@
           "message": "The details changed. Review them before confirming again."
         }
       },
-      "stdout": "{\"error\":{\"code\":\"fed_computer_add_refused\",\"detail\":{\"add\":{\"approved_by\":{\"name\":\"This computer\",\"this_computer\":true},\"can_take_back\":false,\"computers\":[],\"ends_at_ms\":1798740799000,\"in_account\":false,\"name\":\"North Studio\",\"network\":{\"city\":\"Pine Lake\",\"country\":\"CA\",\"kind\":\"other\"},\"platform\":\"macos\",\"request\":\"01J00000000000000000000002\",\"step\":\"asking\",\"waiting_there\":false},\"causes\":[{\"code\":\"computer_add_unfinished\",\"group\":\"other\",\"values\":{\"reason\":\"changed\"}}],\"reason\":\"changed\"},\"message\":\"The details changed. Review them before confirming again.\"}}\n"
+      "stdout": "{\"error\":{\"code\":\"fed_computer_add_refused\",\"detail\":{\"add\":{\"approved_by\":{\"name\":\"This computer\",\"this_computer\":true},\"can_take_back\":false,\"computers\":[],\"ends_at_ms\":1798740799000,\"fingerprint\":\"21212121212121212121212121212121\",\"in_account\":false,\"name\":\"North Studio\",\"network\":{\"city\":\"Pine Lake\",\"country\":\"CA\",\"kind\":\"other\"},\"platform\":\"macos\",\"request\":\"01J00000000000000000000002\",\"step\":\"asking\",\"waiting_there\":false},\"causes\":[{\"code\":\"computer_add_unfinished\",\"group\":\"other\",\"values\":{\"reason\":\"changed\"}}],\"reason\":\"changed\"},\"message\":\"The details changed. Review them before confirming again.\"}}\n"
     },
     {
       "exit": 3,
@@ -839,6 +848,7 @@
       "can_take_back": false,
       "computers": [],
       "ends_at_ms": 1798740799000,
+      "fingerprint": "21212121212121212121212121212121",
       "in_account": false,
       "name": "North Studio",
       "network": {
@@ -858,6 +868,7 @@
       },
       "can_take_back": false,
       "computers": [],
+      "fingerprint": "21212121212121212121212121212121",
       "in_account": false,
       "name": "North Studio",
       "network": {
@@ -871,12 +882,14 @@
       "waiting_there": false
     },
     {
+      "approved_at_ms": 1798740799000,
       "approved_by": {
         "name": "This computer",
         "this_computer": true
       },
       "can_take_back": false,
       "computers": [],
+      "fingerprint": "21212121212121212121212121212121",
       "in_account": false,
       "name": "North Studio",
       "network": {
@@ -891,12 +904,14 @@
       "works_at_ms": 1798741399000
     },
     {
+      "approved_at_ms": 1798740799000,
       "approved_by": {
         "name": "This computer",
         "this_computer": true
       },
       "can_take_back": true,
       "computers": [],
+      "fingerprint": "21212121212121212121212121212121",
       "in_account": false,
       "name": "North Studio",
       "network": {
@@ -911,12 +926,14 @@
       "works_at_ms": 1798741399000
     },
     {
+      "approved_at_ms": 1798740799000,
       "approved_by": {
         "name": "This computer",
         "this_computer": true
       },
       "can_take_back": false,
       "computers": [],
+      "fingerprint": "21212121212121212121212121212121",
       "in_account": false,
       "name": "North Studio",
       "network": {
@@ -931,12 +948,14 @@
       "works_at_ms": 1798741399000
     },
     {
+      "approved_at_ms": 1798740799000,
       "approved_by": {
         "name": "This computer",
         "this_computer": true
       },
       "can_take_back": false,
       "computers": [],
+      "fingerprint": "21212121212121212121212121212121",
       "in_account": false,
       "name": "North Studio",
       "network": {
@@ -966,6 +985,7 @@
         }
       ],
       "computers": [],
+      "fingerprint": "21212121212121212121212121212121",
       "in_account": false,
       "message": "This computer restarted before the other one saved the approval.",
       "name": "North Studio",

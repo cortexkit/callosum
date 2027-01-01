@@ -173,6 +173,7 @@ impl Hub {
             Ok(approved) => {
                 if let Some(row) = &mut saved.row {
                     row.set_step(Step::Approving);
+                    row.approved_at_ms = Some(now_ms());
                     row.works_at_ms = Some(
                         now_ms().saturating_add(approved.review.network.kind.decision().wait_ms()),
                     );

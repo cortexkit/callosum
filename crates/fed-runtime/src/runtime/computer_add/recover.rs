@@ -427,6 +427,7 @@ impl Hub {
             .is_none_or(|add| add.state == cloud::AddState::Joined);
         if let Some(add) = &add {
             row.works_at_ms = Some(add.works_at_ms);
+            row.approved_at_ms = Some(add.approved_at_ms);
             if add.state == cloud::AddState::Joined {
                 entry.ended_ms.get_or_insert_with(now_ms);
             }

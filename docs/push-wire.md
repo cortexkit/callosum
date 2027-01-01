@@ -1788,7 +1788,10 @@ padding; see [Adding a computer with one code](add-computer-wire.md).
 | `new-stop` | `{request}` or `{request, ended: true}` | `{}`. Stops the code; only `ended: true` also ends this request's saved approval. Send it when the account service says the request was declined, ended or is gone, not when merely closing the page. |
 | `leave` | `{}` | `{"left":"<account id>"}`. Confirms locally, then takes this computer out of its account, or ends its saved approval while it is still waiting. |
 
-`new-start` can refuse with `not_confirmed`, `too_many_codes` (with
+`new-start` asks the person at this computer once, unless the computer is known to be new.
+That yes also covers the next codes, when one was used up or got old: each has to start
+within a minute after the one before ended, and an hour after the yes it's asked again.
+A saved approval or `leave` ends it. `new-start` can refuse with `not_confirmed`, `too_many_codes` (with
 `detail.retry_after_s`), `in_other_account`, or `already_connected` (the last two
 with `detail.account_id`). A waiting sign-in with the same keys does not stop
 the code. With `connect_only`, the computer is already in its account; the
@@ -4461,7 +4464,7 @@ new row in `detail.add`, and nobody is asked. Otherwise the daemon asks once, wi
 `Add "<name>"? It can use your sign-ins and keys, and works with this computer and <n> others.`
 With no others it ends the first sentence about access after `this computer`; with one it says
 `and one other`.
-From another network it adds `It isn't on your network, so it starts in ten minutes.`, and with
+From another network it adds `It isn't on your network, so it has to wait ten minutes.`, and with
 `replaces` `It replaces "<old name>".` That one yes covers the account, this computer and the
 others; no signature asks again. The reply is the row in the step `deciding` or a later one, as
 soon as the person said yes. The same request again returns the row and asks nobody.
@@ -4482,12 +4485,14 @@ and again after each change.
 {
   "request": "01J…",
   "step": "added",
+  "fingerprint": "<32 hex>",
   "name": "Test Mac",
   "platform": "macos",
   "in_account": false,
   "approved_by": {"name": "mac-studio", "this_computer": true},
   "network": {"kind": "other", "city": "Frankfurt am Main", "country": "DE"},
   "ends_at_ms": 1798740799000,
+  "approved_at_ms": 1798740799000,
   "works_at_ms": 1798741399000,
   "can_take_back": true,
   "waiting_there": true,
@@ -4501,9 +4506,11 @@ and again after each change.
 | Member | |
 |---|---|
 | `step` | `asking`: the question stands. `deciding`: the yes is on its way to the new computer. `approving`: the new computer has stored it, and the account service is being told; this goes on across restarts. `added`: it's in the account or may join. `taking_back`, `taken_back`. `failed`, with `reason` |
+| `fingerprint` | the new computer, as `callosum.devices_read` names it. Use this to open its removal: its `name` is the new computer's own choice |
 | `in_account` | `true` if it's a computer of this account already that only gets connected |
 | `network` | `kind` is `same` or `other`. `city` and `country` are the service's guess and can be missing |
 | `ends_at_ms` | only in `asking`: until then the question can be answered |
+| `approved_at_ms` | from `approving` on: when somebody said yes |
 | `works_at_ms` | from `approving` on: when it may start. In the past or missing means at once |
 | `can_take_back` | `true` until it has joined. After that it's removed like any computer |
 | `waiting_there` | `true` while it's in the account and has never connected: somebody still has to press "Continue" on it. For an addition by another device, only once it's paired with this computer |
@@ -4694,7 +4701,7 @@ by itself, without this operation.
 a computer to which another one was introduced. Only `reserved:callosum` may call it:
 the service asks questions only on behalf of a caller's route, so Callosum opens
 one to itself. Its params name the introduction, and the question is made from the
-store: `Pair "<this computer>" with "<name>" (key <4 hex> <4 hex>)? "<name>" vouches for it. It shares like a computer you pair by hand. It may bring its own Alfonso.`
+store: `Pair "<this computer>" with "<name>" (key <4 hex> <4 hex>)? "<name>" vouches for it. The new one shares like one you pair by hand, and may bring its own Alfonso.`
 For a computer that a phone allowed, the second sentence is `"<phone>" allowed it.`
 The service asks at this computer and on every paired device that may answer, except
 those that the introducing computer itself added here (`confirmed_devices` in

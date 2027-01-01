@@ -12,7 +12,15 @@ on standard input. The command examples record the exit status and the JSON
 line on standard output. `watch` instead emits a series of rows on the local
 management connection and has no one-shot command.
 
-To regenerate this **pre-release** sample, set
+`rows.json` shows rows and questions that the exchange above doesn't have:
+several other computers, a replaced pairing, the same network, an unknown
+place, a computer that is in the account already, every `link`, and an addition
+that a phone allowed. The program's own types and texts produce them. Which
+computers are connected and what their `link` is was set by hand. Record it
+with `COMPUTER_ADD_ROWS_RECORD=1` and the test
+`rows_with_other_computers_match_their_samples`.
+
+To regenerate `cases.json` of this **pre-release** set, set
 `COMPUTER_ADD_VECTOR_OUTPUT` to a writable file and run the test
 `retries_really_use_the_same_messages_and_restart_replays_the_same_signed_approval`
 in the `fed-runtime` library. Once published, update the sample by publishing

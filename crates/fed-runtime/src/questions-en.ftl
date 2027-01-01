@@ -108,7 +108,7 @@ add_computer_to_account = Add "{ $name }"? It can use your sign-ins and keys, an
         }
        *[this_only] { "" }
     }.{ $network ->
-        [other] { " " }It isn't on your network, so it starts in ten minutes.
+        [other] { " " }It isn't on your network, so it has to wait ten minutes.
        *[same] { "" }
     }{ $replacement ->
         [yes] { " " }It replaces "{ $replaces }".
@@ -198,11 +198,11 @@ pair_device_with_listed_computers = Give { $class ->
 pair_approved_computer = Pair { $here ->
     [named] "{ $local_computer }"
    *[this_computer] this computer
-    } with "{ $target }" (key { $key })? "{ $introducer }" allowed it. It shares like a computer you pair by hand. It may bring its own Alfonso.
+    } with "{ $target }" (key { $key })? "{ $introducer }" allowed it. The new one shares like one you pair by hand, and may bring its own Alfonso.
 pair_introduced_computer_with_alfonso = Pair { $here ->
     [named] "{ $local_computer }"
    *[this_computer] this computer
-    } with "{ $target }" (key { $key })? "{ $introducer }" vouches for it. It shares like a computer you pair by hand. It may bring its own Alfonso.
+    } with "{ $target }" (key { $key })? "{ $introducer }" vouches for it. The new one shares like one you pair by hand, and may bring its own Alfonso.
 pair_qr_device = Pair "{ $device }" (key { $key }) as { $class ->
     [app] an app
     [sim] a simulated phone

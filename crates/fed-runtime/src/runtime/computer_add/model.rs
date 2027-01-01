@@ -64,6 +64,9 @@ pub(super) struct By {
 pub(super) struct Row {
     pub request: String,
     pub step: Step,
+    /// The new computer, as `devices_read` names it. Its name is its own choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
     pub name: String,
     pub platform: cloud::Platform,
     pub in_account: bool,
@@ -73,6 +76,8 @@ pub(super) struct Row {
     pub ends_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub works_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_at_ms: Option<u64>,
     pub can_take_back: bool,
     pub waiting_there: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -108,6 +113,7 @@ impl Row {
         let mut row = Self {
             request: add.request_id.clone(),
             step: Step::Added,
+            fingerprint: fingerprint(&add.device_id),
             name: fed_core::pairing::display_safe(&add.name),
             platform: add.platform,
             in_account: false,
@@ -126,6 +132,7 @@ impl Row {
             },
             ends_at_ms: None,
             works_at_ms: Some(add.works_at_ms),
+            approved_at_ms: Some(add.approved_at_ms),
             can_take_back: matches!(add.state, AddState::Waiting | AddState::Ready),
             waiting_there: add.state == AddState::Joined,
             computers: None,
@@ -141,6 +148,12 @@ impl Row {
         }
         row
     }
+}
+
+pub(super) fn fingerprint(device_key: &str) -> Option<String> {
+    PublicKey::from_hex(device_key)
+        .ok()
+        .map(|key| key.fingerprint())
 }
 
 #[derive(Clone, Deserialize, Serialize)]

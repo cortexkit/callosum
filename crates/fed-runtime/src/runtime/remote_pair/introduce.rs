@@ -355,7 +355,7 @@ fn question_text_for(
             "vouches for it"
         };
         let english = format!(
-            "Pair {own} with \"{}\" (key {key})? \"{}\" {verb}. It shares like a computer you pair by hand. It may bring its own Alfonso.",
+            "Pair {own} with \"{}\" (key {key})? \"{}\" {verb}. The new one shares like one you pair by hand, and may bring its own Alfonso.",
             names[1],
             names[2],
         );

@@ -211,7 +211,7 @@ pub(super) fn question(review: &Review) -> Question {
         }
         english.push('.');
         if other {
-            english.push_str(" It isn't on your network, so it starts in ten minutes.");
+            english.push_str(" It isn't on your network, so it has to wait ten minutes.");
         }
         let mut values = vec![
             ("name", Word::name(new)),
