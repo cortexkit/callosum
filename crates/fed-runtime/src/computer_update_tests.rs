@@ -282,6 +282,36 @@ async fn computer_update_samples() {
         );
     }
 
+    // The same statement gets the same answer also when the plan has changed since. Only the
+    // start says that it no longer counts.
+    let changed = &fixture["after_the_plan_changed"];
+    for (name, method, sample) in [
+        ("accept_again_after_the_plan_changed", ACCEPT, "accept"),
+        ("start_after_the_plan_changed", START, "start"),
+    ] {
+        let request = &fixture[sample]["request"];
+        let params = params(request);
+        let said = &changed[sample];
+        let is_reply = method == ACCEPT;
+        let service = Recorded::new(if is_reply {
+            Ok(said.clone())
+        } else {
+            Err(said.clone())
+        });
+        let (kind, answer) = ask_sample(Some(&service), method, &params).await;
+        let (kept, from_service) = if is_reply {
+            ("reply", "service_reply")
+        } else {
+            ("error", "service_error")
+        };
+        assert_eq!(kind, kept, "{name}");
+        let mut case = json!({"name":name,"request":{"method":method,"params":params},
+            "service_request":request});
+        case[from_service] = said.clone();
+        case[kept] = answer;
+        cases.push(case);
+    }
+
     let request = &fixture["start"]["request"];
     let params = params(request);
     let old =

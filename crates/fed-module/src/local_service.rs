@@ -3,6 +3,7 @@
 
 use fed_module::replacement::{CopyService, CopyServiceError};
 use fed_runtime::computer_read::{ComputerService, ReadError};
+use fed_runtime::computer_update::{AcceptRequest, StartRequest, UpdateService, WithdrawRequest};
 use fed_runtime::computers_seen::{ComputersSeen, ComputersSeenService, SeenError};
 use fed_runtime::restore_status::{RestoreService, ServiceError, StatusStream};
 use serde_json::Value;
@@ -95,6 +96,62 @@ impl ComputerService for LocalService {
     }
 }
 
+/// The refusals of a service that is too old stay as they are here; the operation has its own
+/// sentence for them.
+fn update_error(error: ScopeCallError) -> ServiceError {
+    match error {
+        ScopeCallError::Refused {
+            code,
+            message,
+            detail,
+        } => ServiceError::Refused {
+            code,
+            message,
+            detail,
+        },
+        _ => ServiceError::NotReady,
+    }
+}
+
+fn update_answer<T: serde::Serialize>(
+    answer: Result<T, ScopeCallError>,
+) -> Result<Value, ServiceError> {
+    let answer = answer.map_err(update_error)?;
+    serde_json::to_value(answer).map_err(|_| ServiceError::NotReady)
+}
+
+#[async_trait::async_trait]
+impl UpdateService for LocalService {
+    async fn accept(&self, request: AcceptRequest<'_>) -> Result<Value, ServiceError> {
+        let AcceptRequest {
+            device,
+            pairing_id,
+            plan_digest,
+            approval,
+        } = request;
+        let call = self.0.updates_accept(
+            device,
+            pairing_id,
+            plan_digest,
+            approval.statement,
+            approval.signature,
+        );
+        update_answer(call.await)
+    }
+
+    async fn start(&self, request: StartRequest<'_>) -> Result<Value, ServiceError> {
+        let call = self
+            .0
+            .updates_start(request.device, request.pairing_id, request.plan_digest);
+        update_answer(call.await)
+    }
+
+    async fn withdraw(&self, request: WithdrawRequest<'_>) -> Result<Value, ServiceError> {
+        let call = self.0.updates_withdraw(request.device, request.plan_digest);
+        update_answer(call.await)
+    }
+}
+
 fn copy_error(error: ScopeCallError) -> CopyServiceError {
     if error.code() == Some(subc_control::machine::MACHINE_STATE_CHANGED) {
         CopyServiceError::Superseded
@@ -183,6 +240,20 @@ mod tests {
         assert!(matches!(
             read_error(refused("no_update")),
             ReadError::Service(ServiceError::Refused { code, .. }) if code == "no_update"
+        ));
+    }
+
+    #[test]
+    fn an_update_keeps_every_refusal_of_the_service() {
+        for code in [UNKNOWN_CONTROL_OP, "plan_stale"] {
+            let ServiceError::Refused { code: kept, .. } = update_error(refused(code)) else {
+                panic!("the refusal was lost");
+            };
+            assert_eq!(kept, code);
+        }
+        assert!(matches!(
+            update_error(ScopeCallError::Timeout),
+            ServiceError::NotReady
         ));
     }
 

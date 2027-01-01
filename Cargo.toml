@@ -24,10 +24,10 @@ members = ["crates/fed-core", "crates/fed-module", "crates/fed-base", "crates/fe
 # cortexkit-store provides the managed sqlite (incarnation uuid, seq/generation
 # block reservation, audit log) delivered via the HELLO_ACK storage descriptor.
 [workspace.dependencies]
-subc-protocol = "=0.40.32"
+subc-protocol = "=0.40.33"
 subc-transport = "=0.20.8"
-subc-control = "=0.52.43"
-subc-client-rs = "=0.52.53"
+subc-control = "=0.52.44"
+subc-client-rs = "=0.52.54"
 # Commons crates come from crates.io, not the ../commons checkout: a path
 # dependency puts the sibling's exact version in Cargo.lock, so every commons
 # release would break `--locked` gates here until the lock is refreshed. Move
@@ -94,3 +94,10 @@ publish = false
 # oldest toolchain the full build, lint and test gates have actually passed on;
 # lower it only after those gates pass on the lower version.
 rust-version = "1.99"
+
+# Only until CortexKit 0.25.81 is published: take this section out before a push.
+[patch.crates-io]
+subc-protocol = { path = "../subc-next1311/crates/subc-protocol" }
+subc-control = { path = "../subc-next1311/crates/subc-control" }
+subc-client-rs = { path = "../subc-next1311/crates/subc-client-rs" }
+subc-transport = { path = "../subc-next1311/crates/subc-transport" }
