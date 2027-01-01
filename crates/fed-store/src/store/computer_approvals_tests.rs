@@ -323,6 +323,29 @@ fn new_computer_join_waits_for_its_own_enrollment() {
         store.computer_approval_accept(next.id, || at).unwrap(),
         ApprovalAcceptance::Accepted
     );
+
+    // Added once more. Continue is pressed before the list with the new enrollment is here.
+    const LAST: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAZ";
+    let again = ComputerApproval {
+        id: [3; 16],
+        request: Some(LAST.into()),
+        ..next
+    };
+    assert!(matches!(
+        store
+            .new_computer_save_approval(own, &again, &material, LAST, now)
+            .unwrap(),
+        SaveApproval::Stored(_)
+    ));
+    store.computer_approval_accept(again.id, || now).unwrap();
+    evaluate(&rig, at);
+    assert_eq!(
+        state(&rig, 3),
+        ApprovalState::Waiting(ApprovalReason::Account)
+    );
+    registry(3, Some(LAST));
+    evaluate(&rig, at);
+    assert_eq!(state(&rig, 3), ApprovalState::Granted);
 }
 
 /// Both computers of a pairing that is made again would otherwise pause after the goodbye.
