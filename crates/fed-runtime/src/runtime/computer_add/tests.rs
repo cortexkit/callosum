@@ -684,7 +684,7 @@ fn check_vectors(
     if let Some(path) = std::env::var_os("COMPUTER_ADD_VECTOR_OUTPUT") {
         std::fs::write(workspace.join(path), output).unwrap();
     } else {
-        let path = workspace.join("test-vectors/computer-add-ops-v1-pretag/cases.json");
+        let path = workspace.join("test-vectors/computer-add-ops-v1/cases.json");
         assert_eq!(output, std::fs::read_to_string(path).unwrap());
     }
 }
@@ -693,7 +693,7 @@ fn check_vectors(
 /// the rows and the questions are the program's; what differs between them is set here.
 #[tokio::test]
 async fn rows_with_other_computers_match_their_samples() {
-    const FILE: &str = "test-vectors/computer-add-ops-v1-pretag/rows.json";
+    const FILE: &str = "test-vectors/computer-add-ops-v1/rows.json";
     let computer = |byte: &str, name: &str, introduction| Computer {
         paired: exchange::PairedComputer {
             device_key: byte.repeat(32),

@@ -1,4 +1,4 @@
-# Add a computer, version 1 (pre-tag)
+# Add a computer, version 1
 
 These are synthetic, deterministically generated samples for the
 [add-computer wire contract](../../docs/add-computer-wire.md). The code secrets,
@@ -33,7 +33,7 @@ or unexpected members.
 To replay the samples on Linux:
 
 ```sh
-cargo test --locked -p cortexkit-add-computer --features verify add_computer_vectors_production_matches_pretag_samples
+cargo test --locked -p cortexkit-add-computer --features verify add_computer_vectors_production_matches_samples
 ```
 
 To generate a new sample file, set `ADD_COMPUTER_VECTOR_OUTPUT` to an output

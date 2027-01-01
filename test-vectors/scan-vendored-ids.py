@@ -156,13 +156,13 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # which serves the device-token renewal and device name routes.
 VENDORED_FILES: dict[str, dict[str, str]] = {
     **{
-        f"test-vectors/computer-add-ops-v1-pretag/{name}": {
+        f"test-vectors/computer-add-ops-v1/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (production-generated computer-add operation samples)",
             "source_path": (
                 "crates/fed-runtime/src/runtime/computer_add/tests.rs"
                 if name in ("cases.json", "rows.json")
-                else f"test-vectors/computer-add-ops-v1-pretag/{name}"
+                else f"test-vectors/computer-add-ops-v1/{name}"
             ),
         }
         for name, sha256 in {
@@ -173,7 +173,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
-        f"test-vectors/add-computer-service-v1-pretag/{name}": {
+        f"test-vectors/add-computer-service-v1/{name}": {
             "sha256": sha256,
             "source_repo": (
                 "cortexkit-cloud@1dde61cc (approving-computer recording excerpts)"
@@ -181,7 +181,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             ),
             "source_path": (
                 f"recording bundle: {name}" if name.endswith(".json")
-                else f"test-vectors/add-computer-service-v1-pretag/{name}"
+                else f"test-vectors/add-computer-service-v1/{name}"
             ),
         }
         for name, sha256 in {
@@ -192,30 +192,30 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
-        f"test-vectors/add-computer-v1-pretag/{name}": {
+        f"test-vectors/add-computer-v1/{name}": {
             "sha256": sha256,
-            "source_repo": "callosum (production-generated add-computer-v1-pretag samples)",
+            "source_repo": "callosum (production-generated add-computer-v1 samples)",
             "source_path": (
                 "crates/add-computer/src/exchange_samples_tests.rs"
                 if name == "cases.json"
-                else f"test-vectors/add-computer-v1-pretag/{name}"
+                else f"test-vectors/add-computer-v1/{name}"
             ),
         }
         for name, sha256 in {
-            "README.md": "0a8df24a3695ca5a49de28590cd02fbe80bcc2cd60db46448e53a1d1e5ee9b03",
-            "SHA256SUMS": "9d9d04a306fc59743ad8c966a2a6485687ff8006e72c6ac5b9ad78f3f5272bc2",
-            "cases.json": "3e22726f383b6e6e5857ee4033d7eeb591b5ca30aa059d1a381059b5bf2e437e",
+            "README.md": "aaf467c9cac2f86d248553f549307f4a0a0b1561eafa493514322f02a5426be0",
+            "SHA256SUMS": "fe2f7187eee9668daa107511cd5dc6243bde572632c4cb00cd8470ddb51529be",
+            "cases.json": "8238790d17334473ff002e98561e13a5b83b657e37ecfb035d7141567d2032c3",
         }.items()
     },
     **{
-        f"test-vectors/own-alfonso-v1-pretag/{name}": {
+        f"test-vectors/own-alfonso-v1/{name}": {
             "sha256": sha256,
-            "source_repo": "callosum (production-generated own-alfonso-v1-pretag samples)",
+            "source_repo": "callosum (production-generated own-alfonso-v1 samples)",
             "source_path": {
                 "companion.json": "crates/fed-runtime/src/runtime/companion.rs",
                 "devices.json": "crates/fed-runtime/src/devices_read.rs",
                 "pairing.json": "crates/fed-runtime/src/runtime/remote_pair/kept_yes_tests.rs",
-            }.get(name, f"test-vectors/own-alfonso-v1-pretag/{name}"),
+            }.get(name, f"test-vectors/own-alfonso-v1/{name}"),
         }
         for name, sha256 in {
             "README.md": "593bcd876cafa374761791a5f1cffb1afe07900587f146d8451cb490c4e5b7e9",
@@ -226,10 +226,10 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
-        f"test-vectors/computer-approval-v1-pretag/{name}": {
+        f"test-vectors/computer-approval-v1/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (synthetic computer approval vectors)",
-            "source_path": f"test-vectors/computer-approval-v1-pretag/{name}",
+            "source_path": f"test-vectors/computer-approval-v1/{name}",
         }
         for name, sha256 in {
             "README.md": "74bf8875a0c72e949994f56331037671fb3a366cb784d7f634bfe3316fa9791f",

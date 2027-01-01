@@ -167,7 +167,7 @@ class SelectionTests(unittest.TestCase):
         # These crates read test-vectors/ at test time, so editing a fixture can
         # break a test that no Rust change selected.
         for path in ("test-vectors/rdv-wire/vectors.json", "test-vectors/scan-vendored-ids.py",
-                     "test-vectors/add-computer-v1-pretag/cases.json",
+                     "test-vectors/add-computer-v1/cases.json",
                      "test-vectors/room2-fed-exposure-carriage.json",
                      "test-vectors/device-approval-server/enroll-flow.json"):
             with self.subTest(path=path):

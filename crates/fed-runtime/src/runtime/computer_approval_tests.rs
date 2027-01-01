@@ -425,7 +425,7 @@ async fn computer_approval_vectors_match_handlers() {
         std::fs::write(path, rendered).unwrap();
     } else {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/computer-approval-v1-pretag/ops.json");
+            .join("../../test-vectors/computer-approval-v1/ops.json");
         assert_eq!(std::fs::read_to_string(path).unwrap(), rendered);
     }
 }

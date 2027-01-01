@@ -1244,7 +1244,7 @@ fn plaintext_accepts_extensions_but_not_null_optionals_or_nested_duplicates() {
 }
 
 #[test]
-fn add_computer_vectors_production_matches_pretag_samples() {
+fn add_computer_vectors_production_matches_samples() {
     let (typed, joining) = ceremony(0);
     let (scanned, existing) = ceremony(1);
     let (declined, _) = ceremony(2);
@@ -1255,7 +1255,7 @@ fn add_computer_vectors_production_matches_pretag_samples() {
         &existing.unwrap(),
         &computer_approval.unwrap(),
     );
-    let cases = json!({"version":"add-computer-v1-pretag","exchanges":[typed, scanned, declined, failed, computer],
+    let cases = json!({"version":"add-computer-v1","exchanges":[typed, scanned, declined, failed, computer],
         "code_cases":code_cases(),"message_refusals":message_refusals(),"statements":statements});
     let mut generated = serde_json::to_vec_pretty(&cases).unwrap();
     generated.push(b'\n');
@@ -1264,7 +1264,7 @@ fn add_computer_vectors_production_matches_pretag_samples() {
         return;
     }
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/add-computer-v1-pretag/cases.json");
+        .join("../../test-vectors/add-computer-v1/cases.json");
     let published = std::fs::read(path).unwrap();
     assert_eq!(published.len(), generated.len(), "sample byte count");
     assert!(

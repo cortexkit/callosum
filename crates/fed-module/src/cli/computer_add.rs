@@ -69,7 +69,7 @@ mod tests {
     #[test]
     fn computer_add_sample_lines_match_the_commands() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/computer-add-ops-v1-pretag/cases.json");
+            .join("../../test-vectors/computer-add-ops-v1/cases.json");
         let samples: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         for sample in samples["operations"].as_array().unwrap() {
             let Some(verb) = sample["cli"]["step"].as_str() else {

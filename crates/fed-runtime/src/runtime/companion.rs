@@ -220,7 +220,7 @@ mod tests {
         } else {
             let path = concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../test-vectors/own-alfonso-v1-pretag/companion.json"
+                "/../../test-vectors/own-alfonso-v1/companion.json"
             );
             assert_eq!(output, std::fs::read_to_string(path).unwrap());
         }

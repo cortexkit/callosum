@@ -209,7 +209,7 @@ async fn added_alfonso_calls_only_use_the_current_one_app_pairing() {
     } else {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../test-vectors/own-alfonso-v1-pretag/pairing.json"
+            "/../../test-vectors/own-alfonso-v1/pairing.json"
         );
         assert_eq!(output, std::fs::read_to_string(path).unwrap());
     }

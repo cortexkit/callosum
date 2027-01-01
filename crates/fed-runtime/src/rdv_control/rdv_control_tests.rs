@@ -2886,7 +2886,7 @@ async fn computer_added_vectors_authenticate_and_get_receipts_without_a_statemen
     use serde_json::json;
 
     let vectors: Value = serde_json::from_str(include_str!(
-        "../../../../test-vectors/computer-approval-v1-pretag/control.json"
+        "../../../../test-vectors/computer-approval-v1/control.json"
     ))
     .unwrap();
     let pin: AccountSigningKeyPin =

@@ -26,10 +26,8 @@ const DATE: &str = "Tue, 14 Nov 2023 22:13:20 GMT";
 const DATE_MS: u64 = 1_700_000_000_000;
 const PATH: &str = "/v1/device/adds";
 const TEST_ONLY_BEARER: &str = "synthetic-feature-probe-bearer";
-const WHOLE: &str =
-    include_str!("../../../test-vectors/add-computer-service-v1-pretag/whole-way.json");
-const RDV: &str =
-    include_str!("../../../test-vectors/add-computer-service-v1-pretag/rendezvous.json");
+const WHOLE: &str = include_str!("../../../test-vectors/add-computer-service-v1/whole-way.json");
+const RDV: &str = include_str!("../../../test-vectors/add-computer-service-v1/rendezvous.json");
 
 struct Stub {
     listener: TcpListener,
