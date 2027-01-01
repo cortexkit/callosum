@@ -7423,9 +7423,10 @@ mod tests {
         let target = "ab".repeat(32);
 
         let root = temp_dir("push-device-transport");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let control_url = format!("ws://{}/v1/ws", listener.local_addr().unwrap());
-        drop(listener);
+        // Keep the port without listening on it, so that no other test's server gets it.
+        let silent = tokio::net::TcpSocket::new_v4().unwrap();
+        silent.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let control_url = format!("ws://{}/v1/ws", silent.local_addr().unwrap());
         let reader = test_push_device_reader(&control_url, &root);
         assert_push_device_read_error(
             handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
