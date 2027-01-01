@@ -6460,9 +6460,9 @@ decides whether the target belongs to the same fleet, from verified active
 membership. An explicit `null` is cross-fleet.
 
 If Agents and Projects provides `hub-admit-member/v1`, a `hub_move` also sends
-`"target_must_be_member": true`. It then refuses a target that hasn't joined the
+`"target_must_be_member": true`. Agents and Projects then refuses a target that hasn't joined the
 shared list, or whose ID is `null`, with `target_not_joined` and holds nothing.
-The member is absent, never `false`, for `hub_set`, while this computer is
+`target_must_be_member` is absent, never `false`, for `hub_set`, while this computer is
 detached and while no main computer is chosen: there, such a target is the
 beginning of a join.
 

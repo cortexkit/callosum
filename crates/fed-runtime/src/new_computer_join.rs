@@ -334,7 +334,7 @@ fn needs_confirmation(was_in_account: bool, has_pairing: bool, fonso: Option<boo
 }
 
 /// Whether a Fonso ever lived on this computer. `None` if Agents and Projects can't rule it
-/// out, doesn't answer, or is older than 0.1.190: then a person is asked.
+/// out, doesn't answer, or is itself older than 0.1.190. Then a person is asked.
 async fn fonso_ever_lived(context: &Context) -> Option<bool> {
     use crate::fleet_carrier::ENTORHINAL_MODULE;
     let modules = context.modules.as_ref()?;

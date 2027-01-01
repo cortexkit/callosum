@@ -68,7 +68,7 @@ pub enum ReadError {
 pub trait ComputerService: Send + Sync {
     async fn computer_read(&self) -> Result<Value, ReadError>;
     async fn computer_watch(&self) -> Result<StatusStream, ReadError>;
-    /// What is new in the update that waits for this part.
+    /// The release notes of the waiting update for one CortexKit part, named by its module id.
     async fn computer_notes(&self, part: &str) -> Result<Value, ReadError>;
 }
 
