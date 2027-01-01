@@ -1,0 +1,156 @@
+{
+  "caller": "Fonsos and Projects",
+  "cases": [
+    {
+      "name": "in_the_account",
+      "reply": {
+        "box_id": "0000000000000000000000000000000a",
+        "computers": [],
+        "devices": [
+          {
+            "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+            "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+            "registered_at_ms": 100
+          }
+        ],
+        "fleet_id": "fixture-fleet",
+        "membership": "11111111111111111111111111111111"
+      },
+      "request": {
+        "method": "callosum.fleet_keybook_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "removed_by_another_device",
+      "reply": {
+        "box_id": "0000000000000000000000000000000a",
+        "computers": [],
+        "devices": [
+          {
+            "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+            "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+            "registered_at_ms": 100
+          }
+        ],
+        "fleet_id": null,
+        "removed_from_account": {
+          "at_ms": 1798836408848,
+          "by": "other_device"
+        }
+      },
+      "request": {
+        "method": "callosum.fleet_keybook_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "in_another_account_whose_work_is_not_confirmed",
+      "reply": {
+        "box_id": "0000000000000000000000000000000a",
+        "computers": [],
+        "devices": [
+          {
+            "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+            "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+            "registered_at_ms": 100
+          }
+        ],
+        "fleet_id": null
+      },
+      "request": {
+        "method": "callosum.fleet_keybook_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "left_by_itself",
+      "reply": {
+        "box_id": "0000000000000000000000000000000a",
+        "computers": [],
+        "devices": [
+          {
+            "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+            "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+            "registered_at_ms": 100
+          }
+        ],
+        "fleet_id": null,
+        "removed_from_account": {
+          "at_ms": 1798836409848,
+          "by": "this_computer"
+        }
+      },
+      "request": {
+        "method": "callosum.fleet_keybook_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "removal_written_down_by_an_older_version",
+      "reply": {
+        "box_id": "0000000000000000000000000000000a",
+        "computers": [],
+        "devices": [
+          {
+            "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+            "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+            "registered_at_ms": 100
+          }
+        ],
+        "fleet_id": null,
+        "removed_from_account": {
+          "at_ms": 1798836409848
+        }
+      },
+      "request": {
+        "method": "callosum.fleet_keybook_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "back_in_the_account",
+      "reply": {
+        "box_id": "0000000000000000000000000000000a",
+        "computers": [],
+        "devices": [
+          {
+            "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+            "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+            "registered_at_ms": 100
+          }
+        ],
+        "fleet_id": "fixture-fleet",
+        "membership": "22222222222222222222222222222222"
+      },
+      "request": {
+        "method": "callosum.fleet_keybook_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "removed_by_another_device_after_an_own_leave_that_never_went_out",
+      "reply": {
+        "box_id": "0000000000000000000000000000000a",
+        "computers": [],
+        "devices": [
+          {
+            "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+            "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+            "registered_at_ms": 100
+          }
+        ],
+        "fleet_id": null,
+        "removed_from_account": {
+          "at_ms": 1798836410848,
+          "by": "other_device"
+        }
+      },
+      "request": {
+        "method": "callosum.fleet_keybook_read",
+        "params": {}
+      }
+    }
+  ],
+  "version": 1
+}

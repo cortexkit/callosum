@@ -6,6 +6,19 @@ use super::*;
 /// its next sign-in. At most one of these exists at a time.
 pub const DELETED_ACCOUNT: &str = "deleted_account";
 pub const REMOVED_FROM_ACCOUNT: &str = "removed_from_account";
+/// The sign-in that this computer asked the service to remove. Written before the request goes
+/// out: its answer can get lost, and then the service only says that the computer is gone.
+pub(super) const OWN_REMOVAL_ASKED: &str = "own_removal_asked";
+
+/// A removal from the account that isn't over yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnRemoval {
+    /// Whether this computer asked for it itself. `None` if the record is from a version that
+    /// didn't write that down.
+    pub asked_here: Option<bool>,
+    /// When this computer learned of it, by its own clock.
+    pub at_ms: u64,
+}
 pub(super) const SIGN_IN_STAMP: &str = "sign_in_stamp";
 
 /// Kept in the enrollment state table: the devices that were paired here when
@@ -225,7 +238,8 @@ impl FedStore {
         if read_field(tx, join)?.is_some_and(|result| result["state"] == "active") {
             tx.execute("DELETE FROM fed_enrollment_state WHERE name = ?1", [join])?;
         }
-        if read_field(tx, REMOVED_FROM_ACCOUNT)?.is_some() {
+        let was_removed = read_field(tx, REMOVED_FROM_ACCOUNT)?.is_some();
+        if was_removed {
             let pairings = super::cpair::current_pairings(tx)?;
             write_fields(tx, &[(PAIRINGS_BEFORE_REJOIN, pairings)])?;
         }
@@ -251,12 +265,15 @@ impl FedStore {
                 ],
             )?;
         }
-        super::shared_permissions::end_by_sign_in(
+        let mut changed = super::shared_permissions::end_by_sign_in(
             tx,
             account.map(|(_, value)| value),
             &self.vault_group,
             now,
-        )
+        )?;
+        // The key book tells Fonsos and Projects about the removal, which is over now.
+        changed.standing |= was_removed;
+        Ok(changed)
     }
 
     #[cfg(any(test, feature = "fault-hooks"))]
@@ -320,28 +337,47 @@ impl FedStore {
         removed_at_ms: u64,
         replacement: Option<&NewReplacement>,
     ) -> Result<bool, StoreError> {
-        let (began, inserted) = with_write_transaction(self, |tx| {
+        let inserted = with_write_transaction(self, |tx| {
             let mut record = serde_json::json!({"account_id": account_id,
                 "removed_at_ms": removed_at_ms, "sign_in": sign_in});
             if let Some(pin) = read_field(tx, "account_signing_key")? {
                 record["account_signing_key"] = pin;
             }
+            let asked = read_field(tx, OWN_REMOVAL_ASKED)?;
+            record["asked_here"] = (asked == Some(own_removal(account_id, sign_in))).into();
             record_sign_out(tx, REMOVED_FROM_ACCOUNT, record)?;
-            let began = super::shared_permissions::begin(tx, account_id, &self.vault_group)?;
-            let inserted = match replacement {
-                Some(new) => super::replacement::insert_replacement_tx(tx, new)?,
-                None => false,
-            };
-            Ok((began, inserted))
+            super::shared_permissions::begin(tx, account_id, &self.vault_group)?;
+            match replacement {
+                Some(new) => super::replacement::insert_replacement_tx(tx, new),
+                None => Ok(false),
+            }
         })?;
         self.management_signals.introductions_changed();
-        if began {
-            self.management_signals.shared_permissions_changed();
-        }
+        // Also if it stood outside the shared permissions already: the record is new.
+        self.management_signals.shared_permissions_changed();
         if inserted {
             self.management_signals.replacement_changed();
         }
         Ok(inserted)
+    }
+
+    /// Note that this computer is about to ask the service for its own removal.
+    pub fn note_own_removal(
+        &self,
+        account_id: &str,
+        sign_in: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        self.set_enrollment_field(OWN_REMOVAL_ASKED, &own_removal(account_id, sign_in))
+    }
+
+    pub fn own_removal(&self) -> Result<Option<OwnRemoval>, StoreError> {
+        let record = self.enrollment_field(REMOVED_FROM_ACCOUNT)?;
+        Ok(record.and_then(|record| {
+            Some(OwnRemoval {
+                asked_here: record["asked_here"].as_bool(),
+                at_ms: record["removed_at_ms"].as_u64()?,
+            })
+        }))
     }
 
     /// Forget the signing key that the record of a removal keeps, if the record
@@ -529,10 +565,14 @@ impl FedStore {
 
 fn clear_sign_out_records(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute(
-        "DELETE FROM fed_enrollment_state WHERE name IN (?1, ?2)",
-        [DELETED_ACCOUNT, REMOVED_FROM_ACCOUNT],
+        "DELETE FROM fed_enrollment_state WHERE name IN (?1, ?2, ?3)",
+        [DELETED_ACCOUNT, REMOVED_FROM_ACCOUNT, OWN_REMOVAL_ASKED],
     )?;
     Ok(())
+}
+
+fn own_removal(account_id: &str, sign_in: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"account_id": account_id, "sign_in": sign_in})
 }
 
 /// A pending operator answer must not cross a sign-out and sign-in, even if the account at

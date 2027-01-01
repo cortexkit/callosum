@@ -469,6 +469,7 @@ fn omit_local_enrollment_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) 
                 matches!(name.as_str(), crate::pair_join::ATTEMPT_FIELD | crate::pair_join::RESULT_FIELD
                     | crate::pair_join::LEAVE_FIELD | crate::pair_join::LEAVE_SIGN_IN_FIELD
                     | super::REMOVED_FROM_ACCOUNT
+                    | super::enrollment::OWN_REMOVAL_ASKED
                     | super::OUTSIDE_SHARED_PERMISSIONS
                     | super::shared_permissions::CONFIRMED_ACCOUNT
                     | super::shared_permissions::ALLOWED_ACCOUNT

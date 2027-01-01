@@ -73,13 +73,13 @@ fn a_removed_computer_stands_outside_until_it_signs_in_to_the_same_account() {
         .set_sign_in_fields(&[("account_id", serde_json::Value::Null)])
         .unwrap();
     assert!(store.outside_shared_permissions().unwrap());
-    assert_eq!(*changes.borrow(), 1);
+    assert_eq!(*changes.borrow(), 2, "the record of the removal went away");
 
     sign_in(&store, HOME);
     assert!(!store.outside_shared_permissions().unwrap());
     let back = store.shared_membership().unwrap().unwrap();
     assert_eq!(Some(json!(back)), rotated);
-    assert_eq!(*changes.borrow(), 2);
+    assert_eq!(*changes.borrow(), 3);
     sign_in(&store, HOME);
     assert_eq!(store.shared_membership().unwrap().as_ref(), Some(&back));
     assert_eq!(*changes.borrow(), 2, "nothing changed");
@@ -133,13 +133,19 @@ fn a_later_account_cannot_end_the_removal_from_the_first_one() {
     let store = open(&dir);
     remove(&store, HOME);
     let membership = store.enrollment_field(SHARED_MEMBERSHIP).unwrap();
-    let changes = store.management_signals.subscribe_shared_permissions();
+    let mut changes = store.management_signals.subscribe_shared_permissions();
     sign_in(&store, OTHER);
     remove(&store, OTHER);
+    assert!(
+        changes.has_changed().unwrap(),
+        "the key book names the second removal, too"
+    );
     assert_eq!(
         store.enrollment_field(SHARED_MEMBERSHIP).unwrap(),
         membership
     );
+    sign_in(&store, OTHER);
+    changes.mark_unchanged();
     for account in [OTHER, THIRD] {
         sign_in(&store, account);
         assert!(store.outside_shared_permissions().unwrap(), "{account}");

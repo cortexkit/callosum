@@ -544,6 +544,7 @@ async fn remove_member(context: &Arc<Context>, record: &mut Leave) -> Result<(),
         .confirmed
         .as_ref()
         .is_some_and(|yes| yes.last_approver);
+    let secrets = Arc::clone(&context.secrets);
     let result = blocking(
         JoinStep::Leave,
         "remove this computer for account leave",
@@ -556,6 +557,12 @@ async fn remove_member(context: &Arc<Context>, record: &mut Leave) -> Result<(),
                 &account,
                 &member.target,
                 last_approver,
+                || {
+                    let bearer = &member.credential.device_token;
+                    secrets
+                        .note_own_removal(&account, bearer)
+                        .map_err(|error| removal::Failure::Invalid(error.to_string()))
+                },
             ))
         },
     )

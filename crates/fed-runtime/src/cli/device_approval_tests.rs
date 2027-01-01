@@ -1624,6 +1624,7 @@ fn a_repeated_removal_of_this_computer_isnt_called_refused() {
         ACCOUNT,
         &confirmed_removal_target(&v),
         false,
+        || Ok(()),
     );
     assert!(matches!(result, Err(Failure::Unconfirmed)), "{result:?}");
     assert_eq!(server.finish(), 3);
@@ -2224,6 +2225,7 @@ fn self_revoke_is_bearer_free_and_signature_verified() {
         ACCOUNT,
         &confirmed_removal_target(&v),
         false,
+        || Ok(()),
     )
     .unwrap()
     .unwrap();
@@ -5523,6 +5525,8 @@ mod join_flow {
                 }
                 assert_eq!(leave_call(&h, None).await.unwrap(), left);
                 assert!(h.context.secrets.token().is_err());
+                let removal = store.own_removal().unwrap().unwrap();
+                assert_eq!(removal.asked_here, Some(true), "{interrupted}");
                 assert!(store.account_roster_keys(&binding).unwrap().is_empty());
                 assert!(store.roster_entry(peers[2]).unwrap().is_some());
                 assert_eq!(server.finish(), expected_requests, "{interrupted}");

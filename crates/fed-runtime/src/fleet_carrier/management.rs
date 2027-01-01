@@ -507,6 +507,20 @@ impl FleetCarrier {
         for (field, value) in self.book_scope(&fence) {
             book[field] = value;
         }
+        if matches!(reader, Reader::AgentsAndProjects) {
+            if let Some(removal) = self.store.own_removal().map_err(Error::backend)? {
+                let mut row = json!({"at_ms": removal.at_ms});
+                if let Some(asked_here) = removal.asked_here {
+                    let by = if asked_here {
+                        "this_computer"
+                    } else {
+                        "other_device"
+                    };
+                    row["by"] = by.into();
+                }
+                book["removed_from_account"] = row;
+            }
+        }
         Ok((book, fence.book_generation))
     }
 

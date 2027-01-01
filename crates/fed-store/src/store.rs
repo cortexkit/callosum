@@ -177,7 +177,7 @@ pub(crate) use enrollment::PAIRINGS_BEFORE_REJOIN;
 pub use enrollment::{
     enrollment_cli_account_binding, identity_cli_public_key, identity_cli_signing_key,
 };
-pub use enrollment::{DELETED_ACCOUNT, REMOVED_FROM_ACCOUNT};
+pub use enrollment::{OwnRemoval, DELETED_ACCOUNT, REMOVED_FROM_ACCOUNT};
 
 #[path = "store/removal_other.rs"]
 pub mod removal_other;

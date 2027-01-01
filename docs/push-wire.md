@@ -7547,6 +7547,32 @@ the book says this. Connected Devices never makes or chooses a group; it repeats
 `current` of the vault's `fleet.list`. The order is recorded in
 [`key-book-first-computer-v1`](../test-vectors/key-book-first-computer-v1/README.md).
 
+#### Who removed this computer: `removed_from_account`
+
+Only for `reserved:entorhinal`, the key book says that this computer was removed from its
+account, and who did it:
+
+```json
+"removed_from_account": {"by": "other_device", "at_ms": 1798836408848}
+```
+
+- `by` is `this_computer` if somebody took this computer out of the account on this
+  computer itself, and `other_device` otherwise. Connected Devices writes its own request
+  down before it sends it, so a lost answer doesn't change the word. `by` is missing if
+  the removal was written down by 0.1.21 or earlier: don't guess then.
+- `at_ms` is when this computer learned of the removal, by its own clock. It stays the same
+  over restarts. A later value is another removal, after this computer was in an account
+  again in between.
+- The member ends with the next sign-in to any account. It is missing for a computer that is
+  outside for another reason, such as unconfirmed work.
+- This computer learns of a removal at its first contact with the account service. Until
+  then it can't know, and nothing says so.
+- It doesn't say that the computer's Fonsos live elsewhere now, and it comes from the
+  account service without a signature. Never delete anything because of it. If a new
+  computer took this one's place, `callosum.replacement_read` says so.
+
+Samples: [`key-book-own-removal-v1`](../test-vectors/key-book-own-removal-v1-pretag/README.md).
+
 #### Noticing a removal while you were stopped
 
 `membership` is a random local value of 32 lowercase hex characters. It changes
