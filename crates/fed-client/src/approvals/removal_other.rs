@@ -37,6 +37,17 @@ pub enum AccountFeature {
 }
 
 impl AccountFeature {
+    /// The header with which a program says that it can do this. The service names adding
+    /// computers only to those: an account where no computer has `added-vouch-v1` in its
+    /// capabilities would otherwise get a computer that can't read the shared list. An
+    /// app that approves has to check for that word before it offers the way.
+    pub(crate) fn asked_for_by(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::AddComputer => Some(("ck-device-features", "add-computer")),
+            Self::RemovalsOther => None,
+        }
+    }
+
     /// Whether the `CK-Account-Features` header of a reply names this workflow.
     pub(crate) fn named_in(self, headers: &reqwest::header::HeaderMap) -> bool {
         headers.get_all("ck-account-features").iter().any(|value| {
@@ -181,11 +192,13 @@ impl RemovalClient {
 
     /// A 200 on the record route shows support only by its feature header; the body is unused.
     pub async fn supports(&self, bearer: &str, feature: AccountFeature) -> Reply<bool> {
-        self.send(
-            Route::Record,
-            self.device_request(Route::Record, bearer),
-            |headers, _| Ok(feature.named_in(headers)),
-        )
+        let mut request = self.device_request(Route::Record, bearer);
+        if let Some((name, value)) = feature.asked_for_by() {
+            request = request.header(name, value);
+        }
+        self.send(Route::Record, request, |headers, _| {
+            Ok(feature.named_in(headers))
+        })
         .await
     }
 

@@ -5,6 +5,10 @@ use super::{
 use serde::{Deserialize, Serialize};
 
 pub const COMPUTER_ADDED_CAPABILITY: &str = "computer-added-v1";
+/// A computer that counts one added by code as confirmed by a person, so that Agents and
+/// Projects there vouches for its key. Without that, a new computer can't read the shared
+/// list past the entries of a computer that is switched off.
+pub const ADDED_VOUCH_CAPABILITY: &str = "added-vouch-v1";
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComputerAdded {

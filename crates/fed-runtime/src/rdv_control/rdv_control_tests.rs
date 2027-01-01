@@ -880,6 +880,7 @@ async fn missing_fed_serve_capability_is_announced_with_sorted_union() {
     assert_eq!(
         body["capabilities"],
         serde_json::json!([
+            "added-vouch-v1",
             "alpha",
             "approval-rows-v1",
             "computer-added-v1",

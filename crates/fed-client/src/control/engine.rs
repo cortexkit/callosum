@@ -184,6 +184,13 @@ pub trait ControlHooks: Send + Sync {
         false
     }
 
+    /// Whether this program can add computers by code. Only then does the service say that
+    /// the account may. An app that approves returns `true` only if it offers the way just
+    /// when a computer of the account has `added-vouch-v1` in its capabilities.
+    fn can_add_computers_by_code(&self) -> bool {
+        false
+    }
+
     /// Each new connection says whether the account may add computers by code. The
     /// service makes all connections anew when that changes, so a host never has to ask.
     fn adding_computers_by_code(&self, _account: &str, _offered: bool) {}
@@ -807,6 +814,16 @@ impl<H: ControlHooks> ControlClient<'_, H> {
                 "ck-rendezvous-accept",
                 tokio_tungstenite::tungstenite::http::HeaderValue::from_static("tombstone-self-v1"),
             );
+        }
+        if self.host.can_add_computers_by_code() {
+            if let Some((name, value)) =
+                crate::approvals::removal_other::AccountFeature::AddComputer.asked_for_by()
+            {
+                request.headers_mut().insert(
+                    name,
+                    tokio_tungstenite::tungstenite::http::HeaderValue::from_static(value),
+                );
+            }
         }
         if let Some(copy) = &self.device_copy {
             request

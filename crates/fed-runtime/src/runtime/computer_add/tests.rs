@@ -1395,7 +1395,12 @@ async fn the_list_is_asked_for_news_and_regularly_only_while_an_addition_is_open
 
     // It waits for days for a computer that was never switched on again.
     let old = (now_ms() - 2 * YOUNG.as_millis() as u64).to_string();
-    rig.script.lock().unwrap().approved.as_mut().unwrap()["approved_at_ms"] = json!(old);
+    {
+        let mut script = rig.script.lock().unwrap();
+        let approved = script.approved.as_mut().unwrap();
+        approved["approved_at_ms"] = json!(old);
+        approved["works_at_ms"] = json!(old);
+    }
     advance(SLOW_POLL).await;
     page().await;
     assert_eq!(calls(), 4);

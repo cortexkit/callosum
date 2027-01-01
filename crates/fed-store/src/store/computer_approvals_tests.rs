@@ -266,6 +266,11 @@ fn new_computer_join_waits_for_its_own_enrollment() {
         rig.register(peer, "macos", r#"["fed-serve"]"#, REQUEST);
     };
     registry(1, None);
+    // It was in another account before and its person hasn't said yet whether its work
+    // belongs to the new one. That's another question than whom it connects with.
+    store
+        .set_enrollment_field("outside_shared_permissions", &serde_json::json!(true))
+        .unwrap();
     let mut pending = approval(&rig, 1, peer, 0x44);
     pending.source = ApprovalSource::ExchangeNew;
     pending.approver = peer;
@@ -315,6 +320,20 @@ fn new_computer_join_waits_for_its_own_enrollment() {
     evaluate(&rig, at);
     assert!(!rig.paired(peer));
     store.computer_approval_accept(next.id, || now).unwrap();
+    // Before it joins, it can still have the device list of its former account.
+    let belongs_to = |binding: &str| {
+        rig.sql(
+            "UPDATE computer_approvals SET account_binding = ?1 WHERE approval_id = ?2",
+            &[&binding, &hex::encode(next.id)],
+        )
+    };
+    belongs_to("the account that it joins");
+    evaluate(&rig, at);
+    assert_eq!(
+        state(&rig, 2),
+        ApprovalState::Waiting(ApprovalReason::Account)
+    );
+    belongs_to(&binding);
     evaluate(&rig, at - 1);
     assert!(!rig.paired(peer));
     evaluate(&rig, at);

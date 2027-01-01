@@ -129,7 +129,7 @@ pub(super) fn own_enrollment_on_bound_list(
     conn: &rusqlite::Connection,
     own: PublicKey,
 ) -> rusqlite::Result<Option<String>> {
-    if shared_permissions::is_outside(conn)? || live_device_on_bound_list(conn, own)?.is_none() {
+    if live_device_on_bound_list(conn, own)?.is_none() {
         return Ok(None);
     }
     let Some(record) = enrollment::read_field(conn, OWN_LISTED_ENROLLMENT)? else {

@@ -65,11 +65,12 @@ const CAPABILITIES_UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEVICE_APPROVAL_CAPABILITY: &str = "device-approval-v1";
 /// What every computer announces: the calls it takes, the notices it stores, and how it reads the
 /// lists of joins and removals.
-const COMPUTER_CAPABILITIES: [&str; 4] = [
+const COMPUTER_CAPABILITIES: [&str; 5] = [
     FED_SERVE_CAPABILITY,
     DEVICE_APPROVAL_CAPABILITY,
     cortexkit_fed_client::approvals::APPROVAL_ROWS_CAPABILITY,
     fed_core::rdv::COMPUTER_ADDED_CAPABILITY,
+    fed_core::rdv::ADDED_VOUCH_CAPABILITY,
 ];
 
 /// The advertiser and dialers share one observed interface view. An empty
@@ -372,6 +373,10 @@ impl ControlHooks for CallosumControl<'_> {
     type Candidates = CandidateSet;
 
     fn accepts_tombstone_self(&self) -> bool {
+        true
+    }
+
+    fn can_add_computers_by_code(&self) -> bool {
         true
     }
 

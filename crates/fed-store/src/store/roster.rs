@@ -577,7 +577,10 @@ impl FedStore {
                     includes(&computer.machine_id) && !paired_ids.contains(&computer.machine_id)
                 });
             }
-            let own_enrollment_id = account_for.filter(|_| bound).and_then(|own| {
+            // While this computer stands outside the shared permissions, its work isn't
+            // confirmed for the account that it's in now.
+            let inside = super::shared_permissions::is_outside(&tx).is_ok_and(|outside| !outside);
+            let own_enrollment_id = account_for.filter(|_| bound && inside).and_then(|own| {
                 pairing::own_enrollment_on_bound_list(&tx, own)
                     .ok()
                     .flatten()
