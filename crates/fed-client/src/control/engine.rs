@@ -184,6 +184,10 @@ pub trait ControlHooks: Send + Sync {
         false
     }
 
+    /// Each new connection says whether the account may add computers by code. The
+    /// service makes all connections anew when that changes, so a host never has to ask.
+    fn adding_computers_by_code(&self, _account: &str, _offered: bool) {}
+
     /// Opt in to signed removal origin on this host's control connections.
     fn accepts_tombstone_self(&self) -> bool {
         false
@@ -862,6 +866,11 @@ impl<H: ControlHooks> ControlClient<'_, H> {
                 "rendezvous server did not negotiate rdv-v1".to_string(),
             ));
         }
+        self.host.adding_computers_by_code(
+            &claims.account_id,
+            crate::approvals::removal_other::AccountFeature::AddComputer
+                .named_in(response.headers()),
+        );
 
         let challenge = tokio::time::timeout(CONTROL_CHALLENGE_TIMEOUT, async {
             loop {

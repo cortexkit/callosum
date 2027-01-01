@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod account_adds;
 pub mod account_online;
 // The profile for approval keys has no caller yet: a phone with an Android
 // proof can't register one.

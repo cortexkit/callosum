@@ -32,6 +32,7 @@ pub(super) fn followup(journal: &[(ComputerAddJournal, Saved)]) -> Followup {
 impl Hub {
     pub(super) async fn recover(self: Arc<Self>) {
         let mut account = self.secrets.enrollment_changes();
+        let mut news = self.store().management_signals.account_adds.subscribe();
         let mut work = Followup::Idle;
         let mut backoff = POLL;
         loop {
@@ -68,6 +69,10 @@ impl Hub {
             tokio::select! {
                 _ = self.stop.cancelled() => return,
                 _ = self.recovery_wake.notified() => {},
+                result = news.changed() => {
+                    if result.is_err() { return }
+                    self.changed.notify_waiters();
+                },
                 result = account.changed() => {
                     if result.is_err() { return }
                     backoff = POLL;
@@ -110,13 +115,26 @@ impl Hub {
         let _work = self.work.lock().await;
         self.current(&enrolled.binding)?;
         let journal = self.journal(&enrolled)?;
+        let revision = self
+            .store()
+            .management_signals
+            .account_adds
+            .read()
+            .revision();
+        let due = {
+            let live = self.serial.lock().await;
+            live.list_due(revision, view::list_rhythm(&live, &journal))
+        };
         let needs_list = journal.iter().any(|(entry, saved)| match &saved.work {
-            Work::Approve(approved) | Work::Introduce(approved) | Work::Linked(approved) => {
-                entry.ended_ms.is_none() && approved.review.about.member.is_none()
+            Work::Approve(_) | Work::TakeBack(_) => true,
+            Work::Introduce(approved) | Work::Linked(approved) => {
+                due && entry.ended_ms.is_none() && approved.review.about.member.is_none()
             }
-            Work::TakeBack(_) => true,
             _ => false,
         });
+        if needs_list {
+            self.serial.lock().await.asks_for_list(revision);
+        }
         let adds = if needs_list {
             match self.client() {
                 Ok(client) => client.list(&enrolled.bearer).await.result.ok(),
@@ -130,7 +148,7 @@ impl Hub {
             self.current(&enrolled.binding)?;
             live.select(&enrolled.binding);
             live.observe_list(adds.clone());
-            live.remote_checked = Some(tokio::time::Instant::now());
+            live.listed = Some(revision);
         }
         let mut failed = needs_list && adds.is_none();
         for (entry, _) in journal {

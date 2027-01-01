@@ -37,6 +37,17 @@ pub enum AccountFeature {
 }
 
 impl AccountFeature {
+    /// Whether the `CK-Account-Features` header of a reply names this workflow.
+    pub(crate) fn named_in(self, headers: &reqwest::header::HeaderMap) -> bool {
+        headers.get_all("ck-account-features").iter().any(|value| {
+            value.to_str().ok().is_some_and(|tokens| {
+                tokens
+                    .split(',')
+                    .any(|token| token.trim_matches([' ', '\t']) == self.token())
+            })
+        })
+    }
+
     fn token(self) -> &'static str {
         match self {
             Self::RemovalsOther => "removals-other",
@@ -173,15 +184,7 @@ impl RemovalClient {
         self.send(
             Route::Record,
             self.device_request(Route::Record, bearer),
-            |headers, _| {
-                Ok(headers.get_all("ck-account-features").iter().any(|value| {
-                    value.to_str().ok().is_some_and(|tokens| {
-                        tokens
-                            .split(',')
-                            .any(|token| token.trim_matches([' ', '\t']) == feature.token())
-                    })
-                }))
-            },
+            |headers, _| Ok(feature.named_in(headers)),
         )
         .await
     }

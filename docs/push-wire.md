@@ -4469,7 +4469,12 @@ approves at the account service, pairs with the new computer and introduces it t
 computers that the question named. A program shows the pages and asks for the steps. It
 keeps nothing: it can be closed at any moment, and `computer_add_read` tells it later where
 everything stands. The capability `computer-add/v1` in `capabilities.provides` says that
-these operations are there, and `offered` whether the account may use them.
+these operations are there, and `offered` whether the account may use them. With
+`computer-add-quiet-watch/v1` (from version 0.1.21 on) a program can hold
+`computer_add_watch` for as long as it runs: this computer then takes `offered` and the
+news of other devices' additions from its connection to the account service. An older
+version asks the service every 15 seconds for as long as somebody watches, so there hold
+the watch only while a page shows it.
 
 The new computer's own page doesn't come from here. `ck account login --pair --json --new`
 shows the code there and `ck account devices accept --json` is its "Continue".
