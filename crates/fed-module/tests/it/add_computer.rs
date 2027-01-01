@@ -1073,6 +1073,21 @@ async fn a_computer_that_left_is_added_again_and_connects() {
     rig.questions(1, 0, 1);
 }
 
+/// What `key` last answered to the newest introduction that the store's computer made.
+fn introduction_answer(store: &Path, key: &str) -> Option<String> {
+    rusqlite::Connection::open_with_flags(store, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .ok()?
+        .query_row(
+            "SELECT CASE WHEN left_key = ?1 THEN left_state || ' ' || left_reason
+                         ELSE right_state || ' ' || right_reason END
+             FROM introductions_made WHERE ?1 IN (left_key, right_key)
+             ORDER BY created_ms DESC LIMIT 1",
+            [key],
+            |row| row.get(0),
+        )
+        .ok()?
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires CALLOSUM_OPERATOR_TEST_DAEMON built with subc-core/test-support"]
 async fn a_computer_that_was_off_connects_with_one_that_came_back() {
@@ -1085,7 +1100,7 @@ async fn a_computer_that_was_off_connects_with_one_that_came_back() {
     })
     .await;
     let second = leave_and_readd(&mut rig, &first, false).await;
-    let (n, s2) = (second.fingerprint(), rig.server.fingerprint());
+    let n = second.fingerprint();
     poll(
         "N reconnects to S1 before S2 starts again",
         async || rig.s1.rpc(DEVICES, json!({})).await,
@@ -1096,18 +1111,12 @@ async fn a_computer_that_was_off_connects_with_one_that_came_back() {
     // See S2's answer to the new introduction before it can read the new list.
     let release = rig.service.hold_next_registry(&server_key);
     rig.s2 = rig.s2.restart(&rig.subc).await;
-    poll(
+    let introduced = rig.s1.daemon.rig.join("data/cortexkit/callosum/store.db");
+    // N and S2 connect at once through S2's old pairing, so no link is missing and only
+    // S1's store shows the answer.
+    until(
         "S2 tells S1 it is waiting for its account list before deciding",
-        async || rig.s1.rpc(DEVICES, json!({})).await,
-        |view| {
-            entries(view, "missing_links").any(|link| {
-                link["state"] == "waiting"
-                    && link["waiting_for"] == "account"
-                    && link["on"] == s2
-                    && ((link["left"] == n && link["right"] == s2)
-                        || (link["left"] == s2 && link["right"] == n))
-            })
-        },
+        || introduction_answer(&introduced, &server_key).as_deref() == Some("waiting account"),
     )
     .await;
     let devices = rig.s2.rpc(DEVICES, json!({})).await;
