@@ -94,6 +94,7 @@ fn refusal(code: Option<&str>, detail: Value) -> LocalManagementCallError {
 struct Holds {
     absent: AtomicBool,
     target_unsupported: AtomicBool,
+    checks_membership: AtomicBool,
     scripts: StdMutex<VecDeque<Script>>,
     next_error: StdMutex<Option<ProviderError>>,
     calls: StdMutex<Vec<(String, String)>>,
@@ -201,6 +202,10 @@ impl MoveHolds for Holds {
 
 #[async_trait::async_trait]
 impl PinnedHolds for Arc<Holds> {
+    fn checks_membership(&self) -> bool {
+        self.checks_membership.load(Ordering::SeqCst)
+    }
+
     async fn call(&self, request: HubRequest<'_>) -> Result<HubReply, ProviderError> {
         let reply = MoveHolds::call(self.as_ref(), request.encode()?).await;
         if let Some(error) = self.next_error.lock().unwrap().take() {
@@ -1081,6 +1086,48 @@ async fn targeted_selections_revalidate_the_plan_in_refusal_order() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn only_a_move_of_the_main_computer_asks_for_a_member_of_the_shared_list() {
+    let asked = |rig: &Rig| {
+        let calls = rig.holds.recorded.lock().unwrap();
+        calls.last().unwrap()["params"]
+            .get("target_must_be_member")
+            .cloned()
+    };
+    let not_joined = || Err(refusal(Some("target_not_joined"), Value::Null));
+
+    let rig = Rig::new("member-of-shared-list");
+    rig.choose(Some(&rig.own()));
+    rig.holds.script(not_joined);
+    rig.yes_targeted(rig.to_peer()).await;
+    assert_eq!(asked(&rig), None, "an older Agents and Projects");
+
+    rig.holds.checks_membership.store(true, Ordering::SeqCst);
+    rig.holds.script(not_joined);
+    let refused = rig.yes_targeted(rig.to_peer()).await;
+    assert_eq!(asked(&rig), Some(json!(true)));
+    let HandlerOutcome::Error { code, message } = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(code, "target_not_joined");
+    assert_eq!(
+        message,
+        "Studio hasn't joined your shared list yet. Run ck hub join there first."
+    );
+    assert_eq!(rig.choice().unwrap().fingerprint, Some(rig.own()));
+    assert!(!rig.holds.methods().contains(&"hub.cancel_move".to_owned()));
+
+    // `ck hub join` names a computer that isn't a member here by its nature.
+    rig.holds.script(not_joined);
+    rig.set(
+        json!({"fingerprint": rig.peer.fingerprint()}),
+        true,
+        |_| async { Ok(()) },
+    )
+    .await;
+    assert_eq!(asked(&rig), None, "a join");
 }
 
 #[tokio::test]

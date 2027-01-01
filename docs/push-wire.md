@@ -6380,6 +6380,13 @@ announced a contradictory ID, the value is `null`. Only Agents and Projects
 decides whether the target belongs to the same fleet, from verified active
 membership. An explicit `null` is cross-fleet.
 
+If Agents and Projects provides `hub-admit-member/v1`, a `hub_move` also sends
+`"target_must_be_member": true`. It then refuses a target that hasn't joined the
+shared list, or whose ID is `null`, with `target_not_joined` and holds nothing.
+The member is absent, never `false`, for `hub_set`, while this computer is
+detached and while no main computer is chosen: there, such a target is the
+beginning of a join.
+
 The provider admits a move with `{"result":{"admitted":true,"hold_until_ms":<integer>}}`
 or `{"result":{"admitted":true,"persistent":true}}`, never both. A timed hold
 must still be live at the write; it is not accepted for an unbound target or
@@ -6432,6 +6439,7 @@ It never repeats the change by itself.
 | `hub_choice_changed` | the choice or role revision changed; or on rejoin the target's current session or announcement is missing, unsuitable or changed. `detail.fingerprint`, if present, is the effective main computer, so it names this computer while detached |
 | `join_archived_agents_present` | Agents and Projects refused a cross-fleet admission because Fonsos are archived on this computer. The message names up to five when available and asks for them to be restored here; without names it says "Restore the archived Fonsos on this computer before joining another group." There is no `detail`. |
 | `join_agent_archived_in_fleet` | Agents and Projects refused a cross-fleet admission because Fonsos of this computer are archived in the group being joined. The message names up to five when available and asks for them to be restored there first; there is no `detail`. |
+| `target_not_joined` | `hub_move` named a computer whose Agents and Projects isn't in the shared list yet: "<name> hasn't joined your shared list yet. Run ck hub join there first." There is no `detail`. |
 | `agent_move_open` | a Fonso is moving; wait until it has arrived |
 | `backfill_incomplete` | this computer hasn't received everything from the present hub yet |
 | `hub_move_held` | Agents and Projects holds another change; its refusal can carry `detail.hold_until_ms`, also for `clear`. A `clear` that can't settle an earlier key or notification, would leave a binding unresolved, or gets a persistent admission is refused locally without detail |

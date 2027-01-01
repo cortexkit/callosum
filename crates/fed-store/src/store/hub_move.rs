@@ -170,6 +170,13 @@ impl HubMovePlan {
             && matches!(self.role.choice, EffectiveHubChoice::Detached(_))
     }
 
+    /// Whether the computers that this one shares a main computer with have chosen one.
+    /// While it has left them, or without a choice, naming another computer is a join.
+    pub fn has_shared_main(&self) -> bool {
+        matches!(self.role.choice, EffectiveHubChoice::Shared(Some(_)))
+            && self.role.fingerprint().is_some()
+    }
+
     pub fn target_is_eligible(&self) -> bool {
         self.target.eligible
     }
