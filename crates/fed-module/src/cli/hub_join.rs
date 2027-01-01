@@ -125,7 +125,11 @@ pub(super) async fn settle(
             };
             match main {
                 Some(Main::This) => {
-                    return writeln!(output, "{name} joined. This computer is the main computer.");
+                    // The other one can still be asking its person what comes along.
+                    return writeln!(
+                        output,
+                        "{name} uses this computer as its main computer now. If {name} asks what comes along, answer there."
+                    );
                 }
                 Some(Main::Other) => {
                     return writeln!(output, "{name} is the main computer now.");
