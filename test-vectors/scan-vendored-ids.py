@@ -258,6 +258,22 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
+        f"test-vectors/computer-update-v1-pretag/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated computer-update-v1-pretag samples)",
+            "source_path": (
+                "crates/fed-runtime/src/computer_update_tests.rs"
+                if name == "cases.json"
+                else f"test-vectors/computer-update-v1-pretag/{name}"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "aab561bd37376eaee1ceefcfd71216339c5c4e1fa5c3e87f1a1394b98f489bd3",
+            "SHA256SUMS": "1078d766163dbb3cf2e6e86caa192e4498e4b6d1357e36dad079be41daa71c9e",
+            "cases.json": "ca147b79d8bcf4c6024e617edab7aaed6bfce173806b3d18ecd9ddb2f017ab29",
+        }.items()
+    },
+    **{
         f"test-vectors/computer-read-v1/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (production-generated computer-read-v1 samples)",

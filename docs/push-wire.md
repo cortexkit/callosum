@@ -2861,6 +2861,43 @@ If an operation is missing in the computer's catalog, look at the words in `prov
 entry `callosum` (fed-wire §7.1). With `computer-read/v1`, somebody switched the operation
 off there for this device. Without the word, Connected Devices there is older than 0.1.22.
 
+#### Starting an update on this computer
+
+A release-proven paired phone or paired Alfonso app uses its own connection to the computer
+that is to update. These three `mutate` operations are offered by declaration. A paired
+computer or a direct caller cannot use them; to start there, use `ck upgrade` on that computer.
+
+- `callosum.computer_update_accept {plan_digest, approval: {statement, signature}}` calls
+  `updates.accept` and returns `{accepted: true, plan_digest, good_until_ms}`. The CortexKit
+  service checks the signed statement and keeps the approval. Repeating the same statement
+  returns the same answer.
+- `callosum.computer_update_start {plan_digest}` calls `updates.start` and returns
+  `{run_id, plan_digest}` when the update writes its first run record. Allow 60 seconds for
+  the service to answer. Repeating the call for the same approved start returns the same run;
+  use a new call if the answer was lost.
+- `callosum.computer_update_withdraw {plan_digest}` calls `updates.withdraw` and returns
+  `{withdrawn: true}`, even if no approval was kept. It does not stop a run.
+
+`plan_digest` is 64 lowercase hex characters. `statement` and `signature` are nonempty
+unpadded base64url strings, at most 32 KiB and 512 bytes as encoded, respectively. Unknown
+params, including `device` and `pairing_id`, are refused. Connected Devices takes the device
+fingerprint from the connection and reads its current pairing before each call. It supplies the
+pairing id to `updates.accept` and `updates.start`; `updates.withdraw` takes only the device
+and plan. Only the service interprets and verifies the statement.
+
+| Code | Meaning |
+| --- | --- |
+| `not_ready` | There is no current pairing, or the service there doesn't answer at the moment. |
+| `service_too_old` | CortexKit there doesn't know this operation. Update it on that computer once. |
+| `bad_request` | The params don't have the form above. |
+| `not_authorized` | The caller may not ask. |
+
+Replies omit the service's `op`. Its refusals keep their `code`, `message` and optional
+`detail`, such as `detail.run_id` for `update_running`. An operation can be switched off on
+the computer for each device. Access is checked on every call, so switching off start still
+refuses it after a successful accept. If the `callosum` catalog entry has `computer-update/v1`
+in `provides` but an operation is missing, it was switched off for this device.
+
 #### A phone's own proof of the genuine app: `callosum.own_proof_read`
 
 `callosum.own_proof_read {}` is a query that every paired phone may call, also
@@ -5353,6 +5390,9 @@ it.
 | `callosum.computer_read` | Direct caller or eligible paired app on a Callosum route; no presence check | By declaration only: release-proven phone or paired Alfonso |
 | `callosum.computer_watch` | Direct caller or eligible paired app on a Callosum route; no presence check | By declaration only: release-proven phone or paired Alfonso |
 | `callosum.computer_notes` | Direct caller or eligible paired app on a Callosum route; no presence check | By declaration only: release-proven phone or paired Alfonso |
+| `callosum.computer_update_accept` | Eligible paired phone or app on a Callosum route; service verifies the approval | By declaration only: release-proven phone or paired Alfonso |
+| `callosum.computer_update_start` | Eligible paired phone or app on a Callosum route; service checks the kept approval | By declaration only: release-proven phone or paired Alfonso |
+| `callosum.computer_update_withdraw` | Eligible paired phone or app on a Callosum route; no presence check | By declaration only: release-proven phone or paired Alfonso |
 | `callosum.pairing_qr_open` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_watch` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_confirm` | Direct caller (`ck` terminal app) | Never federated |
