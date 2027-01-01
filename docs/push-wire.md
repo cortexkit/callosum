@@ -4316,7 +4316,10 @@ exchange and the person pressed Continue, Connected Devices asks the account
 service to authorize the app. It asks nobody and replies with
 `{companion_authorization, expires_at_ms}`; the expiry is a decimal string in
 Unix milliseconds. The app uses that short-lived authorization to enroll in
-place of the account token. Connected Devices never saves or logs it. The
+place of the account token. It is good only for the account that this computer
+is in: read that from `callosum.account_read` before the call and again before
+enrolling, and start over if it changed. Connected Devices never saves or logs
+the authorization. The
 refusals `not_added_by_code` and `companion_not_allowed` mean to sign in to
 Alfonso as usual. `not_accepted` means to finish adding this computer by
 pressing Continue. Other account-service refusals use `fed_companion_refused`
