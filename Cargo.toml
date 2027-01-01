@@ -33,7 +33,7 @@ subc-client-rs = "=0.52.53"
 # release would break `--locked` gates here until the lock is refreshed. Move
 # with `cargo update -p <crate>` when a release is wanted.
 cortexkit-approval-statement = "=0.1.0"
-cortexkit-store = "0.5.15"
+cortexkit-store = "0.5.19"
 cortexkit-store-types = "0.2"
 cortexkit-lease = "0.1.16"
 # Verifies CortexKit's signed list of signing keys. It holds no key of its own.
