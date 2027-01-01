@@ -1219,6 +1219,11 @@ impl Service {
             response
                 .headers_mut()
                 .insert("sec-websocket-protocol", "rdv-v1".parse().unwrap());
+            if self.account().adds.offered() {
+                response
+                    .headers_mut()
+                    .insert("ck-account-features", "add-computer".parse().unwrap());
+            }
             Ok(response)
         })
         .await;

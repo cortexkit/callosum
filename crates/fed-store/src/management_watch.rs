@@ -21,6 +21,7 @@ impl Default for LocalApprovalChanges {
 #[derive(Default)]
 pub struct Signals {
     candidates: watch::Sender<u64>,
+    pub account_adds: fed_base::account_adds::AccountAdds,
     pub account_online: fed_base::account_online::AccountOnline,
     automatic_shares: watch::Sender<Vec<crate::sharing::AutomaticShareDisplay>>,
     pub approvals: watch::Sender<u64>,

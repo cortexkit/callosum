@@ -482,6 +482,7 @@ fn provider_requests_encode_the_key_and_explicit_targets() {
             HubRequest::AdmitMove {
                 request_key: KEY,
                 target_machine_id: Some(KEY),
+                target_must_be_member: false,
             },
             "hub.admit_move",
             json!({"request_key": KEY, "target_machine_id": KEY}),
@@ -490,9 +491,19 @@ fn provider_requests_encode_the_key_and_explicit_targets() {
             HubRequest::AdmitMove {
                 request_key: KEY,
                 target_machine_id: None,
+                target_must_be_member: false,
             },
             "hub.admit_move",
             json!({"request_key": KEY, "target_machine_id": null}),
+        ),
+        (
+            HubRequest::AdmitMove {
+                request_key: KEY,
+                target_machine_id: Some(KEY),
+                target_must_be_member: true,
+            },
+            "hub.admit_move",
+            json!({"request_key": KEY, "target_machine_id": KEY, "target_must_be_member": true}),
         ),
         (
             HubRequest::CancelMove {
@@ -560,6 +571,7 @@ fn provider_requests_encode_the_key_and_explicit_targets() {
         HubRequest::AdmitMove {
             request_key: KEY,
             target_machine_id: Some(HUB),
+            target_must_be_member: false,
         },
         HubRequest::MoveCommitted {
             request_key: KEY,
@@ -705,6 +717,7 @@ async fn provider_pins_the_original_registration_and_keeps_whole_call_proof() {
     let admit = || HubRequest::AdmitMove {
         request_key: KEY,
         target_machine_id: None,
+        target_must_be_member: false,
     };
     assert_eq!(
         bus.call(&dispatch, admit()).await,

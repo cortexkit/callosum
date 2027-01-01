@@ -646,10 +646,11 @@ async fn approval(context: &Arc<Context>, value: Value) -> Result<Value, JoinErr
         .devices
         .iter()
         .filter(|row| row.class == ApprovalDeviceClass::Computer)
-        .map(|row| json!({"name": row.name, "connected": false}))
+        .map(|row| works_with_row(&row.name, row.key, false))
         .collect();
     let account = material.account.clone();
     let by = rows.approver_name.clone();
+    let by_fingerprint = rows.approver.fingerprint();
     let delay = rows.effective_after_ms;
     let saved = blocking(LocalStore, "save the add-computer approval", move || {
         if tokio::time::Instant::now() >= deadline {
@@ -670,12 +671,18 @@ async fn approval(context: &Arc<Context>, value: Value) -> Result<Value, JoinErr
             "m4": BASE64.encode(receipt.stored()),
             "account": account,
             "by": by,
+            "by_fingerprint": by_fingerprint,
             "works_with": works_with,
             "waits_until_ms": rows.first().filter(|_| delay != 0).map(|row| row.effective_ms),
         })),
         Ok(None) => expiry_receipt(receipt),
         _ => rejected(receipt, NotStoredReason::Storage),
     }
+}
+
+/// Two computers can have the same name, so the fingerprint goes along.
+fn works_with_row(name: &str, device: PublicKey, connected: bool) -> Value {
+    json!({"name": name, "fingerprint": device.fingerprint(), "connected": connected})
 }
 
 async fn account_allowed(
@@ -918,7 +925,7 @@ pub(super) async fn status(context: &Arc<Context>, mut plain: Value) -> Result<V
                         .new_computer_connection
                         .as_ref()
                         .is_some_and(|connected| connected(row.device));
-                json!({"name": row.name, "connected": connected})
+                works_with_row(&row.name, row.device, connected)
             })
             .collect::<Vec<_>>());
     }

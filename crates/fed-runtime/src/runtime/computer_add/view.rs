@@ -2,19 +2,45 @@ use super::*;
 
 const HOUR: u64 = 3_600_000;
 
-fn poll_interval(live: &Live, journal: &[(ComputerAddJournal, Saved)]) -> Duration {
-    if recover::followup(journal) != recover::Followup::Idle
-        || live.remote.values().any(|seen| {
-            matches!(
-                seen.add.state,
-                cloud::AddState::Waiting | cloud::AddState::Ready
-            )
-        })
-    {
+/// When the newest addition that isn't finished began.
+fn open_since(live: &Live, journal: &[(ComputerAddJournal, Saved)]) -> Option<u64> {
+    journal
+        .iter()
+        .filter(|entry| recover::followup(std::slice::from_ref(entry)) != recover::Followup::Idle)
+        .map(|(entry, _)| entry.opened_ms)
+        .chain(
+            live.remote
+                .values()
+                .filter(|seen| {
+                    matches!(
+                        seen.add.state,
+                        cloud::AddState::Waiting | cloud::AddState::Ready
+                    )
+                })
+                .map(|seen| seen.add.approved_at_ms),
+        )
+        .max()
+}
+
+fn young(since: u64) -> bool {
+    now_ms().saturating_sub(since) < YOUNG.as_millis() as u64
+}
+
+/// How often a page looks at this computer's own state.
+fn page_interval(live: &Live, journal: &[(ComputerAddJournal, Saved)]) -> Duration {
+    if open_since(live, journal).is_some_and(young) {
         POLL
     } else {
         SLOW_POLL
     }
+}
+
+/// How often the account service is asked for its list although it said nothing new.
+pub(super) fn list_rhythm(
+    live: &Live,
+    journal: &[(ComputerAddJournal, Saved)],
+) -> Option<Duration> {
+    open_since(live, journal).map(|since| if young(since) { SLOW_POLL } else { RARE_POLL })
 }
 
 pub(super) struct Seen {
@@ -35,6 +61,23 @@ impl Seen {
 }
 
 impl Live {
+    pub fn list_due(&self, revision: u64, rhythm: Option<Duration>) -> bool {
+        let waited = |for_| {
+            self.remote_checked
+                .is_none_or(|last| last.elapsed() >= for_)
+        };
+        if self.listed == Some(revision) {
+            rhythm.is_some_and(waited)
+        } else {
+            self.asked != Some(revision) || waited(SLOW_POLL)
+        }
+    }
+
+    pub fn asks_for_list(&mut self, revision: u64) {
+        self.asked = Some(revision);
+        self.remote_checked = Some(tokio::time::Instant::now());
+    }
+
     pub fn observe_list(&mut self, adds: Vec<cloud::AddView>) {
         self.remote.retain(|request, seen| {
             (seen.ended.is_some() && seen.add.state != cloud::AddState::Joined)
@@ -275,15 +318,17 @@ impl Hub {
             }
             Err(error) => return Err(error),
         };
+        let adds = self.store().management_signals.account_adds.read();
+        let offered = adds.offered_to(&enrolled.account.id);
         // A slow approval or take-back must not delay the local snapshot.
-        if refresh && self.work.try_lock().is_ok() {
-            self.refresh_view(&enrolled).await?;
+        if offered && refresh && self.work.try_lock().is_ok() {
+            self.refresh_view(&enrolled, adds.revision()).await?;
         }
         let mut live = self.serial.lock().await;
         self.current(&enrolled.binding)?;
         live.select(&enrolled.binding);
         let mut journal = self.journal(&enrolled)?;
-        let interval = poll_interval(&live, &journal);
+        let interval = page_interval(&live, &journal);
         let mut rows = Vec::new();
         let now = now_ms();
         for (request, seen) in &live.remote {
@@ -345,55 +390,31 @@ impl Hub {
         }
         rows.sort_unstable_by(|(a, x), (b, y)| b.cmp(a).then_with(|| y.request.cmp(&x.request)));
         Ok((
-            json!({"offered": live.offered, "adds": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>()}),
+            json!({"offered": offered, "adds": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>()}),
             interval,
         ))
     }
 
-    async fn refresh_view(&self, enrolled: &Enrolled) -> Result<()> {
+    async fn refresh_view(&self, enrolled: &Enrolled, revision: u64) -> Result<()> {
         let Ok(_refreshing) = self.refreshing.try_lock() else {
             return Ok(());
         };
-        let (feature, list, offered) = {
+        {
             let mut live = self.serial.lock().await;
             self.current(&enrolled.binding)?;
             live.select(&enrolled.binding);
-            let interval = poll_interval(&live, &self.journal(enrolled)?);
-            let feature = live
-                .feature_checked
-                .is_none_or(|last| last.elapsed() >= SLOW_POLL);
-            let list = live
-                .remote_checked
-                .is_none_or(|last| last.elapsed() >= interval);
-            (feature, list, live.offered)
-        };
-        let checked = if feature {
-            let result = self.offered(enrolled).await;
-            self.current(&enrolled.binding)?;
-            result.ok()
-        } else {
-            None
-        };
-        let adds = if checked.unwrap_or(offered) && list {
-            self.client()?.list(&enrolled.bearer).await.result.ok()
-        } else {
-            None
+            if !live.list_due(revision, list_rhythm(&live, &self.journal(enrolled)?)) {
+                return Ok(());
+            }
+            live.asks_for_list(revision);
+        }
+        let Ok(adds) = self.client()?.list(&enrolled.bearer).await.result else {
+            return Ok(());
         };
         let mut live = self.serial.lock().await;
         self.current(&enrolled.binding)?;
-        let now = tokio::time::Instant::now();
-        if feature {
-            live.feature_checked = Some(now);
-        }
-        if let Some(offered) = checked {
-            live.offered = offered;
-        }
-        if list && live.offered {
-            live.remote_checked = Some(now);
-        }
-        if let Some(adds) = adds {
-            live.observe_list(adds);
-        }
+        live.listed = Some(revision);
+        live.observe_list(adds);
         Ok(())
     }
 

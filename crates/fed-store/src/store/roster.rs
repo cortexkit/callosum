@@ -556,7 +556,11 @@ impl FedStore {
                     paired_by_person: device.entry.provenance
                         == Provenance::Local(LocalTrust::Verified)
                         && device.ceremony_counter > 0
-                        && introduced_by.is_none(),
+                        // With an approval by code or from a phone, a person confirmed
+                        // this computer on one of their own devices.
+                        && introduced_by
+                            .as_ref()
+                            .is_none_or(|by| by.kind != super::IntroducerKind::Computer),
                     introduced_by,
                     same_account,
                     // A computer outside the account didn't see this one's removal.
@@ -573,7 +577,10 @@ impl FedStore {
                     includes(&computer.machine_id) && !paired_ids.contains(&computer.machine_id)
                 });
             }
-            let own_enrollment_id = account_for.filter(|_| bound).and_then(|own| {
+            // While this computer stands outside the shared permissions, its work isn't
+            // confirmed for the account that it's in now.
+            let inside = super::shared_permissions::is_outside(&tx).is_ok_and(|outside| !outside);
+            let own_enrollment_id = account_for.filter(|_| bound && inside).and_then(|own| {
                 pairing::own_enrollment_on_bound_list(&tx, own)
                     .ok()
                     .flatten()

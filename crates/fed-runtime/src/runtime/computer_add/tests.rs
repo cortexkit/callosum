@@ -429,6 +429,11 @@ impl Rig {
     }
 
     fn hub(&self) -> Arc<Hub> {
+        self.fixture
+            .store
+            .management_signals
+            .account_adds
+            .connected(ACCOUNT, true);
         Hub::start(
             self.runtime.clone(),
             self.secrets.clone(),
@@ -1356,8 +1361,10 @@ async fn read_returns_while_the_account_is_not_answering_take_back() {
     hub.stop.cancel();
 }
 
+/// Alfonso holds the watch all day, so what it shows must not cost the account service
+/// a question every few seconds.
 #[tokio::test]
-async fn service_view_polls_slowly_until_it_sees_an_open_addition() {
+async fn the_list_is_asked_for_news_and_regularly_only_while_an_addition_is_open() {
     async fn advance(by: Duration) {
         tokio::time::pause();
         tokio::time::advance(by).await;
@@ -1366,17 +1373,49 @@ async fn service_view_polls_slowly_until_it_sees_an_open_addition() {
 
     let rig = Rig::start(false).await;
     let hub = rig.hub();
-    assert_eq!(test_result(hub.read().await)["adds"], json!([]));
-    assert_eq!(rig.script.lock().unwrap().list_calls, 1);
+    let calls = || rig.script.lock().unwrap().list_calls;
+    let page = async || test_result(hub.read().await);
+    assert_eq!(page().await, json!({"offered": true, "adds": []}));
+    assert_eq!(calls(), 1);
+    advance(24 * RARE_POLL).await;
+    assert_eq!(page().await["adds"], json!([]));
+    assert_eq!(calls(), 1);
+
+    let news = &rig.fixture.store.management_signals.account_adds;
     rig.offer_from_another_device();
+    news.changed();
+    assert_eq!(page().await["adds"][0]["step"], "added");
+    assert_eq!(calls(), 2);
     advance(POLL).await;
-    assert_eq!(test_result(hub.read().await)["adds"], json!([]));
-    assert_eq!(rig.script.lock().unwrap().list_calls, 1);
+    page().await;
+    assert_eq!(calls(), 2);
     advance(SLOW_POLL).await;
-    assert_eq!(test_result(hub.read().await)["adds"][0]["step"], "added");
-    assert_eq!(rig.script.lock().unwrap().list_calls, 2);
-    advance(POLL).await;
-    assert_eq!(test_result(hub.read().await)["adds"][0]["step"], "added");
-    assert_eq!(rig.script.lock().unwrap().list_calls, 3);
+    page().await;
+    assert_eq!(calls(), 3);
+
+    // An addition stays open for days if its computer is never switched on again. Then the
+    // list is asked for only rarely.
+    let old = (now_ms() - 2 * YOUNG.as_millis() as u64).to_string();
+    {
+        let mut script = rig.script.lock().unwrap();
+        let approved = script.approved.as_mut().unwrap();
+        approved["approved_at_ms"] = json!(old);
+        approved["works_at_ms"] = json!(old);
+    }
+    advance(SLOW_POLL).await;
+    page().await;
+    assert_eq!(calls(), 4);
+    advance(SLOW_POLL).await;
+    page().await;
+    assert_eq!(calls(), 4);
+    advance(RARE_POLL).await;
+    page().await;
+    assert_eq!(calls(), 5);
+
+    news.connected(ACCOUNT, false);
+    assert_eq!(page().await["offered"], false);
+    news.connected("01JZXH6E7V5F4T0Q9N8M7K6J5H", true);
+    assert_eq!(page().await["offered"], false);
+    assert_eq!(calls(), 5);
     hub.stop.cancel();
 }

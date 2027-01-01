@@ -40,6 +40,8 @@ pub const READ: &str = "callosum.computer_add_read";
 pub const WATCH: &str = "callosum.computer_add_watch";
 pub const TAKE_BACK: &str = "callosum.computer_add_take_back";
 pub const CAPABILITY: &str = "computer-add/v1";
+/// A watch can stay open all day: it doesn't make this computer ask the account service.
+pub const QUIET_WATCH: &str = "computer-add-quiet-watch/v1";
 pub const OPERATIONS: [&str; 6] = [OPEN, CONFIRM, DECLINE, READ, WATCH, TAKE_BACK];
 
 pub fn app_only() -> HandlerOutcome {
@@ -50,6 +52,11 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(40);
 const RECEIPT_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(2);
 const SLOW_POLL: Duration = Duration::from_secs(15);
+/// The account service tells of an addition, its cancellation and a computer that joins. The
+/// list is asked on top of that, often only while an addition is young: twice the ten minutes
+/// that a computer on another network waits.
+const YOUNG: Duration = Duration::from_secs(20 * 60);
+const RARE_POLL: Duration = Duration::from_secs(10 * 60);
 
 #[cfg(test)]
 pub(crate) use tests::question_samples;
@@ -77,9 +84,10 @@ struct Live {
     checked: Option<(String, cloud::CheckedChallenge)>,
     codes: HashMap<[u8; 32], String>,
     remote: HashMap<String, view::Seen>,
-    offered: bool,
-    feature_checked: Option<tokio::time::Instant>,
     remote_checked: Option<tokio::time::Instant>,
+    /// The revisions of `AccountAdds` for which the list was asked, and was received.
+    asked: Option<u64>,
+    listed: Option<u64>,
 }
 
 struct Pending {
@@ -385,8 +393,6 @@ impl Hub {
         } else {
             None
         };
-        live.offered = true;
-        live.feature_checked = Some(tokio::time::Instant::now());
         drop(live);
         if let Some((mut entry, mut saved)) = retired {
             let _ = tokio::time::timeout_at(deadline, async {

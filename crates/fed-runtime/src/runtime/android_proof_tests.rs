@@ -882,8 +882,26 @@ async fn own_proof_read_vectors_match_production() {
         .roster_set_attestation(computer.key(), Some(&iphone))
         .unwrap();
     read("iphone").await;
+    computer.close().await;
+
+    // Added on another computer, and nobody here has allowed the vault yet. This is a second
+    // computer, because the first one takes no more new connections for a while.
+    let computer = Computer::with(DeviceClass::Phone).await;
+    computer
+        .store()
+        .roster_set_attestation(computer.key(), Some(&iphone))
+        .unwrap();
+    rusqlite::Connection::open(computer.store().data_dir().join("store.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO remote_pair_grants SELECT peer_pubkey_hex, ceremony_counter, ?2, 1
+             FROM roster WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![computer.key().to_hex(), "ab".repeat(32)],
+        )
+        .unwrap();
+    read_in(computer.signed().await, "iphone_vault_held").await;
     check_vector(
-        "android-proof-v1.1",
+        "android-proof-v1.2",
         "own-proof-read.json",
         &json!({ "cases": cases }),
     );

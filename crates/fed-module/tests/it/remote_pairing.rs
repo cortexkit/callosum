@@ -174,12 +174,19 @@ pub(super) async fn start_computer_configured(
         "expose_profiles":{"mobile":{"expose":[{"module":"claustrum","operation":phone_vault}]}},"remote_pairing":{"profiles":{"phone":"mobile"}},
         "rendezvous":{"account":true,"control_url":"wss://127.0.0.1:9","relay_base_url":"wss://127.0.0.1:9/relay","device_token_path":credential}});
     configure_profile(&mut settings);
+    // The account service's stand-in has no TLS.
+    let stand_in = settings["rendezvous"]["control_url"]
+        .as_str()
+        .is_some_and(|url| url.starts_with("ws://"));
     let fixture = rig_profile(settings);
     let script_path = rig.join("operator-script");
     std::fs::write(&script_path, script).unwrap();
     let operator_events = rig.join("operator-events");
     assert!(modules.get("callosum").is_none());
     modules["callosum"] = json!({"program":ckdev_callosum(),"test_fixture":fixture,"reserved":true,"reserved_prefixes":["fed:"]});
+    if stand_in {
+        modules["callosum"]["env"] = json!({"CALLOSUM_ALLOW_INSECURE_ENROLLMENT": "1"});
+    }
     // Both the approval key list and the terminal policy need the service's settings store.
     let daemon = start_installed_daemon(
         binary,

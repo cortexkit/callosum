@@ -638,9 +638,10 @@ impl RemotePairHub {
         let config = self.config().ok_or("fed_not_paired")?;
         let own = config.keypair.public();
         let store = self.store.clone();
-        let (rows, registry) = run_blocking("remote pairing batch selection", move || {
+        let (rows, names, registry) = run_blocking("remote pairing batch selection", move || {
             Ok::<_, cortexkit_store::StoreError>((
                 store.paired_devices_snapshot()?,
+                store.paired_device_name_rows()?,
                 store.remote_pair_devices(own)?,
             ))
         })
@@ -699,9 +700,16 @@ impl RemotePairHub {
                 )
             }
         };
-        let (targets, _) = self.batch_computers(&rows, |computer| {
+        let (mut targets, _) = self.batch_computers(&rows, |computer| {
             computer != key && only.is_none_or(|only| computer == only)
         });
+        // A rename in the account doesn't renew the session, which keeps the old name.
+        for target in &mut targets {
+            let row = names.iter().find(|row| row.key == target.key);
+            if let Some(name) = row.and_then(|row| row.name.clone()) {
+                target.name = name;
+            }
+        }
         let class_label = match class {
             wire::Class::Phone => b::Class::Phone,
             wire::Class::App => b::Class::App,

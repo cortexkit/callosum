@@ -60,9 +60,10 @@ async fn remote_pair_batch_prompt_adds_keys_only_to_names_used_twice() {
     let rig = Rig::new();
     let d = d_peer(&rig, &rig.device, true).await;
     let mut targets = Vec::new();
-    for name in ["Laptop", "laptop", "Studio"] {
+    for name in ["Laptop", "laptop", "old-name.example"] {
         targets.push(t_peer(&rig, &DeviceKeypair::generate().unwrap(), name).await);
     }
+    rename(&rig, &targets[2], "Studio");
     let summary = rig
         .hub
         .select_batch(&params(&d), None, None)
@@ -78,6 +79,7 @@ async fn remote_pair_batch_prompt_adds_keys_only_to_names_used_twice() {
         );
         assert!(summary.contains(&entry), "{summary}");
     }
+    assert!(summary.contains("\"Studio\""), "{summary}");
     assert!(!summary.contains("\"Studio\" ("), "{summary}");
 }
 
@@ -272,6 +274,22 @@ async fn t_peer(rig: &Rig, key: &DeviceKeypair, name: &str) -> Link {
     let link = rig.control_for(key, generation, name, None).await;
     assert!(rig.hub.register(link.control.clone()));
     link
+}
+
+fn rename(rig: &Rig, t: &Link, name: &str) {
+    rig.fixture
+        .store
+        .edit_device_configuration(|config| {
+            config.devices.push(crate::store::PairedDevice {
+                public_key: t.control.key,
+                name: name.into(),
+                address: None,
+                bind_session: "renamed-session".into(),
+                permission_group: None,
+            });
+            Ok(())
+        })
+        .unwrap();
 }
 
 fn params(d: &Link) -> b::BatchOpenParams {
@@ -1809,7 +1827,9 @@ async fn remote_pair_single_prompt_fits_the_daemon_limit() {
                 rusqlite::params![device_name, d_key.to_hex()],
             )
             .unwrap();
-        let mut t = t_peer(&rig, &rig.confirmer, target_name).await;
+        // The computer was renamed while it was connected.
+        let mut t = t_peer(&rig, &rig.confirmer, "old-name.us-central1-a.example").await;
+        rename(&rig, &t, target_name);
         let id = rig
             .hub
             .open_confirmer(

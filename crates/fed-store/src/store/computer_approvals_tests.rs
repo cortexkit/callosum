@@ -266,6 +266,11 @@ fn new_computer_join_waits_for_its_own_enrollment() {
         rig.register(peer, "macos", r#"["fed-serve"]"#, REQUEST);
     };
     registry(1, None);
+    // It was in another account before and its person hasn't said yet whether its work
+    // belongs to the new one. That's another question than whom it connects with.
+    store
+        .set_enrollment_field("outside_shared_permissions", &serde_json::json!(true))
+        .unwrap();
     let mut pending = approval(&rig, 1, peer, 0x44);
     pending.source = ApprovalSource::ExchangeNew;
     pending.approver = peer;
@@ -315,6 +320,20 @@ fn new_computer_join_waits_for_its_own_enrollment() {
     evaluate(&rig, at);
     assert!(!rig.paired(peer));
     store.computer_approval_accept(next.id, || now).unwrap();
+    // Before it joins, it can still have the device list of its former account.
+    let belongs_to = |binding: &str| {
+        rig.sql(
+            "UPDATE computer_approvals SET account_binding = ?1 WHERE approval_id = ?2",
+            &[&binding, &hex::encode(next.id)],
+        )
+    };
+    belongs_to("the account that it joins");
+    evaluate(&rig, at);
+    assert_eq!(
+        state(&rig, 2),
+        ApprovalState::Waiting(ApprovalReason::Account)
+    );
+    belongs_to(&binding);
     evaluate(&rig, at - 1);
     assert!(!rig.paired(peer));
     evaluate(&rig, at);
@@ -1112,6 +1131,69 @@ fn companion_acceptance_matches_the_current_signed_enrollment() {
     assert_eq!(store.companion_acceptance(own).unwrap(), Some(true));
     current(LATER, 2);
     assert_eq!(store.companion_acceptance(own).unwrap(), None);
+}
+
+/// Agents and Projects lets a computer vouch for another one's key only if a person
+/// confirmed that one. Without it, a computer that was added by code can't read the
+/// shared list past the entries of a computer that is switched off.
+#[test]
+fn a_computer_added_by_code_or_from_a_phone_counts_as_confirmed_by_a_person() {
+    let (here, accepted, by_phone) = (key(0x61), key(0x62), key(0x63));
+    let (studio, introduced, phone) = (key(0x64), key(0x65), key(0x66));
+    let rig = Rig::new(&[]);
+    list(
+        &rig,
+        &[
+            (here, "macos", REQUEST),
+            (accepted, "macos", REQUEST),
+            (by_phone, "macos", REQUEST),
+            (introduced, "macos", REQUEST),
+            (studio, "macos", LATER),
+            (phone, "ios", LATER),
+        ],
+    );
+    let now = now_unix_ms();
+    save(&rig, &approval(&rig, 31, here, 0x61), now);
+
+    let mut exchange = approval(&rig, 32, accepted, 0x62);
+    exchange.source = ApprovalSource::ExchangeNew;
+    exchange.approver = accepted;
+    save(&rig, &exchange, now);
+    rig.store()
+        .computer_approval_accept(exchange.id, || now)
+        .unwrap();
+
+    let generation = paired_phone(&rig, phone);
+    save(&rig, &statement(&rig, 33, by_phone, phone, generation), now);
+    evaluate(&rig, now);
+
+    let received = ReceivedId {
+        introducer: studio,
+        generation: rig.pair_by_code(
+            studio,
+            &machine(0x64),
+            PairingAllows {
+                remote_pairing: true,
+                introductions: true,
+            },
+        ),
+        id: [0x34; 16],
+    };
+    rig.open(received, introduced, &machine(0x65));
+    assert_eq!(rig.commit(received).granted, Some(introduced));
+
+    let computers = rig.store().paired_computers(|_| true, None).unwrap().paired;
+    let confirmed = |peer: PublicKey| {
+        computers
+            .iter()
+            .find(|computer| computer.key == peer)
+            .unwrap_or_else(|| panic!("{} isn't paired", peer.fingerprint()))
+            .paired_by_person
+    };
+    for peer in [here, accepted, by_phone, studio] {
+        assert!(confirmed(peer), "{}", peer.fingerprint());
+    }
+    assert!(!confirmed(introduced));
 }
 
 #[test]

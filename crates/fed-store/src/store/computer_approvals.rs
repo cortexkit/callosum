@@ -673,7 +673,11 @@ fn checked_pins_tx(
         return Ok(Err(Waiting(Account)));
     }
     if pairing::selected_binding(tx)?.as_ref() != Some(&saved.account_binding) {
-        return Ok(Err(Refused(Changed)));
+        return Ok(Err(if saved.own_enrollment_id.is_some() {
+            Waiting(Account)
+        } else {
+            Refused(Changed)
+        }));
     }
     if let Some(state) = own_enrollment_state(tx, saved)? {
         return Ok(Err(state));
@@ -799,15 +803,13 @@ fn decide_tx<H>(
     if saved.row.expires_ms <= now {
         return state(Refused(Expired));
     }
+    // The new computer saves this before it joins. Until then it can still have the device
+    // list of an account that it was in before.
     if saved.own_enrollment_id.is_some()
         && (!pairing::bound(tx)?
             || pairing::selected_binding(tx)?.as_ref() != Some(&saved.account_binding))
     {
-        return state(if pairing::bound(tx)? {
-            Refused(Changed)
-        } else {
-            Waiting(Account)
-        });
+        return state(Waiting(Account));
     }
     if let Some(own_state) = own_enrollment_state(tx, saved)? {
         return state(own_state);
@@ -1079,8 +1081,8 @@ fn audit_grant_tx(
     Ok(())
 }
 
-/// This computer is no longer in the account that it was added to by code. Otherwise a code
-/// that it shows later would be refused because of the old approval.
+/// End the approval with which another device added this computer to `account`, because this
+/// computer has left that account. While it stands, `join new-start` refuses a new code.
 pub(super) fn end_new_computer_join_tx(
     tx: &rusqlite::Connection,
     account: &str,

@@ -531,6 +531,7 @@ async fn account_deletion_computer_advertises_approval_but_not_deletion() {
     assert_eq!(
         body["capabilities"],
         serde_json::json!([
+            "added-vouch-v1",
             "alpha",
             "approval-rows-v1",
             "computer-added-v1",

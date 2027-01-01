@@ -3095,6 +3095,7 @@ impl ConnectionManager {
             local_membership_generation,
             session_fence: session_fence.clone(),
             remote_pairing,
+            pairing_ended: None,
             pairing_counter: prepared.remote_pairing_generation,
             vault_hold: StdMutex::default(),
             tombstone_token: self.link.admission.tombstone_token(),

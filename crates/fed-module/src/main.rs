@@ -468,6 +468,7 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
     }
     provided_capabilities.push("account-move-asked/v1".into());
     provided_capabilities.push(computer_add::CAPABILITY.into());
+    provided_capabilities.push(computer_add::QUIET_WATCH.into());
     let mut manifest = ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
         .ready(false)
         .display_name(Some("Connected Devices".to_owned()))
@@ -5033,6 +5034,7 @@ mod tests {
         expected.push(removal_other_surface::CAPABILITY);
         expected.push("account-move-asked/v1");
         expected.push("computer-add/v1");
+        expected.push("computer-add-quiet-watch/v1");
         let provides = &wire["capabilities"]["provides"];
         assert_eq!(provides, &json!(expected));
         assert!(!provides

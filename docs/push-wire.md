@@ -1412,9 +1412,11 @@ Three callers receive additional members:
 | `reserved:engram` | `verified_by_person`, `introduced_by`, `same_account`, `connected`, `last_seen_ms`, `pair_again` | Optional `self.enrollment_id` and the `removed` array below |
 
 `verified_by_person` is always present for the last two. It is true only for a
-locally verified pairing with a recorded ceremony; a migrated trust bit or an
-organization grant is not evidence that a person paired the computer here, and
-neither is an introduction by another computer (fed-wire §3.12).
+locally verified pairing with a recorded ceremony, or for a computer that a person
+confirmed on one of their other devices: one that was added by code, or from a phone.
+A migrated trust bit or an organization grant is not evidence that a person confirmed
+the computer, and neither is an introduction by another computer (fed-wire §3.12).
+Up to version 0.1.20, a computer that was added by code or from a phone had `false`.
 `introduced_by: {"fingerprint","name"}` is there only for a computer that was
 paired through an introduction. It names the computer that introduced it, and it
 stays when that one is unpaired here or removed from the account. `name` is the
@@ -1783,7 +1785,7 @@ padding; see [Adding a computer with one code](add-computer-wire.md).
 | `new-start` | `{request, machine_key_id, machine_public_key, name, system, connect_only}` | `{m0, material}` with the same public material as `join material`. Starts a fresh code, replacing an earlier one unless an approval is still waiting. Asks the person to verify before showing a code unless the computer is known to be fresh. |
 | `new-code` | `{request, find}` with the four digits the service uses to find the request | `{digits, qr, expires_at_ms}`. The twelve digits and QR text are private while the code lives. |
 | `new-message` | `{request, m1}` | `{m2}` if the answer matched, otherwise `{used_up: true}`. An answer uses up both forms of the code, even when it fails. |
-| `new-approval` | `{request, m3}` | `{m4, account, by, works_with, waits_until_ms}` after saving, `{m4}` if the approval could not be saved, `{declined: true}` for a no, or `{used_up: true}` for an unusable request. |
+| `new-approval` | `{request, m3}` | `{m4, account, by, by_fingerprint, works_with, waits_until_ms}` after saving, `{m4}` if the approval could not be saved, `{declined: true}` for a no, or `{used_up: true}` for an unusable request. |
 | `new-accept` | `{request}` | `{accepted: true}` on the first or a repeated acceptance; `over` if the approval has ended. Acceptance does not shorten the waiting time. |
 | `new-stop` | `{request}` or `{request, ended: true}` | `{}`. Stops the code; only `ended: true` also ends this request's saved approval. Send it when the account service says the request was declined, ended or is gone, not when merely closing the page. |
 | `leave` | `{}` | `{"left":"<account id>"}`. Confirms locally, then takes this computer out of its account, or ends its saved approval while it is still waiting. |
@@ -1803,8 +1805,12 @@ account and collected signing key must match the saved approval. Neither step
 uses an ended approval. The credential can be collected before `new-accept`,
 but no pairings or sharing are granted before acceptance and the waiting time.
 
+In the reply of `new-approval`, `by` is the name of the device whose person approved
+this computer, and `by_fingerprint` is that device's fingerprint.
+
 `join status --with-new` sends `{"with_new":true}` and adds `new_needs_confirm`
-and, for a saved approval, `works_with` (entries of `{name, connected}`),
+and, for a saved approval, `works_with` (entries of
+`{name, fingerprint, connected}`),
 `waits_until_ms` (Unix milliseconds or null) and `accepted`. The plain reply does
 not have these members. `connected` is true only while a connection to that
 computer is established.
@@ -2818,7 +2824,14 @@ and take an unknown `state` for one that allows nothing.
 
 Simulators, desktop apps and computers get `fed_not_exposed`. A param of any
 name gets `fed_bad_request`, and an unreadable store `fed_target_unavailable`.
-[`android-proof-v1.1`](../test-vectors/android-proof-v1.1) has every answer.
+[`android-proof-v1.2`](../test-vectors/android-proof-v1.2) has every answer.
+
+`vault_held` is `true` while this computer keeps the phone away from its vault: the
+phone was added on another computer, and nobody has allowed the vault here yet
+(`callosum.vault_hold_clear`). The catalog lists none of the vault's operations
+then, which alone could also mean a vault that is switched off. The member is absent
+otherwise, and an older Callosum never sends it. When somebody allows it, the
+operations appear in the session's catalog, and the phone reads again.
 
 ### Watching the inventory: `callosum.devices_watch`
 
@@ -4456,7 +4469,12 @@ approves at the account service, pairs with the new computer and introduces it t
 computers that the question named. A program shows the pages and asks for the steps. It
 keeps nothing: it can be closed at any moment, and `computer_add_read` tells it later where
 everything stands. The capability `computer-add/v1` in `capabilities.provides` says that
-these operations are there, and `offered` whether the account may use them.
+these operations are there, and `offered` whether the account may use them. With
+`computer-add-quiet-watch/v1` (from version 0.1.21 on) a program can hold
+`computer_add_watch` for as long as it runs: this computer then takes `offered` and the
+news of other devices' additions from its connection to the account service. An older
+version asks the service every 15 seconds for as long as somebody watches, so there hold
+the watch only while a page shows it.
 
 The new computer's own page doesn't come from here. `ck account login --pair --json --new`
 shows the code there and `ck account devices accept --json` is its "Continue".
@@ -6362,6 +6380,13 @@ announced a contradictory ID, the value is `null`. Only Agents and Projects
 decides whether the target belongs to the same fleet, from verified active
 membership. An explicit `null` is cross-fleet.
 
+If Agents and Projects provides `hub-admit-member/v1`, a `hub_move` also sends
+`"target_must_be_member": true`. It then refuses a target that hasn't joined the
+shared list, or whose ID is `null`, with `target_not_joined` and holds nothing.
+The member is absent, never `false`, for `hub_set`, while this computer is
+detached and while no main computer is chosen: there, such a target is the
+beginning of a join.
+
 The provider admits a move with `{"result":{"admitted":true,"hold_until_ms":<integer>}}`
 or `{"result":{"admitted":true,"persistent":true}}`, never both. A timed hold
 must still be live at the write; it is not accepted for an unbound target or
@@ -6414,6 +6439,7 @@ It never repeats the change by itself.
 | `hub_choice_changed` | the choice or role revision changed; or on rejoin the target's current session or announcement is missing, unsuitable or changed. `detail.fingerprint`, if present, is the effective main computer, so it names this computer while detached |
 | `join_archived_agents_present` | Agents and Projects refused a cross-fleet admission because Fonsos are archived on this computer. The message names up to five when available and asks for them to be restored here; without names it says "Restore the archived Fonsos on this computer before joining another group." There is no `detail`. |
 | `join_agent_archived_in_fleet` | Agents and Projects refused a cross-fleet admission because Fonsos of this computer are archived in the group being joined. The message names up to five when available and asks for them to be restored there first; there is no `detail`. |
+| `target_not_joined` | `hub_move` named a computer whose Agents and Projects isn't in the shared list yet: "<name> hasn't joined your shared list yet. Run ck hub join there first." There is no `detail`. |
 | `agent_move_open` | a Fonso is moving; wait until it has arrived |
 | `backfill_incomplete` | this computer hasn't received everything from the present hub yet |
 | `hub_move_held` | Agents and Projects holds another change; its refusal can carry `detail.hold_until_ms`, also for `clear`. A `clear` that can't settle an earlier key or notification, would leave a binding unresolved, or gets a persistent admission is refused locally without detail |
@@ -8035,6 +8061,7 @@ the test-vector set that publishes them.
 | `android-proof-v1` | Added `callosum.own_proof_read` for phones, and the member `proof` for phones with an Android proof in the rows of `callosum.devices_read` and `callosum.devices_watch` and in the reply of `callosum.pairing_qr_confirm`. Rows and replies for every other device keep their bytes. |
 | `hub-set-v2`, `computer-pairing-ops-v9`, `device-approval-ops-v1.6`, `local-approval-key-v1.3`, `desktop-approver-v1.1` | A missing confirmation says why in `detail.reason` (Why a confirmation is missing), with a sentence for the person as its message; the codes are unchanged. **`callosum.remote_pairing_batch_open` has two new refusals:** `fed_operator_confirmation_refused` and `fed_operator_confirmation_backoff`. Before, it answered every failed confirmation with a batch that ended as declined; now only the person's own decline does. |
 | `android-proof-v1.1` | Added `session_proven` to the reply of `callosum.own_proof_read`: whether the session that asks is proven. The other samples of `android-proof-v1` are unchanged. |
+| `android-proof-v1.2` | Added `vault_held` to the reply of `callosum.own_proof_read`, only while this computer keeps the phone away from its vault. Every other answer keeps its bytes. |
 | `android-approval-key-v1` | Added `chain` to `callosum.consent_key_register` for phones with an Android proof, with the refusals `attestation_refused` and `attestation_unavailable`. Such a phone loses its approval key with its accepted proof. Nothing changes for iPhones and desktop apps. |
 | Full account | Named what `cloud_code` `activation_pending` means when a join is approved. No message changes. |
 | `computer-pairing-ops-v10` | Added the optional `app` of `callosum.pairing_computer_confirm`, and the optional `window_id` of `callosum.remote_pairing_batch_open` and `callosum.approval_key_confirm`, so that Alfonso needs one question instead of three for a new computer. Without these members nothing changes. |

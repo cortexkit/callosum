@@ -2002,6 +2002,13 @@ other notices. Unknown members are ignored after signature verification. A
 notice lacking required fields is set aside without closing the connection or
 acknowledging it.
 
+`added-vouch-v1` says that this computer counts one added by code as confirmed by a
+person. A module there can then vouch for the added computer's keys, and for those of
+earlier computers towards it, so that it can read shared records while another
+computer is off. A device that approves offers this way only in an account where at
+least one computer has the word. The service names the workflow in
+`CK-Account-Features` only to a client that sends `CK-Device-Features: add-computer`.
+
 | `type` | Exact members, including `type` |
 |---|---|
 | `computer_added` | `{type,notice_id,server_seq,add}` (required members) |

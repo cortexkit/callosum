@@ -36,6 +36,7 @@ impl ProviderRequirement {
 pub(crate) struct HubProvider {
     requirement: ProviderRequirement,
     pin: RouteTargetPin,
+    checks_membership: bool,
 }
 
 impl HubProvider {
@@ -66,11 +67,20 @@ impl HubProvider {
         if !supported {
             return Err(ProviderError::Unsupported);
         }
-        Ok(Self { requirement, pin })
+        Ok(Self {
+            requirement,
+            pin,
+            checks_membership: registration.capabilities.contains("hub-admit-member/v1"),
+        })
     }
 
     pub(crate) fn pin(&self) -> &RouteTargetPin {
         &self.pin
+    }
+
+    /// Whether this registration can refuse a target that isn't in the shared list.
+    pub(crate) fn checks_membership(&self) -> bool {
+        self.checks_membership
     }
 
     pub(crate) async fn call(
@@ -185,6 +195,9 @@ pub(crate) enum HubRequest<'a> {
     AdmitMove {
         request_key: &'a str,
         target_machine_id: Option<&'a str>,
+        /// Refuse a target that isn't a member of the shared list yet. Only for a move of
+        /// the main computer: a join names such a target by its nature.
+        target_must_be_member: bool,
     },
     CancelMove {
         request_key: &'a str,
@@ -246,8 +259,14 @@ impl HubRequest<'_> {
             Self::AdmitMove {
                 request_key,
                 target_machine_id,
+                target_must_be_member,
             } if valid_local_id(request_key) && target_machine_id.is_none_or(valid_local_id) => {
-                json!({"request_key": request_key, "target_machine_id": target_machine_id})
+                let mut params =
+                    json!({"request_key": request_key, "target_machine_id": target_machine_id});
+                if target_must_be_member {
+                    params["target_must_be_member"] = json!(true);
+                }
+                params
             }
             Self::MoveCommitted {
                 request_key,

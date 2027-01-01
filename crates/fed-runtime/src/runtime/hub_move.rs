@@ -47,6 +47,7 @@ pub const CAPABILITY: &str = "hub-move/v1";
 
 /// Agents and Projects lets this module request and cancel a hold.
 const HOLD_CAPABILITY: &str = "hub-move-callosum/v1";
+const TARGET_NOT_JOINED: &str = "target_not_joined";
 const UNAVAILABLE: &str = "hub_move_unavailable";
 const HOLD_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
@@ -72,6 +73,10 @@ pub(crate) trait MoveHolds: Send + Sync {
 pub(crate) trait PinnedHolds: Send + Sync {
     fn pin(&self) -> Option<&subc_control::RouteTargetPin> {
         None
+    }
+
+    fn checks_membership(&self) -> bool {
+        false
     }
 
     async fn call(&self, request: HubRequest<'_>) -> Result<HubReply, ProviderError>;
@@ -117,6 +122,10 @@ struct LocalPinnedHolds {
 impl PinnedHolds for LocalPinnedHolds {
     fn pin(&self) -> Option<&subc_control::RouteTargetPin> {
         Some(self.provider.pin())
+    }
+
+    fn checks_membership(&self) -> bool {
+        self.provider.checks_membership()
     }
 
     async fn call(&self, request: HubRequest<'_>) -> Result<HubReply, ProviderError> {
@@ -1133,9 +1142,19 @@ async fn carry_out(
             .call(HubRequest::AdmitMove {
                 request_key: &key,
                 target_machine_id: plan.target_machine_id(),
+                target_must_be_member: selection == Selection::Move
+                    && plan.has_shared_main()
+                    && pinned.checks_membership(),
             })
             .await;
-        read_targeted_admission(answer, now_ms())
+        match answer {
+            Err(ProviderError::Refused { code, .. }) if code == TARGET_NOT_JOINED => {
+                tracing::info!(target: "runtime", %code, "Agents and Projects refused admission");
+                let here = target.fingerprint.as_deref() == Some(&runtime.own_fingerprint());
+                Admission::Refused(Some(plain(&code, &not_joined(here, &name))))
+            }
+            answer => read_targeted_admission(answer, now_ms()),
+        }
     } else {
         let answer = holds.call(hold_call("hub.admit_move", &key)).await;
         read_admission(answer, now_ms())
@@ -1350,6 +1369,14 @@ fn read_targeted_admission(answer: Result<HubReply, ProviderError>, now_ms: i64)
             ..
         }) => admission_refusal(&code, hold_until_ms),
         _ => Admission::Unclear,
+    }
+}
+
+fn not_joined(here: bool, name: &str) -> String {
+    if here {
+        "This computer hasn't joined the shared list of your other computers yet. Run ck hub join here first.".into()
+    } else {
+        format!("{name} hasn't joined your shared list yet. Run ck hub join there first.")
     }
 }
 

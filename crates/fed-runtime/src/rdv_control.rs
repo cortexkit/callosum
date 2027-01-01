@@ -65,11 +65,12 @@ const CAPABILITIES_UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEVICE_APPROVAL_CAPABILITY: &str = "device-approval-v1";
 /// What every computer announces: the calls it takes, the notices it stores, and how it reads the
 /// lists of joins and removals.
-const COMPUTER_CAPABILITIES: [&str; 4] = [
+const COMPUTER_CAPABILITIES: [&str; 5] = [
     FED_SERVE_CAPABILITY,
     DEVICE_APPROVAL_CAPABILITY,
     cortexkit_fed_client::approvals::APPROVAL_ROWS_CAPABILITY,
     fed_core::rdv::COMPUTER_ADDED_CAPABILITY,
+    fed_core::rdv::ADDED_VOUCH_CAPABILITY,
 ];
 
 /// The advertiser and dialers share one observed interface view. An empty
@@ -375,6 +376,18 @@ impl ControlHooks for CallosumControl<'_> {
         true
     }
 
+    fn can_add_computers_by_code(&self) -> bool {
+        true
+    }
+
+    fn adding_computers_by_code(&self, account: &str, offered: bool) {
+        self.shared
+            .store
+            .management_signals
+            .account_adds
+            .connected(account, offered);
+    }
+
     fn begin_reconnect(&self) -> u64 {
         // A session that ends for a new sign-in reports no status, so the
         // former account's state is dropped here at the latest.
@@ -592,6 +605,10 @@ impl ControlHooks for CallosumControl<'_> {
                         .inspect_err(|_| roster.clear_removal_other_snapshot())?;
                     self.account_online().update(binding, &row, unix_now_ms());
                 }
+                if matches!(change, RegistryChange::Added | RegistryChange::Removed) {
+                    // An added computer has joined, or the device that added one is gone.
+                    self.shared.store.management_signals.account_adds.changed();
+                }
                 if matches!(change, RegistryChange::Added | RegistryChange::Removed)
                     && PublicKey::from_hex(&row.x25519_pubkey_hex).ok() == Some(local)
                 {
@@ -652,8 +669,10 @@ impl ControlHooks for CallosumControl<'_> {
     ) -> Result<bool, ControlError> {
         match payload {
             SignedPayload::ComputerAdded(added) => {
-                return computer_added::on_notice(self.shared, &self.approvals, binding, added)
-                    .await;
+                let taken =
+                    computer_added::on_notice(self.shared, &self.approvals, binding, added).await;
+                self.shared.store.management_signals.account_adds.changed();
+                return taken;
             }
             SignedPayload::DeviceJoined(joined) => {
                 let pubkey =

@@ -24,5 +24,10 @@ pub(super) fn read(
         json!({ "state": state })
     };
     answer["session_proven"] = session.carries_mark().into();
+    // The catalog leaves the vault's operations out while nobody here has allowed them, so
+    // this tells the phone why.
+    if store.remote_pair_vault_hold(phone)?.is_some() {
+        answer["vault_held"] = true.into();
+    }
     Ok(answer)
 }
