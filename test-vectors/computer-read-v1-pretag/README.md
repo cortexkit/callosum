@@ -9,8 +9,8 @@ CortexKit 0.25.80) and is passed on unchanged. Names and figures are invented.
 - `service_too_old`: CortexKit there is older than 0.25.80.
 - `service_away`: the service there doesn't answer at the moment. Ask again.
 - `notes_no_update`: a refusal of the service, passed on with its own code.
-- `notes_of_another_part`: the notes stand with the part that `changelog_in` names. Ask for
-  that one.
+- `notes_of_another_part`: the part is released together with the one that `changelog_in`
+  names, and its notes stand in that row. The service only names CortexKit itself there.
 - `notes_cut`: older notes were left out because of the size (`earlier_missing`).
 
 Go by the codes, not by the sentences. If an operation isn't in the computer's catalog, the
