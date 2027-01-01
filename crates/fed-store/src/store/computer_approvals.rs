@@ -1079,8 +1079,8 @@ fn audit_grant_tx(
     Ok(())
 }
 
-/// This computer is no longer in the account that it was added to by code. Otherwise a code
-/// that it shows later would be refused because of the old approval.
+/// End the approval with which another device added this computer to `account`, because this
+/// computer has left that account. While it stands, `join new-start` refuses a new code.
 pub(super) fn end_new_computer_join_tx(
     tx: &rusqlite::Connection,
     account: &str,

@@ -1803,6 +1803,9 @@ account and collected signing key must match the saved approval. Neither step
 uses an ended approval. The credential can be collected before `new-accept`,
 but no pairings or sharing are granted before acceptance and the waiting time.
 
+In the reply of `new-approval`, `by` is the name of the device whose person approved
+this computer, and `by_fingerprint` is that device's fingerprint.
+
 `join status --with-new` sends `{"with_new":true}` and adds `new_needs_confirm`
 and, for a saved approval, `works_with` (entries of
 `{name, fingerprint, connected}`),
