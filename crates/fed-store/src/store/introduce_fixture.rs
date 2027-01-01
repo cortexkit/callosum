@@ -245,6 +245,10 @@ impl Rig {
             .unwrap());
     }
 
+    pub fn removal_can_leave_others_without_hub(&self) -> bool {
+        hub_cli_has_paired_computer(&self.fixture.path).unwrap()
+    }
+
     /// The account says that this device left it with this enrollment.
     pub fn left(&self, peer: PublicKey, enrollment: &str, supersession: Option<u64>) {
         let number = fed_core::rdv::DecimalString::from;

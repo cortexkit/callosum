@@ -1341,6 +1341,28 @@ fn guarded_phone_introduction_distinguishes_unreadable_store_from_failed_commit(
     assert_eq!(store.introduction_running(b, c).unwrap(), Some(new));
 }
 
+#[test]
+fn only_computers_that_can_use_this_hub_count_as_left_without_it() {
+    let (a, c) = (key(0x0a), key(0x0c));
+    let rig = Rig::new(&[a, c]);
+    assert!(!rig.removal_can_leave_others_without_hub());
+    rig.pair_by_code(a, &machine(0xa0), ALL);
+    assert!(
+        rig.removal_can_leave_others_without_hub(),
+        "it hasn't said which hub it uses"
+    );
+    let says = |hub: PublicKey| {
+        rig.sql(
+            "INSERT OR REPLACE INTO hub_peer_choices (peer_key_hex, fingerprint) VALUES (?1, ?2)",
+            &[&a.to_hex(), &hub.fingerprint()],
+        );
+    };
+    says(a);
+    assert!(!rig.removal_can_leave_others_without_hub());
+    says(rig.own());
+    assert!(rig.removal_can_leave_others_without_hub());
+}
+
 /// The person confirmed only the pairing by code, and that one is over.
 #[test]
 fn a_computer_that_came_back_through_an_introduction_needs_the_question_about_the_hub() {
