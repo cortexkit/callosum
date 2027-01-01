@@ -22,10 +22,23 @@ pub(super) struct Seen {
     pub ended: Option<u64>,
 }
 
+impl Seen {
+    /// A computer that joined stays as long as the account service lists it, which
+    /// is seven days: somebody who comes back to this computer after a weekend
+    /// still hears of one that they didn't add.
+    fn over(&self, now: u64) -> bool {
+        self.add.state != cloud::AddState::Joined
+            && self
+                .ended
+                .is_some_and(|end| now.saturating_sub(end) >= HOUR)
+    }
+}
+
 impl Live {
     pub fn observe_list(&mut self, adds: Vec<cloud::AddView>) {
         self.remote.retain(|request, seen| {
-            seen.ended.is_some() || adds.iter().any(|add| &add.request_id == request)
+            (seen.ended.is_some() && seen.add.state != cloud::AddState::Joined)
+                || adds.iter().any(|add| &add.request_id == request)
         });
         self.observe(adds);
     }
@@ -51,10 +64,13 @@ impl Live {
             } else if let Some(seen) = self.remote.get_mut(&add.request_id) {
                 seen.add = add;
                 seen.ended.get_or_insert(now);
+            } else if add.state == cloud::AddState::Joined {
+                let ended = Some(now);
+                self.remote
+                    .insert(add.request_id.clone(), Seen { add, ended });
             }
         }
-        self.remote
-            .retain(|_, seen| seen.ended.is_none_or(|end| now.saturating_sub(end) < HOUR));
+        self.remote.retain(|_, seen| !seen.over(now));
     }
 }
 
@@ -196,6 +212,7 @@ impl Hub {
         Ok(Row {
             request: request.into(),
             step: Step::Asking,
+            fingerprint: fingerprint(&review.about.device_key),
             name: review.about.name.clone(),
             platform: platform(review.about.platform),
             in_account: review.about.member.is_some(),
@@ -206,6 +223,7 @@ impl Hub {
             network: review.network.clone(),
             ends_at_ms: Some(expires),
             works_at_ms: None,
+            approved_at_ms: None,
             can_take_back: false,
             waiting_there: false,
             computers: Some(
@@ -261,16 +279,23 @@ impl Hub {
         let mut rows = Vec::new();
         let now = now_ms();
         for (request, seen) in &live.remote {
-            if journal.iter().any(|(entry, _)| &entry.request == request)
-                || seen
-                    .ended
-                    .is_some_and(|end| now.saturating_sub(end) >= HOUR)
-            {
+            if journal.iter().any(|(entry, _)| &entry.request == request) || seen.over(now) {
                 continue;
             }
             let mut row = Row::from_add(&seen.add, &enrolled.device);
+            // The journal shows this computer's own additions, and for how long.
+            if seen.add.state == cloud::AddState::Joined && row.approved_by.this_computer {
+                continue;
+            }
+            // A computer that isn't paired here never connects here, so nobody has
+            // to press anything on it.
             if let Ok(key) = PublicKey::from_hex(&seen.add.device_id) {
-                row.waiting_there &= self.never_connected(key);
+                row.waiting_there &= self
+                    .store()
+                    .paired_device_snapshot(key)
+                    .map_err(|_| failure())?
+                    .is_some()
+                    && self.never_connected(key);
             }
             rows.push((seen.add.approved_at_ms, row));
         }

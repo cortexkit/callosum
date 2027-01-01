@@ -161,14 +161,15 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "source_repo": "callosum (production-generated computer-add operation samples)",
             "source_path": (
                 "crates/fed-runtime/src/runtime/computer_add/tests.rs"
-                if name == "cases.json"
+                if name in ("cases.json", "rows.json")
                 else f"test-vectors/computer-add-ops-v1-pretag/{name}"
             ),
         }
         for name, sha256 in {
-            "README.md": "b139f624457d75b6367afcf700e33a2ca956a4f2e81961e1c0581688e2ae0fb0",
-            "SHA256SUMS": "b463c00eb7d73fe125800ddf22acaeed2de51131f82212798036caf75cd6977d",
-            "cases.json": "9f4be3476e7ef435038da83d3390e3bec1118c1231449bf04c8512a4aa6bffc2",
+            "README.md": "90c128570307f491ef16a83309da1babc335acbd67dd92ef55bbf726e6ecf8f2",
+            "SHA256SUMS": "94b9f0d6fb8b482c74a05bfaf3291e062d07f0f17a107069388f543296f233ea",
+            "cases.json": "8881ab8e50a208b82efbfb1d2a20705813ff4923c3d0e82af708affd920ddef0",
+            "rows.json": "5fba93eea32047a0800693a3a4b89c0d72d0104f9469416aaf979e232760c177",
         }.items()
     },
     **{
