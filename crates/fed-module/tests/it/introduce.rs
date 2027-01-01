@@ -3,11 +3,13 @@
 
 use crate::common::{
     binary_cache::ckdev_binary,
+    ckdev_callosum,
     conformance::serving::hello_params,
     conformance_peer::{ConformancePeer, ReadOutcome},
     seed_roster_class, DaemonRig,
 };
-use crate::remote_pairing::{call, seed_registry, start_computer_configured};
+use crate::first_day::{account_service::AccountService, sign_in};
+use crate::remote_pairing::{call, start_computer_configured};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use fed_core::{
     frame::{
@@ -52,10 +54,6 @@ impl Computer {
     pub(super) fn fingerprint(&self) -> String {
         self.public().fingerprint()
     }
-
-    fn registered(&self) -> (PublicKey, &str, &str, &str) {
-        (self.public(), self.name, "linux", r#"["fed-serve"]"#)
-    }
 }
 
 fn sql(store: &Path, statement: &str, params: impl rusqlite::Params) {
@@ -92,8 +90,10 @@ pub(super) fn first_pairing(store: &Path, peer: PublicKey) {
     );
 }
 
+/// Start a computer that is paired with `peers`, and sign it in to the account.
+/// It decides about an introduction only once the account's device list is here.
 async fn start(
-    binary: &Path,
+    (binary, service): (&Path, &AccountService),
     own: &Computer,
     peers: &[(&Computer, Option<&str>)],
     script: &str,
@@ -116,6 +116,8 @@ async fn start(
                 );
             }
             rows.extend(extra);
+            profile["rendezvous"] = json!({"account": true, "control_url": service.control_url(),
+                "relay_base_url": "wss://127.0.0.1:9"});
         },
         (
             |store: &Path| {
@@ -129,6 +131,7 @@ async fn start(
         ),
     )
     .await;
+    sign_in(&rig, &ckdev_callosum(), service, own.name).await;
     let client = SubcConsumer::connect(&rig.connection_file, ConsumerOptions::default())
         .await
         .unwrap();
@@ -271,9 +274,11 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
     let approval = SigningKey::from_slice(&[0x5a; 32]).unwrap();
     let excluded_approval = SigningKey::from_slice(&[0x5b; 32]).unwrap();
 
+    let service = AccountService::start().await;
+    let on = (binary.as_path(), &service);
     // Nobody can be asked at the server itself.
-    let (server_rig, server_store, server_address, server_client) = start(
-        &binary,
+    let (server_rig, _, server_address, server_client) = start(
+        on,
         &server,
         &[(&studio, None)],
         "unavailable\n",
@@ -296,8 +301,8 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
     )
     .await;
     // The laptop lets the studio add computers, so it needs no question.
-    let (_laptop_rig, laptop_store, laptop_address, laptop_client) =
-        start(&binary, &laptop, &[(&studio, None)], "", None, |store| {
+    let (_laptop_rig, _, laptop_address, laptop_client) =
+        start(on, &laptop, &[(&studio, None)], "", None, |store| {
             sql(
                 store,
                 "INSERT INTO remote_pair_permissions
@@ -307,8 +312,6 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
             );
         })
         .await;
-    seed_registry(&server_store, &[studio.registered(), laptop.registered()]);
-    seed_registry(&laptop_store, &[studio.registered(), server.registered()]);
 
     let app_key = server_rig.rig.join("app.key");
     app.save(&app_key).unwrap();
@@ -351,7 +354,7 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
     phone::watch(&mut excluded).await;
 
     let (_studio_rig, _, _, studio_client) = start(
-        &binary,
+        on,
         &studio,
         &[
             (&server, Some(&server_address)),
