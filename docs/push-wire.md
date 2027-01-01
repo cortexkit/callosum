@@ -4506,7 +4506,7 @@ and again after each change.
 | Member | |
 |---|---|
 | `step` | `asking`: the question stands. `deciding`: the yes is on its way to the new computer. `approving`: the new computer has stored it, and the account service is being told; this goes on across restarts. `added`: it's in the account or may join. `taking_back`, `taken_back`. `failed`, with `reason` |
-| `fingerprint` | the new computer, as `callosum.devices_read` names it. Use this to open its removal: its `name` is the new computer's own choice |
+| `fingerprint` | the new computer, as the device list names it. Use this to open its removal: its `name` is the new computer's own choice |
 | `in_account` | `true` if it's a computer of this account already that only gets connected |
 | `network` | `kind` is `same` or `other`. `city` and `country` are the service's guess and can be missing |
 | `ends_at_ms` | only in `asking`: until then the question can be answered |
