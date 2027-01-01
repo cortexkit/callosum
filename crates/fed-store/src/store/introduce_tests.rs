@@ -446,6 +446,41 @@ fn a_persons_yes_outlives_the_permission_but_not_a_rejoin() {
 }
 
 #[test]
+fn an_introduction_waits_a_moment_for_a_computer_that_comes_back() {
+    let account: State = State::Waiting(Waiting::Account);
+    let ed25519 = "22".repeat(32);
+    // The introducer knows already that it is back. This computer hears it a moment later.
+    let (rig, a, c, at) = receiver();
+    rig.permission(a, at.generation, true);
+    rig.left(c, "enrollment-1", Some(1));
+    assert_eq!(rig.open(at, c, &machine(0xc0)), account);
+    rig.listed_again(c, "enrollment-2", 2, &ed25519);
+    assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+    assert_eq!(rig.commit(at).granted, Some(c));
+
+    // An introduction from before a removal doesn't last until a later return.
+    let (rig, a, c, at) = receiver();
+    rig.permission(a, at.generation, true);
+    rig.left(c, "enrollment-1", Some(1));
+    assert_eq!(rig.open(at, c, &machine(0xc0)), account);
+    let later = now_unix_ms() + 2 * 60 * 1000;
+    assert_eq!(
+        rig.store().introductions_evaluate(later).unwrap(),
+        [(at, refused(Refused::Removed))]
+    );
+    rig.listed_again(c, "enrollment-2", 2, &ed25519);
+    assert_eq!(rig.commit(at).state, refused(Refused::Removed));
+
+    let (rig, _, c, at) = receiver();
+    rig.left(c, "enrollment-1", None);
+    assert_eq!(
+        rig.open(at, c, &machine(0xc0)),
+        refused(Refused::Removed),
+        "a permanent removal never ends"
+    );
+}
+
+#[test]
 fn unpairing_by_hand_marks_the_computer_and_a_code_clears_it() {
     let (rig, _, c, at) = receiver();
     rig.open(at, c, &machine(0xc0));

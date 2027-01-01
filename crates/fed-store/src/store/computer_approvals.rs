@@ -820,7 +820,19 @@ fn decide_tx<H>(
         );
     }
     if rdv_is_tombstoned_conn(tx, &hex)? {
-        return state(Refused(Removed));
+        // A computer that left the account and is added again still counts as removed until
+        // the account lists it again. This approval is for the new enrollment, so it waits.
+        let ended = saved.pins.is_some()
+            || super::rendezvous::rdv_removal_covers_enrollment_conn(
+                tx,
+                &hex,
+                saved.device.enrollment_id.as_deref(),
+            )?;
+        return state(if ended {
+            Refused(Removed)
+        } else {
+            Waiting(Account)
+        });
     }
     let pins = match checked_pins_tx(tx, saved)? {
         Ok(pins) => pins,

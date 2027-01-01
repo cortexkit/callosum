@@ -2626,6 +2626,43 @@ pub(super) fn rdv_is_tombstoned_conn(
     Ok(maximum >= superseded_through)
 }
 
+/// Whether a device that is removed now ([`rdv_is_tombstoned_conn`]) stays so even if the
+/// account lists it again. True also if the store can't tell.
+pub(super) fn rdv_removal_is_permanent_conn(
+    conn: &rusqlite::Connection,
+    pubkey_hex: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM rdv_tombstone_summary
+                            WHERE peer_pubkey_hex = ?1 AND permanently_tombstoned = 0)",
+        [pubkey_hex],
+        |row| row.get(0),
+    )
+}
+
+/// Whether a device that is removed now stays removed for this enrollment, too: its own
+/// removal is among those saved here, or one of them is permanent. Otherwise the removals
+/// are of earlier enrollments, and the account ends them when it lists the device again.
+/// Without an enrollment nobody can tell, so it stays removed.
+pub(super) fn rdv_removal_covers_enrollment_conn(
+    conn: &rusqlite::Connection,
+    pubkey_hex: &str,
+    enrollment_id: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let Some(enrollment_id) = enrollment_id else {
+        return Ok(true);
+    };
+    if rdv_removal_is_permanent_conn(conn, pubkey_hex)? {
+        return Ok(true);
+    }
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM rdv_tombstones
+                        WHERE x25519_pubkey_hex = ?1 AND enrollment_id = ?2)",
+        [pubkey_hex, enrollment_id],
+        |row| row.get(0),
+    )
+}
+
 /// Select a stable removal identity for each key admission currently bans.
 /// Selection uses payload fields, not arrival order, because cloud replay can
 /// deliver the same history in a different order on another computer.

@@ -26,6 +26,8 @@ const MAX_LIVE_PER_INTRODUCER: i64 = 50;
 /// The most rows, ended ones included, kept for one introducer. Without it, an
 /// introducer that opens and cancels in a loop would fill the store.
 const MAX_ROWS_PER_INTRODUCER: i64 = 500;
+/// How long an introduction waits for the account to list a removed computer again.
+const RETURN_WAIT_MS: u64 = 2 * 60 * 1000;
 
 /// Names one introduction on a computer that is introduced: the introducer,
 /// the pairing with it, and the id that it chose.
@@ -1032,11 +1034,37 @@ fn evaluate_tx(
     if matches!(row.state, State::Refused(_) | State::Paired) {
         return Ok(());
     }
-    let state = decide_tx(tx, row)?;
+    let state = decide_tx(tx, row, now)?;
     set_state_tx(tx, row, state, now)
 }
 
-fn decide_tx(tx: &rusqlite::Transaction<'_>, row: &mut Received) -> rusqlite::Result<State> {
+/// Whether a computer that is removed here now can still have come back: it can stand in the
+/// introducer's device list already and not yet in the one here. That takes moments, so an
+/// older introduction was made before the removal and ends with it.
+fn may_be_listed_again_tx(
+    tx: &rusqlite::Transaction<'_>,
+    row: &Received,
+    now: u64,
+) -> rusqlite::Result<bool> {
+    let hex = row.device.to_hex();
+    if row.pins.is_some() || super::rendezvous::rdv_removal_is_permanent_conn(tx, &hex)? {
+        return Ok(false);
+    }
+    let (key, generation, id) = row.at.params()?;
+    let opened = tx.query_row(
+        "SELECT opened_ms FROM introductions_received
+         WHERE introducer_key = ?1 AND introducer_generation = ?2 AND introduction_id = ?3",
+        rusqlite::params![key, generation, id],
+        |row| sql_unsigned(row, 0),
+    )?;
+    Ok(now.abs_diff(opened) < RETURN_WAIT_MS)
+}
+
+fn decide_tx(
+    tx: &rusqlite::Transaction<'_>,
+    row: &mut Received,
+    now: u64,
+) -> rusqlite::Result<State> {
     if working_computer(tx, row.at.introducer)?.map(|working| working.generation)
         != Some(row.at.generation)
     {
@@ -1047,7 +1075,11 @@ fn decide_tx(tx: &rusqlite::Transaction<'_>, row: &mut Received) -> rusqlite::Re
         return Ok(State::Paired);
     }
     if rdv_is_tombstoned_conn(tx, &hex)? {
-        return Ok(State::Refused(Refused::Removed));
+        return Ok(if may_be_listed_again_tx(tx, row, now)? {
+            State::Waiting(Waiting::Account)
+        } else {
+            State::Refused(Refused::Removed)
+        });
     }
     let entry = super::roster::roster_entry_conn(tx, &hex)?;
     // A device that is known here as something else, revoked, or trusted

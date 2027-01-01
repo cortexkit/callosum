@@ -245,6 +245,40 @@ impl Rig {
             .unwrap());
     }
 
+    /// The account says that this device left it with this enrollment.
+    pub fn left(&self, peer: PublicKey, enrollment: &str, supersession: Option<u64>) {
+        let number = fed_core::rdv::DecimalString::from;
+        self.store()
+            .rdv_append_tombstone_classified(&LocalTombstoneRecord {
+                x25519_pubkey_hex: peer.to_hex(),
+                enrollment_id: enrollment.into(),
+                generation: number(1),
+                supersession_generation: supersession.map(number),
+                issued_at_ms: number(1),
+            })
+            .unwrap();
+    }
+
+    /// The account lists a computer again that had left, and that ends its removal. Before the
+    /// program takes such a row in, it resets what this computer had saved about the device.
+    pub fn listed_again(&self, peer: PublicKey, enrollment: &str, generation: u64, ed25519: &str) {
+        let mut back = RosterEntry::local(LocalTrust::Pending, 1);
+        back.device_class = Some(DeviceClass::Computer);
+        back.reenrollment_enrollment_id = Some(enrollment.into());
+        self.store().roster_commit(peer, back).unwrap();
+        self.store()
+            .rdv_apply_authoritative_registry_snapshot_bound(
+                &[(peer, &[], Some(generation), Some(enrollment), true)],
+                5,
+                &[],
+                &[],
+                self.store().qr_account_binding().unwrap().as_deref(),
+                &[(peer, ed25519)],
+            )
+            .unwrap();
+        self.register(peer, "macos", r#"["fed-serve"]"#, enrollment);
+    }
+
     pub fn tombstone(&self, peer: PublicKey) {
         self.sql(
             "INSERT INTO rdv_tombstones (x25519_pubkey_hex, enrollment_id, generation,

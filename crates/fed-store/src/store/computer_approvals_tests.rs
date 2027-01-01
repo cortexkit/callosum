@@ -726,7 +726,7 @@ fn missing_list_waits_but_removal_reenrollment_and_changed_keys_refuse() {
             (d, "macos", REQUEST),
         ],
     );
-    rig.tombstone(b);
+    rig.left(b, REQUEST, Some(1));
     rig.sql(
         "UPDATE rdv_registry_approval_keys SET ed25519_pubkey_hex = ?2 WHERE peer_pubkey_hex = ?1",
         &[&d.to_hex(), &"11".repeat(32)],
@@ -749,6 +749,32 @@ fn missing_list_waits_but_removal_reenrollment_and_changed_keys_refuse() {
     for peer in [b, c, d] {
         assert!(!rig.paired(peer));
     }
+}
+
+#[test]
+fn a_computer_that_left_and_is_added_again_waits_until_the_account_lists_it() {
+    let (again, banned) = (key(0x65), key(0x66));
+    let rig = Rig::new(&[]);
+    let now = now_unix_ms();
+    rig.left(again, LATER, Some(1));
+    rig.left(banned, LATER, None);
+    save(&rig, &approval(&rig, 30, again, 30), now);
+    save(&rig, &approval(&rig, 31, banned, 31), now);
+    evaluate(&rig, now);
+    assert_eq!(
+        state(&rig, 30),
+        ApprovalState::Waiting(ApprovalReason::Account)
+    );
+    assert_eq!(
+        state(&rig, 31),
+        ApprovalState::Refused(ApprovalReason::Removed),
+        "no later enrollment ends a permanent removal"
+    );
+    rig.listed_again(again, REQUEST, 2, &hex::encode(ed25519()));
+    evaluate(&rig, now + 1);
+    assert_eq!(state(&rig, 30), ApprovalState::Granted);
+    assert!(rig.paired(again));
+    assert!(!rig.paired(banned));
 }
 
 #[test]
