@@ -82,7 +82,7 @@ fn a_removed_computer_stands_outside_until_it_signs_in_to_the_same_account() {
     assert_eq!(*changes.borrow(), 3);
     sign_in(&store, HOME);
     assert_eq!(store.shared_membership().unwrap().as_ref(), Some(&back));
-    assert_eq!(*changes.borrow(), 2, "nothing changed");
+    assert_eq!(*changes.borrow(), 3, "nothing changed");
 
     let first = store.shared_standing(None).unwrap().catching_up.unwrap();
     let audit_before = store.audit_len().unwrap();
