@@ -778,6 +778,30 @@ fn a_computer_that_left_and_is_added_again_waits_until_the_account_lists_it() {
 }
 
 #[test]
+fn an_old_pairing_doesnt_answer_an_approval_before_the_accounts_list_is_here() {
+    let peer = key(0x67);
+    let rig = Rig::new(&[]);
+    let now = now_unix_ms();
+    list(&rig, &[(peer, "macos", LATER)]);
+    rig.pair_by_code(peer, &machine(32), PairingAllows::default());
+    // This computer was off while the other one left and was added again.
+    rig.awaits_account_list();
+    save(&rig, &approval(&rig, 32, peer, 32), now);
+    evaluate(&rig, now);
+    assert_eq!(
+        state(&rig, 32),
+        ApprovalState::Waiting(ApprovalReason::Account)
+    );
+    rig.left(peer, LATER, Some(1));
+    rig.listed_again(peer, REQUEST, 2, &hex::encode(ed25519()));
+    assert!(!rig.paired(peer));
+    rig.has_account_list();
+    evaluate(&rig, now + 1);
+    assert_eq!(state(&rig, 32), ApprovalState::Granted);
+    assert!(rig.paired(peer));
+}
+
+#[test]
 fn the_new_computer_pins_membership_at_first_sighting() {
     let (approver, other) = (key(0x61), key(0x62));
     let rig = Rig::new(&[]);

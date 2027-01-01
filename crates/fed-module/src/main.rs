@@ -1806,6 +1806,10 @@ async fn run_module(
         shared.catalog.agent_coordination(),
         shutdown.clone(),
     ));
+    if shared.profile.rendezvous.is_some() {
+        // Other computers can connect before the account's device list arrives.
+        store.management_signals.account_online.clear();
+    }
     let serving_drain = Arc::clone(shared.health.serving_drain());
     router
         .remote_pairing()

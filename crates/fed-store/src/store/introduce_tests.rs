@@ -1341,6 +1341,47 @@ fn guarded_phone_introduction_distinguishes_unreadable_store_from_failed_commit(
     assert_eq!(store.introduction_running(b, c).unwrap(), Some(new));
 }
 
+/// The introducer was told first that C is back. This computer had paired C before, and was
+/// off when C left, or only when it came back.
+#[test]
+fn an_introduction_of_a_returned_computer_waits_for_the_accounts_list() {
+    let account: State = State::Waiting(Waiting::Account);
+    for knows_the_removal in [false, true] {
+        let (rig, a, c, at) = receiver();
+        rig.permission(a, at.generation, true);
+        let before = rig.pair_by_code(c, &machine(0xc0), PairingAllows::default());
+        if knows_the_removal {
+            rig.left(c, "enrollment-1", Some(1));
+            rig.sql(
+                "UPDATE roster SET gone_from_account = 1 WHERE peer_pubkey_hex = ?1",
+                &[&c.to_hex()],
+            );
+        }
+        rig.awaits_account_list();
+        assert_eq!(
+            rig.open(at, c, &machine(0xc0)),
+            account,
+            "the pairing that is saved here is over"
+        );
+        if !knows_the_removal {
+            rig.left(c, "enrollment-1", Some(1));
+        }
+        rig.listed_again(c, "enrollment-2", 2, &"22".repeat(32));
+        rig.has_account_list();
+        assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+        assert_eq!(rig.commit(at).granted, Some(c));
+        assert!(rig.generation(c) > before);
+    }
+
+    // A pairing that the list doesn't end still counts.
+    let (rig, _, c, at) = receiver();
+    rig.pair_by_code(c, &machine(0xc0), PairingAllows::default());
+    rig.awaits_account_list();
+    assert_eq!(rig.open(at, c, &machine(0xc0)), account);
+    rig.has_account_list();
+    assert_eq!(rig.open(at, c, &machine(0xc0)), State::Paired);
+}
+
 #[test]
 fn only_computers_that_can_use_this_hub_count_as_left_without_it() {
     let (a, c) = (key(0x0a), key(0x0c));

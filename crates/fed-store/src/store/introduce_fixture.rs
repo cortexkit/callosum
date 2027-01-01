@@ -245,6 +245,20 @@ impl Rig {
             .unwrap());
     }
 
+    /// The program has started, or lost its connection to the account.
+    pub fn awaits_account_list(&self) {
+        self.store().management_signals.account_online.clear();
+    }
+
+    pub fn has_account_list(&self) {
+        let binding = self.store().qr_account_binding().unwrap();
+        self.store().management_signals.account_online.replace(
+            binding.as_deref(),
+            &[],
+            now_unix_ms(),
+        );
+    }
+
     pub fn removal_can_leave_others_without_hub(&self) -> bool {
         hub_cli_has_paired_computer(&self.fixture.path).unwrap()
     }

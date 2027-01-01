@@ -756,6 +756,7 @@ enum Decision {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decide_tx<H>(
     tx: &rusqlite::Transaction<'_>,
     saved: &Saved,
@@ -764,6 +765,7 @@ fn decide_tx<H>(
     lock_idle: &impl Fn(PublicKey) -> Option<H>,
     guard: &mut Option<H>,
     journal_readable: bool,
+    awaits_list: bool,
 ) -> rusqlite::Result<Decision> {
     use introduce::MachineIdHolder;
     use ApprovalReason::*;
@@ -794,6 +796,11 @@ fn decide_tx<H>(
         if !phone_can_approve(tx, saved.approver, approver_generation, phone_allowed)? {
             return state(Refused(Ended));
         }
+    }
+    // A pairing that is saved here can be over: the device can have left the account and come
+    // back while this computer was off. Only the account's list tells.
+    if awaits_list && saved.pins.is_none() && pairing::bound(tx)? {
+        return state(Waiting(Account));
     }
     let class = saved.device.class;
     let entry = roster::roster_entry_conn(tx, &hex)?;
@@ -1461,6 +1468,7 @@ impl FedStore {
                 lock_idle,
                 &mut guard,
                 journal_readable,
+                self.management_signals.account_online.awaits_list(),
             )? {
                 Decision::State(next) => state = next,
                 Decision::Grant { pins, replace } => {

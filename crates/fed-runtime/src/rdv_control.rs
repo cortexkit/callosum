@@ -539,6 +539,8 @@ impl ControlHooks for CallosumControl<'_> {
                     roster.note_removal_other_snapshot(generation, binding);
                 }
                 self.account_online().replace(binding, &rows, unix_now_ms());
+                // What waited for this list can be decided now.
+                self.shared.store.management_signals.introductions_changed();
                 if let Ok(secrets) = self.shared.secrets() {
                     secrets.account_contact_succeeded();
                     secrets.note_computer_link_registry(rows.iter().any(|row| {

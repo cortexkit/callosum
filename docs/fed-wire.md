@@ -1058,7 +1058,7 @@ counts only for the peer and the generation of the session on which it came.
 
 | `state` | `reason` | Meaning |
 | --- | --- | --- |
-| `waiting` | `account`: the computer isn't in this side's device list yet, or this side has no device list at the moment, for example because it is signed out. `person`: this side's person has to answer. `surface`: nobody can be asked now | Not decided. A keeps the introduction open |
+| `waiting` | `account`: the computer isn't in this side's device list yet, or this side has no device list at the moment, for example because it is signed out. Also until a side has its list after a start or a lost connection to the account service, because what it has saved about that computer can be out of date; and for at most two minutes if the computer counts as removed there, because its return can reach the two sides at different times. `person`: this side's person has to answer. `surface`: nobody can be asked now | Not decided. A keeps the introduction open |
 | `accepted` | none | This side agrees. It gives nothing yet |
 | `paired` | none | The pairing stands here, by this introduction or from before |
 | `refused` | `declined`, `no_answer`, `machine_already_paired`, `removed`, `changed`, `ended`, `unknown`, `too_many` | Final for this id |
@@ -1078,6 +1078,9 @@ counts only for the peer and the generation of the session on which it came.
 
 1. **Open.** A sends `introduce_open` to each side when it's connected. The side
    stores the introduction and reports its state.
+   An introduction that still waits for the device list isn't ended by a removal
+   or a return of that computer that the list brings: the side decides with the
+   new list.
 2. **Repeat.** A sends the same open again after each reconnect, and every 10
    minutes while the side is `waiting`. This asks for the state: the side reports
    the present one, asks nobody again, and extends no deadline. A side also
