@@ -370,7 +370,8 @@ pub(super) fn plan_rendezvous_candidates(
         &crate::rdv_control::own_private_subnets().borrow(),
         DIRECT_CANDIDATE_BUDGET.as_millis() as u64,
     );
-    plan.attempts()
+    let attempts = plan
+        .attempts()
         .iter()
         .map(|attempt| {
             let source = planned_attempt_source(attempt, fresh, sources);
@@ -385,7 +386,58 @@ pub(super) fn plan_rendezvous_candidates(
                 addr: attempt.addr.map(|addr| addr.to_string()),
             }
         })
-        .collect()
+        .collect();
+    #[cfg(feature = "fault-hooks")]
+    let attempts = append_test_loopback_offers(attempts, fresh, sources, peer_verified);
+    attempts
+}
+
+/// In the isolated three-computer rig, each computer has a loopback home.
+/// Only candidates from signed, live signaling reach this test-only path;
+/// cached discovery and the published address policy are unchanged.
+#[cfg(feature = "fault-hooks")]
+fn append_test_loopback_offers(
+    mut attempts: Vec<DirectCandidate>,
+    fresh: &[Candidate],
+    sources: &[CandidateSource],
+    peer_verified: bool,
+) -> Vec<DirectCandidate> {
+    if !peer_verified
+        || !std::env::var("CK_CALLOSUM_TEST_LOOPBACK_OFFERS").is_ok_and(|value| value == "1")
+    {
+        return attempts;
+    }
+    for (candidate, source) in fresh.iter().zip(sources) {
+        if *source != CandidateSource::LiveOffer
+            || candidate.kind != CandidateKind::Public
+            || candidate.provenance != CandidateProvenance::Observed
+        {
+            continue;
+        }
+        let Some(address) = candidate
+            .addr
+            .as_deref()
+            .and_then(|address| address.parse::<std::net::SocketAddrV4>().ok())
+            .filter(|address| {
+                *address.ip() == std::net::Ipv4Addr::LOCALHOST && address.port() != 0
+            })
+        else {
+            continue;
+        };
+        let address = address.to_string();
+        if !attempts
+            .iter()
+            .any(|attempt| attempt.addr.as_deref() == Some(&address))
+        {
+            attempts.push(DirectCandidate {
+                source: *source,
+                kind: DirectCandidateKind::Rendezvous(candidate.kind),
+                provenance: Some(candidate.provenance),
+                addr: Some(address),
+            });
+        }
+    }
+    attempts
 }
 
 /// The source of the first fresh candidate that matches a planned attempt.

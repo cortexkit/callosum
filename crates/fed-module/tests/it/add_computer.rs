@@ -85,6 +85,7 @@ impl Host {
         config["modules"]["callosum"] = json!({
             "program": program, "reserved": true, "reserved_prefixes": ["fed:"],
             "env": {"CALLOSUM_ALLOW_INSECURE_ENROLLMENT": "1",
+                "CK_CALLOSUM_TEST_LOOPBACK_OFFERS": "1",
                 "CK_CALLOSUM_TEST_COMPUTER_APPROVAL_CLOCK": rig.join("approval-clock")},
         });
         let mut starting = config.clone();
@@ -260,9 +261,19 @@ impl Rig {
                     ProviderReply::Ack
                 } else {
                     let request: Value = serde_json::from_slice(&frame.body).unwrap();
-                    assert_eq!(request["method"], "fleet.waits_on");
-                    assert_eq!(request["params"]["agent_id"], "agent_new");
-                    ProviderReply::FleetResponse(br#"{"computer":"Server"}"#.to_vec())
+                    match text(&request, "method") {
+                        "fleet.waits_on" => {
+                            assert_eq!(request["params"]["agent_id"], "agent_new");
+                            ProviderReply::FleetResponse(br#"{"computer":"Server"}"#.to_vec())
+                        }
+                        "notice.post" => {
+                            check_notice(&request["params"]);
+                            ProviderReply::FleetResponse(b"{}".to_vec())
+                        }
+                        method => {
+                            panic!("the S2 provider received an unexpected operation {method}")
+                        }
+                    }
                 }
             })),
         )
@@ -418,6 +429,29 @@ impl Rig {
 
     async fn join(&self, step: &str, args: Value) -> Value {
         join_step(&self.n.daemon, &self.program, step, Some(&args)).await
+    }
+}
+
+fn check_notice(params: &Value) {
+    assert_eq!(params["severity"], "attention", "{params}");
+    if text(params, "client_id").starts_with("approvers-") {
+        // The daemon may take ownership of the phone's pre-staged key as it
+        // starts, before the new computer is even in the account.
+        assert!(
+            text(params, "title").ends_with("can approve settings on this computer."),
+            "{params}"
+        );
+        assert!(
+            text(params, "body").contains("could do this before, too"),
+            "{params}"
+        );
+    } else {
+        assert!(text(params, "key").starts_with("introduced:"), "{params}");
+        assert!(
+            text(params, "title")
+                .starts_with(&format!("{N} is now paired with this computer, through ")),
+            "{params}"
+        );
     }
 }
 
@@ -623,7 +657,10 @@ fn random_secret() -> String {
 
 fn fresh_request_id() -> String {
     const DIGITS: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    let mut number = uuid::Uuid::new_v4().as_u128();
+    // The enrollment keeps this id. Its timestamp must be later than the
+    // paired computers' enrollments, just as on a newly installed computer.
+    let entropy = uuid::Uuid::new_v4().as_u128() & ((1 << 80) - 1);
+    let mut number = (u128::from(fed_core::time::now_ms()) << 80) | entropy;
     let mut id = [b'0'; 26];
     for digit in id.iter_mut().rev() {
         *digit = DIGITS[(number & 31) as usize];
@@ -760,7 +797,7 @@ impl Rig {
         .await;
     }
 
-    async fn unpaired(&self, x: &Exchange) {
+    async fn not_trusted(&self, x: &Exchange) {
         for (name, host, fp) in [
             (S1, &self.s1, x.fingerprint()),
             (S2, &self.s2, x.fingerprint()),
@@ -769,10 +806,33 @@ impl Rig {
         ] {
             let devices = host.rpc(DEVICES, json!({})).await;
             assert!(
-                !peer(&devices, &fp).is_some_and(paired),
-                "{name} already trusts {fp}: {devices}"
+                !peer(&devices, &fp)
+                    .is_some_and(|row| paired(row) || row["tunnel"] == "established"),
+                "{name} already trusts or connects to {fp}: {devices}"
             );
         }
+    }
+
+    async fn before_continue(&self, x: &Exchange) {
+        assert_eq!(self.status().await["accepted"], false);
+        let inventory = self.n.rpc(DEVICES, json!({})).await;
+        for computer in [&self.studio, &self.server] {
+            assert!(
+                !peer(&inventory, &computer.fingerprint())
+                    .is_some_and(|row| paired(row) || row["tunnel"] == "established"),
+                "N already trusts or connects to {} before Continue: {inventory}",
+                computer.name
+            );
+        }
+        for (name, host) in [(S1, &self.s1), (S2, &self.s2)] {
+            let inventory = host.rpc(DEVICES, json!({})).await;
+            assert!(
+                !peer(&inventory, &x.fingerprint())
+                    .is_some_and(|row| row["tunnel"] == "established"),
+                "{name} already connects to N before Continue: {inventory}"
+            );
+        }
+        self.call_server_unavailable().await;
     }
 
     async fn n_connected(&self, x: &Exchange) {
@@ -803,7 +863,7 @@ impl Rig {
 
     async fn finish(&self, x: &Exchange) {
         self.n_connected(x).await;
-        poll(
+        let view = poll(
             "S1 clears waiting_there and marks the link to S2 connected",
             async || self.s1.rpc(ADD_READ, json!({})).await,
             |view| {
@@ -815,13 +875,39 @@ impl Rig {
             },
         )
         .await;
+        let saved = row(&view, &x.id).unwrap();
+        assert_eq!(saved["fingerprint"], x.fingerprint());
+        assert!(
+            saved["approved_at_ms"]
+                .as_u64()
+                .is_some_and(|time| time > 0),
+            "{saved}"
+        );
         self.call_server().await;
     }
 
     async fn call_server(&self) {
         let target = format!("fed:{}:{FLEET}", self.server.fingerprint());
-        wait_pinned(&self.n.daemon.connection_file, FLEET, None, WAIT).await;
         wait_pinned(&self.n.daemon.connection_file, &target, None, WAIT).await;
+        let response = self.probe_server(target).await;
+        assert_eq!(
+            response["response_bytes"],
+            json!(br#"{"computer":"Server"}"#),
+            "S2 didn't answer N: {response}"
+        );
+    }
+
+    async fn call_server_unavailable(&self) {
+        let target = format!("fed:{}:{FLEET}", self.server.fingerprint());
+        let response = self.probe_server(target).await;
+        assert_eq!(
+            response["route_open_error"]["code"], "unknown_module",
+            "N should not have a re-export of S2 yet: {response}"
+        );
+    }
+
+    async fn probe_server(&self, target: String) -> Value {
+        wait_pinned(&self.n.daemon.connection_file, FLEET, None, WAIT).await;
         let client = connect(&self.n.daemon).await;
         let args = json!({"name":FLEET_PROBE,"arguments":{"target":target,"body":json!({"method":"fleet.waits_on","params":{"agent_id":"agent_new"}}).to_string()}});
         let result = client
@@ -838,12 +924,7 @@ impl Rig {
             )
             .await
             .expect("N calls S2 through its real Callosum re-export");
-        let response: Value = serde_json::from_slice(&result).unwrap();
-        assert_eq!(
-            response["response_bytes"],
-            json!(br#"{"computer":"Server"}"#),
-            "S2 didn't answer N: {response}"
-        );
+        serde_json::from_slice(&result).unwrap()
     }
 }
 
@@ -870,9 +951,8 @@ async fn typed_digits_on_the_same_network() {
     let fresh_questions = rig.n.questions().len();
     approve(&rig, &x, false).await;
     x.adopt(&rig).await;
-    rig.unpaired(&x).await;
     rig.waiting_for_continue(&x.id).await;
-    assert_eq!(rig.status().await["accepted"], false);
+    rig.before_continue(&x).await;
     x.accept(&rig).await;
     rig.finish(&x).await;
     rig.questions(1, 0, fresh_questions);
@@ -884,7 +964,9 @@ async fn other_network_waits_for_the_service_and_each_computer() {
     let rig = Rig::start(true, true, None).await;
     let x = Exchange::start(&rig, DeviceKeypair::generate().unwrap()).await;
     let fresh_questions = rig.n.questions().len();
+    let before_approval = fed_core::time::now_ms();
     let approval = approve(&rig, &x, true).await;
+    let after_approval = fed_core::time::now_ms();
     let waiting = x.read(&rig, 4).await;
     assert_eq!(waiting["state"], "approved");
     assert!(
@@ -892,13 +974,18 @@ async fn other_network_waits_for_the_service_and_each_computer() {
             && waiting["add"]["attestation"].is_null()
     );
     assert_eq!(rig.service.add_view(&x.id)["state"], "waiting");
-    assert!(approval["waits_until_ms"].as_u64().unwrap() > fed_core::time::now_ms());
+    assert!(
+        (before_approval + HOLD_MS..=after_approval + HOLD_MS)
+            .contains(&approval["waits_until_ms"].as_u64().unwrap()),
+        "N must wait ten minutes from the approval: {approval}"
+    );
     x.accept(&rig).await;
-    rig.unpaired(&x).await;
+    rig.not_trusted(&x).await;
+    rig.call_server_unavailable().await;
     rig.service.advance_add_service();
     x.adopt(&rig).await;
     rig.waiting_for_continue(&x.id).await;
-    rig.unpaired(&x).await;
+    rig.not_trusted(&x).await;
     rig.n.advance();
     // Let N act on its independently advanced evaluator, without allowing
     // either old computer to gain trust from N's clock.
@@ -920,7 +1007,7 @@ async fn other_network_waits_for_the_service_and_each_computer() {
     poll(
         "S1 evaluates its own elapsed hold",
         async || rig.s1.rpc(DEVICES, json!({})).await,
-        |view| peer(view, &x.fingerprint()).is_some_and(linked),
+        |view| peer(view, &x.fingerprint()).is_some_and(paired),
     )
     .await;
     let s2 = rig.s2.rpc(DEVICES, json!({})).await;
@@ -939,7 +1026,16 @@ async fn taken_back_before_the_hold_ends() {
     let rig = Rig::start(true, true, None).await;
     let x = Exchange::start(&rig, DeviceKeypair::generate().unwrap()).await;
     approve(&rig, &x, true).await;
-    rig.unpaired(&x).await;
+    rig.not_trusted(&x).await;
+    poll(
+        "S2 shows the still-open addition before S1 takes it back",
+        async || rig.s2.rpc(ADD_READ, json!({})).await,
+        |view| {
+            row(view, &x.id)
+                .is_some_and(|row| row["step"] == "added" && row["can_take_back"] == true)
+        },
+    )
+    .await;
     let undone = rig
         .s1
         .rpc("callosum.computer_add_take_back", json!({"request":x.id}))
@@ -975,7 +1071,8 @@ async fn taken_back_before_the_hold_ends() {
     )
     .await;
     assert_ne!(rig.status().await["state"], "active");
-    rig.unpaired(&x).await;
+    rig.not_trusted(&x).await;
+    rig.call_server_unavailable().await;
     rig.questions(1, 0, 1);
 }
 
@@ -1001,13 +1098,13 @@ async fn wrong_digits_use_up_the_code_then_the_new_code_works() {
     rig.questions(0, 0, 1);
     let x = Exchange::start(&rig, wrong.machine).await;
     assert_ne!(x.digits, wrong.digits);
-    let questions_after_second_code = rig.n.questions().len();
+    rig.questions(0, 0, 1);
     approve(&rig, &x, false).await;
     x.adopt(&rig).await;
     rig.waiting_for_continue(&x.id).await;
     x.accept(&rig).await;
     rig.finish(&x).await;
-    rig.questions(1, 0, questions_after_second_code);
+    rig.questions(1, 0, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1033,9 +1130,8 @@ async fn resumes_after_receipt_on_s1_and_after_adopting_on_n() {
     rig.added(&x.id).await;
     x.adopt(&rig).await;
     rig.n = rig.n.restart(&rig.subc).await;
-    assert_eq!(rig.status().await["accepted"], false);
-    rig.unpaired(&x).await;
     rig.waiting_for_continue(&x.id).await;
+    rig.before_continue(&x).await;
     x.accept(&rig).await;
     rig.finish(&x).await;
     rig.questions(1, 0, fresh_questions);

@@ -6,8 +6,8 @@
 //! ones the real service recorded in `test-vectors/device-approval-pair/`.
 //!
 //! What it leaves out: every device joins at once, without an approval by
-//! another one; there is no relay; and the account's key has no certificate, so
-//! a program with a built-in root key can't join here.
+//! another one for an ordinary sign-in; there is no relay; and the account's
+//! key has no certificate, so a program with a built-in root key can't join here.
 
 #[path = "account_service/adds.rs"]
 mod adds;
@@ -28,10 +28,10 @@ use fed_core::{
         },
         parse_client_message, parse_enroll_challenge_request, parse_enroll_request,
         prove_pair_lines, verify_payload_signature, AccountSigningKeyPin, Candidate, CandidateKind,
-        CandidateProvenance, CandidateUpdate, ChallengeBody, ClientMessage, DecimalString,
-        DeviceJoined, DeviceJoinedReceipt, EnrollChallengeRequest, EnrollPopContext,
-        HelloPopContext, RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot,
-        SignedPayload,
+        CandidateProvenance, CandidateUpdate, ChallengeBody, ClientMessage, ConnectAccept,
+        ConnectAccepted, ConnectOffer, ConnectRequest, DecimalString, DeviceJoined,
+        DeviceJoinedReceipt, EnrollChallengeRequest, EnrollPopContext, HelloPopContext,
+        RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot, SignedPayload,
     },
     time::now_ms,
 };
@@ -379,6 +379,7 @@ struct Account {
     pairs: HashMap<String, Pair>,
     adds: adds::Adds,
     observed_listeners: HashMap<String, String>,
+    offers: HashMap<(String, String), PendingOffer>,
 }
 
 impl Account {
@@ -448,6 +449,14 @@ struct Member {
 struct Session {
     id: String,
     outgoing: mpsc::UnboundedSender<String>,
+}
+
+struct PendingOffer {
+    from: String,
+    candidates: Vec<Candidate>,
+    snapshot_hash: String,
+    issued: u64,
+    expires: u64,
 }
 
 /// News of another device that joined, sent again until it's acknowledged.
@@ -1138,12 +1147,19 @@ impl Service {
                 }
             }
             account.adds.greet(self, member);
+            let now = now_ms();
+            for ((target, nonce), offer) in &account.offers {
+                if target == key && offer.expires > now {
+                    self.send_offer(member, nonce, offer);
+                }
+            }
         }
         self.announce(account, key, RegistryChange::Online);
     }
 
     fn receive(&self, key: &str, message: ClientMessage) {
         let mut account = self.account();
+        let does_signaling = account.adds.offered();
         let observed = account.observed_listeners.get(key).cloned();
         let Some(member) = account
             .members
@@ -1176,10 +1192,17 @@ impl Service {
                 });
             }
             ClientMessage::RelayOpen(open) => {
-                self.refuse(member, "relay_open", &open.seq);
+                self.refuse(member, "relay_open", &open.seq, "target_offline");
             }
             ClientMessage::ConnectRequest(request) => {
-                self.refuse(member, "connect_request", &request.seq);
+                if does_signaling {
+                    self.connect_request(&mut account, key, request);
+                } else {
+                    self.refuse(member, "connect_request", &request.seq, "target_offline");
+                }
+            }
+            ClientMessage::ConnectAccept(accept) => {
+                self.connect_accept(&mut account, key, accept);
             }
             ClientMessage::ComputerAddedAck(ack) => {
                 account.adds.acknowledge(key, &ack);
@@ -1191,10 +1214,123 @@ impl Service {
         }
     }
 
-    /// Refuse a message that would need the relay or an exchange of addresses,
-    /// which this stand-in doesn't have.
-    fn refuse(&self, member: &mut Member, of_type: &str, of_seq: &DecimalString) {
-        self.note(format!("{}: refused {of_type}", member.row.name));
+    fn connect_request(&self, account: &mut Account, from: &str, request: ConnectRequest) {
+        let Some(sender) = account
+            .members
+            .iter()
+            .position(|member| member.row.x25519_pubkey_hex == from)
+        else {
+            return;
+        };
+        if from >= request.to.as_str() {
+            self.refuse(
+                &mut account.members[sender],
+                "connect_request",
+                &request.seq,
+                "not_initiator",
+            );
+            return;
+        }
+        let Some(target) = account
+            .members
+            .iter()
+            .position(|member| member.row.x25519_pubkey_hex == request.to)
+        else {
+            self.refuse(
+                &mut account.members[sender],
+                "connect_request",
+                &request.seq,
+                "target_offline",
+            );
+            return;
+        };
+        let row = &account.members[sender].row;
+        let now = now_ms();
+        let offer = PendingOffer {
+            from: from.to_owned(),
+            candidates: row.candidates.clone(),
+            snapshot_hash: hex::encode(
+                canonical_payload_digest(&serde_json::to_value(row).unwrap()).unwrap(),
+            ),
+            issued: now,
+            expires: now + 30_000,
+        };
+        self.note(format!(
+            "{} offered {} candidates to {}",
+            row.name,
+            offer.candidates.len(),
+            account.members[target].row.name
+        ));
+        account.offers.retain(|_, prior| prior.expires > now);
+        self.send_offer(&mut account.members[target], &request.offer_nonce, &offer);
+        account
+            .offers
+            .insert((request.to, request.offer_nonce), offer);
+    }
+
+    fn send_offer(&self, member: &mut Member, nonce: &str, offer: &PendingOffer) {
+        self.send(member, |server_seq| {
+            SignedPayload::ConnectOffer(ConnectOffer {
+                server_seq,
+                from: offer.from.clone(),
+                candidates: offer.candidates.clone(),
+                offer_nonce: nonce.to_owned(),
+                snapshot_hash: offer.snapshot_hash.clone(),
+                issued_at_ms: offer.issued.into(),
+                expires_at_ms: offer.expires.into(),
+            })
+        });
+    }
+
+    fn connect_accept(&self, account: &mut Account, from: &str, accept: ConnectAccept) {
+        let now = now_ms();
+        let Some(member) = account
+            .members
+            .iter_mut()
+            .find(|member| member.row.x25519_pubkey_hex == from)
+        else {
+            return;
+        };
+        let Some(offer) = account
+            .offers
+            .remove(&(from.to_owned(), accept.offer_nonce.clone()))
+            .filter(|offer| offer.expires > now)
+        else {
+            self.refuse(member, "connect_accept", &accept.seq, "offer_expired");
+            return;
+        };
+        if !accept
+            .candidates
+            .iter()
+            .all(|candidate| member.row.candidates.contains(candidate))
+        {
+            self.refuse(member, "connect_accept", &accept.seq, "invalid_candidates");
+            return;
+        }
+        self.note(format!(
+            "{} accepted an offer with {} candidates",
+            member.row.name,
+            accept.candidates.len()
+        ));
+        if let Some(initiator) = account
+            .members
+            .iter_mut()
+            .find(|member| member.row.x25519_pubkey_hex == offer.from)
+        {
+            self.send(initiator, |server_seq| {
+                SignedPayload::ConnectAccepted(ConnectAccepted {
+                    server_seq,
+                    from: from.to_owned(),
+                    candidates: accept.candidates,
+                    offer_nonce: accept.offer_nonce,
+                    issued_at_ms: now.into(),
+                })
+            });
+        }
+    }
+
+    fn refuse(&self, member: &mut Member, of_type: &str, of_seq: &DecimalString, code: &str) {
+        self.note(format!("{}: refused {of_type} ({code})", member.row.name));
         let Some(session) = &member.session else {
             return;
         };
@@ -1204,8 +1340,8 @@ impl Service {
             "server_seq": member.sent.to_string(),
             "of_type": of_type,
             "of_seq": of_seq.as_str(),
-            "code": "target_offline",
-            "message": "the stand-in has no relay",
+            "code": code,
+            "message": code,
         });
         let _ = session.outgoing.send(canonical_json(&frame).unwrap());
     }

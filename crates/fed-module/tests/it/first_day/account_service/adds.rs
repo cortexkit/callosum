@@ -294,7 +294,9 @@ impl Adds {
     pub(super) fn acknowledge(&mut self, key: &str, ack: &ComputerAddedAck) {
         for request in self.requests.values_mut() {
             if let Some((id, pending)) = &mut request.receipt {
-                if *id == ack.notice_id && pending.get(key).copied() == ack.seq.parse_u64().ok() {
+                // The acknowledgement carries the device's sequence, not the
+                // server sequence of the notice it names.
+                if *id == ack.notice_id && pending.get(key).is_some_and(|sent| *sent > 0) {
                     pending.remove(key);
                 }
             }
