@@ -994,6 +994,73 @@ async fn typed_digits_on_the_same_network() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires CALLOSUM_OPERATOR_TEST_DAEMON built with subc-core/test-support"]
+async fn a_computer_that_left_is_added_again_and_connects() {
+    let rig = Rig::start(false, true, None).await;
+    let first = Exchange::start(&rig, DeviceKeypair::generate().unwrap()).await;
+    approve(&rig, &first, false).await;
+    first.adopt(&rig).await;
+    first.accept(&rig).await;
+    rig.finish(&first).await;
+
+    let key = text(&first.material, "x25519_pubkey_hex");
+    let original = rig.service.registry_row(key).expect("N's first enrollment");
+    assert_eq!(rig.join("leave", json!({})).await, json!({"left":ACCOUNT}));
+
+    // The device identity stays on N. The account machine key was retired with
+    // the first enrollment, so the new sign-in supplies a fresh one.
+    let second = Exchange::start(&rig, DeviceKeypair::generate().unwrap()).await;
+    assert_eq!(second.material["x25519_pubkey_hex"], key);
+    assert_eq!(
+        second.material["ed25519_pubkey_hex"],
+        first.material["ed25519_pubkey_hex"]
+    );
+    assert_ne!(second.id, first.id);
+    let fp = first.fingerprint();
+    for (name, host) in [(S1, &rig.s1), (S2, &rig.s2)] {
+        poll(
+            &format!("{name} sees N as removed and closes its tunnel before the second approval"),
+            async || host.rpc(DEVICES, json!({})).await,
+            |view| {
+                peer(view, &fp).is_some_and(|row| {
+                    row["trust"] == "tombstoned" && row["tunnel"] != "established"
+                })
+            },
+        )
+        .await;
+    }
+
+    // S1 saves the approval while N still counts as removed: only adoption
+    // puts the new enrollment in the account's signed device list.
+    approve(&rig, &second, false).await;
+    assert!(
+        rig.service.registry_row(key).is_none(),
+        "N was listed before the second adoption"
+    );
+    second.adopt(&rig).await;
+    let returned = rig
+        .service
+        .registry_row(key)
+        .expect("N's second enrollment");
+    assert_eq!(returned.enrollment_id, second.id);
+    assert!(returned.reenrolled_after_tombstone);
+    assert!(
+        returned
+            .supersession_generation
+            .unwrap()
+            .parse_u64()
+            .unwrap()
+            > original
+                .supersession_generation
+                .unwrap()
+                .parse_u64()
+                .unwrap()
+    );
+    second.accept(&rig).await;
+    rig.finish(&second).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires CALLOSUM_OPERATOR_TEST_DAEMON built with subc-core/test-support"]
 async fn other_network_waits_for_the_service_and_each_computer() {
     let rig = Rig::start(true, true, None).await;
     let x = Exchange::start(&rig, DeviceKeypair::generate().unwrap()).await;

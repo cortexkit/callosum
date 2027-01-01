@@ -23,15 +23,16 @@ use fed_core::{
     rdv::{
         canonical_json, canonical_payload_digest,
         device_approval::{
-            Challenge, PairApprovalFingerprint, PairMetadata, PairProof, PairProofTag, Possession,
-            PossessionPurpose, Transcript,
+            ApprovalFingerprint, Challenge, DeviceId, PairApprovalFingerprint, PairMetadata,
+            PairProof, PairProofTag, Possession, PossessionPurpose, Removal, RemovalAction,
+            RemovalKind, Transcript,
         },
         parse_client_message, parse_enroll_challenge_request, parse_enroll_request,
         prove_pair_lines, verify_payload_signature, AccountSigningKeyPin, Candidate, CandidateKind,
         CandidateProvenance, CandidateUpdate, ChallengeBody, ClientMessage, ConnectAccept,
         ConnectAccepted, ConnectOffer, ConnectRequest, DecimalString, DeviceJoined,
         DeviceJoinedReceipt, EnrollChallengeRequest, EnrollPopContext, HelloPopContext,
-        RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot, SignedPayload,
+        RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot, SignedPayload, Tombstone,
     },
     time::now_ms,
 };
@@ -118,6 +119,15 @@ impl AccountService {
             .members
             .iter()
             .any(|member| member.row.x25519_pubkey_hex == key && member.session.is_some())
+    }
+
+    pub(crate) fn registry_row(&self, key: &str) -> Option<RegistryRow> {
+        self.service
+            .account()
+            .members
+            .iter()
+            .find(|member| member.row.x25519_pubkey_hex == key)
+            .map(|member| member.row.clone())
     }
 
     /// Whether the device `reader` has acknowledged that the device `joined` came
@@ -377,6 +387,8 @@ struct Account {
     enroll_challenges: HashMap<String, EnrollChallenge>,
     pair_challenges: HashMap<String, PairChallenge>,
     pairs: HashMap<String, Pair>,
+    self_removals: HashMap<String, SelfRemoval>,
+    removal_lineage: HashMap<String, RemovalLineage>,
     adds: adds::Adds,
     observed_listeners: HashMap<String, String>,
     offers: HashMap<(String, String), PendingOffer>,
@@ -444,6 +456,20 @@ struct Member {
     generation: u64,
     session: Option<Session>,
     joins: Vec<Join>,
+}
+
+struct SelfRemoval {
+    key: String,
+    id: String,
+    fingerprint: String,
+    transcript: Transcript,
+    expires_at_ms: u64,
+}
+
+#[derive(Default)]
+struct RemovalLineage {
+    generation: u64,
+    supersession_generation: u64,
 }
 
 struct Session {
@@ -666,6 +692,153 @@ impl Service {
         });
     }
 
+    fn self_removal_challenge(&self, account: &mut Account, request: &HttpRequest) -> (u16, Value) {
+        let body = request.json();
+        if request.bearer().is_some()
+            || body["account"] != ACCOUNT
+            || body["target_roster"] != "rendezvous"
+            || body["actor_key_id"] != "-"
+            || body["kind"] != "revoke"
+        {
+            return refusal(400, "invalid_request");
+        }
+        let key = body["target_device_id"].as_str().unwrap_or_default();
+        let Some(row) = account
+            .members
+            .iter()
+            .map(|member| &member.row)
+            .find(|row| row.x25519_pubkey_hex == key)
+        else {
+            return refusal(404, "removal_not_found");
+        };
+        let ed25519 = row.ed25519_pubkey_hex.clone();
+        let fingerprint = ApprovalFingerprint {
+            x25519: key.parse().unwrap(),
+            ed25519: ed25519.parse().unwrap(),
+        }
+        .approval_fingerprint_hex();
+        let (id, challenge_id) = (account.id(), account.id());
+        let expires_at_ms = now_ms() + 300_000;
+        let (nonce, expires) = (nonce_text(), expires_at_ms.to_string());
+        let transcript = Removal {
+            account: ACCOUNT.parse().unwrap(),
+            lifecycle_generation: "1".parse().unwrap(),
+            removal_id: id.parse().unwrap(),
+            removal_version: "1".parse().unwrap(),
+            kind: RemovalKind::Revoke,
+            target: DeviceId::parse("rendezvous".parse().unwrap(), key).unwrap(),
+            target_approval_generation: "1".parse().unwrap(),
+            target_approval_fingerprint: fingerprint.parse().unwrap(),
+            actor: key.parse().unwrap(),
+            actor_approval_generation: "1".parse().unwrap(),
+            actor_key_id: "-".parse().unwrap(),
+            challenge: Challenge {
+                id: challenge_id.parse().unwrap(),
+                nonce: nonce.parse().unwrap(),
+                expires_at_ms: expires.parse().unwrap(),
+            },
+        }
+        .build(RemovalAction::Authorize)
+        .unwrap();
+        let reply = json!({
+            "challenge_id": challenge_id, "nonce": nonce, "expires_at_ms": expires,
+            "account": ACCOUNT, "lifecycle_generation": "1", "removal_id": id,
+            "removal_version": "1", "action": "authorize", "kind": "revoke",
+            "target_roster": "rendezvous", "target_device_id": key,
+            "target_approval_generation": "1", "target_approval_fingerprint": fingerprint,
+            "ed25519_pubkey_hex": ed25519, "x25519_pubkey_hex": key,
+            "actor_roster": "rendezvous", "actor_device_id": key,
+            "actor_approval_generation": "1", "actor_key_id": "-",
+            "transcript": transcript.as_str(),
+        });
+        account.self_removals.insert(
+            challenge_id,
+            SelfRemoval {
+                key: key.to_owned(),
+                id,
+                fingerprint,
+                transcript,
+                expires_at_ms,
+            },
+        );
+        (200, reply)
+    }
+
+    fn self_revoke(&self, account: &mut Account, request: &HttpRequest) -> (u16, Value) {
+        let body = request.json();
+        if request.bearer().is_some() {
+            return refusal(400, "invalid_request");
+        }
+        let challenge_id = body["challenge_id"].as_str().unwrap_or_default();
+        let Some(removal) = account.self_removals.remove(challenge_id) else {
+            return refusal(409, "challenge_spent");
+        };
+        let now = now_ms();
+        if removal.expires_at_ms <= now {
+            return refusal(409, "challenge_expired");
+        }
+        let Some(index) = account
+            .members
+            .iter()
+            .position(|member| member.row.x25519_pubkey_hex == removal.key)
+        else {
+            return refusal(404, "removal_not_found");
+        };
+        let row = account.members[index].row.clone();
+        if !signed_line(
+            &removal.transcript,
+            &row.ed25519_pubkey_hex,
+            body["signature"].as_str().unwrap_or_default(),
+        ) {
+            return refusal(401, "signature_invalid");
+        }
+
+        let lineage = account
+            .removal_lineage
+            .entry(removal.key.clone())
+            .or_default();
+        lineage.generation += 1;
+        lineage.supersession_generation = row
+            .supersession_generation
+            .as_ref()
+            .unwrap()
+            .parse_u64()
+            .unwrap()
+            + 1;
+        let (generation, supersession) = (lineage.generation, lineage.supersession_generation);
+        for (recipient, member) in account.members.iter_mut().enumerate() {
+            if recipient != index {
+                self.send(member, |server_seq| {
+                    SignedPayload::Tombstone(Tombstone {
+                        server_seq,
+                        x25519_pubkey_hex: removal.key.clone(),
+                        enrollment_id: row.enrollment_id.clone(),
+                        generation: generation.into(),
+                        supersession_generation: Some(supersession.into()),
+                        issued_at_ms: now.into(),
+                    })
+                });
+            }
+        }
+        account.members.remove(index);
+        // The enrollment also owns the computer's account machine key.
+        account.pairs.remove(&row.enrollment_id);
+        let time = now.to_string();
+        (
+            200,
+            json!({"removal": {
+                "removal_id": removal.id, "account": ACCOUNT, "target_roster": "rendezvous",
+                "target_device_id": removal.key, "target_approval_generation": "1",
+                "target_approval_fingerprint": removal.fingerprint,
+                "ed25519_pubkey_hex": row.ed25519_pubkey_hex, "x25519_pubkey_hex": removal.key,
+                "kind": "revoke", "device_name": row.name, "platform": row.platform,
+                "signin_method": "github", "created_at_ms": time, "execute_after_ms": time,
+                "state": "removed", "state_version": "2", "automatic_hold": null,
+                "owner_fenced": false, "external_cleanup_pending": false,
+            }}),
+        )
+    }
+
     /// Take a device into the account and tell the others. Returns the reply of
     /// an active enrollment (rdv-wire §3.3): the device's token, the account's
     /// key and the signed device list.
@@ -685,6 +858,7 @@ impl Service {
             URL_SAFE_NO_PAD.encode(claims.to_string()),
             nonce_text()
         );
+        let prior_removal = account.removal_lineage.get(&new.x25519);
         let row = RegistryRow {
             x25519_pubkey_hex: new.x25519.clone(),
             ed25519_pubkey_hex: new.ed25519,
@@ -698,9 +872,13 @@ impl Service {
                 .unwrap_or_default(),
             last_seen_ms: now.into(),
             online: false,
-            reenrolled_after_tombstone: false,
+            reenrolled_after_tombstone: prior_removal.is_some(),
             enrollment_id: enrollment_id.clone(),
-            supersession_generation: Some(1_u64.into()),
+            supersession_generation: Some(
+                prior_removal
+                    .map_or(1, |removal| removal.supersession_generation + 1)
+                    .into(),
+            ),
         };
         let event_id = account.id();
         for member in &mut account.members {
@@ -811,6 +989,12 @@ impl Service {
             ("POST", ["v1", "device", "enroll"]) => self.enroll(&mut account, request),
             (method, ["v1", "device", "enrollments", id, step @ ..]) => {
                 self.enrollment(&mut account, request, id, (method, step))
+            }
+            ("POST", ["v1", "device", "removals", "self", "challenge"]) => {
+                self.self_removal_challenge(&mut account, request)
+            }
+            ("POST", ["v1", "device", "removals", "self"]) => {
+                self.self_revoke(&mut account, request)
             }
             ("PUT", ["v1", "device", "capabilities"]) => {
                 let Some(member) = account.by_token(request.bearer()) else {
