@@ -118,7 +118,9 @@ impl FedStore {
         Ok(())
     }
 
-    /// Recheck a candidate against one current SQLite snapshot, without writing.
+    /// Recheck a candidate against one current SQLite snapshot, without writing. A device
+    /// that is about to be paired again, also by a saved approval, doesn't hear a goodbye:
+    /// it would stop trying for a while.
     pub fn may_send_unpaired_goodbye(&self, peer: PublicKey, now: u64) -> Result<bool, StoreError> {
         self.store.with_conn(|conn| {
             conn.query_row(
@@ -129,6 +131,8 @@ impl FedStore {
                           AND claimed_at_ms + ?4 > ?3))
                   AND NOT EXISTS (SELECT 1 FROM remote_pair_windows WHERE device = ?1
                       AND dead = 0 AND consumed = 0 AND deadline_ms > ?3)
+                  AND NOT EXISTS (SELECT 1 FROM computer_approvals WHERE device_key = ?1
+                      AND state = 'waiting' AND expires_ms > ?3)
                   AND (EXISTS (SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1
                            AND gone_from_account = 1 AND device_class IN ('computer', 'phone', 'sim', 'app')
                           AND provenance = ?5)

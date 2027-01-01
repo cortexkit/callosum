@@ -97,14 +97,7 @@ impl GrantPublisher {
             }
         }
         if let Some(runtime) = runtime {
-            if runtime.shared.health.clear_unpaired_there(peer) {
-                let control = crate::lock_poison::lock(&runtime.peers)
-                    .get(&peer)
-                    .map(|entry| entry.control.clone());
-                if let Some(control) = control {
-                    control.send_terminal(PeerControl::PairingGranted);
-                }
-            }
+            runtime.accepted_again(peer);
         }
         if published {
             GrantPublication::Published
@@ -134,7 +127,22 @@ impl RendezvousRuntime {
             },
             |peer| sessions.lock_idle(peer),
             |peer| self.fence_replaced_computer(peer),
+            |peer| self.accepted_again(peer),
         )
+    }
+
+    /// A new pairing ends what an earlier goodbye of this device said. Otherwise the next
+    /// try to reach it would wait for the pause after that goodbye.
+    fn accepted_again(&self, peer: PublicKey) {
+        if !self.shared.health.clear_unpaired_there(peer) {
+            return;
+        }
+        let control = crate::lock_poison::lock(&self.peers)
+            .get(&peer)
+            .map(|entry| entry.control.clone());
+        if let Some(control) = control {
+            control.send_terminal(PeerControl::PairingGranted);
+        }
     }
 
     /// Close cached admission before releasing the installed-session fence.

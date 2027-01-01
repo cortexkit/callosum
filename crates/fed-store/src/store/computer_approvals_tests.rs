@@ -75,7 +75,14 @@ fn save(rig: &Rig, approval: &ComputerApproval, now: u64) -> SaveApproval {
 
 fn evaluate(rig: &Rig, now: u64) {
     rig.store()
-        .computer_approvals_evaluate(rig.own(), || now, || Some(true), |_| Some(()), |_| {})
+        .computer_approvals_evaluate(
+            rig.own(),
+            || now,
+            || Some(true),
+            |_| Some(()),
+            |_| {},
+            |_| {},
+        )
         .unwrap();
 }
 
@@ -318,6 +325,70 @@ fn new_computer_join_waits_for_its_own_enrollment() {
     );
 }
 
+/// Both computers of a pairing that is made again would otherwise pause after the goodbye.
+#[test]
+fn a_computer_that_is_being_added_again_hears_no_goodbye() {
+    let peer = key(0x48);
+    let rig = Rig::new(&[peer]);
+    let store = rig.store();
+    list(&rig, &[(peer, "linux", REQUEST)]);
+    let now = now_unix_ms();
+    rig.pair_by_code(peer, &machine(0x48), PairingAllows::default());
+    super::super::pairing_cli::unpair_device_unmarked(store, peer).unwrap();
+    assert!(store.may_send_unpaired_goodbye(peer, now).unwrap());
+    let pending = approval(&rig, 4, peer, 0x48);
+    assert!(matches!(save(&rig, &pending, now), SaveApproval::Stored(_)));
+    assert!(!store.may_send_unpaired_goodbye(peer, now).unwrap());
+    let granted = std::cell::RefCell::new(Vec::new());
+    store
+        .computer_approvals_evaluate(
+            rig.own(),
+            || now,
+            || Some(true),
+            |_| Some(()),
+            |_| {},
+            |device| granted.borrow_mut().push(device),
+        )
+        .unwrap();
+    assert!(rig.paired(peer));
+    assert_eq!(*granted.borrow(), [peer]);
+}
+
+/// A phone removes a computer on which nobody has pressed Continue yet.
+#[test]
+fn leaving_the_account_ends_the_approval_that_a_computer_was_added_with() {
+    let peer = key(0x47);
+    let rig = Rig::new(&[]);
+    let (own, store) = (rig.own(), rig.store());
+    let mut pending = approval(&rig, 3, peer, 0x47);
+    pending.source = ApprovalSource::ExchangeNew;
+    pending.approver = peer;
+    let material = crate::store::NewComputerJoin {
+        account: LATER.into(),
+        pin: fed_core::rdv::AccountSigningKeyPair::from_seed("key", [7; 32]).pin(),
+        machine_key_id: "machine:1".into(),
+        machine_public_key: "ab".repeat(32),
+        name: "Incoming computer".into(),
+        connect_only: false,
+    };
+    let now = now_unix_ms();
+    assert!(matches!(
+        store
+            .new_computer_save_approval(own, &pending, &material, REQUEST, now)
+            .unwrap(),
+        SaveApproval::Stored(_)
+    ));
+    let waits = || store.new_computer_saved(None, now).unwrap().is_some();
+    store.record_removed_computer(REQUEST, now).unwrap();
+    assert!(waits(), "another account says nothing about this approval");
+    store.record_removed_computer(LATER, now).unwrap();
+    assert!(!waits());
+    assert_eq!(
+        store.computer_approval_accept(pending.id, || now).unwrap(),
+        ApprovalAcceptance::Over
+    );
+}
+
 fn statement(
     rig: &Rig,
     id: u8,
@@ -387,7 +458,14 @@ fn acceptance_and_time_are_independent_across_restart_and_clock_rollback() {
         }
     };
     rig.store()
-        .computer_approvals_evaluate(rig.own(), clock, || Some(true), |_| Some(()), |_| {})
+        .computer_approvals_evaluate(
+            rig.own(),
+            clock,
+            || Some(true),
+            |_| Some(()),
+            |_| {},
+            |_| {},
+        )
         .unwrap();
     assert_eq!(state(&rig, 1), ApprovalState::Waiting(ApprovalReason::Time));
     assert!(!rig.paired(peer));
@@ -604,6 +682,7 @@ fn unpair_and_grant_serialize_and_a_repeat_cannot_grant_again() {
                             || Some(true),
                             |_| Some(()),
                             |_| {},
+                            |_| {},
                         )
                         .unwrap();
                 } else {
@@ -667,6 +746,7 @@ fn replacement_requires_the_named_pairing_and_its_idle_guard() {
                     idle.then_some(())
                 },
                 |key| withdrawn.set(Some(key)),
+                |_| {},
             )
             .unwrap();
         if names_holder && idle {
@@ -862,7 +942,14 @@ fn a_store_error_rolls_back_the_grant_and_a_second_approval_does_not_pair_again(
     );
     let error = rig
         .store()
-        .computer_approvals_evaluate(rig.own(), || now, || Some(true), |_| Some(()), |_| {})
+        .computer_approvals_evaluate(
+            rig.own(),
+            || now,
+            || Some(true),
+            |_| Some(()),
+            |_| {},
+            |_| {},
+        )
         .unwrap_err();
     assert!(error.to_string().contains("injected grant write failure"));
     assert_eq!(

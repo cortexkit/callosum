@@ -284,7 +284,9 @@ impl FedStore {
                 serde_json::json!({"account_id": account_id, "deleted_at_ms": deleted_at_ms,
                     "sign_in": sign_in}),
             )
-        })
+        })?;
+        self.management_signals.introductions_changed();
+        Ok(())
     }
 
     #[cfg(any(test, feature = "fault-hooks"))]
@@ -332,6 +334,7 @@ impl FedStore {
             };
             Ok((began, inserted))
         })?;
+        self.management_signals.introductions_changed();
         if began {
             self.management_signals.shared_permissions_changed();
         }
@@ -546,6 +549,7 @@ fn record_sign_out(
 ) -> rusqlite::Result<()> {
     if let Some(account) = record["account_id"].as_str() {
         super::removal_other::note_sign_out(conn, account, now_unix_ms())?;
+        super::computer_approvals::end_new_computer_join_tx(conn, account)?;
     }
     conn.execute(
         "DELETE FROM fed_enrollment_state WHERE name IN ('account_signing_key', 'account_id')",

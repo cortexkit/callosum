@@ -3608,6 +3608,7 @@ mod join_flow {
                         || Some(true),
                         |_| Some(()),
                         |_| {},
+                        |_| {},
                     )
                     .unwrap();
                 assert!(store
