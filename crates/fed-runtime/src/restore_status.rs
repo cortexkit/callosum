@@ -176,7 +176,8 @@ async fn serve<F: Future<Output = bool>>(
     relay(service.restore_watch(), service_error, emit, cancelled).await
 }
 
-/// Pass on each notice of a watch that the service opens, until one of its two ends is gone.
+/// Pass on each notice from the service's watch until the watch closes, delivery fails or the
+/// request is cancelled.
 pub(crate) async fn relay<E, F: Future<Output = bool>>(
     open: impl Future<Output = Result<StatusStream, E>>,
     refusal: impl FnOnce(E) -> HandlerOutcome,
