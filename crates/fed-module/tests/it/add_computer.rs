@@ -11,14 +11,15 @@ use super::{
     },
     introduce::{seed_pairings, Computer},
     qr_pairing::OperatorEventsOnFailure,
-    remote_pairing::call,
+    remote_pairing::{call, DESKTOP_APPROVAL_HARNESS},
 };
 use crate::common::{
     ckdev_binary, ckdev_callosum,
     forwarded_provider::{
         wait_pinned, Driver, ProviderLink, ProviderReply, FLEET, FLEET_ORIGIN_ENV, FLEET_PROBE,
     },
-    rig_profile, seed_computer_roster, start_installed_daemon, stop_daemon_retaining, DaemonRig,
+    rig_profile, seed_computer_roster, start_installed_daemon, stop_daemon_retaining,
+    unique_temp_dir, wait_for_callosum_listener, DaemonRig,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use fed_core::identity::DeviceKeypair;
@@ -53,6 +54,18 @@ struct Host {
     _events_on_failure: OperatorEventsOnFailure,
 }
 
+fn host_environment(rig: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
+    let mut vars = Vec::from(environment(rig));
+    vars.extend([
+        ("SUBC_TEST_OPERATOR_TIMEOUT_MS", "30000".into()),
+        (
+            "SUBC_TEST_OPERATOR_APP_HARNESS",
+            DESKTOP_APPROVAL_HARNESS.into(),
+        ),
+    ]);
+    vars
+}
+
 impl Host {
     async fn start(
         subc: &Path,
@@ -75,10 +88,11 @@ impl Host {
                 "CK_CALLOSUM_TEST_COMPUTER_APPROVAL_CLOCK": rig.join("approval-clock")},
         });
         let mut starting = config.clone();
+        let already_paired = initial.is_some();
         if let Some(initial) = initial {
             starting["modules"]["callosum"]["test_fixture"] = initial;
         }
-        let env = environment(&rig);
+        let env = host_environment(&rig);
         let daemon = start_installed_daemon(subc, rig, starting, WAIT, &env).await;
         let health = health_until(
             &daemon,
@@ -86,7 +100,18 @@ impl Host {
             all_is_well,
         )
         .await;
-        home.lead_to(&listen_address(&health));
+        let address = if already_paired {
+            wait_for_callosum_listener(&daemon, WAIT).await
+        } else {
+            // A fresh computer reports its bound address but accepts no peer
+            // until it has paired. Its home still needs to know where to dial.
+            assert_eq!(
+                health["metrics"]["rendezvous"], "not_enrolled",
+                "N starts without an account: {health}"
+            );
+            listen_address(&health)
+        };
+        home.lead_to(&address);
         Self {
             daemon,
             home,
@@ -103,9 +128,14 @@ impl Host {
             _events_on_failure,
         } = self;
         let rig = stop_daemon_retaining(daemon, WAIT).await;
-        let env = environment(&rig);
+        let env = host_environment(&rig);
         let daemon = start_installed_daemon(subc, rig, config.clone(), WAIT, &env).await;
-        let health = health_until(&daemon, "Callosum came back after restart", all_is_well).await;
+        let health = health_until(
+            &daemon,
+            "Callosum rejoined its account after restart",
+            is_signed_in,
+        )
+        .await;
         home.lead_to(&listen_address(&health));
         Self {
             daemon,
@@ -286,6 +316,19 @@ impl Rig {
                 is_signed_in,
             )
             .await;
+            let client = connect(&signed.daemon).await;
+            let mut list = subscribe(
+                &client,
+                fed_module::PAIRING_CANDIDATES_WATCH_OPERATION,
+                json!({}),
+            )
+            .await;
+            notice_until(
+                &mut list,
+                "the already paired computer received its signed device list",
+                |notice| notice["registry"] == "synced",
+            )
+            .await;
         }
         poll(
             "S1 connected to S2 before the add",
@@ -302,6 +345,19 @@ impl Rig {
         if introductions {
             s2.rpc("callosum.remote_pairing_permission_set", json!({"fingerprint":studio.fingerprint(),"phone":false,"app":false,"computer":true})).await;
         }
+        let permitted = server.fingerprint();
+        poll(
+            "S1 received S2's current permission to introduce computers",
+            async || s1.rpc(DEVICES, json!({})).await,
+            |view| {
+                peer(view, &permitted).is_some_and(|row| {
+                    row["lets_us_add"].is_array()
+                        && entries(row, "lets_us_add").any(|entry| entry == "computer")
+                            == introductions
+                })
+            },
+        )
+        .await;
         let baseline = [
             s1.questions().len(),
             s2.questions().len(),
@@ -374,10 +430,12 @@ async fn old_host(
     phone: Option<&phone::Phone>,
     modules: Value,
 ) -> Host {
-    let rig = install(service);
+    // start_installed_daemon installs this fixture's settings and vault
+    // identity before starting the already-paired computer.
+    let rig = unique_temp_dir(own.name);
+    let store = seed_computer_roster(&rig, other.public());
     let key_file = rig.join("fixture-key");
     own.key.save(&key_file).unwrap();
-    let store = seed_computer_roster(&rig, other.public());
     seed_pairings(&store, own, &[other]);
     let mut peers = vec![
         json!({"name":other.name,"public_key_hex":other.public().to_hex(),"address":address,"bind_identity":{"session":other.name}}),
@@ -385,8 +443,10 @@ async fn old_host(
     if let Some(phone) = phone {
         peers.push(phone.prepare(&store, own.name));
     }
-    let fixture = rig_profile(json!({"device_key_path":key_file,"peers":peers,
-        "rendezvous":{"account":true,"control_url":service.control_url(),"relay_base_url":"wss://127.0.0.1:9"}}));
+    let fixture = rig_profile(
+        json!({"device_key_path":key_file,"listen_addr":"127.0.0.1:0","peers":peers,
+        "rendezvous":{"account":true,"control_url":service.control_url(),"relay_base_url":"wss://127.0.0.1:9"}}),
+    );
     service.observe_listener(&own.public().to_hex(), &home.address);
     Host::start(subc, program, rig, home, Some(fixture), modules).await
 }
@@ -402,6 +462,7 @@ struct Exchange {
 
 impl Exchange {
     async fn start(rig: &Rig, machine: DeviceKeypair) -> Self {
+        let prompts_before = rig.n.questions().len();
         let id = fresh_request_id();
         let secret = random_secret();
         let machine_key = machine.cloud_signing_public_hex().unwrap();
@@ -425,8 +486,8 @@ impl Exchange {
             .join("new-code", json!({"request":id,"find":made["find"]}))
             .await;
         assert!(
-            rig.n.questions().len() <= 1,
-            "N asked more than once before displaying a code"
+            rig.n.questions().len() <= prompts_before + 1,
+            "N asked more than once before displaying this code"
         );
         Self {
             id,
@@ -748,7 +809,7 @@ impl Rig {
             |view| {
                 row(view, &x.id).is_some_and(|row| {
                     row["step"] == "added"
-                        && row["waiting_there"].is_null()
+                        && row["waiting_there"] == false
                         && row["computers"][0]["link"] == "connected"
                 })
             },
@@ -940,12 +1001,13 @@ async fn wrong_digits_use_up_the_code_then_the_new_code_works() {
     rig.questions(0, 0, 1);
     let x = Exchange::start(&rig, wrong.machine).await;
     assert_ne!(x.digits, wrong.digits);
+    let questions_after_second_code = rig.n.questions().len();
     approve(&rig, &x, false).await;
     x.adopt(&rig).await;
     rig.waiting_for_continue(&x.id).await;
     x.accept(&rig).await;
     rig.finish(&x).await;
-    rig.questions(1, 0, 1);
+    rig.questions(1, 0, questions_after_second_code);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

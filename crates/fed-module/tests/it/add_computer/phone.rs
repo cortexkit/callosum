@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     common::{
+        conformance::serving::next_snapshot,
         conformance_peer::ConformancePeer,
         release_phone::{prove_release_build, seed_phone_key},
         seed_roster_class,
@@ -20,6 +21,7 @@ use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use std::sync::{Arc, OnceLock};
 
 const PHONE: &str = "Add-computer phone";
+const PAGE: &str = "callosum.computer_page_read";
 const READY: &str = "callosum.computer_approval_ready";
 const DELIVER: &str = "callosum.computer_approval_deliver";
 
@@ -72,6 +74,11 @@ impl Phone {
             self.identity.public().to_hex(),
             "{joined}"
         );
+        until(
+            "the enrolled phone authenticated to the account control service",
+            || rig.service.is_connected(&self.identity.public().to_hex()),
+        )
+        .await;
         let token = rig.service.register_phone_at_account(
             &self.identity.public().to_hex(),
             *self.studio.verifying_key(),
@@ -106,6 +113,29 @@ impl Phone {
                 .unwrap(),
         )
         .await;
+        timeout(WAIT, async {
+            loop {
+                let (_, catalog) = next_snapshot(&mut link).await;
+                let operations = entries(&catalog, "modules")
+                    .find(|module| module["module_id"] == "callosum")
+                    .map(|module| &module["management"]);
+                if operations.is_some_and(|operations| {
+                    [PAGE, READY, DELIVER].iter().all(|wanted| {
+                        entries(operations, "operations")
+                            .any(|operation| operation["name"] == *wanted)
+                    })
+                }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{} did not publish phone approval operations after verifying the release proof",
+                computer.name
+            )
+        });
         link
     }
 }
@@ -131,23 +161,21 @@ async fn ready(link: &mut ConformancePeer, seq: u64) -> Value {
     reply
 }
 
-async fn recipient(host: &Host, computer: &Computer, phone: &Phone) -> Recipient {
-    let row = poll(
-        "the phone's current pairing id on this computer",
-        async || host.rpc(DEVICES, json!({})).await,
-        |view| {
-            peer(view, &phone.identity.public().fingerprint())
-                .is_some_and(|row| row["pairing_id"].is_string())
-        },
-    )
-    .await;
+async fn recipient(link: &mut ConformancePeer, computer: &Computer, phone: &Phone) -> Recipient {
+    let (kind, page) = phone_call(link, 5, PAGE, false, json!({})).await;
+    assert_eq!(
+        kind,
+        CallFrameKind::Response,
+        "{} didn't return the phone's paired devices: {page}",
+        computer.name
+    );
+    let fingerprint = phone.identity.public().fingerprint();
+    assert_eq!(page["phone"], fingerprint);
+    let phone_row =
+        peer(&page, &fingerprint).expect("the phone's own pairing must be on its computer page");
     Recipient {
         device_key: computer.public().to_hex(),
-        pairing_id: text(
-            peer(&row, &phone.identity.public().fingerprint()).unwrap(),
-            "pairing_id",
-        )
-        .into(),
+        pairing_id: text(phone_row, "pairing_id").into(),
     }
 }
 
@@ -304,14 +332,14 @@ async fn phone_add(mode: ServerStatement) {
     };
     let s1 = Statement::new(
         &stored,
-        vec![recipient(&rig.s1, &rig.studio, &phone).await],
+        vec![recipient(&mut studio, &rig.studio, &phone).await],
         now_ms(),
         now_ms() + 60_000,
     )
     .unwrap();
     let s2 = Statement::new(
         &stored,
-        vec![recipient(&rig.s2, &rig.server, &phone).await],
+        vec![recipient(&mut server, &rig.server, &phone).await],
         now_ms(),
         now_ms() + 60_000,
     )
@@ -342,7 +370,7 @@ async fn phone_add(mode: ServerStatement) {
     };
     let direct = String::from_utf8(write_statements(&[entry1]).unwrap()).unwrap();
     let (kind, direct_reply) =
-        phone_call(&mut studio, 4, DELIVER, true, json!({"statements":direct})).await;
+        phone_call(&mut studio, 6, DELIVER, true, json!({"statements":direct})).await;
     assert_eq!(
         kind,
         CallFrameKind::Response,
@@ -356,7 +384,7 @@ async fn phone_add(mode: ServerStatement) {
     if !matches!(mode, ServerStatement::Registered) {
         let invalid = String::from_utf8(write_statements(&[entry2]).unwrap()).unwrap();
         let (_, refused) =
-            phone_call(&mut server, 4, DELIVER, true, json!({"statements":invalid})).await;
+            phone_call(&mut server, 6, DELIVER, true, json!({"statements":invalid})).await;
         assert_eq!(
             refused["code"], "fed_bad_request",
             "S2 must refuse just the untrusted statement: {refused}"
