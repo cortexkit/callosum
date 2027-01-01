@@ -158,7 +158,7 @@ These forms hold here and in the statement:
 | `approver` | `{"device_key","ed25519","class","name"}`; `class` is `computer` or `phone`. A computer has to add `machine_id`, and a phone must not. Alfonso on a computer isn't an approver of its own: Connected Devices there is |
 | `proof` | optional, only from a phone: its proof of a release build, see below |
 | `computers` | up to 50 of `{"device_key","machine_id","name"}`: the computers that the question named, without the approver, without the entry in `replaces` and without repeats of a key or a machine id. It can be empty. The values are the ones bound at P's own pairings, never ones from the account's list |
-| `replaces` | optional: the `device_key` of an earlier entry of the same computer that this one replaces |
+| `replaces` | optional: the `device_key` of an earlier entry of the same computer that this one replaces. Never N's own key, also not among `computers`: both sides refuse that |
 | `effective_after_ms` | `0` or `600000`. The longer one if the service didn't say that both are on the same network |
 
 **The proof of a release build** has the forms of fed-wire §3.6, without `type`:
@@ -209,6 +209,8 @@ The statement is canonical JSON (RFC 8785) with exactly these members:
 - `for` has 1 to 50 entries, in ascending order of `device_key`, without repeats. Each is one
   of the `computers` in `m3`.
 - `replaces`, 64 hex characters, is there only if `m3` has it.
+- The new computer's own key stands only in `computer`, never in `approver`, `for` or
+  `replaces`. A receiver refuses such a statement.
 - `enrollment_id` is the new computer's id in the account's signed device list. For a
   computer that joins by this exchange, that's the request's id. For one with `member` in
   `m2` it's the id given there. A receiver uses it to tell this membership from a later one.

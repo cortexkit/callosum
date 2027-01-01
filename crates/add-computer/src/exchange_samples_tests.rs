@@ -1176,6 +1176,38 @@ fn existing_membership_cannot_be_approved_into_another_account() {
     ));
 }
 
+/// An approver that is still paired with the new computer could name that entry as the
+/// one to replace, and so end the pairing it is making.
+#[test]
+fn an_approval_cannot_name_the_new_computers_own_key() {
+    type Change = fn(&mut Approval);
+    let changes: [Change; 3] = [
+        |approval| approval.replaces = Some("11".repeat(32)),
+        |approval| approval.computers[0].device_key = "11".repeat(32),
+        |approval| approval.approver.device_key = "11".repeat(32),
+    ];
+    for change in changes {
+        let (n, p, m2) = at_two(0, REQUEST);
+        let (p, _) = p.read(&m2).unwrap();
+        let mut named = approval(0);
+        change(&mut named);
+        // Model an approver that seals the decision without this check.
+        let sealed = p
+            .exchange
+            .seal(b"m3", Zeroizing::new(encode(&DecisionOut::Add(&named))));
+        let message = encode(&Envelope { sealed });
+        assert_eq!(p.approve(&named).err(), Some(Error::NotAllowed));
+        assert_eq!(n.read(&message).err(), Some(Error::NotAllowed));
+    }
+    let stored = ceremony(0).1.unwrap();
+    let itself = Recipient {
+        device_key: "11".repeat(32),
+        pairing_id: "pair:synthetic".into(),
+    };
+    assert!(Statement::new(&stored, vec![itself], 1, 2).is_err());
+    assert!(Statement::new(&stored, vec![recipient(0)], 1, 2).is_ok());
+}
+
 #[test]
 fn plaintext_accepts_extensions_but_not_null_optionals_or_nested_duplicates() {
     let proof = |json: &[u8]| {

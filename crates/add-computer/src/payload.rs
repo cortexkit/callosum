@@ -258,6 +258,14 @@ impl Approval {
         hex::encode(bytes)
     }
 
+    /// Whether it names this key as a computer to pair with, to replace, or as the approver.
+    /// An approval of a new computer must not do that with the new computer's own key.
+    pub(crate) fn names(&self, device_key: &str) -> bool {
+        self.approver.device_key == device_key
+            || self.replaces.as_deref() == Some(device_key)
+            || self.computers.iter().any(|c| c.device_key == device_key)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), Error> {
         check(
             lowercase_hex(&self.approval_id, 32)
