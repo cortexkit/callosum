@@ -503,7 +503,7 @@ impl RemotePairHub {
         class: Class,
     ) -> Result<String, &'static str> {
         let config = self.config.get().ok_or("fed_not_ready")?;
-        let control = {
+        let mut control = {
             let controls = self.controls.lock().map_err(|_| "fed_target_unavailable")?;
             controls
                 .values()
@@ -520,16 +520,21 @@ impl RemotePairHub {
         let store = Arc::clone(&self.store);
         let own = config.keypair.public();
         let device_fingerprint = device.to_owned();
-        let checked = run_blocking("remote pairing selection", move || {
+        let target = control.key;
+        let (checked, name) = run_blocking("remote pairing selection", move || {
             let registry = store.remote_pair_devices(own)?;
             let device = registry
                 .into_iter()
                 .find(|device| device.key.fingerprint() == device_fingerprint);
-            Ok::<_, cortexkit_store::StoreError>(device)
+            Ok::<_, cortexkit_store::StoreError>((device, store.paired_device_name(target)?))
         })
         .await
         .map_err(|_| "fed_not_ready")?
         .map_err(|_| "fed_not_ready")?;
+        // A rename in the account doesn't renew the session, which keeps the old name.
+        if let Some(name) = name {
+            control.name = name;
+        }
         if !self.current_computer(&control).await {
             // The session can end while the store is read, for a reconnect say.
             // That says nothing about the pairing, and the caller can try again.
