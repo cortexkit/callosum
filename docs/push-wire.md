@@ -2853,9 +2853,11 @@ Connected Devices may add members beside `computer` and `notes`.
 | `not_authorized` | The caller may not ask. |
 
 The service's own refusals keep their `code`, `message` and optional `detail`. On the paired
-connection a service refusal whose code begins with `fed_` is wrapped as `executor_error`. A
-computer whose catalog doesn't have the operation has a Connected Devices from before
-0.1.22, or somebody switched it off there.
+connection a service refusal whose code begins with `fed_` is wrapped as `executor_error`.
+
+If an operation is missing in the computer's catalog, look at the words in `provides` of the
+entry `callosum` (fed-wire §7.1). With `computer-read/v1`, somebody switched the operation
+off there for this device. Without the word, Connected Devices there is older than 0.1.22.
 
 #### A phone's own proof of the genuine app: `callosum.own_proof_read`
 

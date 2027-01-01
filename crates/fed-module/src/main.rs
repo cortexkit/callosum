@@ -423,6 +423,7 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
         // can say a setting has no effect without it. Never rename it.
         "connected-devices/v1".into(),
         "doctor/v1".into(),
+        computer_read::CAPABILITY.into(),
         // Fleet records that a device signed together are delivered. Approvals
         // offers one check for a whole card only if everyone on the way does this.
         "signature-list/v1".into(),
@@ -5029,6 +5030,7 @@ mod tests {
             "scope-workdir/v1",
             "connected-devices/v1",
             "doctor/v1",
+            "computer-read/v1",
             "signature-list/v1",
             "push-seal/v3",
             "fleet-deny/v1",
@@ -5200,6 +5202,11 @@ mod tests {
         let declarations = manifest["provider_declarations"]["callosum"]["phone_operations"]
             .as_array()
             .unwrap();
+        assert!(manifest["capabilities"]["provides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|capability| capability == computer_read::CAPABILITY));
         assert_eq!(declarations.len(), 6);
         for name in [
             restore_status::READ,

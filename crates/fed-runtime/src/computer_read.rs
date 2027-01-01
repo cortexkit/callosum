@@ -14,6 +14,10 @@ pub const READ: &str = "callosum.computer_read";
 pub const WATCH: &str = "callosum.computer_watch";
 pub const NOTES: &str = "callosum.computer_notes";
 
+/// In this module's catalog entry. An app that sees the word but not an operation knows that
+/// the person switched the operation off, and not that this version is too old.
+pub const CAPABILITY: &str = "computer-read/v1";
+
 const OPERATIONS: [(&str, &str, &str); 3] = [
     (
         READ,
