@@ -226,13 +226,13 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
-        f"test-vectors/key-book-own-removal-v1-pretag/{name}": {
+        f"test-vectors/key-book-own-removal-v1/{name}": {
             "sha256": sha256,
-            "source_repo": "callosum (production-generated key-book-own-removal-v1-pretag samples)",
+            "source_repo": "callosum (production-generated key-book-own-removal-v1 samples)",
             "source_path": (
                 "crates/fed-runtime/src/fleet_carrier/removed_tests.rs"
                 if name == "cases.json"
-                else f"test-vectors/key-book-own-removal-v1-pretag/{name}"
+                else f"test-vectors/key-book-own-removal-v1/{name}"
             ),
         }
         for name, sha256 in {
@@ -242,13 +242,13 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
-        f"test-vectors/shared-permissions-check-v1-pretag/{name}": {
+        f"test-vectors/shared-permissions-check-v1/{name}": {
             "sha256": sha256,
-            "source_repo": "callosum (production-generated shared-permissions-check-v1-pretag samples)",
+            "source_repo": "callosum (production-generated shared-permissions-check-v1 samples)",
             "source_path": (
                 "crates/fed-runtime/src/fleet_carrier/removed_tests.rs"
                 if name == "cases.json"
-                else f"test-vectors/shared-permissions-check-v1-pretag/{name}"
+                else f"test-vectors/shared-permissions-check-v1/{name}"
             ),
         }
         for name, sha256 in {
@@ -258,13 +258,13 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
-        f"test-vectors/computer-read-v1-pretag/{name}": {
+        f"test-vectors/computer-read-v1/{name}": {
             "sha256": sha256,
-            "source_repo": "callosum (production-generated computer-read-v1-pretag samples)",
+            "source_repo": "callosum (production-generated computer-read-v1 samples)",
             "source_path": (
                 "crates/fed-runtime/src/computer_read_tests.rs"
                 if name == "cases.json"
-                else f"test-vectors/computer-read-v1-pretag/{name}"
+                else f"test-vectors/computer-read-v1/{name}"
             ),
         }
         for name, sha256 in {
@@ -274,13 +274,13 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
-        f"test-vectors/catching-up-v1-pretag/{name}": {
+        f"test-vectors/catching-up-v1/{name}": {
             "sha256": sha256,
-            "source_repo": "callosum (production-generated catching-up-v1-pretag samples)",
+            "source_repo": "callosum (production-generated catching-up-v1 samples)",
             "source_path": (
                 "crates/fed-runtime/src/runtime/device_reads_tests.rs"
                 if name == "cases.json"
-                else f"test-vectors/catching-up-v1-pretag/{name}"
+                else f"test-vectors/catching-up-v1/{name}"
             ),
         }
         for name, sha256 in {
@@ -3765,17 +3765,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated computers-read-v1.8 vectors)",
         "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
-    "test-vectors/computers-read-v1.10-pretag/README.md": {
+    "test-vectors/computers-read-v1.10/README.md": {
         "sha256": "35b0c1aab9392f7c0b5c474e5a2310cadc95d2a3e70a4946f6606fdcf7bb867d",
         "source_repo": "callosum (production-generated computers-read-v1.10 vectors)",
-        "source_path": "test-vectors/computers-read-v1.10-pretag/README.md",
+        "source_path": "test-vectors/computers-read-v1.10/README.md",
     },
-    "test-vectors/computers-read-v1.10-pretag/SHA256SUMS": {
+    "test-vectors/computers-read-v1.10/SHA256SUMS": {
         "sha256": "ab9f7a5379117a792135dfdd2c86d629054777580380784b93ad7944bac80971",
         "source_repo": "callosum (production-generated computers-read-v1.10 vectors)",
         "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
-    "test-vectors/computers-read-v1.10-pretag/cases.json": {
+    "test-vectors/computers-read-v1.10/cases.json": {
         "sha256": "d4b164893b6ec1b3dea5b06f4e2975cbe420126b2bee70f3aaa92281ded2bc72",
         "source_repo": "callosum (production-generated computers-read-v1.10 vectors)",
         "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
@@ -4311,7 +4311,7 @@ SCOPED_SCENARIO_IDS = {
     "test-vectors/declared-operations-v3/release-phone.json": {"remote"},
     "test-vectors/declared-operations-v3/watch.json": {"remote"},
     "test-vectors/restore-status-v1/cases.json": {"example"},  # The service's invented module.
-    "test-vectors/computer-read-v1-pretag/cases.json": {"bus", "example", "helper", "sample"},  # Invented, too.
+    "test-vectors/computer-read-v1/cases.json": {"bus", "example", "helper", "sample"},  # Invented, too.
     # The access fixtures use a notes module and an unresolved dependency, not fleet ids.
     "test-vectors/device-access-v1/operations.json": {"remote", "missing"},
     "test-vectors/device-access-v1/watch.json": {"remote", "missing"},

@@ -343,7 +343,7 @@ async fn the_samples_match_what_an_app_gets() {
     );
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../test-vectors/computer-read-v1-pretag/cases.json"
+        "/../../test-vectors/computer-read-v1/cases.json"
     );
     if std::env::var_os("WRITE_COMPUTER_READ_VECTORS").is_some() {
         std::fs::write(path, output).unwrap();

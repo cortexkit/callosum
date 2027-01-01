@@ -258,7 +258,7 @@ async fn key_book_own_removal_vectors_match_production() {
     let generated = json!({"version": 1, "caller": "Fonsos and Projects", "cases": cases});
     let generated = serde_json::to_string_pretty(&generated).unwrap() + "\n";
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/key-book-own-removal-v1-pretag/cases.json");
+        .join("../../test-vectors/key-book-own-removal-v1/cases.json");
     if std::env::var_os("WRITE_KEY_BOOK_OWN_REMOVAL_VECTORS").is_some() {
         std::fs::write(path, generated).unwrap();
     } else {
@@ -339,7 +339,7 @@ async fn shared_permissions_check_vectors_match_production() {
     );
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../test-vectors/shared-permissions-check-v1-pretag/cases.json"
+        "/../../test-vectors/shared-permissions-check-v1/cases.json"
     );
     if std::env::var_os("WRITE_SHARED_PERMISSIONS_CHECK_VECTORS").is_some() {
         std::fs::write(path, output).unwrap();

@@ -1511,7 +1511,7 @@ leaves it out. The `machine_ids` filter applies to it too.
   that list before `removed_at_ms`, and acts on each `removal_id` once.
 
 See `test-vectors/computers-read-v1.9/` for samples, and
-`test-vectors/computers-read-v1.10-pretag/` for the account ids.
+`test-vectors/computers-read-v1.10/` for the account ids.
 
 ## Paired device names by fingerprint: `callosum.device_names`
 
@@ -2137,7 +2137,7 @@ account's list has arrived. `because` says what holds the answer up:
 
 `callosum.shared_permissions_use {"use":true}` ends the waiting without them. What that gives
 up is in [its contract](#use-the-permissions-without-waiting-for-the-others). Samples are in
-[`catching-up-v1`](../test-vectors/catching-up-v1-pretag/README.md).
+[`catching-up-v1`](../test-vectors/catching-up-v1/README.md).
 
 When two computers each chose themselves as hub and disagree, a client can
 compare when they joined the account: the one that joined later has the larger
@@ -7571,7 +7571,7 @@ account, and who did it:
   account service without a signature. Never delete anything because of it. If a new
   computer took this one's place, `callosum.replacement_read` says so.
 
-Samples: [`key-book-own-removal-v1`](../test-vectors/key-book-own-removal-v1-pretag/README.md).
+Samples: [`key-book-own-removal-v1`](../test-vectors/key-book-own-removal-v1/README.md).
 
 #### Noticing a removal while you were stopped
 

@@ -626,7 +626,7 @@ async fn computers_read_account_vectors_match_production() {
         std::fs::write(output, generated).unwrap();
     } else {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/computers-read-v1.10-pretag/cases.json");
+            .join("../../test-vectors/computers-read-v1.10/cases.json");
         assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
     }
 }

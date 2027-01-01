@@ -77,7 +77,7 @@ fn a_returned_computer_says_for_whom_it_waits_and_why() {
     );
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../test-vectors/catching-up-v1-pretag/cases.json"
+        "/../../test-vectors/catching-up-v1/cases.json"
     );
     if std::env::var_os("WRITE_CATCHING_UP_VECTORS").is_some() {
         std::fs::write(path, output).unwrap();
