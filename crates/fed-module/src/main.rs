@@ -1199,6 +1199,7 @@ async fn run_module(
     let _ = handler_state.module_handle.set(handle.clone());
     let service = Arc::new(local_service::LocalService(handle.clone()));
     let _ = handler_state.restore_service.set(service.clone());
+    let _ = handler_state.computer_service.set(service.clone());
     let serve_task = tokio::spawn(serve_future);
 
     if let Err(end) = managed_settings.ready_at_start(&mut connection_end).await? {

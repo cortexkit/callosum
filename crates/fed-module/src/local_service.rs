@@ -2,6 +2,7 @@
 //! module connection.
 
 use fed_module::replacement::{CopyService, CopyServiceError};
+use fed_runtime::computer_read::{ComputerService, ReadError};
 use fed_runtime::computers_seen::{ComputersSeen, ComputersSeenService, SeenError};
 use fed_runtime::restore_status::{RestoreService, ServiceError, StatusStream};
 use serde_json::Value;
@@ -53,6 +54,43 @@ impl RestoreService for LocalService {
             .await
             .map(drop)
             .map_err(restore_error)
+    }
+}
+
+fn read_error(error: ScopeCallError) -> ReadError {
+    if error.code() == Some(UNKNOWN_CONTROL_OP) {
+        ReadError::TooOld
+    } else {
+        ReadError::Service(restore_error(error))
+    }
+}
+
+#[async_trait::async_trait]
+impl ComputerService for LocalService {
+    async fn computer_read(&self) -> Result<Value, ReadError> {
+        self.0.computer_read().await.map_err(read_error)
+    }
+
+    async fn computer_watch(&self) -> Result<StatusStream, ReadError> {
+        let mut feed = self.0.computer_watch().await.map_err(read_error)?;
+        // The service sends the present state at once. An older one refuses only here.
+        let first = feed.next().await.map_err(read_error)?;
+        let first = first.ok_or(ReadError::Service(ServiceError::NotReady))?;
+        Ok(Box::pin(futures_util::stream::unfold(
+            (Some(first), feed),
+            |(first, mut feed)| async {
+                let computer = match first {
+                    Some(first) => first,
+                    // As with the restore's feed, any end is an end.
+                    None => feed.next().await.ok().flatten()?,
+                };
+                Some((computer, (None, feed)))
+            },
+        )))
+    }
+
+    async fn computer_notes(&self, part: &str) -> Result<Value, ReadError> {
+        self.0.computer_notes(part).await.map_err(read_error)
     }
 }
 
@@ -129,6 +167,22 @@ mod tests {
         };
         assert_eq!((code.as_str(), message.as_str()), ("run_unknown", "text"));
         assert_eq!(detail.unwrap()["reason"], "x");
+    }
+
+    #[test]
+    fn a_service_from_before_the_read_is_too_old_and_other_ends_are_not() {
+        assert!(matches!(
+            read_error(refused(UNKNOWN_CONTROL_OP)),
+            ReadError::TooOld
+        ));
+        assert!(matches!(
+            read_error(ScopeCallError::Timeout),
+            ReadError::Service(ServiceError::NotReady)
+        ));
+        assert!(matches!(
+            read_error(refused("no_update")),
+            ReadError::Service(ServiceError::Refused { code, .. }) if code == "no_update"
+        ));
     }
 
     #[test]
