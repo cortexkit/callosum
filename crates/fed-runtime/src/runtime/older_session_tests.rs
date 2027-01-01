@@ -30,6 +30,8 @@ struct Network {
     /// How many connections were made, and how many are open now.
     made: Arc<AtomicUsize>,
     open: Arc<AtomicUsize>,
+    /// How many of them still carry data.
+    moving: Arc<AtomicUsize>,
 }
 
 impl Network {
@@ -40,19 +42,21 @@ impl Network {
             stalled: Arc::new(watch::channel(false).0),
             made: Arc::default(),
             open: Arc::default(),
+            moving: Arc::default(),
         };
         let (events, stalled) = (network.events.subscribe(), Arc::clone(&network.stalled));
         let (made, open) = (Arc::clone(&network.made), Arc::clone(&network.open));
+        let moving = Arc::clone(&network.moving);
         tokio::spawn(async move {
             loop {
                 let (near, _) = listener.accept().await.unwrap();
                 made.fetch_add(1, Ordering::SeqCst);
                 let (mut events, stalled) = (events.clone(), stalled.subscribe());
                 events.mark_unchanged();
-                let open = Arc::clone(&open);
+                let (open, moving) = (Arc::clone(&open), Arc::clone(&moving));
                 tokio::spawn(async move {
                     open.fetch_add(1, Ordering::SeqCst);
-                    Self::carry(near, computer, events, stalled).await;
+                    Self::carry(near, computer, events, stalled, &moving).await;
                     open.fetch_sub(1, Ordering::SeqCst);
                 });
             }
@@ -65,6 +69,7 @@ impl Network {
         computer: SocketAddr,
         mut events: watch::Receiver<Event>,
         mut stalled: watch::Receiver<bool>,
+        moving: &AtomicUsize,
     ) {
         // Long enough that two computers that dial at the same moment are both
         // under way before either connection arrives.
@@ -72,6 +77,7 @@ impl Network {
         let Ok(mut far) = TcpStream::connect(computer).await else {
             return;
         };
+        moving.fetch_add(1, Ordering::SeqCst);
         let event = {
             let (mut near_read, mut near_write) = near.split();
             let (mut far_read, mut far_write) = far.split();
@@ -90,22 +96,33 @@ impl Network {
                 }
             };
             tokio::select! {
-                _ = async { tokio::join!(up, down) } => return,
-                _ = events.changed() => *events.borrow(),
+                _ = async { tokio::join!(up, down) } => None,
+                _ = events.changed() => Some(*events.borrow()),
             }
         };
+        moving.fetch_sub(1, Ordering::SeqCst);
         match event {
-            Event::LostForTheDialer => {
+            None => {}
+            Some(Event::LostForTheDialer) => {
                 drop(near);
                 let _ = tokio::io::copy(&mut far, &mut tokio::io::sink()).await;
             }
             // Both ends stay open, and nothing is read any more.
-            _ => std::future::pending().await,
+            Some(_) => std::future::pending().await,
         }
     }
 
-    fn lose(&self, event: Event) {
+    /// Returns once nothing passes on the connections any more. Until then, a
+    /// check of the connection could still get its answer.
+    async fn lose(&self, event: Event) {
         self.events.send_replace(event);
+        timeout(Duration::from_secs(60), async {
+            while self.moving.load(Ordering::SeqCst) != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("every connection stops");
         self.stalled.send_replace(false);
     }
 }
@@ -199,7 +216,7 @@ async fn time_away_after_a_network_change(downloading: bool) -> (Duration, usize
             .unwrap();
     }
 
-    network.lose(Event::Lost);
+    network.lose(Event::Lost).await;
     let before = network.made.load(Ordering::SeqCst);
     let start = tokio::time::Instant::now();
     assert_eq!(
@@ -377,7 +394,7 @@ async fn two_computers_are_connected_again_soon_after_one_changed_its_network() 
         runs.spawn(async move {
             pair.settled().await;
             for network in &pair.networks {
-                network.lose(Event::LostForTheDialer);
+                network.lose(Event::LostForTheDialer).await;
             }
             let took = pair.settled().await;
             pair.stop().await;
