@@ -103,9 +103,19 @@ struct Removed {
 }
 
 #[derive(Serialize)]
+struct Own {
+    #[serde(flatten)]
+    computer: Computer,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left_account_id: Option<String>,
+}
+
+#[derive(Serialize)]
 struct Reply {
     #[serde(rename = "self")]
-    own: Computer,
+    own: Own,
     computers: Vec<Computer>,
     #[serde(skip_serializing_if = "Option::is_none")]
     removed: Option<Vec<Removed>>,
@@ -163,17 +173,21 @@ pub async fn handle_value(
         resolve_account_name(Some(store), own_key).await
     };
     let reply = Reply {
-        own: Computer {
-            machine_id: snapshot.own_id,
-            fingerprint: own_key.fingerprint(),
-            name: name.or(system_name),
-            verified_by_person: None,
-            introduced_by: None,
-            same_account: None,
-            connected: None,
-            pair_again: false,
-            last_seen_ms: None,
-            enrollment_id: snapshot.own_enrollment_id,
+        own: Own {
+            computer: Computer {
+                machine_id: snapshot.own_id,
+                fingerprint: own_key.fingerprint(),
+                name: name.or(system_name),
+                verified_by_person: None,
+                introduced_by: None,
+                same_account: None,
+                connected: None,
+                pair_again: false,
+                last_seen_ms: None,
+                enrollment_id: snapshot.own_enrollment_id,
+            },
+            account_id: snapshot.own_account,
+            left_account_id: snapshot.left_account,
         },
         computers: snapshot.computers,
         removed: snapshot.removed,
@@ -184,6 +198,8 @@ pub async fn handle_value(
 struct Snapshot {
     own_id: String,
     own_account_name: Option<String>,
+    own_account: Option<String>,
+    left_account: Option<String>,
     own_enrollment_id: Option<String>,
     computers: Vec<Computer>,
     removed: Option<Vec<Removed>>,
@@ -254,6 +270,8 @@ fn read_computers(
     Ok(Some(Snapshot {
         own_id,
         own_account_name: read.own_account_name,
+        own_account: read.own_account,
+        left_account: read.left_account,
         own_enrollment_id: read.own_enrollment_id,
         computers,
         removed: everything.then_some(removed),

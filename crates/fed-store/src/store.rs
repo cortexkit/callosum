@@ -2003,6 +2003,10 @@ pub struct Computers {
     pub paired: Vec<PairedComputer>,
     /// Read only together with the account's facts, otherwise empty.
     pub removed: Vec<RemovedComputer>,
+    /// The account this computer is in.
+    pub own_account: Option<String>,
+    /// The account it left or was removed from, until it joins one again.
+    pub left_account: Option<String>,
     pub own_enrollment_id: Option<String>,
     pub own_account_name: Option<String>,
 }

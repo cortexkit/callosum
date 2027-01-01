@@ -1409,7 +1409,7 @@ Three callers receive additional members:
 | --- | --- | --- |
 | `reserved:claustrum` | `connected`, `last_seen_ms` | — |
 | `reserved:entorhinal` | `verified_by_person`, `introduced_by` | — |
-| `reserved:engram` | `verified_by_person`, `introduced_by`, `same_account`, `connected`, `last_seen_ms`, `pair_again` | Optional `self.enrollment_id` and the `removed` array below |
+| `reserved:engram` | `verified_by_person`, `introduced_by`, `same_account`, `connected`, `last_seen_ms`, `pair_again` | Optional `self.enrollment_id`, `self.account_id` and `self.left_account_id`, and the `removed` array below |
 
 `verified_by_person` is always present for the last two. It is true only for a
 locally verified pairing with a recorded ceremony, or for a computer that a person
@@ -1442,6 +1442,22 @@ out or has been removed from its account, the matching list is not stored, the
 list has no live, approved row for this key, or the id is empty. A pending join
 or a list from another account does not supply the id. A list saved by an older
 Callosum may need to be refreshed before the id is available.
+
+`self.account_id` and `self.left_account_id` are for `reserved:engram` only. Both are
+account ids as the account service gives them (26 characters), and never there together.
+`account_id` is the account that this computer is in now. `left_account_id` is the one
+that it isn't in any more, because it left by itself or was taken out. It stays until
+this computer joins an account again. Neither is `null`: a missing member says nothing.
+Both are missing if this computer was never in an account, after its account was deleted,
+and with an older Connected Devices. So compare them with an account that you keep:
+
+- `account_id` equals it: this computer belongs there.
+- `account_id` is another one, or `left_account_id` equals it: it no longer does.
+- Otherwise it isn't known. Change nothing.
+
+Both come from the local store, so a restart, a locked vault or a service that can't be
+reached takes none of them away. A computer that was taken out while it was off still has
+`account_id` until it reaches the account service again.
 
 `connected` says whether a session with that computer is up now.
 `last_seen_ms` is when Callosum last heard from it, as a number in Unix
@@ -1494,7 +1510,8 @@ leaves it out. The `machine_ids` filter applies to it too.
   takes a computer off a list of its own does so only if the computer was put on
   that list before `removed_at_ms`, and acts on each `removal_id` once.
 
-See `test-vectors/computers-read-v1.9/` for samples.
+See `test-vectors/computers-read-v1.9/` for samples, and
+`test-vectors/computers-read-v1.10-pretag/` for the account ids.
 
 ## Paired device names by fingerprint: `callosum.device_names`
 
@@ -8108,6 +8125,7 @@ the test-vector set that publishes them.
 | `join-cancel-v1` | `callosum.join_cancel` takes an optional `enrollment_id` and then stops only the join saved under it. Without the member nothing changed. |
 | `computers-read-v1.6` | The reply of `callosum.computers_read` for `reserved:engram` has the new member `removed`: the computers that were taken out of the account, with the time. Every other reply keeps its bytes. |
 | `computers-read-v1.7` | Only `reserved:engram` can see the optional boolean `self` on `removed` rows. It is omitted unless the signed tombstone establishes the origin. Removal IDs and previous replies are unchanged. |
+| `computers-read-v1.10` | Only `reserved:engram` gets `account_id` or `left_account_id` in `self`: the account that this computer is in, or the one that it left. Every other reply keeps its bytes. |
 | `computers-read-v1.9` | Only `reserved:engram` can see the optional `"pair_again":true` on `computers` rows: the pairing is over for the other computer, and the two have to be paired again. Every other reply keeps its bytes. |
 | `computers-read-v1.8` | Only `reserved:engram` can see the optional string `enrollment_id` on `self` and on `removed` rows, to distinguish a removed registration from a later registration of the same key. Every other reply keeps its bytes. |
 | `computers-read-v1.5` | The rows of `callosum.computers_read` for `reserved:claustrum` have `connected` and `last_seen_ms`, with the same meaning as for `reserved:engram`. Every other reply keeps its bytes. |

@@ -241,11 +241,17 @@ fn account_id(value: &serde_json::Value) -> Option<&str> {
     value.as_str().filter(|id| !id.is_empty())
 }
 
-fn current_account(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
+pub(super) fn current_account(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
     Ok(read_field(conn, "account_id")?
         .as_ref()
         .and_then(account_id)
         .map(str::to_owned))
+}
+
+/// The account that this computer left or was removed from, until it joins one again.
+pub(super) fn left_account(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
+    Ok(read_field(conn, super::enrollment::REMOVED_FROM_ACCOUNT)?
+        .and_then(|record| account_id(&record["account_id"]).map(str::to_owned)))
 }
 
 pub(super) fn confirmed_account(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
