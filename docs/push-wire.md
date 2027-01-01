@@ -1783,7 +1783,7 @@ padding; see [Adding a computer with one code](add-computer-wire.md).
 | `new-start` | `{request, machine_key_id, machine_public_key, name, system, connect_only}` | `{m0, material}` with the same public material as `join material`. Starts a fresh code, replacing an earlier one unless an approval is still waiting. Asks the person to verify before showing a code unless the computer is known to be fresh. |
 | `new-code` | `{request, find}` with the four digits the service uses to find the request | `{digits, qr, expires_at_ms}`. The twelve digits and QR text are private while the code lives. |
 | `new-message` | `{request, m1}` | `{m2}` if the answer matched, otherwise `{used_up: true}`. An answer uses up both forms of the code, even when it fails. |
-| `new-approval` | `{request, m3}` | `{m4, account, by, works_with, waits_until_ms}` after saving, `{m4}` if the approval could not be saved, `{declined: true}` for a no, or `{used_up: true}` for an unusable request. |
+| `new-approval` | `{request, m3}` | `{m4, account, by, by_fingerprint, works_with, waits_until_ms}` after saving, `{m4}` if the approval could not be saved, `{declined: true}` for a no, or `{used_up: true}` for an unusable request. |
 | `new-accept` | `{request}` | `{accepted: true}` on the first or a repeated acceptance; `over` if the approval has ended. Acceptance does not shorten the waiting time. |
 | `new-stop` | `{request}` or `{request, ended: true}` | `{}`. Stops the code; only `ended: true` also ends this request's saved approval. Send it when the account service says the request was declined, ended or is gone, not when merely closing the page. |
 | `leave` | `{}` | `{"left":"<account id>"}`. Confirms locally, then takes this computer out of its account, or ends its saved approval while it is still waiting. |
@@ -1804,7 +1804,8 @@ uses an ended approval. The credential can be collected before `new-accept`,
 but no pairings or sharing are granted before acceptance and the waiting time.
 
 `join status --with-new` sends `{"with_new":true}` and adds `new_needs_confirm`
-and, for a saved approval, `works_with` (entries of `{name, connected}`),
+and, for a saved approval, `works_with` (entries of
+`{name, fingerprint, connected}`),
 `waits_until_ms` (Unix milliseconds or null) and `accepted`. The plain reply does
 not have these members. `connected` is true only while a connection to that
 computer is established.

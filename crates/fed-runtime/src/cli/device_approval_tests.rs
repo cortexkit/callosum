@@ -3835,8 +3835,12 @@ mod join_flow {
                 assert_eq!(result["account"], ACCOUNT);
                 assert_eq!(
                     result["works_with"],
-                    json!([{"name":"Laptop","connected":false},{"name":"Server","connected":false}])
+                    json!([
+                        {"name":"Laptop","fingerprint":approver_key.fingerprint(),"connected":false},
+                        {"name":"Server","fingerprint":other_key.fingerprint(),"connected":false},
+                    ])
                 );
+                assert_eq!(result["by_fingerprint"], approver_key.fingerprint());
                 assert!(result["waits_until_ms"].as_u64().unwrap() > now_ms());
             }
         }
@@ -3854,7 +3858,13 @@ mod join_flow {
         );
         let status = call(&h, STATUS, json!({"with_new":true})).await.unwrap();
         assert_eq!(status["accepted"], false);
-        assert_eq!(status["works_with"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            status["works_with"],
+            json!([
+                {"name":"Laptop","fingerprint":approver_key.fingerprint(),"connected":false},
+                {"name":"Server","fingerprint":other_key.fingerprint(),"connected":false},
+            ])
+        );
         assert!(store.roster_entry(approver_key).unwrap().is_none());
         for _ in 0..2 {
             assert_eq!(
