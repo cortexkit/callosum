@@ -1,0 +1,115 @@
+{
+  "cases": [
+    {
+      "name": "both_off",
+      "self": {
+        "catching_up": {
+          "because": "off",
+          "one_is_enough": true,
+          "since_ms": 1800000000000,
+          "waits_for": [
+            {
+              "fingerprint": "cfa570c653bd212b10a9cb551fd7a1b4",
+              "name": "Laptop"
+            },
+            {
+              "fingerprint": "3d74359e38a88a425a57d8716fe3c08d"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "one_connected_with_another_main_computer",
+      "self": {
+        "catching_up": {
+          "because": "not_joined",
+          "one_is_enough": true,
+          "since_ms": 1800000000000,
+          "waits_for": [
+            {
+              "fingerprint": "cfa570c653bd212b10a9cb551fd7a1b4",
+              "name": "Laptop"
+            },
+            {
+              "fingerprint": "3d74359e38a88a425a57d8716fe3c08d"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "one_connected_and_joined",
+      "self": {
+        "catching_up": {
+          "because": "asking",
+          "one_is_enough": true,
+          "since_ms": 1800000000000,
+          "waits_for": [
+            {
+              "fingerprint": "cfa570c653bd212b10a9cb551fd7a1b4",
+              "name": "Laptop"
+            },
+            {
+              "fingerprint": "3d74359e38a88a425a57d8716fe3c08d"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "both_needed_and_one_off",
+      "self": {
+        "catching_up": {
+          "because": "off",
+          "one_is_enough": false,
+          "since_ms": 1800000000000,
+          "waits_for": [
+            {
+              "fingerprint": "cfa570c653bd212b10a9cb551fd7a1b4",
+              "name": "Laptop"
+            },
+            {
+              "fingerprint": "3d74359e38a88a425a57d8716fe3c08d"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "both_needed_and_one_not_joined",
+      "self": {
+        "catching_up": {
+          "because": "not_joined",
+          "one_is_enough": false,
+          "since_ms": 1800000000000,
+          "waits_for": [
+            {
+              "fingerprint": "cfa570c653bd212b10a9cb551fd7a1b4",
+              "name": "Laptop"
+            },
+            {
+              "fingerprint": "3d74359e38a88a425a57d8716fe3c08d"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "account_list_not_here_yet",
+      "self": {
+        "catching_up": {
+          "because": "off",
+          "one_is_enough": false,
+          "since_ms": 1800000000000,
+          "waits_for": []
+        }
+      }
+    },
+    {
+      "name": "not_waiting",
+      "self": {}
+    }
+  ],
+  "version": 1
+}

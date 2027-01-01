@@ -376,6 +376,42 @@ impl Computer {
     }
 }
 
+#[tokio::test]
+async fn a_returned_computer_names_whom_it_waits_for() {
+    const LATER_KEY: u8 = 3;
+    let computer = Computer::new();
+    let waits = || computer.store().return_wait().unwrap();
+    assert_eq!(waits(), None, "it wasn't away");
+    computer.list(&[OTHER_KEY], &[]);
+    computer.remove(HOME);
+    assert_eq!(waits(), None, "it's outside");
+
+    computer.sign_in(HOME);
+    let before_the_list = waits().unwrap();
+    assert!(before_the_list.computers.is_empty() && !before_the_list.one_is_enough);
+
+    // The one that was there all the time is enough, whoever came later.
+    computer.list(&[OTHER_KEY, LATER_KEY], &[]);
+    let wait = waits().unwrap();
+    assert!(wait.one_is_enough);
+    assert_eq!(
+        wait.computers
+            .iter()
+            .map(|(key, _)| *key)
+            .collect::<Vec<_>>(),
+        [key(OTHER_KEY)]
+    );
+
+    // Both were away or came later, so both have to answer.
+    computer.list_after_joining_again(&[OTHER_KEY, LATER_KEY], &[], &[OTHER_KEY]);
+    let wait = waits().unwrap();
+    assert!(!wait.one_is_enough);
+    assert_eq!(wait.computers.len(), 2, "{wait:?}");
+
+    computer.allow_without_others();
+    assert_eq!(waits(), None, "the person didn't want to wait");
+}
+
 #[tokio::test(start_paused = true)]
 async fn returned_computer_card_yes_with_a_hub_waits_for_removals_before_ending_the_return() {
     let mut computer = Computer::new();

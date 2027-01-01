@@ -2118,6 +2118,24 @@ account has answered `companion_not_allowed` for this stay in the account. It
 stays `ready` after a successful call, so that the app can repeat a join that
 broke off. See `test-vectors/own-app-state-v1`.
 
+`self.catching_up` is there from the moment at which this computer is back in its account
+until it has heard from the others, or until the person goes on without them
+([how it ends](#when-caught-up-comes-after-a-removal)). Meanwhile no permission for all
+computers counts here. `since_ms` is the time of the return. `waits_for` names computers
+with `fingerprint` and, if the account has one, `name`. If `one_is_enough`, an answer from
+any one of them ends the waiting; otherwise all of them have to answer. It's `[]` until the
+account's list has arrived. `because` says what holds the answer up:
+
+| `because` | Meaning |
+| --- | --- |
+| `off` | Not enough of them are connected. They have to be switched on. |
+| `not_joined` | Enough are connected, but they use another main computer. The answer travels over a shared one, so this computer has to join first. |
+| `asking` | The answer is on its way. It takes seconds, unless the main computer itself is off. |
+
+`callosum.shared_permissions_use {"use":true}` ends the waiting without them. What that gives
+up is in [its contract](#use-the-permissions-without-waiting-for-the-others). Samples are in
+[`catching-up-v1`](../test-vectors/catching-up-v1-pretag/README.md).
+
 When two computers each chose themselves as hub and disagree, a client can
 compare when they joined the account: the one that joined later has the larger
 `account_joined_ms`. `account_joined_ms` is an optional Unix millisecond JSON

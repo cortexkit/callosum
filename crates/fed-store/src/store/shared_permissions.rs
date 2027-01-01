@@ -162,6 +162,16 @@ pub struct SharedStanding {
     pub witnesses: BTreeSet<PublicKey>,
 }
 
+/// A returned computer that waits to hear from the others, for the person who looks at it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReturnWait {
+    pub since_ms: u64,
+    /// Whether one answer ends the waiting. Otherwise every computer has to answer.
+    pub one_is_enough: bool,
+    /// With the name in the account. Empty while the account's list isn't known.
+    pub computers: Vec<(PublicKey, Option<String>)>,
+}
+
 /// Whose hub this computer reads the shared permissions from, by the person's choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HubOwner {
@@ -803,6 +813,42 @@ impl FedStore {
                 other_computers,
                 witnesses,
             })
+        })
+    }
+
+    /// `None` unless this computer is back in its account and waits for the others.
+    pub fn return_wait(&self) -> Result<Option<ReturnWait>, StoreError> {
+        self.store.with_read(|conn| {
+            let Some(state) = catching_up(conn)?.filter(|state| !state.use_anyway) else {
+                return Ok(None);
+            };
+            let others = other_computers(conn, &state)?;
+            if is_outside(conn)? || others.as_ref().is_some_and(Vec::is_empty) {
+                return Ok(None);
+            }
+            let witnesses = witnesses(conn, &state)?;
+            let one_is_enough = !witnesses.is_empty();
+            let keys = if one_is_enough {
+                witnesses.into_iter().collect()
+            } else {
+                others.unwrap_or_default()
+            };
+            let mut name = conn
+                .prepare_cached("SELECT name FROM qr_account_devices WHERE peer_pubkey_hex = ?1")?;
+            let computers = keys
+                .into_iter()
+                .map(|key| {
+                    let name: Option<Option<String>> = name
+                        .query_row([key.to_hex()], |row| row.get(0))
+                        .optional()?;
+                    Ok((key, name.flatten()))
+                })
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(Some(ReturnWait {
+                since_ms: state.since_ms,
+                one_is_enough,
+                computers,
+            }))
         })
     }
 

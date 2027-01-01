@@ -191,7 +191,7 @@ pub use replacement::{
 #[path = "store/shared_permissions.rs"]
 mod shared_permissions;
 pub use shared_permissions::CATCHING_UP_AFTER_RETURN;
-pub use shared_permissions::{AccountMove, AccountMoveResult, FormerDevices};
+pub use shared_permissions::{AccountMove, AccountMoveResult, FormerDevices, ReturnWait};
 pub use shared_permissions::{ConnectedHub, HubOwner, ReturnDecision, SharedStanding};
 pub(crate) use shared_permissions::{DEVICE_LIST_IS_WHOLE, OUTSIDE_SHARED_PERMISSIONS};
 
