@@ -728,7 +728,11 @@ fn account_move(
     let outside = outside(conn)?;
     let signed_in = current.is_some();
     let target = match (current, requested) {
-        (Some(current), None) if outside.is_some() => current,
+        (Some(current), requested)
+            if outside.is_some() && requested.is_none_or(|id| id == current) =>
+        {
+            current
+        }
         (None, Some(requested)) => requested.to_owned(),
         _ => return Ok(None),
     };

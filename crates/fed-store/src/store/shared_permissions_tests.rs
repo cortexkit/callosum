@@ -320,6 +320,11 @@ fn account_move_checks_the_sign_in_again_and_each_new_account_needs_a_yes() {
     store.record_deleted_account(HOME, 1).unwrap();
     sign_in(&store, OTHER);
     let asked = store.account_move(None).unwrap().unwrap();
+    assert!(
+        store.account_move(Some(OTHER)).unwrap().as_ref() == Some(&asked),
+        "naming the account that this computer is in asks the same"
+    );
+    assert!(store.account_move(Some(THIRD)).unwrap().is_none());
     assert!(store.shared_membership().unwrap().is_none());
     sign_in(&store, THIRD);
     assert!(matches!(

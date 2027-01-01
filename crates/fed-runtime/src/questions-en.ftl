@@ -1,6 +1,6 @@
 # What Connected Devices asks in the system's verification window.
 show_add_computer_code = Show the code for adding this computer to an account?
-leave_account_on_this_computer = Take "{ $target }" out of your account? It loses the shared sign-ins and keys, and its pairings end.{ $main ->
+leave_account_keeps_keys = Take "{ $target }" out of your account? Its pairings and shared sign-ins end. Saved keys stay on it.{ $main ->
     [yes] { " " }It's the main computer of your others.
    *[no] { "" }
     }{ $last_approver ->

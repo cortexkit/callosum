@@ -7648,6 +7648,13 @@ account. While signed out, pass `{"use":true,"account":"<id>"}` to ask before jo
 that account. The yes before a join applies once, to that account only, and expires
 after 24 hours by this computer's clock. An older version refuses the `account` member.
 
+Once this computer is signed in, `account` may name that same account; the operation then
+does the same as without it, except that it never asks for a computer that only returned
+to its account. Any other account gets `{"changed":false}`. Connected Devices 0.1.14 to
+0.1.21 answered that (and `{"will_ask":false}`) for every `account` while signed in, so a
+program that asks after a join needs 0.1.22. The answer after a join is final: whether this
+computer's work is confirmed is settled in the same transaction as the sign-in.
+
 The yes takes effect in one transaction. If the sign-in changed while the question
 was open, the operation refuses with `fed_operator_confirmation_stale` and asks the caller to try
 again. The yes confirms the new account, ends the outside state, and starts catching

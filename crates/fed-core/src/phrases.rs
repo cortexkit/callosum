@@ -56,7 +56,7 @@ pub static PHRASES: &[Phrase] = &[
         "Stands before the risk of the yes."),
     Phrase::new("show_add_computer_code", "sentence",
         "Asked before showing a code on a computer that is not known to be fresh. Yes shows a code someone can use to add this computer to an account."),
-    Phrase::new("leave_account_on_this_computer", "sentence",
+    Phrase::new("leave_account_keeps_keys", "sentence",
         "Asked before taking this computer out of its account. Target is this computer's name. Warn when it is the main computer for others or the last device that can approve a new one.")
         .with_values(&[
             Spec::new("target", ValueType::Name),

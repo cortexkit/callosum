@@ -77,7 +77,7 @@ fn question_phrases_render_the_same_english() {
                 );
             }
         }
-        if phrase.code == "leave_account_on_this_computer" {
+        if phrase.code == "leave_account_keeps_keys" {
             assert!(rendered.chars().count() <= 200, "{rendered}");
         }
     }
@@ -111,7 +111,7 @@ fn question_phrases_render_the_same_english() {
         "join_device_to_account",
         "keep_account_device",
         "keep_replaced_computer",
-        "leave_account_on_this_computer",
+        "leave_account_keeps_keys",
         "pair_computer",
         "pair_computer_replacing",
         "pair_computer_replacing_and_add_devices_and_computers",

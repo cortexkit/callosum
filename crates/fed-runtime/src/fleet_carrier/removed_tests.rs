@@ -170,6 +170,88 @@ async fn key_book_first_computer_vectors_match_production() {
     assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
 }
 
+/// What `ck account` asks before a join and after it. Both tell it whether a question is open.
+#[tokio::test]
+async fn shared_permissions_check_vectors_match_production() {
+    use subc_client_rs::HandlerOutcome;
+
+    let fixture = Fixture::new();
+    let store = &fixture.carrier.store;
+    let mut cases = Vec::new();
+    let mut state = async |name: &str, this_account: &str, other_account: &str| {
+        for (named, account) in [
+            ("none", None),
+            ("the_account_to_join_or_in", Some(this_account)),
+            ("another", Some(other_account)),
+        ] {
+            let mut params = json!({"check": true});
+            if let Some(account) = account {
+                params["account"] = json!(account);
+            }
+            let request =
+                json!({"method": crate::SHARED_PERMISSIONS_USE_OPERATION, "params": params});
+            let outcome = returned_card::serve_use(
+                Some(&fixture.carrier),
+                Some(&Principal::Direct),
+                &request,
+                true,
+                |_| async { panic!("a check asks nothing") },
+                std::future::pending(),
+            )
+            .await;
+            let HandlerOutcome::Response(body) = outcome else {
+                panic!("expected a reply")
+            };
+            cases.push(json!({
+                "state": name,
+                "account": named,
+                "request": request,
+                "reply": serde_json::from_slice::<Value>(&body).unwrap(),
+            }));
+        }
+    };
+    remove(&fixture);
+    state("signed_out_before_a_join", OTHER_ACCOUNT, HOME).await;
+    sign_in(&fixture, OTHER_ACCOUNT);
+    state(
+        "in_an_account_with_the_work_of_another",
+        OTHER_ACCOUNT,
+        HOME,
+    )
+    .await;
+    let asked = store.account_move(Some(OTHER_ACCOUNT)).unwrap().unwrap();
+    assert!(matches!(
+        store.accept_account_move(&asked).unwrap(),
+        crate::store::AccountMoveResult::Moved(_)
+    ));
+    state("in_an_account_after_the_yes", OTHER_ACCOUNT, HOME).await;
+    let waiting = store.shared_standing(None).unwrap().catching_up.unwrap();
+    store.finish_catching_up(&waiting.nonce).unwrap();
+    state("in_an_account_with_its_own_work", OTHER_ACCOUNT, HOME).await;
+
+    let answers: Vec<_> = cases
+        .iter()
+        .map(|case| &case["reply"]["will_ask"])
+        .collect();
+    assert_eq!(
+        json!(answers),
+        json!([false, true, false, true, true, false, true, false, false, false, false, false])
+    );
+    let output = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({"version": 1, "cases": cases})).unwrap()
+    );
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../test-vectors/shared-permissions-check-v1-pretag/cases.json"
+    );
+    if std::env::var_os("WRITE_SHARED_PERMISSIONS_CHECK_VECTORS").is_some() {
+        std::fs::write(path, output).unwrap();
+    } else {
+        assert_eq!(output, std::fs::read_to_string(path).unwrap());
+    }
+}
+
 #[tokio::test]
 async fn shared_permissions_use_account_move_vectors_match_production() {
     use subc_client_rs::{HandlerOutcome, OperatorConfirmError};

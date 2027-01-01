@@ -226,6 +226,22 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
+        f"test-vectors/shared-permissions-check-v1-pretag/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated shared-permissions-check-v1-pretag samples)",
+            "source_path": (
+                "crates/fed-runtime/src/fleet_carrier/removed_tests.rs"
+                if name == "cases.json"
+                else f"test-vectors/shared-permissions-check-v1-pretag/{name}"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "3d54775c675e2f1762aabed439215d949986e17979a402f836ad964ae0db92e5",
+            "SHA256SUMS": "de1959c73be2a96b9902f7d8e8891597c3ba3c22b872a4964980dca6422a860d",
+            "cases.json": "ecb263151ad1879d289dfb4b14844886144079c3549d6117af31ae11bd6eaf1e",
+        }.items()
+    },
+    **{
         f"test-vectors/computer-read-v1-pretag/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (production-generated computer-read-v1-pretag samples)",

@@ -75,8 +75,8 @@ pub(crate) fn question(name: &str, main: bool, last_approver: bool) -> confirmat
             ""
         };
         confirmation::Question::new(
-            "leave_account_on_this_computer",
-            format!("Take \"{}\" out of your account? It loses the shared sign-ins and keys, and its pairings end.{main_text}{last_text}", names[0]),
+            "leave_account_keeps_keys",
+            format!("Take \"{}\" out of your account? Its pairings and shared sign-ins end. Saved keys stay on it.{main_text}{last_text}", names[0]),
             [
                 ("target", Word::name(&names[0])),
                 ("main", Word::choice(if main { "yes" } else { "no" })),
