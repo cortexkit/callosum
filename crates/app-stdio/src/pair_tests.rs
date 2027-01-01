@@ -275,7 +275,8 @@ async fn a_joined_device_asks_for_the_relay_when_no_address_answers() {
         let device = joined(&[peer]);
         let (relay, mut requests) = relay_control_channel();
         device.routes.lend_relay(relay);
-        // The port is taken but nobody listens on it. Another test could take one that was given back.
+        // Nobody listens on this port. The socket stays bound, so no other test can get the port
+        // and answer on it.
         let nobody = tokio::net::TcpSocket::new_v4().unwrap();
         nobody.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let mut request = computer.request();
