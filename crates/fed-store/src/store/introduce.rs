@@ -1909,6 +1909,57 @@ pub fn introduced_cli_names(path: &Path, introducer: PublicKey) -> Result<Vec<St
     read().map_err(|error| StoreError::Backend(format!("read introduced computers: {error}")))
 }
 
+/// List saved inbound introductions that still need a person here, without
+/// opening, retrying or counting a question against its prompt limit.
+pub fn introduction_cli_questions(
+    path: &Path,
+    now: u64,
+) -> Result<Vec<IntroductionQuestion>, StoreError> {
+    let mut conn = open_daemon_migrated_store_read_only(path)?;
+    if !table_has_column(&conn, "introductions_received", "reason")? {
+        return Ok(Vec::new());
+    }
+    let mut read = || -> rusqlite::Result<Vec<IntroductionQuestion>> {
+        let tx = conn.transaction()?;
+        let rows = tx
+            .prepare_cached(concat!(
+                "SELECT ",
+                received_columns!(),
+                " FROM introductions_received
+                  WHERE state = 'waiting' AND reason IN ('person', 'surface')
+                    AND opened_ms > ?1 ORDER BY opened_ms, rowid"
+            ))?
+            .query_map(
+                [sql_integer(now.saturating_sub(LIFETIME_MS))?],
+                received_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut questions = Vec::new();
+        for row in rows {
+            let introducer = row.at.introducer;
+            if working_computer(&tx, introducer)?.map(|computer| computer.generation)
+                != Some(row.at.generation)
+                || working_computer(&tx, row.device)?.is_some()
+            {
+                continue;
+            }
+            if let Some(device) = account_computer(&tx, row.device)? {
+                if row.pins.as_ref() != Some(&device.pins) {
+                    continue;
+                }
+                questions.push(IntroductionQuestion {
+                    device: row.device,
+                    device_name: device.name,
+                    introducer,
+                    introducer_name: computer_name(&tx, introducer)?,
+                });
+            }
+        }
+        Ok(questions)
+    };
+    read().map_err(|error| StoreError::Backend(format!("read introduction questions: {error}")))
+}
+
 #[cfg(any(test, feature = "fault-hooks"))]
 #[path = "introduce_fixture.rs"]
 pub mod fixture;

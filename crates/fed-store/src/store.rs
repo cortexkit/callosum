@@ -2666,7 +2666,7 @@ pub use waiting_card::WaitingCard;
 
 mod pairing_cli;
 pub use gone_device::roster_cli_gone_devices;
-pub use introduce::introduced_cli_names;
+pub use introduce::{introduced_cli_names, introduction_cli_questions};
 #[cfg(any(test, feature = "fault-hooks"))]
 pub use pairing_cli::rdv_cli_begin_pairing_ceremony;
 #[cfg(any(test, feature = "fault-hooks"))]
