@@ -282,8 +282,6 @@ async fn computer_update_samples() {
         );
     }
 
-    // The same statement gets the same answer also when the plan has changed since. Only the
-    // start says that it no longer counts.
     let changed = &fixture["after_the_plan_changed"];
     for (name, method, sample) in [
         ("accept_again_after_the_plan_changed", ACCEPT, "accept"),
@@ -292,25 +290,45 @@ async fn computer_update_samples() {
         let request = &fixture[sample]["request"];
         let params = params(request);
         let said = &changed[sample];
-        let is_reply = method == ACCEPT;
-        let service = Recorded::new(if is_reply {
-            Ok(said.clone())
-        } else {
-            Err(said.clone())
-        });
+        let service = Recorded::new(Err(said.clone()));
         let (kind, answer) = ask_sample(Some(&service), method, &params).await;
-        let (kept, from_service) = if is_reply {
-            ("reply", "service_reply")
-        } else {
-            ("error", "service_error")
-        };
-        assert_eq!(kind, kept, "{name}");
-        let mut case = json!({"name":name,"request":{"method":method,"params":params},
-            "service_request":request});
-        case[from_service] = said.clone();
-        case[kept] = answer;
-        cases.push(case);
+        assert_eq!((kind, &answer), ("error", said), "{name}");
+        cases.push(
+            json!({"name":name,"request":{"method":method,"params":params},
+            "service_request":request,"service_error":said,"error":answer}),
+        );
     }
+
+    for name in ["nothing_to_withdraw", "withdrawn_before_it_arrived"] {
+        let (request, reply) = (&fixture[name]["request"], &fixture[name]["reply"]);
+        let params = params(request);
+        let service = Recorded::new(Ok(reply.clone()));
+        let (kind, answer) = ask_sample(Some(&service), WITHDRAW, &params).await;
+        assert_eq!(
+            (kind, &answer),
+            ("reply", &json!({"withdrawn":reply["withdrawn"]}))
+        );
+        assert_eq!(
+            &*service.requests.lock().unwrap(),
+            std::slice::from_ref(request)
+        );
+        cases.push(
+            json!({"name":name,"request":{"method":WITHDRAW,"params":params},
+            "service_request":request,"service_reply":reply,"reply":answer}),
+        );
+    }
+
+    // It comes after its withdrawal: reordered, or sent again after a lost answer.
+    let request = &fixture["accept"]["request"];
+    let late = params(request);
+    let refused = &fixture["withdrawn_before_it_arrived"]["delayed_accept"];
+    let service = Recorded::new(Err(refused.clone()));
+    let (kind, answer) = ask_sample(Some(&service), ACCEPT, &late).await;
+    assert_eq!((kind, &answer), ("error", refused));
+    cases.push(
+        json!({"name":"accept_after_its_withdrawal","request":{"method":ACCEPT,"params":late},
+        "service_request":request,"service_error":refused,"error":answer}),
+    );
 
     let request = &fixture["start"]["request"];
     let params = params(request);
@@ -350,7 +368,7 @@ async fn computer_update_samples() {
     );
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../test-vectors/computer-update-v1-pretag/cases.json"
+        "/../../test-vectors/computer-update-v1/cases.json"
     );
     if let Some(output_path) = std::env::var_os("WRITE_COMPUTER_UPDATE_VECTORS") {
         std::fs::write(

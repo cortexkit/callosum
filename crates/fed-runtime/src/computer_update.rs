@@ -141,7 +141,8 @@ fn is_base64url(text: &str, limit: usize) -> bool {
     !text.is_empty() && text.len() <= limit && URL_SAFE_NO_PAD.decode(text).is_ok()
 }
 
-/// `peer_harness` is the route stamp retained only for an eligible paired bind.
+/// `peer_harness` names the paired device (`fed-phone:…` or `fed-app:…`) as the CortexKit service
+/// stamped it on the route, and is `None` for a route that no such device has opened.
 pub async fn handle(
     service: Option<&dyn UpdateService>,
     store: Option<&Arc<FedStore>>,

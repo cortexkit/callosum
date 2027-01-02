@@ -258,19 +258,19 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
-        f"test-vectors/computer-update-v1-pretag/{name}": {
+        f"test-vectors/computer-update-v1/{name}": {
             "sha256": sha256,
-            "source_repo": "callosum (production-generated computer-update-v1-pretag samples)",
+            "source_repo": "callosum (production-generated computer-update-v1 samples)",
             "source_path": (
                 "crates/fed-runtime/src/computer_update_tests.rs"
                 if name == "cases.json"
-                else f"test-vectors/computer-update-v1-pretag/{name}"
+                else f"test-vectors/computer-update-v1/{name}"
             ),
         }
         for name, sha256 in {
-            "README.md": "aab561bd37376eaee1ceefcfd71216339c5c4e1fa5c3e87f1a1394b98f489bd3",
-            "SHA256SUMS": "19ba5a3beb240b61dd2f04991dd66047dbec73c53202575df03d47f4f92fbca0",
-            "cases.json": "f509369b5268d0ac6c71e959735cda5c84a023a868082c229c67a5672af04606",
+            "README.md": "1489fc52fdb441f6b95fd5212208387f9086eba64692a2194fd415bae9765b8e",
+            "SHA256SUMS": "0ff5e92d775d8c34e2ccaae9b52cb35673c5b345acaf92d276a4b7c9b4a33d86",
+            "cases.json": "b0761877ee79b1d095f0afdd9f65a70081aa2a3cf8b5959b74da2ff5a4795f4a",
         }.items()
     },
     **{
@@ -284,9 +284,9 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             ),
         }
         for name, sha256 in {
-            "README.md": "07eeea41fcfb78e69f1d44c14c9d2ece0db6198710c5b7f3dc417a0a432bf3b5",
-            "SHA256SUMS": "bdc950dc49a7092473f78079109f075bcaa4e716358b3b0bfe387033a609e547",
-            "cases.json": "6e859caa724a81f06b7fb6856499d1337fe4eb4f1c8da643579cdd8881dd66b0",
+            "README.md": "bd8c9e243f92f274f133ba94c08257fb0c7dfc602d57d7f017f4978f723cce9a",
+            "SHA256SUMS": "a6bf787c74d61e981f2b3e072741defc4394e4dbe091e4e003e5506697c959de",
+            "cases.json": "72c1419c3ccf392683444ab8b2ab0414a26dd747489a86ea6a0d07b951415fb4",
         }.items()
     },
     **{

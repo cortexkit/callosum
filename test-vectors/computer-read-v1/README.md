@@ -4,9 +4,13 @@
 notices of `callosum.computer_watch`, and their refusals (Connected Devices 0.1.22 and
 later). Each case has a `request` and then `reply`, `notices` or `error`. What stands in
 `computer` and `notes` comes from the CortexKit service's own samples (`computer-read-v1`,
-CortexKit 0.25.80) and is passed on unchanged. Names and figures are invented.
+CortexKit 0.25.82) and is passed on unchanged. Names and figures are invented.
 
 - `service_too_old`: CortexKit there is older than 0.25.80.
+- `two_approvals_before_start`: `update_from_here.approvals` has one row for each device whose
+  approval of an update can still be used there. Look for your own `by`.
+- `after_two_approvals_one_run_starts`: a run ends the approvals of all devices, so the member
+  is missing. `remote_run_finished` and `remote_run_failed` are the same computer afterwards.
 - `service_away`: the service there doesn't answer at the moment. Ask again.
 - `notes_no_update`: a refusal of the service, passed on with its own code.
 - `notes_of_another_part`: the part is released together with the one that `changelog_in`

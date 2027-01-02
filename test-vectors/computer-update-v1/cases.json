@@ -331,12 +331,11 @@
       }
     },
     {
-      "name": "accept_again_after_the_plan_changed",
-      "reply": {
-        "accepted": true,
-        "good_until_ms": 1798823700000,
-        "plan_digest": "abababababababababababababababababababababababababababababababab"
+      "error": {
+        "code": "plan_stale",
+        "message": "The update plan changed. Read it again and ask again for the update."
       },
+      "name": "accept_again_after_the_plan_changed",
       "request": {
         "method": "callosum.computer_update_accept",
         "params": {
@@ -347,11 +346,9 @@
           "plan_digest": "abababababababababababababababababababababababababababababababab"
         }
       },
-      "service_reply": {
-        "accepted": true,
-        "good_until_ms": 1798823700000,
-        "op": "updates.accept",
-        "plan_digest": "abababababababababababababababababababababababababababababababab"
+      "service_error": {
+        "code": "plan_stale",
+        "message": "The update plan changed. Read it again and ask again for the update."
       },
       "service_request": {
         "approval": {
@@ -383,6 +380,81 @@
       "service_request": {
         "device": "75877bb41d393b5fb8455ce60ecd8dda",
         "op": "updates.start",
+        "pairing_id": "pairing-fixture",
+        "plan_digest": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "name": "nothing_to_withdraw",
+      "reply": {
+        "withdrawn": false
+      },
+      "request": {
+        "method": "callosum.computer_update_withdraw",
+        "params": {
+          "plan_digest": "abababababababababababababababababababababababababababababababab"
+        }
+      },
+      "service_reply": {
+        "op": "updates.withdraw",
+        "withdrawn": false
+      },
+      "service_request": {
+        "device": "75877bb41d393b5fb8455ce60ecd8dda",
+        "op": "updates.withdraw",
+        "plan_digest": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "name": "withdrawn_before_it_arrived",
+      "reply": {
+        "withdrawn": true
+      },
+      "request": {
+        "method": "callosum.computer_update_withdraw",
+        "params": {
+          "issued_at_ms": "1798816500000",
+          "plan_digest": "abababababababababababababababababababababababababababababababab"
+        }
+      },
+      "service_reply": {
+        "op": "updates.withdraw",
+        "withdrawn": true
+      },
+      "service_request": {
+        "device": "75877bb41d393b5fb8455ce60ecd8dda",
+        "issued_at_ms": "1798816500000",
+        "op": "updates.withdraw",
+        "plan_digest": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "error": {
+        "code": "approval_expired",
+        "message": "The approval is too old. Ask again for the update. If that doesn't help, check the time on both devices."
+      },
+      "name": "accept_after_its_withdrawal",
+      "request": {
+        "method": "callosum.computer_update_accept",
+        "params": {
+          "approval": {
+            "signature": "MEYCIQD7HB1HOpptO22xaPNUeVS-LdnzRfhIck3A1JIVG3SawQIhAIN3huXmTISIf-bT4hmGhwmFbXHSd3onmM39ujVumy1F",
+            "statement": "eyJjb21wdXRlcnMiOlt7ImNvbXB1dGVyIjoiMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMSIsInBhaXJpbmdfaWQiOiJwYWlyaW5nLWZpeHR1cmUiLCJwbGFuX2RpZ2VzdCI6ImFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWIifV0sImRldmljZV9maW5nZXJwcmludCI6Ijc1ODc3YmI0MWQzOTNiNWZiODQ1NWNlNjBlY2Q4ZGRhIiwiaXNzdWVkX2F0X21zIjoiMTc5ODgxNjUwMDAwMCIsInYiOiJjay11cGRhdGUtY29uc2VudC92MSJ9"
+          },
+          "plan_digest": "abababababababababababababababababababababababababababababababab"
+        }
+      },
+      "service_error": {
+        "code": "approval_expired",
+        "message": "The approval is too old. Ask again for the update. If that doesn't help, check the time on both devices."
+      },
+      "service_request": {
+        "approval": {
+          "signature": "MEYCIQD7HB1HOpptO22xaPNUeVS-LdnzRfhIck3A1JIVG3SawQIhAIN3huXmTISIf-bT4hmGhwmFbXHSd3onmM39ujVumy1F",
+          "statement": "eyJjb21wdXRlcnMiOlt7ImNvbXB1dGVyIjoiMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMSIsInBhaXJpbmdfaWQiOiJwYWlyaW5nLWZpeHR1cmUiLCJwbGFuX2RpZ2VzdCI6ImFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWIifV0sImRldmljZV9maW5nZXJwcmludCI6Ijc1ODc3YmI0MWQzOTNiNWZiODQ1NWNlNjBlY2Q4ZGRhIiwiaXNzdWVkX2F0X21zIjoiMTc5ODgxNjUwMDAwMCIsInYiOiJjay11cGRhdGUtY29uc2VudC92MSJ9"
+        },
+        "device": "75877bb41d393b5fb8455ce60ecd8dda",
+        "op": "updates.accept",
         "pairing_id": "pairing-fixture",
         "plan_digest": "abababababababababababababababababababababababababababababababab"
       }

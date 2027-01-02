@@ -862,7 +862,13 @@ mod tests {
                     )
                     .unwrap();
                 assert_eq!(changed, 1);
-                // It uses this computer's hub.
+                // It's in the same account and uses this computer's hub.
+                store
+                    .execute(
+                        "INSERT INTO qr_account_devices (peer_pubkey_hex) VALUES (?1)",
+                        [laptop.to_hex()],
+                    )
+                    .unwrap();
                 store
                     .execute(
                         "INSERT INTO hub_joined (peer_key_hex) VALUES (?1)",

@@ -355,6 +355,17 @@ the one in front of you. The two computers must already be paired.
   a removed computer it names the computers that came through it and are still
   paired.
 
+### Update your other computers
+
+Alfonso's **Computers** page shows which parts of CortexKit are installed on your other
+paired computers, and which updates wait there. To install them, press the button there and
+verify it's you. Your approval is for exactly the updates that you saw, and it ends after two
+hours. If other updates are waiting by then, Alfonso asks again. The CortexKit service on the
+other computer checks the approval itself and restarts while it installs.
+
+The other computer has to be on, and it needs CortexKit 0.25.82 or newer. To keep a device
+from seeing or updating this computer, switch it off for that device on the page **Access**.
+
 ### Allow a new device from a server that can't ask you
 
 If your account requires approval, one of your devices must allow each new one, and it
