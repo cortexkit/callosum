@@ -3298,7 +3298,7 @@ pub(crate) fn current_sample_wording(mut published: String) -> String {
         ("The hubs needed to cancel this join are not ready. Try again.", "This computer isn't ready to cancel the join. Try again."),
         ("CortexKit could not report the hubs needed to cancel this join.", "CortexKit couldn't say whether this join can be cancelled. Try again."),
         ("This computer could not confirm the same join and hubs. Try again.", "This computer couldn't confirm what would change if it stopped syncing. Try again."),
-        ("Other computers still use this computer's own hub.", "Other computers still sync through this computer."),
+        ("Other computers still use this computer's own hub.", "Other computers still sync through this computer. To make it the main computer again, run ck hub move with this computer's name."),
         ("CortexKit could not read this computer's own hub.", "CortexKit couldn't read what this computer had before."),
     ] {
         published = published.replace(old, new);

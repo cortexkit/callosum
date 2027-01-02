@@ -619,7 +619,8 @@ it by group); add the operation to regular exposure first.
 Your main computer runs the message hub, which is why these commands say `hub`.
 
 - `ck callosum hub show` shows the main computer and says if computers disagree about it.
-- `ck callosum hub set self` makes this computer its own main computer.
+- `ck callosum hub set self` makes this computer the main computer, also for the
+  computers paired with it.
 - `ck callosum hub set <name or fingerprint>` makes another computer the main
   computer. This computer must already be paired with it.
 - `ck callosum hub clear` lets you go on without a main computer.

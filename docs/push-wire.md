@@ -6740,7 +6740,7 @@ failures retry only on a new registration of the program or another leave call.
 | `fed_store_error` | The store couldn't be read or a write definitely failed; if an intent had been saved, its abort is complete |
 | `join_report_changed` | The confirmed join, hub, choice or verified name no longer matches or can't be proved, or the prepare reply was unusable or lost; if an intent had been saved, its abort is complete |
 | `join_not_cancellable` | The join can no longer be cancelled |
-| `hub_has_other_members` | Other computers still sync through this computer. |
+| `hub_has_other_members` | Other computers still sync through this computer. The main computer was changed for all of them, so `ck hub move` changes it back, not a cancel |
 | `request_key_reused` | Fonsos and Projects couldn't use this cancellation request |
 | `hub_leave_aborting` | The intent still has to be aborted or its removal isn't known saved |
 | `hub_leave_pending` | The result of saving the intent or detachment isn't known, or the committed detachment isn't known finalized |

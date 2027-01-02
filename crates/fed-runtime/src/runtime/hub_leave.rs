@@ -631,7 +631,7 @@ fn leave_refusal(code: &str) -> Option<HandlerOutcome> {
         ),
         "hub_has_other_members" => error(
             "hub_has_other_members",
-            "Other computers still sync through this computer.",
+            "Other computers still sync through this computer. To make it the main computer again, run ck hub move with this computer's name.",
         ),
         "join_report_changed" => report_changed(),
         "hub_move_held" => move_held(),

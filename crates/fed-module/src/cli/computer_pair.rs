@@ -968,7 +968,7 @@ async fn hub_command(
         ),
         ("set", Some("self")) => (
             serde_json::json!({"self": true}),
-            "This computer is now its own main computer.".to_owned(),
+            "This computer is now the main computer.".to_owned(),
         ),
         ("set", Some(wanted)) => {
             let inventory = ops

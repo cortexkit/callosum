@@ -312,7 +312,7 @@ async fn hub_edits_report_the_resulting_state_instead_of_an_empty_ack() {
         (
             "set",
             Some("self"),
-            "This computer is now its own main computer.",
+            "This computer is now the main computer.",
         ),
         ("clear", None, "No main computer is chosen now."),
     ] {
