@@ -1226,6 +1226,51 @@ async fn hub_own_lists_vectors_production_matches_pretag_samples() {
     publish_cases("hub-own-lists-v1-pretag", cases);
 }
 
+#[tokio::test]
+async fn hub_own_lists_keeps_the_registry_refusal_and_forgets_the_unadmitted_key() {
+    const REMOVED: &str = "This computer was removed from your account, so its Fonsos may work on another computer now. They rest here.";
+    let move_rig = joined("own-lists-move-registry-refusal");
+    prepare_own_lists_rig(&move_rig, true);
+    move_rig.store().roster_delete(move_rig.peer).unwrap();
+    let leave_rig = joined("own-lists-leave-registry-refusal");
+    prepare_own_lists_rig(&leave_rig, true);
+    let services = Services::new(&leave_rig);
+    for (rig, leaving) in [(&move_rig, false), (&leave_rig, true)] {
+        let before = rig.choice();
+        for code in ["computer_removed", "join_report_changed"] {
+            rig.holds
+                .script(move || Err(super::super::refusal(Some(code), Value::Null)));
+            let result = if leaving {
+                services.script("ckbus.own_hub_read", Ok(json!({"own_hub": null})));
+                run(rig, &services, yes).await
+            } else {
+                unary_sample(
+                    "callosum.hub_move",
+                    rig.to_self(),
+                    rig.yes_targeted(rig.to_self()).await,
+                )
+            };
+            assert_eq!(result["error"]["code"], code);
+            if code == "computer_removed" {
+                assert_eq!(result["error"]["message"], REMOVED);
+            }
+            assert_eq!(rig.choice(), before);
+            assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+        }
+        rig.holds.script(persistent_hold);
+        if leaving {
+            services.script("ckbus.own_hub_read", Ok(json!({"own_hub": null})));
+            assert_eq!(run(rig, &services, yes).await["reply"], json!({}));
+        } else {
+            assert_done(rig.yes_targeted(rig.to_self()).await);
+        }
+        assert_eq!(rig.holds.methods(), ["hub.admit_move"; 3]);
+        let calls = rig.holds.calls.lock().unwrap();
+        let keys: std::collections::BTreeSet<_> = calls.iter().map(|(_, key)| key).collect();
+        assert_eq!(keys.len(), 3, "each confirmed request uses a fresh key");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn hub_leave_vectors_production_matches_published_samples() {
     let mut cases = Cases::new();

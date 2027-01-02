@@ -1182,13 +1182,20 @@ async fn carry_out(
                 join_id: None,
             })
             .await;
-        match answer {
-            Err(ProviderError::Refused { code, .. }) if code == TARGET_NOT_JOINED => {
+        let own_lists_refusal = match &answer {
+            Err(ProviderError::Refused { code, .. }) if plan.own_lists() => {
+                super::hub_leave::own_lists_refusal(code)
+            }
+            _ => None,
+        };
+        match (own_lists_refusal, answer) {
+            (Some(refusal), _) => Admission::Refused(Some(refusal)),
+            (_, Err(ProviderError::Refused { code, .. })) if code == TARGET_NOT_JOINED => {
                 tracing::info!(target: "runtime", %code, "Fonsos and Projects refused admission");
                 let here = target.fingerprint.as_deref() == Some(&runtime.own_fingerprint());
                 Admission::Refused(Some(plain(&code, &not_joined(here, &name))))
             }
-            answer => read_targeted_admission(answer, now_ms()),
+            (_, answer) => read_targeted_admission(answer, now_ms()),
         }
     } else {
         let answer = holds.call(hold_call("hub.admit_move", &key)).await;

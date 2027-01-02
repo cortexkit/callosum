@@ -297,7 +297,7 @@ async fn before_own_lists_question(
     let join_id = match preview.call(HubRequest::LeavePreviewForOwnLists).await {
         Ok(HubReply::JoinId(join_id)) => join_id,
         Ok(_) => return Err(unusable(Program::Ento)),
-        Err(why) => return Err(before_intent(Program::Ento, why)),
+        Err(why) => return Err(before_own_lists_intent(why)),
     };
     Ok(BeforeQuestion::AskOwnLists(Box::new(OwnListsProof {
         plan: Arc::new(plan),
@@ -391,7 +391,7 @@ async fn leave_with_own_lists(
     match admission {
         Ok(HubReply::Admission(AdmissionHold::Persistent)) => {}
         Err(why @ (ProviderError::NotSent(_) | ProviderError::Refused { .. })) => {
-            let refusal = before_intent(Program::Ento, why);
+            let refusal = before_own_lists_intent(why);
             if on_store(store, move |store| store.hub_move_forget(&key))
                 .await
                 .is_err()
@@ -821,6 +821,26 @@ fn before_intent(program: Program, why: ProviderError) -> HandlerOutcome {
             _ => unusable(program),
         },
         ProviderError::MalformedReply | ProviderError::InvalidRequest => unusable(program),
+    }
+}
+
+fn before_own_lists_intent(why: ProviderError) -> HandlerOutcome {
+    if let ProviderError::Refused { code, .. } = &why {
+        if let Some(refusal) = own_lists_refusal(code) {
+            return refusal;
+        }
+    }
+    before_intent(Program::Ento, why)
+}
+
+pub(super) fn own_lists_refusal(code: &str) -> Option<HandlerOutcome> {
+    match code {
+        "computer_removed" => Some(error(
+            "computer_removed",
+            "This computer was removed from your account, so its Fonsos may work on another computer now. They rest here.",
+        )),
+        "join_report_changed" | "no_join_pending" | "join_not_cancellable" => leave_refusal(code),
+        _ => None,
     }
 }
 

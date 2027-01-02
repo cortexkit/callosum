@@ -6535,6 +6535,11 @@ pairings again in its transaction; if another computer is now paired, it
 refuses with `hub_choice_changed` and settles the uncommitted key. Without the
 capability the ordinary question and admission rules apply. `own_lists` is
 absent for ordinary admissions; it is never `false` on the wire.
+If Fonsos and Projects reports `computer_removed`, it is still waiting for the
+person to let this computer's Fonsos work again. `join_report_changed` means
+there is an open join for which this admission has no current `join_id`. Start
+with a new preview and confirmation to cancel it. Callosum does not retry the
+refused admission.
 
 The provider admits a move with `{"result":{"admitted":true,"hold_until_ms":<integer>}}`
 or `{"result":{"admitted":true,"persistent":true}}`, never both. A timed hold
@@ -6804,6 +6809,8 @@ local `target_machine_id`, and the preview's `join_id`, without
 `target_must_be_member`. The provider checks that exact join is still open and
 unapplied when it grants persistent admission. Callosum passes on
 `join_report_changed`, `no_join_pending` and `join_not_cancellable`.
+It also passes on `computer_removed` if Fonsos and Projects is still waiting
+for the person to let this computer's Fonsos work again.
 An uncommitted key is settled as a move, with `hub.cancel_move`; recovery never
 repeats admission. An `own_lists` move that is not cancelling a join omits
 `join_id`.
