@@ -94,7 +94,3 @@ publish = false
 # oldest toolchain the full build, lint and test gates have actually passed on;
 # lower it only after those gates pass on the lower version.
 rust-version = "1.99"
-
-# Only until cortexkit-store 0.5.20 is published: take this section out before a push.
-[patch.crates-io]
-cortexkit-store = { path = "../commons-repair-absent/crates/cortexkit-store" }
