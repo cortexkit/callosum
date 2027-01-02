@@ -2708,7 +2708,7 @@ fn share_v2_catalog_for_module(context: &SessionPreparation, module: &str, limit
                         name: "messages.send".into(),
                         kind: fed_core::catalog::WireOpKind::Mutate,
                     }],
-                    config_schema: serde_json::json!({}),
+                    config_schema: serde_json::json!({}).into(),
                 }),
             }],
         }))));
@@ -3973,11 +3973,8 @@ mod share_sheet {
             }
         }
 
-        fn declarations(
-            &self,
-            spawn: Option<u64>,
-        ) -> Arc<BTreeMap<String, ModulePhoneDeclaration>> {
-            let audiences: BTreeSet<_> = [
+        fn declarations(&self, spawn: Option<u64>) -> crate::subc::PhoneDeclarations {
+            let audiences: crate::subc::PhoneAudiences = [
                 PhoneAudience::Phone,
                 PhoneAudience::Simulator,
                 PhoneAudience::App,
@@ -3995,7 +3992,7 @@ mod share_sheet {
                                 (
                                     (PhoneOperationSurface::Management, (*name).to_owned()),
                                     PhoneOperation {
-                                        audiences: audiences.clone(),
+                                        audiences,
                                         ..Default::default()
                                     },
                                 )
@@ -4009,7 +4006,8 @@ mod share_sheet {
                             spawn,
                             effective_digest: spawn.map(|_| self.digest.to_string().repeat(64)),
                             unread: false,
-                        };
+                        }
+                        .into();
                         (module.to_owned(), declaration)
                     })
                     .collect(),

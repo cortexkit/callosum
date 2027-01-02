@@ -390,7 +390,9 @@ pub(crate) struct BusHubRead {
     pub(crate) body: Option<Value>,
 }
 
-fn ckbus_registration(catalog: &CatalogWatchValue) -> Option<crate::subc::ModulePhoneDeclaration> {
+fn ckbus_registration(
+    catalog: &CatalogWatchValue,
+) -> Option<Arc<crate::subc::ModulePhoneDeclaration>> {
     // The observation includes registration identity for every module, even
     // modules that declare no phone operations, so restarts wake the read too.
     catalog

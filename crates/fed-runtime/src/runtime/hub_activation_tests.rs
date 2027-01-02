@@ -380,7 +380,8 @@ fn publish_bus(node: &Node, spawn: u64) {
                         operations: Default::default(),
                         module_name: BUS.into(),
                         effective_digest: None,
-                    },
+                    }
+                    .into(),
                 )]
                 .into(),
             ),

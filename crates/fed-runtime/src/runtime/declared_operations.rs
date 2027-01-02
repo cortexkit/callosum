@@ -2,7 +2,9 @@ use super::*;
 use crate::device_access::Operation;
 use crate::forwarder::DispatchOutcome;
 use crate::runtime::device_access::OperationNames as _;
-use crate::subc::{ModulePhoneDeclaration, PhoneAudience, PhoneOperationSurface};
+use crate::subc::{
+    ModulePhoneDeclaration, PhoneAudience, PhoneDeclarations, PhoneOperationSurface,
+};
 use crate::subscription::{ModuleWatch, ModuleWatchEnd};
 use serde_json::{json, Value};
 use subc_client_rs::HandlerOutcome;
@@ -61,7 +63,7 @@ pub(super) fn add_to_snapshot(
     crate::consent_key::add_management_operations(snapshot, version, operations);
 }
 
-pub(super) type DeclarationCatalog = Arc<BTreeMap<String, ModulePhoneDeclaration>>;
+pub(super) type DeclarationCatalog = PhoneDeclarations;
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct DeclarationGrants {
     modules: BTreeMap<String, DeclaredModuleGrant>,

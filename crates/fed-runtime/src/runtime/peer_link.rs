@@ -934,7 +934,7 @@ impl PeerLink {
                 session_generation,
                 peer_incarnation,
                 generation,
-                body: body.to_vec(),
+                body: Arc::from(body),
             };
             if self.admission.is_computer() {
                 if let Err(error) = self.persist_catalog(&accepted, version).await {
@@ -963,7 +963,7 @@ impl PeerLink {
         };
         let peer = *peer;
         let store = Arc::clone(store);
-        let body = accepted.body.clone();
+        let body = Arc::clone(&accepted.body);
         run_blocking("persist peer catalog", move || {
             for _ in 0..3 {
                 if store.save_peer_catalog(peer, version, &body, unix_now_ms())? {

@@ -78,7 +78,7 @@ fn upload_catalog(kind: WireOpKind, limit: u64) -> LocalCatalog {
                         kind,
                     },
                 ],
-                config_schema: json!({}),
+                config_schema: json!({}).into(),
             }),
         }],
     }.with_test_registrations()

@@ -221,7 +221,7 @@ fn live_computer_catalog_preserves_module_authored_config_schema() {
             let source = local.iter().find(|module| module.module_id == id).unwrap();
             assert_eq!(
                 entry["management"]["config_schema"],
-                source.management.as_ref().unwrap().config_schema,
+                source.management.as_ref().unwrap().config_schema.to_value(),
                 "schema must be verbatim for {id}"
             );
             assert_eq!(

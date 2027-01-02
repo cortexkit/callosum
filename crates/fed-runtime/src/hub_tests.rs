@@ -2038,7 +2038,8 @@ async fn hub_missing_self_pin_retries_at_sixty_seconds_and_on_ckbus_restart() {
             incarnation: Some("daemon".into()),
             spawn: Some(2),
             effective_digest: None,
-        },
+        }
+        .into(),
     );
     let restart = tokio::time::Instant::now();
     f.shared
@@ -2128,7 +2129,8 @@ fn reregister_ckbus(f: &crate::devices_read::fixture::InventoryFixture, spawn: u
             incarnation: Some("daemon".into()),
             spawn: Some(spawn),
             effective_digest: None,
-        },
+        }
+        .into(),
     );
     f.shared
         .catalog_tx

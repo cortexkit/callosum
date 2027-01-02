@@ -18,8 +18,8 @@ use std::{
 };
 
 use fed_core::catalog::{
-    LocalModule, LocalTool, ManagementOp, ManagementSurface, WireConcurrency, WireExecutionMode,
-    WireOpKind,
+    JsonDocument, LocalModule, LocalTool, ManagementOp, ManagementSurface, WireConcurrency,
+    WireExecutionMode, WireOpKind,
 };
 use subc_client_rs::{
     CallError, CallOptions, CloseRouteOptions, ConsumerOptions, RouteHandle, SubcConsumer,
@@ -169,11 +169,13 @@ pub struct CatalogClient {
     recovery_guards: Option<recovery_guards::GuardCatalog>,
     approvals_takes_taps: tokio::sync::watch::Sender<bool>,
     approvals_takes_own_apps: tokio::sync::watch::Sender<bool>,
-    entorhinal_registration: tokio::sync::watch::Sender<Option<serde_json::Value>>,
-    agent_coordination: tokio::sync::watch::Sender<Option<serde_json::Value>>,
+    entorhinal_registration: tokio::sync::watch::Sender<Option<JsonDocument>>,
+    agent_coordination: tokio::sync::watch::Sender<Option<JsonDocument>>,
     #[cfg(test)]
     scripted: Option<ScriptedCatalog>,
 }
+
+pub type CatalogRegistration = tokio::sync::watch::Receiver<Option<JsonDocument>>;
 
 #[cfg(test)]
 pub(crate) enum ScriptedCatalogResult {
@@ -204,24 +206,24 @@ pub struct LocalCatalog {
     /// Sharing declarations from the live entries, without restart carryover.
     pub sharing: crate::sharing::Declarations,
     /// Live effective declarations paired with the registration they authorize.
-    pub phone_declarations: Arc<BTreeMap<String, ModulePhoneDeclaration>>,
+    pub phone_declarations: PhoneDeclarations,
     /// Catalog metadata used by local device access, not by the peer wire catalog.
     pub(crate) operation_metadata: BTreeMap<String, CatalogOperationMetadata>,
     /// Only for presentation and for explaining a refusal, never for a route bind.
     pub(crate) drain_offers: Option<CatalogDrainOffers>,
 }
 
+pub type PhoneDeclarations = Arc<BTreeMap<String, Arc<ModulePhoneDeclaration>>>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CatalogDrainOffers {
     pub(crate) sharing: crate::sharing::Declarations,
-    pub(crate) phone_declarations: Arc<BTreeMap<String, ModulePhoneDeclaration>>,
+    pub(crate) phone_declarations: PhoneDeclarations,
     pub(crate) modules: Arc<BTreeSet<String>>,
 }
 
 impl LocalCatalog {
-    pub(crate) fn offered_phone_declarations(
-        &self,
-    ) -> &Arc<BTreeMap<String, ModulePhoneDeclaration>> {
+    pub(crate) fn offered_phone_declarations(&self) -> &PhoneDeclarations {
         self.drain_offers
             .as_ref()
             .map_or(&self.phone_declarations, |offers| {
@@ -253,14 +255,16 @@ impl LocalCatalog {
         for module in &self.modules {
             declarations
                 .entry(module.module_id.clone())
-                .or_insert_with(|| ModulePhoneDeclaration {
-                    operations: Default::default(),
-                    module_name: module.module_id.clone(),
-                    management_descriptions: Default::default(),
-                    incarnation: Some("scripted-daemon".into()),
-                    spawn: Some(self.generation),
-                    effective_digest: None,
-                    unread: false,
+                .or_insert_with(|| {
+                    Arc::new(ModulePhoneDeclaration {
+                        operations: Default::default(),
+                        module_name: module.module_id.clone(),
+                        management_descriptions: Default::default(),
+                        incarnation: Some("scripted-daemon".into()),
+                        spawn: Some(self.generation),
+                        effective_digest: None,
+                        unread: false,
+                    })
                 });
         }
         self
@@ -273,6 +277,7 @@ impl LocalCatalog {
         let entry = Arc::make_mut(&mut self.phone_declarations)
             .get_mut(module)
             .unwrap();
+        let entry = Arc::make_mut(entry);
         (entry.incarnation, entry.spawn) = (None, None);
         self.drain_offers = Some(CatalogDrainOffers {
             sharing: self.sharing.clone(),
@@ -290,71 +295,14 @@ pub(crate) struct CatalogOperationMetadata {
     pub requires: BTreeMap<String, Vec<String>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum PhoneAudience {
-    Phone,
-    Simulator,
-    App,
-}
+mod phone_declarations;
+use phone_declarations::management_descriptions;
+pub use phone_declarations::{
+    ModulePhoneDeclaration, PhoneAudience, PhoneAudiences, PhoneOperation, PhoneOperationSurface,
+    PhoneOperations,
+};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum PhoneOperationSurface {
-    Management,
-    Tool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PhoneOperation {
-    pub audiences: BTreeSet<PhoneAudience>,
-    pub title: Option<String>,
-    pub description: Option<String>,
-}
-
-pub type PhoneOperations = BTreeMap<(PhoneOperationSurface, String), PhoneOperation>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModulePhoneDeclaration {
-    pub operations: PhoneOperations,
-    pub module_name: String,
-    pub(crate) management_descriptions: BTreeMap<String, String>,
-    pub incarnation: Option<String>,
-    pub spawn: Option<u64>,
-    pub effective_digest: Option<String>,
-    pub(crate) unread: bool,
-}
-
-impl ModulePhoneDeclaration {
-    fn for_entry(entry: &CatalogEntry, operations: PhoneOperations) -> Self {
-        Self {
-            operations,
-            module_name: entry
-                .display_name
-                .clone()
-                .unwrap_or_else(|| entry.module_id.clone()),
-            management_descriptions: entry
-                .roles
-                .iter()
-                .filter_map(|role| match role {
-                    ProviderRole::ManagementSurface { operations, .. } => Some(operations),
-                    _ => None,
-                })
-                .flatten()
-                .filter_map(|operation| {
-                    operation
-                        .description
-                        .as_ref()
-                        .map(|description| (operation.name.clone(), description.clone()))
-                })
-                .collect(),
-            incarnation: entry.incarnation.clone(),
-            spawn: entry.spawn,
-            effective_digest: entry.effective_declarations_digest.clone(),
-            unread: false,
-        }
-    }
-}
-
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct PhoneDeclarationCache {
     provider: String,
     generation: Option<u64>,
@@ -364,20 +312,51 @@ struct PhoneDeclarationCache {
     validations: usize,
 }
 
-#[derive(Clone)]
 struct RunningCatalogOffer {
-    entry: CatalogEntry,
-    phone: ModulePhoneDeclaration,
+    marks: CatalogOfferMarks,
+    phone: Arc<ModulePhoneDeclaration>,
+}
+
+struct CatalogOfferMarks {
+    nonce_verified: bool,
+    first_party: Option<bool>,
+    origin: Option<subc_control::CatalogOrigin>,
+    incarnation: Option<String>,
+    spawn: Option<u64>,
+    requested_declarations_digest: Option<String>,
+    approved_declarations_digest: Option<String>,
+    effective_declarations_digest: Option<String>,
+    role_declarations: Box<[(String, JsonDocument)]>,
+}
+
+impl From<&CatalogEntry> for CatalogOfferMarks {
+    fn from(entry: &CatalogEntry) -> Self {
+        Self {
+            nonce_verified: entry.nonce_verified,
+            first_party: entry.first_party,
+            origin: entry.origin,
+            incarnation: entry.incarnation.clone(),
+            spawn: entry.spawn,
+            requested_declarations_digest: entry.requested_declarations_digest.clone(),
+            approved_declarations_digest: entry.approved_declarations_digest.clone(),
+            effective_declarations_digest: entry.effective_declarations_digest.clone(),
+            role_declarations: entry
+                .role_declarations
+                .iter()
+                .map(|(role, declaration)| (role.clone(), declaration.into()))
+                .collect(),
+        }
+    }
 }
 
 impl PhoneDeclarationCache {
     fn project_offers(
         &mut self,
-        modules: &[CatalogEntry],
-        live_phone: &BTreeMap<String, ModulePhoneDeclaration>,
+        modules: &mut [CatalogEntry],
+        live_phone: &BTreeMap<String, Arc<ModulePhoneDeclaration>>,
     ) -> Option<CatalogDrainOffers> {
         let mut unique = BTreeMap::new();
-        for entry in modules {
+        for entry in modules.iter() {
             unique
                 .entry(entry.module_id.as_str())
                 .and_modify(|entry| *entry = None)
@@ -398,8 +377,8 @@ impl PhoneDeclarationCache {
                 self.running_offers.insert(
                     id.to_owned(),
                     RunningCatalogOffer {
-                        entry: entry.clone(),
-                        phone: phone.clone(),
+                        marks: entry.into(),
+                        phone: Arc::clone(phone),
                     },
                 );
             }
@@ -416,25 +395,23 @@ impl PhoneDeclarationCache {
         // registration identity, trust flags, and digests. Restore them only
         // in the presentation view.
         let mut phone = live_phone.clone();
-        let offer_entries: Vec<_> = modules
-            .iter()
-            .map(|entry| {
-                if !is_catalog_drain(entry) {
-                    return entry.clone();
-                }
-                let running = self.running_offers.get(&entry.module_id);
-                let offer = with_offer_marks(entry.clone(), running.map(|last| &last.entry));
-                if let Some(declaration) = phone.get_mut(&entry.module_id) {
-                    *declaration = running.map_or_else(
-                        || ModulePhoneDeclaration::for_entry(&offer, PhoneOperations::new()),
-                        |last| last.phone.clone(),
-                    );
-                }
-                offer
-            })
-            .collect();
+        for entry in modules.iter_mut().filter(|entry| is_catalog_drain(entry)) {
+            let running = self.running_offers.get(&entry.module_id);
+            restore_offer_marks(entry, running.map(|last| &last.marks));
+            if let Some(declaration) = phone.get_mut(&entry.module_id) {
+                *declaration = running.map_or_else(
+                    || {
+                        Arc::new(ModulePhoneDeclaration::for_entry(
+                            entry,
+                            PhoneOperations::new(),
+                        ))
+                    },
+                    |last| Arc::clone(&last.phone),
+                );
+            }
+        }
         Some(CatalogDrainOffers {
-            sharing: crate::sharing::Declarations::from_catalog(&offer_entries),
+            sharing: crate::sharing::Declarations::from_catalog(modules),
             phone_declarations: Arc::new(phone),
             modules: Arc::new(draining),
         })
@@ -448,7 +425,7 @@ fn is_catalog_drain(entry: &CatalogEntry) -> bool {
     )
 }
 
-fn with_offer_marks(mut entry: CatalogEntry, running: Option<&CatalogEntry>) -> CatalogEntry {
+fn restore_offer_marks(entry: &mut CatalogEntry, running: Option<&CatalogOfferMarks>) {
     entry.nonce_verified = running.is_some_and(|entry| entry.nonce_verified);
     entry.first_party = running.and_then(|entry| entry.first_party);
     entry.origin = running.and_then(|entry| entry.origin);
@@ -460,36 +437,44 @@ fn with_offer_marks(mut entry: CatalogEntry, running: Option<&CatalogEntry>) -> 
         running.and_then(|entry| entry.approved_declarations_digest.clone());
     entry.effective_declarations_digest =
         running.and_then(|entry| entry.effective_declarations_digest.clone());
-    entry.role_declarations =
-        running.map_or_else(Default::default, |entry| entry.role_declarations.clone());
-    entry
+    entry.role_declarations = running
+        .into_iter()
+        .flat_map(|entry| entry.role_declarations.iter())
+        .map(|(role, declaration)| {
+            let serde_json::Value::Object(declaration) = declaration.to_value() else {
+                unreachable!("offer declarations are objects");
+            };
+            (role.clone(), declaration)
+        })
+        .collect();
 }
 
-#[derive(Clone)]
 struct CachedPhoneDeclaration {
-    raw: Option<serde_json::Map<String, serde_json::Value>>,
-    parsed: ModulePhoneDeclaration,
-    surfaces: BTreeSet<(PhoneOperationSurface, String)>,
+    raw: Option<JsonDocument>,
+    parsed: Arc<ModulePhoneDeclaration>,
+    surfaces: Arc<[(PhoneOperationSurface, String)]>,
     warning: Option<&'static str>,
 }
 
-fn phone_surface_names(entry: &CatalogEntry) -> BTreeSet<(PhoneOperationSurface, String)> {
-    let mut surfaces = BTreeSet::new();
+fn phone_surface_names(entry: &CatalogEntry) -> Vec<(PhoneOperationSurface, &str)> {
+    let mut surfaces = Vec::new();
     for role in &entry.roles {
         match role {
             ProviderRole::ToolProvider { tools, .. } => surfaces.extend(
                 tools
                     .iter()
-                    .map(|tool| (PhoneOperationSurface::Tool, tool.name.clone())),
+                    .map(|tool| (PhoneOperationSurface::Tool, tool.name.as_str())),
             ),
             ProviderRole::ManagementSurface { operations, .. } => surfaces.extend(
                 operations
                     .iter()
-                    .map(|op| (PhoneOperationSurface::Management, op.name.clone())),
+                    .map(|op| (PhoneOperationSurface::Management, op.name.as_str())),
             ),
             _ => {}
         }
     }
+    surfaces.sort_unstable();
+    surfaces.dedup();
     surfaces
 }
 
@@ -620,7 +605,7 @@ fn parse_phone_operations(
             ignored = true;
             continue;
         };
-        let audiences: BTreeSet<_> = audiences
+        let audiences: PhoneAudiences = audiences
             .iter()
             .filter_map(|audience| match audience.as_str() {
                 Some("phone") => Some(PhoneAudience::Phone),
@@ -662,7 +647,7 @@ fn parse_phone_operations(
                 .entry(key)
                 .or_default()
                 .audiences
-                .extend(audiences);
+                .include(audiences);
         }
     }
     // An operation declared only for apps has no phone entry to take its text
@@ -687,14 +672,15 @@ fn parse_phone_operations(
 /// a generation, so compare the module's entry after the list was read. Changes of other modules
 /// then wake nobody.
 fn publish_registration(
-    watchers: &tokio::sync::watch::Sender<Option<serde_json::Value>>,
+    watchers: &tokio::sync::watch::Sender<Option<JsonDocument>>,
     entries: &[CatalogEntry],
     module: &str,
 ) {
     let next = entries
         .iter()
         .find(|entry| entry.module_id == module)
-        .and_then(|entry| serde_json::to_value(entry).ok());
+        .and_then(|entry| serde_json::to_value(entry).ok())
+        .map(JsonDocument::from);
     watchers.send_if_modified(|previous| {
         if *previous == next {
             return false;
@@ -875,7 +861,7 @@ impl CatalogClient {
         // All changed-module reads share one budget, not one timeout per module.
         let deadline = tokio::time::Instant::now() + control_timeout;
         let mut cache = self.phone_declarations.lock().await;
-        let (generation, modules, reconnected) =
+        let (generation, mut modules, reconnected) =
             match self.catalog_read(None, control_timeout).await {
                 Ok(result) => result,
                 Err(error) => {
@@ -901,35 +887,33 @@ impl CatalogClient {
             &modules,
             crate::notice::AGENT_COORDINATION,
         );
-        let mut next = if cache.provider == provider
+        let reuse_cache = cache.provider == provider
             && !reconnected
             && cache
                 .generation
-                .is_none_or(|previous| previous <= generation)
-        {
-            cache.clone()
-        } else {
-            PhoneDeclarationCache {
-                provider: provider.to_owned(),
-                ..Default::default()
-            }
-        };
+                .is_none_or(|previous| previous <= generation);
+        // Stage only replacements: a cancelled read must leave the baseline
+        // and running offers intact, including entries not yet visited.
+        let mut updates = BTreeMap::<String, CachedPhoneDeclaration>::new();
+        #[cfg(test)]
+        let mut validations = if reuse_cache { cache.validations } else { 0 };
         let mut warnings = Vec::new();
         let mut incomplete = false;
-        let live_modules: BTreeSet<_> = modules
-            .iter()
-            .map(|entry| entry.module_id.as_str())
-            .collect();
-        next.modules
-            .retain(|id, _| live_modules.contains(id.as_str()));
         for entry in &modules {
             if !fed_core::profile::valid_identifier(&entry.module_id) {
                 continue;
             }
-            let previous = next.modules.get(&entry.module_id);
+            let previous = updates.get(&entry.module_id).or_else(|| {
+                if reuse_cache {
+                    cache.modules.get(&entry.module_id)
+                } else {
+                    None
+                }
+            });
             let changed_digest = previous.is_none_or(|previous| {
                 previous.parsed.effective_digest != entry.effective_declarations_digest
             });
+            let mut fetched = None;
             let raw = if entry.effective_declarations_digest.is_none() {
                 None
             } else if changed_digest {
@@ -964,95 +948,171 @@ impl CatalogClient {
                     incomplete = true;
                     continue;
                 };
-                filtered
+                fetched = filtered
                     .effective_declarations
                     .and_then(|mut declarations| declarations.remove(provider))
+                    .map(serde_json::Value::Object);
+                fetched.as_ref().map(JsonDocument::from)
             } else {
                 previous.and_then(|previous| previous.raw.clone())
             };
             let surfaces = if raw.is_some() {
                 phone_surface_names(entry)
             } else {
-                BTreeSet::new()
+                Vec::new()
             };
             // Only the declaration and its operation names affect validation.
             // Describe the current registration below even when parsing is reused.
-            let (operations, warning) = if let Some(previous) =
-                previous.filter(|previous| previous.raw == raw && previous.surfaces == surfaces)
-            {
-                (previous.parsed.operations.clone(), previous.warning)
+            let same_surfaces = previous.filter(|previous| {
+                previous
+                    .surfaces
+                    .iter()
+                    .map(|(surface, name)| (*surface, name.as_str()))
+                    .eq(surfaces.iter().copied())
+            });
+            let validated = same_surfaces.filter(|previous| previous.raw == raw);
+            let descriptions = management_descriptions(entry);
+            let (parsed, warning) = if let Some(previous) = validated {
+                // Keep both the cache entry and the published Arc on unchanged reads.
+                if previous.parsed.matches_entry(entry, &descriptions) {
+                    if let Some(warning) = previous
+                        .warning
+                        .filter(|_| changed_digest || cache.generation != Some(generation))
+                    {
+                        warnings.push((entry.module_id.clone(), warning));
+                    }
+                    continue;
+                }
+                let parsed = ModulePhoneDeclaration::with_descriptions(
+                    entry,
+                    previous.parsed.operations.clone(),
+                    descriptions,
+                );
+                (parsed, previous.warning)
             } else {
                 #[cfg(test)]
                 if raw.is_some() {
-                    next.validations += 1;
+                    validations += 1;
                 }
-                parse_phone_operations(entry, raw.as_ref())
+                // The daemon may add or remove a surface without changing the
+                // effective declaration. Recheck the compact declaration against
+                // those live names without another filtered read.
+                let document = fetched.or_else(|| raw.as_ref().map(JsonDocument::to_value));
+                let (operations, warning) = parse_phone_operations(
+                    entry,
+                    document.as_ref().and_then(serde_json::Value::as_object),
+                );
+                (
+                    ModulePhoneDeclaration::with_descriptions(entry, operations, descriptions),
+                    warning,
+                )
             };
             // Warnings describe the module once per catalog change, not every poll.
             if let Some(warning) =
                 warning.filter(|_| changed_digest || cache.generation != Some(generation))
             {
-                warnings.push((&entry.module_id, warning));
+                warnings.push((entry.module_id.clone(), warning));
             }
-            let parsed = ModulePhoneDeclaration::for_entry(entry, operations);
-            next.modules.insert(
+            let surfaces = same_surfaces.map_or_else(
+                || {
+                    surfaces
+                        .into_iter()
+                        .map(|(surface, name)| (surface, name.to_owned()))
+                        .collect()
+                },
+                |previous| Arc::clone(&previous.surfaces),
+            );
+            updates.insert(
                 entry.module_id.clone(),
                 CachedPhoneDeclaration {
                     raw,
-                    parsed,
+                    parsed: Arc::new(parsed),
                     surfaces,
                     warning,
                 },
             );
         }
+        let connected = self.stream.lock().await.is_some();
+        // Keep the last successful per-module read for retry bookkeeping, but
+        // do not publish its grants for an unread digest.
+        if reuse_cache {
+            let live_modules: BTreeSet<_> = modules
+                .iter()
+                .map(|entry| entry.module_id.as_str())
+                .collect();
+            cache
+                .modules
+                .retain(|id, _| live_modules.contains(id.as_str()));
+        } else {
+            *cache = PhoneDeclarationCache {
+                provider: provider.to_owned(),
+                ..Default::default()
+            };
+        }
+        cache.modules.append(&mut updates);
+        cache.generation = Some(generation);
+        #[cfg(test)]
+        {
+            cache.validations = validations;
+        }
         let phone_declarations: Arc<BTreeMap<_, _>> = modules
             .iter()
             .filter(|entry| fed_core::profile::valid_identifier(&entry.module_id))
             .map(|entry| {
-                let mut parsed = next
+                let mut parsed = cache
                     .modules
                     .get(&entry.module_id)
                     .filter(|cached| {
                         cached.parsed.effective_digest == entry.effective_declarations_digest
                     })
                     .map_or_else(
-                        || ModulePhoneDeclaration {
-                            unread: entry.effective_declarations_digest.is_some(),
-                            ..ModulePhoneDeclaration::for_entry(entry, PhoneOperations::new())
+                        || {
+                            Arc::new(ModulePhoneDeclaration {
+                                unread: entry.effective_declarations_digest.is_some(),
+                                ..ModulePhoneDeclaration::for_entry(entry, PhoneOperations::new())
+                            })
                         },
                         |cached| cached.parsed.clone(),
                     );
-                if !parsed.unread {
+                if !parsed.unread
+                    && entry.nonce_verified
+                    && matches!(
+                        entry.module_id.as_str(),
+                        "mcp-stdio-adapter" | "thalamus-harness"
+                    )
+                {
                     // A matching digest does not imply the live operation kinds,
                     // delivery, and spawn verification are unchanged.
-                    add_reviewed_phone_operations(entry, &mut parsed.operations);
+                    add_reviewed_phone_operations(
+                        entry,
+                        &mut Arc::make_mut(&mut parsed).operations,
+                    );
                 }
                 (entry.module_id.clone(), parsed)
             })
             .collect::<BTreeMap<_, _>>()
             .into();
-        let drain_offers = if self.stream.lock().await.is_some() {
-            next.project_offers(&modules, &phone_declarations)
+        let sharing = crate::sharing::Declarations::from_catalog(&modules);
+        let federated_providers = federated_provider_registrations(&modules);
+        // After the live declarations and registrations are built, only the
+        // presentation view needs marks. Mapping the manifest surfaces below
+        // does not use them.
+        let drain_offers = if connected {
+            cache.project_offers(&mut modules, &phone_declarations)
         } else {
-            next.running_offers.clear();
+            cache.running_offers.clear();
             None
         };
-        next.generation = Some(generation);
-        // Keep the last successful read for retry bookkeeping, but publish no
-        // grants for an unread digest. Registration tracking still uses the
-        // current unfiltered catalog entry, even without any declarations.
-        *cache = next;
         self.phone_declarations_incomplete
             .store(incomplete, std::sync::atomic::Ordering::Release);
         for (module, warning) in warnings {
             tracing::warn!(target: "subc", module_name = %module, detail = %warning,
                 "ignored part of a module's phone declaration");
         }
-        let sharing = crate::sharing::Declarations::from_catalog(&modules);
         *self
             .federated_providers
             .write()
-            .unwrap_or_else(|p| p.into_inner()) = federated_provider_registrations(&modules);
+            .unwrap_or_else(|p| p.into_inner()) = federated_providers;
         let mut operation_metadata = BTreeMap::new();
         let modules = modules
             .into_iter()
@@ -1118,9 +1178,7 @@ impl CatalogClient {
         });
     }
 
-    pub fn entorhinal_registration(
-        &self,
-    ) -> tokio::sync::watch::Receiver<Option<serde_json::Value>> {
+    pub fn entorhinal_registration(&self) -> CatalogRegistration {
         self.entorhinal_registration.subscribe()
     }
 
@@ -1656,7 +1714,7 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
                         name: tool.name,
                         description: tool.description,
                         execution_mode: map_execution_mode(tool.execution_mode),
-                        schema: tool.schema,
+                        schema: tool.schema.into(),
                     });
                 }
             }
@@ -1705,7 +1763,7 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
 
     let management = management_schema.map(|config_schema| ManagementSurface {
         operations,
-        config_schema,
+        config_schema: config_schema.into(),
     });
     let management_concurrency = management_concurrency.unwrap_or(WireConcurrency::Serial);
 
@@ -7399,7 +7457,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 offer.operations[&(PhoneOperationSurface::Tool, "read".into())].audiences,
-                BTreeSet::from([PhoneAudience::Phone, PhoneAudience::App])
+                PhoneAudiences::from([PhoneAudience::Phone, PhoneAudience::App])
             );
         }
         assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
@@ -7430,7 +7488,8 @@ pub(crate) mod tests {
                     .principal,
                 None
             );
-            let offer = with_offer_marks(drain.clone(), Some(&running));
+            let mut offer = drain.clone();
+            restore_offer_marks(&mut offer, Some(&CatalogOfferMarks::from(&running)));
             assert_eq!(offer.first_party, Some(true));
             assert_eq!(offer.origin, running.origin);
             assert_eq!(offer.incarnation, running.incarnation);
@@ -7452,7 +7511,8 @@ pub(crate) mod tests {
                     module_id: "sample-reader".into()
                 })
             );
-            let unknown = with_offer_marks(drain, None);
+            let mut unknown = drain;
+            restore_offer_marks(&mut unknown, None);
             assert!(!unknown.nonce_verified);
             assert!(unknown.incarnation.is_none());
             assert!(unknown.effective_declarations_digest.is_none());
@@ -7724,24 +7784,35 @@ pub(crate) mod tests {
         let (client, server, reads) = phone_catalog_script(vec![
             (None, 1, entry.clone()),
             (Some("quota"), 1, phone_catalog_filtered(entry.clone())),
-            (None, 1, entry),
+            (None, 1, entry.clone()),
             (None, 2, removed),
+            (None, 3, entry),
         ])
         .await;
         let mut validations = Vec::new();
-        for expected_grant in [true, true, false] {
+        let mut declarations = Vec::new();
+        for expected_grant in [true, true, false, true] {
             let catalog = client.list_for_provider("custom-callosum").await.unwrap();
+            let declaration = &catalog.phone_declarations["quota"];
             assert_eq!(
-                catalog.phone_declarations["quota"]
+                declaration
                     .operations
                     .contains_key(&(PhoneOperationSurface::Tool, "read".into())),
                 expected_grant
             );
-            validations.push(client.phone_declarations.lock().await.validations);
+            let cache = client.phone_declarations.lock().await;
+            assert!(Arc::ptr_eq(declaration, &cache.modules["quota"].parsed));
+            assert!(Arc::ptr_eq(
+                declaration,
+                &cache.running_offers["quota"].phone
+            ));
+            declarations.push(Arc::clone(declaration));
+            validations.push(cache.validations);
         }
         assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
         server.await.unwrap();
-        assert_eq!(validations, [1, 1, 2]);
+        assert_eq!(validations, [1, 1, 2, 3]);
+        assert!(Arc::ptr_eq(&declarations[0], &declarations[1]));
     }
 
     #[tokio::test]
@@ -8010,7 +8081,7 @@ pub(crate) mod tests {
         assert_eq!(management.operations[0].kind, WireOpKind::Query);
         assert_eq!(management.operations[1].kind, WireOpKind::Mutate);
         assert_eq!(
-            management.config_schema["properties"]["provider"]["type"],
+            management.config_schema.to_value()["properties"]["provider"]["type"],
             "string"
         );
     }
@@ -8234,8 +8305,8 @@ pub(crate) mod tests {
             panic!("catalog.list response expected")
         };
         let local = local_module_from_catalog_entry(modules.into_iter().next().unwrap()).unwrap();
-        assert_eq!(local.tools[0].schema, schema);
-        assert_eq!(local.management.unwrap().config_schema, schema);
+        assert_eq!(local.tools[0].schema.to_value(), schema);
+        assert_eq!(local.management.unwrap().config_schema.to_value(), schema);
     }
 
     #[test]

@@ -591,7 +591,7 @@ impl FleetCarrier {
         approvals_takes_own_apps: watch::Receiver<bool>,
         service_reads: watch::Receiver<Option<Reads>>,
         dispatch: Arc<ConsumerDispatchShared>,
-        entorhinal_catalog: watch::Receiver<Option<Value>>,
+        entorhinal_catalog: crate::subc::CatalogRegistration,
         daemon: subc_client_rs::ModuleHandle,
         approvals: Arc<dyn crate::config_consent::ModuleService>,
         recovery_mode: RecoveryMode,

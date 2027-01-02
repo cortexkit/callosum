@@ -426,7 +426,8 @@ fn publish_bus_registration(f: &InventoryFixture, spawn: Option<u64>, supports_r
                     incarnation: Some("daemon".into()),
                     spawn: Some(spawn),
                     effective_digest: None,
-                },
+                }
+                .into(),
             );
         } else {
             entries.remove("ckbus");
@@ -986,7 +987,7 @@ async fn hub_leave_permanent_failure_waits_for_a_new_registration() {
         Err(provider_refusal("unknown_refusal")),
     );
     let holds: Arc<dyn MoveHolds> = services.clone();
-    let (registrations, changes) = watch::channel(Some(json!("initial")));
+    let (registrations, changes) = watch::channel(Some(json!("initial").into()));
     let shared = rig.f.shared.clone();
     let recovery =
         tokio::spawn(async move { recover_on_registration(&shared, &holds, false, changes).await });
@@ -1001,7 +1002,7 @@ async fn hub_leave_permanent_failure_waits_for_a_new_registration() {
     tokio::time::sleep(RECOVERY_INTERVAL * 2).await;
     services.take_calls(&[]);
     services.script("ckbus.hub_status", Ok(own_linked()));
-    registrations.send_replace(Some(json!("replacement")));
+    registrations.send_replace(Some(json!("replacement").into()));
     services.wait_for_calls(3).await;
     let retry = services.take_calls(&[
         "ckbus.own_hub_read",
@@ -2266,7 +2267,7 @@ async fn hub_leave_keeps_the_confirmed_join_and_prepared_work_outlives_the_calle
         HubLeaveStatus::Intent(key.into())
     );
     let restarted_services = Services::new(&rig);
-    let (registration, changes) = watch::channel(Some(json!("original")));
+    let (registration, changes) = watch::channel(Some(json!("original").into()));
     restarted_services.script("hub.leave_abort", Ok(json!({}))); // Not an acknowledgment.
     let recovery = tokio::spawn({
         let shared = restarted.shared.clone();
@@ -2282,7 +2283,7 @@ async fn hub_leave_keeps_the_confirmed_join_and_prepared_work_outlives_the_calle
         restarted.shared.store.hub_leave_status().unwrap(),
         HubLeaveStatus::Intent(key.into())
     );
-    registration.send_replace(Some(json!("replacement")));
+    registration.send_replace(Some(json!("replacement").into()));
     tokio::time::timeout(SOON, recovery).await.unwrap().unwrap();
     assert_eq!(
         restarted_services.take_calls(&["hub.leave_abort"])[0]["params"],
@@ -2327,8 +2328,8 @@ async fn hub_leave_commit_turn_excludes_a_second_leave_selection_and_recovery() 
     let second_leave = ask(&rig, &services, no_question);
     let selecting = rig.ask_with_activation(rig.to_self(), true, no_question);
     let holds: Arc<dyn MoveHolds> = services.clone();
-    let (registration, changes) = watch::channel(Some(json!("original")));
-    registration.send_replace(Some(json!("replacement")));
+    let (registration, changes) = watch::channel(Some(json!("original").into()));
+    registration.send_replace(Some(json!("replacement").into()));
     let recovering = recover_on_registration(&rig.f.shared, &holds, true, changes);
     tokio::pin!(second_leave, selecting, recovering);
     std::future::poll_fn(|cx| {

@@ -93,15 +93,15 @@ impl Local {
             sender_local_module(OTHER.into(), vec![], vec![OTHER_READ.into()]),
             sender_local_module(VAULT.into(), vec![], vec![vault_operation().into()]),
         ];
-        let registration =
-            |spawn: Option<u64>, digest: char, operations: &[&str]| ModulePhoneDeclaration {
+        let registration = |spawn: Option<u64>, digest: char, operations: &[&str]| {
+            ModulePhoneDeclaration {
                 operations: operations
                     .iter()
                     .map(|name| {
                         (
                             (PhoneOperationSurface::Management, (*name).to_owned()),
                             PhoneOperation {
-                                audiences: BTreeSet::from([PhoneAudience::App]),
+                                audiences: crate::subc::PhoneAudiences::from([PhoneAudience::App]),
                                 ..Default::default()
                             },
                         )
@@ -113,7 +113,9 @@ impl Local {
                 spawn,
                 effective_digest: spawn.map(|_| digest.to_string().repeat(64)),
                 unread: false,
-            };
+            }
+            .into()
+        };
         let own: &[&str] = if source == Source::Declaration {
             &self.declared
         } else {

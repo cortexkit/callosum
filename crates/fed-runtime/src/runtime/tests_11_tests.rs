@@ -47,6 +47,8 @@
     #[cfg(test)]
     #[test]
     fn mixed_module_hash_covers_both_surfaces() {
+        use std::hash::{Hash as _, Hasher as _};
+
         fn mixed_module(kind: WireOpKind) -> RemoteModule {
             RemoteModule {
                 provides: Vec::new(),
@@ -58,7 +60,7 @@
                     name: "read".to_string(),
                     description: None,
                     execution_mode: WireExecutionMode::Pure,
-                    schema: serde_json::json!({"type": "object"}),
+                    schema: serde_json::json!({"type": "object"}).into(),
                 }],
                 management: Some(fed_core::catalog::ManagementSurface {
                     operations: vec![fed_core::catalog::ManagementOp {
@@ -66,12 +68,27 @@
                         name: "admin.write".to_string(),
                         kind,
                     }],
-                    config_schema: serde_json::json!({"type": "object"}),
+                    config_schema: serde_json::json!({"type": "object"}).into(),
                 }),
             }
         }
 
         let old = mixed_module(WireOpKind::Query);
+        let mut legacy = std::collections::hash_map::DefaultHasher::new();
+        "mixed".hash(&mut legacy);
+        "1".hash(&mut legacy);
+        BTreeMap::<String, String>::new().hash(&mut legacy);
+        "Some(Serial)".hash(&mut legacy);
+        "read".hash(&mut legacy);
+        None::<String>.hash(&mut legacy);
+        "Pure".hash(&mut legacy);
+        let schema = serde_json::json!({"type": "object"}).to_string();
+        schema.hash(&mut legacy);
+        "admin.write".hash(&mut legacy);
+        "Query".hash(&mut legacy);
+        schema.hash(&mut legacy);
+        assert_eq!(module_hash(&old), legacy.finish());
+
         let mut changed_operation = mixed_module(WireOpKind::Mutate);
         assert_ne!(
             module_hash(&old),
@@ -84,10 +101,11 @@
             "the handler's offer must show a management Query-to-Mutate flip"
         );
 
+        let changed_operation_hash = module_hash(&changed_operation);
         changed_operation.management.as_mut().unwrap().config_schema =
-            serde_json::json!({"type": "object", "required": ["token"]});
+            serde_json::json!({"type": "object", "required": ["token"]}).into();
         assert_ne!(
-            module_hash(&old),
+            changed_operation_hash,
             module_hash(&changed_operation),
             "a mixed module hash must include the management config schema"
         );

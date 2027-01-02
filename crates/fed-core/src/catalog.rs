@@ -22,6 +22,9 @@ use serde_json::{json, Map, Value};
 use crate::profile::{valid_identifier, valid_operation_name, ExposeEntry, Peer};
 use crate::strict_json::{self, StrictJsonError};
 
+mod json_document;
+pub use json_document::JsonDocument;
+
 /// Wire vocabulary for `execution_mode` (fed-wire §7.1). Closed set; an
 /// unknown value drops the TOOL at translation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +108,7 @@ impl WireOpKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManagementSurface {
     pub operations: Vec<ManagementOp>,
-    pub config_schema: Value,
+    pub config_schema: JsonDocument,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,7 +138,7 @@ pub struct RemoteTool {
     pub description: Option<String>,
     pub execution_mode: WireExecutionMode,
     /// JSON schema, carried verbatim (never interpreted here).
-    pub schema: Value,
+    pub schema: JsonDocument,
 }
 
 /// What the serving side knows about one local module when building a
@@ -205,7 +208,7 @@ pub struct LocalTool {
     pub name: String,
     pub description: Option<String>,
     pub execution_mode: WireExecutionMode,
-    pub schema: Value,
+    pub schema: JsonDocument,
 }
 
 /// Serving side (§7.2 before-send): the exposed snapshot body for `peer`.
@@ -269,7 +272,7 @@ pub fn build_snapshot_with_exposure(
                         "execution_mode".into(),
                         Value::String(tool.execution_mode.as_str().into()),
                     );
-                    obj.insert("schema".into(), tool.schema.clone());
+                    obj.insert("schema".into(), tool.schema.to_value());
                     Value::Object(obj)
                 })
                 .collect();
@@ -319,7 +322,7 @@ pub fn build_snapshot_with_exposure(
                     // Other clients need the operations, not module-authored
                     // schema numbers that their strict fed JSON parser may reject.
                     if peer_is_computer {
-                        management["config_schema"] = surface.config_schema.clone();
+                        management["config_schema"] = surface.config_schema.to_value();
                     }
                     Some(management)
                 }
@@ -399,9 +402,8 @@ pub fn translate_snapshot(
     body: &[u8],
     negotiation: CatalogNegotiation,
 ) -> Result<Vec<RemoteModule>, CatalogError> {
-    // The document is taken apart rather than read: module-authored schemas
-    // are most of a large catalog, and moving them out instead of copying
-    // them keeps one copy of the catalog in memory, not two.
+    // Take the document apart so the parsed trees can be freed as schemas
+    // are converted to compact text.
     let Value::Object(mut root) = strict_json::parse(body).map_err(CatalogError::Json)? else {
         unreachable!("strict parse guarantees an object");
     };
@@ -503,7 +505,10 @@ pub fn translate_snapshot(
                     .get("description")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                let schema = tool_obj.remove("schema").unwrap_or(json!({}));
+                let schema = tool_obj
+                    .remove("schema")
+                    .map(Into::into)
+                    .unwrap_or_default();
                 tools.push(RemoteTool {
                     name,
                     description,
@@ -598,7 +603,8 @@ pub fn translate_snapshot(
                             operations,
                             config_schema: management_obj
                                 .remove("config_schema")
-                                .unwrap_or(json!({})),
+                                .map(Into::into)
+                                .unwrap_or_default(),
                         })
                     }
                 } else {
@@ -817,13 +823,13 @@ mod tests {
                         name: "stub_echo".into(),
                         description: Some("echoes".into()),
                         execution_mode: WireExecutionMode::Pure,
-                        schema: json!({"type": "object"}),
+                        schema: json!({"type": "object"}).into(),
                     },
                     LocalTool {
                         name: "stub_hidden".into(),
                         description: None,
                         execution_mode: WireExecutionMode::Unfenceable,
-                        schema: json!({"type": "object"}),
+                        schema: json!({"type": "object"}).into(),
                     },
                 ],
                 management: Some(ManagementSurface {
@@ -839,7 +845,9 @@ mod tests {
                             kind: WireOpKind::Mutate,
                         },
                     ],
-                    config_schema: json!({"type": "object", "properties": {"limit": {"type": "integer"}}}),
+                    config_schema:
+                        json!({"type": "object", "properties": {"limit": {"type": "integer"}}})
+                            .into(),
                 }),
             },
             LocalModule {
@@ -854,7 +862,7 @@ mod tests {
                     name: "read".into(),
                     description: None,
                     execution_mode: WireExecutionMode::Pure,
-                    schema: json!({"type": "object"}),
+                    schema: json!({"type": "object"}).into(),
                 }],
                 management: None,
             },
@@ -873,7 +881,9 @@ mod tests {
                         name: "usage.get".into(),
                         kind: WireOpKind::Query,
                     }],
-                    config_schema: json!({"type": "object", "properties": {"window": {"type": "string"}}}),
+                    config_schema:
+                        json!({"type": "object", "properties": {"window": {"type": "string"}}})
+                            .into(),
                 }),
             },
         ]
@@ -1038,9 +1048,14 @@ mod tests {
             r#"{ "module": "stub", "operation": "usage.get" }"#,
         ]);
         let mut local = local_catalog();
-        local[0].management.as_mut().unwrap().config_schema =
-            json!({"minimum": 0, "maximum": 9_007_199_254_740_991_u64});
-        local[0].tools[0].schema = json!({"type": "integer", "minimum": -1});
+        let config_schema = json!({"minimum": 0, "maximum": 9_007_199_254_740_991_u64});
+        let tool_schema = json!({
+            "properties": {"name": {"default": "literal \\\" -0.0"}, "threshold": {"minimum": -0.0}},
+            "examples": [0.12345678901234568_f64, f64::MAX, f64::MIN_POSITIVE, u64::MAX],
+            "type": "object",
+        });
+        local[0].management.as_mut().unwrap().config_schema = (&config_schema).into();
+        local[0].tools[0].schema = (&tool_schema).into();
         let snapshot = |computer| {
             build_snapshot_with_exposure(
                 &local,
@@ -1058,8 +1073,8 @@ mod tests {
         let computer = snapshot(true);
         let other = snapshot(false);
         assert_eq!(
-            computer["modules"][0]["management"]["config_schema"],
-            local[0].management.as_ref().unwrap().config_schema
+            computer["modules"][0]["management"]["config_schema"].to_string(),
+            config_schema.to_string()
         );
         assert!(other["modules"][0]["management"]
             .get("config_schema")
@@ -1069,8 +1084,8 @@ mod tests {
             computer["modules"][0]["tools"]
         );
         assert_eq!(
-            other["modules"][0]["tools"][0]["schema"],
-            local[0].tools[0].schema
+            other["modules"][0]["tools"][0]["schema"].to_string(),
+            tool_schema.to_string()
         );
         assert_eq!(
             other["modules"][0]["management"]["operations"],
@@ -1256,8 +1271,12 @@ mod tests {
         assert_eq!(translated[2].concurrency, None);
         assert!(translated[2].tools.is_empty());
         assert_eq!(
-            translated[2].management.as_ref().unwrap().config_schema["properties"]["window"]
-                ["type"],
+            translated[2]
+                .management
+                .as_ref()
+                .unwrap()
+                .config_schema
+                .to_value()["properties"]["window"]["type"],
             "string"
         );
     }
@@ -1711,7 +1730,10 @@ mod tests {
             modern.tools[1].description.as_deref(),
             Some("writes things")
         );
-        assert_eq!(modern.tools[1].schema["properties"]["x"]["type"], "string");
+        assert_eq!(
+            modern.tools[1].schema.to_value()["properties"]["x"]["type"],
+            "string"
+        );
 
         let quota = &translated[1];
         assert_eq!(quota.module_id, "quota");

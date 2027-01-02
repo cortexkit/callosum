@@ -1712,7 +1712,7 @@ async fn recover_on_registration(
     shared: &Shared,
     holds: &Arc<dyn MoveHolds>,
     stop_when_settled: bool,
-    registration: watch::Receiver<Option<Value>>,
+    registration: crate::subc::CatalogRegistration,
 ) {
     recover_moves(shared, holds, stop_when_settled, registration, None).await;
 }
@@ -1721,7 +1721,7 @@ async fn recover_moves(
     shared: &Shared,
     holds: &Arc<dyn MoveHolds>,
     stop_when_settled: bool,
-    mut registration: watch::Receiver<Option<Value>>,
+    mut registration: crate::subc::CatalogRegistration,
     account_move: Option<(&Arc<RendezvousRuntime>, HubLeaveActivation)>,
 ) {
     use super::hub_leave::{recover_finalize, recover_leave_under_turn, Registrations};

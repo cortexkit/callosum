@@ -17,10 +17,10 @@ fn restarting(catalog: LocalCatalog, module: &str) -> LocalCatalog {
 /// A module that registered by itself: running, but without a process the
 /// daemon knows.
 fn unsupervised(mut catalog: LocalCatalog, module: &str) -> LocalCatalog {
-    Arc::make_mut(&mut catalog.phone_declarations)
+    let declaration = Arc::make_mut(&mut catalog.phone_declarations)
         .get_mut(module)
-        .unwrap()
-        .spawn = None;
+        .unwrap();
+    Arc::make_mut(declaration).spawn = None;
     catalog
 }
 

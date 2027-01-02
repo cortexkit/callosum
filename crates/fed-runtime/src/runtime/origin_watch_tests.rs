@@ -647,7 +647,7 @@ async fn remote_tools_catalog_follows_setting_and_peer_metadata() {
             name: "usage.get".into(),
             kind: WireOpKind::Query,
         }],
-        config_schema: serde_json::json!({"type":"object"}),
+        config_schema: serde_json::json!({"type":"object"}).into(),
     });
     let ((), (mut local, manifest)) = tokio::join!(
         link.reconcile_providers(1, vec![module.clone()]),

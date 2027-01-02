@@ -267,7 +267,7 @@ fn tool_provider_role(fp: &str, module: &RemoteModule) -> Option<ProviderRole> {
                 name: t.name.clone(),
                 description: t.description.clone(),
                 execution_mode: to_subc_execution_mode(t.execution_mode),
-                schema: t.schema.clone(),
+                schema: t.schema.to_value(),
             })
             .collect(),
         identity_scope: vec![],
@@ -297,7 +297,7 @@ fn management_provider_role(
                 kind: to_subc_operation_kind(operation.kind),
             })
             .collect(),
-        config_schema: management.config_schema.clone(),
+        config_schema: management.config_schema.to_value(),
         observability: vec![],
         identity_scope: vec![],
         // The wire carries only the module's tool concurrency (fed-wire §7.1);
@@ -458,7 +458,7 @@ mod tests {
                 name: "read".to_string(),
                 description: Some("Read a file".to_string()),
                 execution_mode: WireExecutionMode::Pure,
-                schema: json!({ "type": "object" }),
+                schema: json!({ "type": "object" }).into(),
             }],
             management: None,
         }
@@ -478,7 +478,7 @@ mod tests {
                     name: "usage.get".to_string(),
                     kind: WireOpKind::Query,
                 }],
-                config_schema: json!({ "type": "object" }),
+                config_schema: json!({ "type": "object" }).into(),
             }),
         }
     }

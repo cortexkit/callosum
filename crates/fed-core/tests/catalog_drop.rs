@@ -193,9 +193,14 @@ fn catalog_schemas_and_unknown_members_keep_opaque_numbers() {
     let (modules, warnings) = translate_with_warnings(&json!({"modules": [entry], "future": -1}));
     assert!(warnings.is_empty());
     assert_eq!(modules.len(), 1);
-    assert_eq!(modules[0].tools[0].schema, schema);
+    assert_eq!(modules[0].tools[0].schema.to_value(), schema);
     assert_eq!(
-        modules[0].management.as_ref().unwrap().config_schema,
+        modules[0]
+            .management
+            .as_ref()
+            .unwrap()
+            .config_schema
+            .to_value(),
         schema
     );
 }

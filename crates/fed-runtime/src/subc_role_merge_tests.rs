@@ -89,7 +89,7 @@ fn every_management_role_contributes_its_operations() {
         module.management_concurrency,
         WireConcurrency::ModuleManaged
     );
-    assert_eq!(module.management.unwrap().config_schema, schema);
+    assert_eq!(module.management.unwrap().config_schema.to_value(), schema);
 }
 
 #[test]

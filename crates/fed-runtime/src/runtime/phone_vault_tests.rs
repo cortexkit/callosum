@@ -81,7 +81,7 @@ impl VaultPeer {
                         (
                             (PhoneOperationSurface::Management, name.into()),
                             PhoneOperation {
-                                audiences: BTreeSet::from([
+                                audiences: crate::subc::PhoneAudiences::from([
                                     PhoneAudience::Phone,
                                     PhoneAudience::App,
                                 ]),
@@ -90,7 +90,8 @@ impl VaultPeer {
                         )
                     })
                     .collect(),
-            },
+            }
+            .into(),
         )]));
         harness.register_access_catalog(&session, &local);
         dispatch.set_scripted_outcome(DispatchOutcome::Response {

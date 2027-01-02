@@ -629,7 +629,10 @@ async fn a_call_gets_its_route_if_the_call_that_was_opening_it_is_given_up() {
         outcome = &mut waiter => panic!("the call ended with the other one: {outcome:?}"),
         sent = daemon.next_of(FrameType::Request) => sent,
     };
-    assert_eq!(sent.header.channel, 7, "the call itself, on the opened route");
+    assert_eq!(
+        sent.header.channel, 7,
+        "the call itself, on the opened route"
+    );
 }
 
 async fn data_plane_proof(
@@ -770,7 +773,7 @@ async fn declared_mutation_lost_after_send_is_ambiguous_and_never_resent() {
             operations: std::collections::BTreeMap::from([(
                 (PhoneOperationSurface::Management, "usage.set".into()),
                 PhoneOperation {
-                    audiences: std::collections::BTreeSet::from([PhoneAudience::Phone]),
+                    audiences: crate::subc::PhoneAudiences::from([PhoneAudience::Phone]),
                     ..Default::default()
                 },
             )]),
@@ -778,7 +781,8 @@ async fn declared_mutation_lost_after_send_is_ambiguous_and_never_resent() {
             incarnation: Some("daemon".into()),
             spawn: Some(7),
             effective_digest: Some("b".repeat(64)),
-        },
+        }
+        .into(),
     );
     let grants = crate::runtime::declared_operations::grants_without_overrides(&catalog);
     let expected_pin = catalog.target_pin("quota").unwrap();

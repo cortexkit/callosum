@@ -76,7 +76,7 @@ impl Fixture {
                     name: name.into(),
                     description: None,
                     execution_mode: WireExecutionMode::Pure,
-                    schema: json!({"type":"object"}),
+                    schema: json!({"type":"object"}).into(),
                 })
                 .collect(),
                 management_concurrency: WireConcurrency::Serial,
@@ -99,13 +99,16 @@ impl Fixture {
                         (
                             (PhoneOperationSurface::Tool, name.into()),
                             PhoneOperation {
-                                audiences: BTreeSet::from([PhoneAudience::Phone]),
+                                audiences: crate::subc::PhoneAudiences::from([
+                                    PhoneAudience::Phone,
+                                ]),
                                 ..PhoneOperation::default()
                             },
                         )
                     })
                     .collect(),
-            },
+            }
+            .into(),
         )]));
         let mut facts = catalog_facts(&local);
         let notes = facts.get_mut("remote").unwrap();

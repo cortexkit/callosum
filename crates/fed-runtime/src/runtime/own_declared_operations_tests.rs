@@ -115,7 +115,7 @@ impl SwitchPeer {
                     (
                         (PhoneOperationSurface::Tool, "search".into()),
                         PhoneOperation {
-                            audiences: BTreeSet::from([PhoneAudience::Phone]),
+                            audiences: crate::subc::PhoneAudiences::from([PhoneAudience::Phone]),
                             title: Some("Search notes".into()),
                             description: Some("Search the notes on this computer.".into()),
                         },
@@ -123,19 +123,20 @@ impl SwitchPeer {
                     (
                         (PhoneOperationSurface::Tool, "write".into()),
                         PhoneOperation {
-                            audiences: BTreeSet::from([PhoneAudience::Phone]),
+                            audiences: crate::subc::PhoneAudiences::from([PhoneAudience::Phone]),
                             ..PhoneOperation::default()
                         },
                     ),
                     (
                         (PhoneOperationSurface::Tool, "app_status".into()),
                         PhoneOperation {
-                            audiences: BTreeSet::from([PhoneAudience::App]),
+                            audiences: crate::subc::PhoneAudiences::from([PhoneAudience::App]),
                             ..PhoneOperation::default()
                         },
                     ),
                 ]),
-            },
+            }
+            .into(),
         )]));
         super::super::catalog::publish_catalog_if_changed(&session.shared, catalog)
             .await
@@ -1055,11 +1056,12 @@ async fn device_access_folder_browse_session_vectors() {
             operations: BTreeMap::from([(
                 (PhoneOperationSurface::Management, "folder.browse".into()),
                 PhoneOperation {
-                    audiences: BTreeSet::from([PhoneAudience::App]),
+                    audiences: crate::subc::PhoneAudiences::from([PhoneAudience::App]),
                     ..PhoneOperation::default()
                 },
             )]),
-        },
+        }
+        .into(),
     )]));
     super::super::catalog::publish_catalog_if_changed(&session.shared, local.clone())
         .await

@@ -246,7 +246,7 @@
                 name: "mutate".to_string(),
                 description: None,
                 execution_mode: WireExecutionMode::Mutating,
-                schema: serde_json::json!({"type": "object"}),
+                schema: serde_json::json!({"type": "object"}).into(),
             }],
             management: None,
         }
