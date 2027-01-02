@@ -350,7 +350,7 @@ fn leave_registrations(ento_spawn: u64, bus_spawn: u64) -> Vec<CatalogEntry> {
         provider(
             BUS,
             bus_spawn,
-            &[],
+            &["bus-hub-renew/v1"],
             &["ckbus.own_hub_read", "ckbus.hub_status"],
         ),
     ]
