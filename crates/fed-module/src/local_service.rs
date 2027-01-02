@@ -96,8 +96,8 @@ impl ComputerService for LocalService {
     }
 }
 
-/// The refusals of a service that is too old stay as they are here; the operation has its own
-/// sentence for them.
+/// Passes the service's refusals on. `computer_update` answers the device `service_too_old`
+/// for one that doesn't know the operation.
 fn update_error(error: ScopeCallError) -> ServiceError {
     match error {
         ScopeCallError::Refused {
