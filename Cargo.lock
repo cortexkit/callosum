@@ -1294,7 +1294,7 @@ dependencies = [
 
 [[package]]
 name = "fed-base"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1323,7 +1323,7 @@ dependencies = [
 
 [[package]]
 name = "fed-module"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "fed-runtime"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "fed-store"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
