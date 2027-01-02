@@ -1393,6 +1393,13 @@ fn only_computers_that_joined_this_hub_count_as_left_without_it() {
         &[&a.to_hex()],
     );
     assert!(rig.removal_can_leave_others_without_hub());
+
+    // It left the account and nobody has unpaired it yet.
+    rig.sql(
+        "DELETE FROM qr_account_devices WHERE peer_pubkey_hex = ?1",
+        &[&a.to_hex()],
+    );
+    assert!(!rig.removal_can_leave_others_without_hub());
 }
 
 /// The person confirmed only the pairing by code, and that one is over.

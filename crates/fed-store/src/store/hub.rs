@@ -90,13 +90,17 @@ fn chosen_fingerprint(snapshot: &rusqlite::Connection) -> Result<Option<String>,
 }
 
 /// Whether removing this computer leaves another one that used its hub. One that uses
-/// another hub, or has never connected here, doesn't count.
+/// another hub, or has never connected here, doesn't count, and neither does one that
+/// the account doesn't list any more.
 pub fn hub_cli_has_paired_computer(path: &Path) -> Result<bool, StoreError> {
     pairing_cli::open_daemon_migrated_store_read_only(path)?
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM roster r JOIN hub_joined j
                                 ON j.peer_key_hex = r.peer_pubkey_hex
-                            WHERE r.device_class = 'computer')",
+                            WHERE r.device_class = 'computer'
+                              AND (NOT EXISTS (SELECT 1 FROM qr_account_snapshot)
+                                   OR r.peer_pubkey_hex IN
+                                      (SELECT peer_pubkey_hex FROM qr_account_devices)))",
             [],
             |row| row.get(0),
         )
