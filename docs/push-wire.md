@@ -6565,6 +6565,7 @@ It never repeats the change by itself.
 | `target_not_joined` | `hub_move` named a computer whose Fonsos and Projects isn't in the shared list yet: "<name> hasn't joined your shared list yet. Run ck hub join there first." There is no `detail`. |
 | `agent_move_open` | a Fonso is moving; wait until it has arrived |
 | `backfill_incomplete` | this computer hasn't received everything from the present hub yet |
+| `recovery_open` | the computers are still repairing their shared permissions after a split history (since 0.1.25; before, this was `fed_target_unavailable`) |
 | `hub_move_held` | Fonsos and Projects holds another change; its refusal can carry `detail.hold_until_ms`, also for `clear`. A `clear` that can't settle an earlier key or notification, would leave a binding unresolved, or gets a persistent admission is refused locally without detail |
 | `request_key_reused` | Fonsos and Projects had ended this request already |
 | `fed_not_paired` | the remote target isn't an eligible paired computer, or its pairing changed meanwhile |

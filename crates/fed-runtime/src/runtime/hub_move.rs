@@ -1404,6 +1404,9 @@ fn admission_refusal(code: &str, until: Option<i64>) -> Admission {
             "Another change of the main computer isn't finished yet. Try again later."
         }
         "request_key_reused" => "This change was already ended. Try again.",
+        "recovery_open" => {
+            "Your computers are still bringing their shared permissions together. Turn on the ones that are off, wait until that has ended, then try again."
+        }
         _ => {
             // These codes turn the request itself away, so there is no hold. A
             // cancellation would be turned away, too, and never settle the key.

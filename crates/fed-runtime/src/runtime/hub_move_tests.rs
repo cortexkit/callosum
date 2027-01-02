@@ -1198,6 +1198,13 @@ async fn hub_move_ends_its_own_hold_unless_agents_and_projects_refused_it() {
             Value::Null,
             false,
         ),
+        (
+            "shared permissions under repair",
+            Err(refusal(Some("recovery_open"), json!({"computers": ["1"]}))),
+            "recovery_open",
+            Value::Null,
+            false,
+        ),
         ("a lost answer", lost(), "", Value::Null, true),
         (
             "a refusal of a later version",
