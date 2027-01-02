@@ -542,7 +542,7 @@ fn identity_vault_bootstrap_follows_registration_and_precedes_runtime() {
     assert!(consumer < identity && identity < runtime);
     // Without the `?`, a start that got no answer would go on or end as a wanted
     // stop, and the service wouldn't start the program again.
-    assert!(body.contains(".ready_at_start(&mut connection_end).await?"));
+    assert!(body.contains(".ready_at_start(connection_end).await?"));
 }
 
 /// The lists of paired devices and the key book for guards answer `fed_not_ready`

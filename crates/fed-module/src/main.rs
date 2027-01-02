@@ -1077,7 +1077,7 @@ async fn run_module_or_wait_damaged(
 
 async fn run_module(
     registration_teardown: Arc<RegistrationTeardown>,
-    mut connection_end: &mut tokio::sync::oneshot::Receiver<ConnectionEnd>,
+    connection_end: &mut tokio::sync::oneshot::Receiver<ConnectionEnd>,
     registered: &std::sync::OnceLock<Arc<FedModuleHandlerState>>,
 ) -> Result<Stop, String> {
     // Read the supervisor's launch nonce before anything else in serve mode.
@@ -1162,7 +1162,7 @@ async fn run_module(
     let _ = handler_state.computer_update_service.set(service.clone());
     let serve_task = tokio::spawn(serve_future);
 
-    if let Err(end) = managed_settings.ready_at_start(&mut connection_end).await? {
+    if let Err(end) = managed_settings.ready_at_start(connection_end).await? {
         return Ok(Stop::Closed(end));
     }
     handler_state.set_startup_stage(Some(("store", "Opening the Connected Devices store")));
@@ -1221,7 +1221,7 @@ async fn run_module(
             let lease = Arc::new(lease);
             tokio::select! {
                 result = start_anew::finish_marked(db.clone(), marker, Arc::clone(&lease), vault, &handler_state.start_anew, &health, &handle) => result?,
-                end = &mut connection_end => return Ok(Stop::Closed(end.unwrap_or(ConnectionEnd::Closed))),
+                end = &mut *connection_end => return Ok(Stop::Closed(end.unwrap_or(ConnectionEnd::Closed))),
             }
             dispatch = Some(consumer);
             Arc::try_unwrap(lease).map_err(|_| "store recovery still holds the lease")?
@@ -1290,7 +1290,7 @@ async fn run_module(
             device_key_path.clone(), store.clone(), Arc::clone(&vault), health.clone(),
             &gate.turn, || gate.restart_pending(), |waiting| gate.publish(&handle, waiting.then(|| Arc::clone(&target))),
         ) => result?,
-        end = &mut connection_end => return Ok(Stop::Closed(end.unwrap_or(ConnectionEnd::Closed))),
+        end = &mut *connection_end => return Ok(Stop::Closed(end.unwrap_or(ConnectionEnd::Closed))),
     };
     handler_state.set_startup_stage(Some((
         "device_configuration",
