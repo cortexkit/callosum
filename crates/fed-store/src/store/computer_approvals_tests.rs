@@ -340,7 +340,7 @@ fn new_computer_join_waits_for_its_own_enrollment() {
     assert!(rig.paired(peer));
     assert_eq!(
         store.computer_approval_accept(next.id, || at).unwrap(),
-        ApprovalAcceptance::Accepted
+        ApprovalAcceptance::AlreadyAccepted
     );
 
     // Added once more. Continue is pressed before the list with the new enrollment is here.
@@ -478,12 +478,15 @@ fn acceptance_and_time_are_independent_across_restart_and_clock_rollback() {
         ApprovalState::Waiting(ApprovalReason::Accept)
     );
     assert!(!rig.paired(peer));
-    for _ in 0..2 {
+    for expected in [
+        ApprovalAcceptance::Accepted,
+        ApprovalAcceptance::AlreadyAccepted,
+    ] {
         assert_eq!(
             rig.store()
                 .computer_approval_accept(pending.id, || now + 1)
                 .unwrap(),
-            ApprovalAcceptance::Accepted
+            expected
         );
     }
     evaluate(&rig, at - 1);

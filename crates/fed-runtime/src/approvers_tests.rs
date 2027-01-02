@@ -37,6 +37,7 @@ impl Uncompressed for p256::PublicKey {
 struct Here {
     /// Eligible phones: pairing, key.
     phones: BTreeMap<PublicKey, (&'static str, Option<u8>)>,
+    app: Option<(PublicKey, &'static str, u8)>,
     /// Paired, but a computer or a device that doesn't count now.
     others: BTreeMap<PublicKey, &'static str>,
     being_paired: Vec<PublicKey>,
@@ -80,10 +81,21 @@ impl Local for Store {
                     name: Some("Phone".into()),
                     key: bytes.map(key),
                 })
+                .chain(here.app.map(|(peer, pairing, bytes)| ApproverDevice {
+                    peer,
+                    class: DeviceClass::App,
+                    pairing_id: pairing.into(),
+                    name: None,
+                    key: Some(key(bytes)),
+                }))
                 .collect(),
             own_key: here.own.map(key),
             paired: phones
                 .map(|(peer, (pairing, _))| (*peer, (*pairing).to_owned()))
+                .chain(
+                    here.app
+                        .map(|(peer, pairing, _)| (peer, pairing.to_owned())),
+                )
                 .chain(here.others.iter().map(|(p, id)| (*p, (*id).to_owned())))
                 .collect(),
             being_paired: here.being_paired.into_iter().collect(),
@@ -102,7 +114,8 @@ impl Local for Store {
 #[derive(Debug, Clone, PartialEq)]
 enum Call {
     TakeOver(TakeOverRequest),
-    Offer(ApproverKey),
+    Offer(ApproverKey, Option<PublicKey>),
+    Place(PlaceRequest),
     End(EndWhat),
     Announced(String),
     List,
@@ -113,6 +126,8 @@ enum Call {
 enum Fault {
     /// It did what it was asked, but its answer is lost.
     Lost,
+    /// The request didn't reach the service and there is no answer.
+    Dropped,
     /// The same, and the caller hears nothing at all.
     Silent,
     Refuses(&'static str),
@@ -133,6 +148,7 @@ struct Kept {
 /// The service as its contract describes it.
 struct FakeService {
     supported: AtomicBool,
+    place_supported: AtomicBool,
     kept: StdMutex<Kept>,
     /// Runs while the service handles an offer.
     on_offer: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -150,6 +166,9 @@ impl FakeService {
             let fault = kept.fault.take();
             if let Some(Fault::Refuses(code)) = fault {
                 return Err(Failure::Refused(code.into()));
+            }
+            if fault == Some(Fault::Dropped) {
+                return Err(Failure::Unanswered);
             }
             (fault, act(&mut kept))
         };
@@ -174,7 +193,7 @@ impl FakeService {
 
     fn offers(&self) -> Vec<ApproverKey> {
         let offers = self.calls().into_iter().filter_map(|call| match call {
-            Call::Offer(device) => Some(device),
+            Call::Offer(device, _) => Some(device),
             _ => None,
         });
         offers.collect()
@@ -235,11 +254,15 @@ impl Service for Arc<FakeService> {
         .await
     }
 
-    async fn offer(&self, device: ApproverKey) -> Result<ListedState, Failure> {
+    async fn offer(
+        &self,
+        device: ApproverKey,
+        added_by: Option<PublicKey>,
+    ) -> Result<ListedState, Failure> {
         if let Some(act) = self.on_offer.lock().unwrap().take() {
             act();
         }
-        self.answer(Call::Offer(device.clone()), |kept| {
+        self.answer(Call::Offer(device.clone(), added_by), |kept| {
             first_done(kept)?;
             let key = digest_of(&device);
             if let Some(listed) = kept.keys.iter().find(|listed| listed.key == key) {
@@ -255,6 +278,33 @@ impl Service for Arc<FakeService> {
             };
             kept.keys.push(listed(&device, state));
             Ok(state)
+        })
+        .await
+    }
+
+    fn supports_place(&self) -> bool {
+        self.place_supported.load(SeqCst)
+    }
+
+    async fn place(&self, request: PlaceRequest) -> Result<(), Failure> {
+        self.answer(Call::Place(request.clone()), |kept| {
+            first_done(kept)?;
+            assert!(!kept.open.contains(&request.device_key));
+            if let Some(key) = kept
+                .keys
+                .iter_mut()
+                .find(|key| key.device_key.as_ref() == Some(&request.device_key))
+            {
+                assert_eq!(
+                    key.state,
+                    ListedState::Waits,
+                    "a place must not be sent twice"
+                );
+                key.state = ListedState::Taken;
+            } else {
+                kept.open.push(request.device_key);
+            }
+            Ok(())
         })
         .await
     }
@@ -284,10 +334,14 @@ impl Service for Arc<FakeService> {
         .await
     }
 
-    async fn list(&self) -> Result<Vec<ListedKey>, Failure> {
+    async fn read(&self) -> Result<ReadReply, Failure> {
         self.answer(Call::List, |kept| {
             first_done(kept)?;
-            Ok(kept.keys.clone())
+            Ok(ReadReply::new(
+                "1".into(),
+                kept.keys.clone(),
+                kept.open.clone(),
+            ))
         })
         .await
     }
@@ -327,6 +381,7 @@ impl Rig {
     fn new(here: Here) -> Self {
         let service = Arc::new(FakeService {
             supported: AtomicBool::new(true),
+            place_supported: AtomicBool::new(true),
             kept: StdMutex::default(),
             on_offer: StdMutex::default(),
         });
@@ -383,7 +438,7 @@ impl Rig {
     }
 
     async fn offer(&self, device: &ApproverKey) -> Result<ListedState, String> {
-        self.approvers.offer(device.clone(), &|| true).await
+        self.approvers.offer(device.clone(), None, &|| true).await
     }
 }
 
@@ -400,6 +455,206 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 
 async fn a_while() {
     tokio::time::sleep(Duration::from_secs(20)).await;
+}
+
+#[tokio::test]
+async fn accepting_a_new_computer_places_only_its_adder_and_keeps_it_while_waiting() {
+    use crate::new_computer_join::accept_saved_for_test;
+    use fed_core::{rdv::AccountSigningKeyPair, time::now_ms};
+    use fed_store::store::{
+        ApprovalDevice, ApprovalDeviceClass, ApprovalSource, ComputerApproval, NewComputerJoin,
+        SaveApproval,
+    };
+
+    let root = std::env::temp_dir().join(format!("adder-place-{}", rand::random::<u64>()));
+    std::fs::create_dir(&root).unwrap();
+    const REQUEST: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAZ";
+    for (name, computer, supported, fault) in [
+        ("computer", true, true, None),
+        ("phone", false, true, None),
+        ("old", true, false, None),
+        ("lost", true, true, Some(Fault::Lost)),
+        ("dropped", true, true, Some(Fault::Dropped)),
+        (
+            "refused",
+            true,
+            true,
+            Some(Fault::Refuses(approver::NOT_CONFIRMED)),
+        ),
+    ] {
+        let store = Arc::new(
+            FedStore::open(&cortexkit_store::StorageDescriptor {
+                module_id: "callosum".into(),
+                storage_namespace: "default".into(),
+                isolation: cortexkit_store::Isolation::Module,
+                backend: cortexkit_store::StorageBackend::Sqlite {
+                    path: root
+                        .join(format!("{name}.db"))
+                        .to_string_lossy()
+                        .into_owned(),
+                },
+            })
+            .unwrap(),
+        );
+        let rig = Rig::new(Here::default());
+        let approvers = Approvers::with(
+            Box::new(rig.service.clone()),
+            store.clone(),
+            rig.computer,
+            rig.registered.subscribe(),
+        );
+        let adder = DeviceKeypair::generate().unwrap();
+        let introduced = peer();
+        let class = if computer {
+            ApprovalDeviceClass::Computer
+        } else {
+            ApprovalDeviceClass::Phone
+        };
+        let material = NewComputerJoin {
+            name: "This computer".into(),
+            account: REQUEST.into(),
+            pin: AccountSigningKeyPair::from_seed("key", [7; 32]).pin(),
+            machine_key_id: "machine:1".into(),
+            machine_public_key: adder.cloud_signing_public_hex().unwrap(),
+            connect_only: false,
+        };
+        let machine_id = |n: &str| subc_protocol::MachineId::parse(&n.repeat(16)).unwrap();
+        let approval = ComputerApproval {
+            id: [1; 16],
+            run: [2; 32],
+            account_binding: "an account".into(),
+            request: Some(REQUEST.into()),
+            approver: adder.public(),
+            approver_name: "Adder".into(),
+            approver_class: class,
+            source: ApprovalSource::ExchangeNew,
+            effective_after_ms: 600_000,
+            devices: vec![
+                ApprovalDevice {
+                    key: introduced,
+                    class: ApprovalDeviceClass::Computer,
+                    ed25519: None,
+                    machine_key: None,
+                    machine_id: Some(machine_id("12")),
+                    name: "Introduced".into(),
+                    enrollment_id: None,
+                    replaces: None,
+                    phone_proof: None,
+                },
+                ApprovalDevice {
+                    key: adder.public(),
+                    class,
+                    ed25519: Some(
+                        hex::decode(&material.machine_public_key)
+                            .unwrap()
+                            .try_into()
+                            .unwrap(),
+                    ),
+                    machine_key: None,
+                    machine_id: computer.then(|| machine_id("34")),
+                    name: "Adder".into(),
+                    enrollment_id: None,
+                    replaces: None,
+                    phone_proof: None,
+                },
+            ],
+        };
+        assert!(matches!(
+            store
+                .new_computer_save_approval(rig.computer, &approval, &material, REQUEST, now_ms())
+                .unwrap(),
+            SaveApproval::Stored(_)
+        ));
+        assert!(store.approver_snapshot().unwrap().being_paired.is_empty());
+        approvers.compare_in_turn().await.unwrap();
+        rig.service.place_supported.store(supported, SeqCst);
+        rig.kept().fault = fault;
+        for _ in 0..2 {
+            let result = accept_saved_for_test(&store, REQUEST, approvers.clone());
+            let subc_client_rs::HandlerOutcome::Response(body) = result else {
+                panic!("{name}: {result:?}");
+            };
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({"accepted": true})
+            );
+        }
+        timeout(
+            Duration::from_secs(30),
+            approvers.wait_for_adder(adder.public()),
+        )
+        .await
+        .unwrap();
+
+        let calls = rig.service.calls();
+        let places: Vec<_> = calls
+            .iter()
+            .filter_map(|call| match call {
+                Call::Place(place) => Some(place.clone()),
+                _ => None,
+            })
+            .collect();
+        let expected = PlaceRequest::new(
+            adder.public().to_hex(),
+            if computer { vec!["app".into()] } else { vec![] },
+        );
+        assert_eq!(
+            places,
+            match (supported, fault) {
+                (false, _) => vec![],
+                (true, Some(Fault::Dropped)) => vec![expected; 2],
+                (true, _) => vec![expected],
+            },
+            "{name}"
+        );
+        assert_eq!(
+            calls.contains(&Call::List),
+            matches!(fault, Some(Fault::Lost | Fault::Dropped)),
+            "{name}"
+        );
+
+        let snapshot = store.approver_snapshot().unwrap();
+        assert!(snapshot.paired.is_empty());
+        assert_eq!(snapshot.being_paired, BTreeSet::from([adder.public()]));
+        approvers.compare_in_turn().await.unwrap();
+        assert!(rig.service.ends().is_empty(), "{name}");
+        if supported && !matches!(fault, Some(Fault::Refuses(_))) {
+            assert_eq!(rig.kept().open, [adder.public().to_hex()], "{name}");
+            store.new_computer_join_end(REQUEST).unwrap();
+            approvers.compare_in_turn().await.unwrap();
+            assert_eq!(
+                rig.service.ends(),
+                [EndWhat::DeviceKey(adder.public().to_hex())]
+            );
+            assert!(rig.kept().open.is_empty());
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_place_answer_is_recovered_if_it_already_took_the_adders_waiting_key() {
+    let phone = peer();
+    let key = phone_key(phone, "phone:1", 1);
+    let request = PlaceRequest::new(phone.to_hex(), vec![]);
+    for (fault, sends) in [(Fault::Lost, 1), (Fault::Dropped, 2)] {
+        let rig = Rig::new(phones(&[(phone, "phone:1", Some(1))]))
+            .with_list(vec![listed(&key, ListedState::Waits)], &[]);
+        rig.approvers.compare_in_turn().await.unwrap();
+        rig.kept().fault = Some(fault);
+        rig.approvers.place_in_turn(&request).await.unwrap();
+        let calls = rig.service.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| **call == Call::Place(request.clone()))
+                .count(),
+            sends
+        );
+        assert!(calls.contains(&Call::List));
+        assert!(rig.kept().open.is_empty());
+        assert_eq!(rig.kept().keys[0].state, ListedState::Taken);
+    }
 }
 
 fn phones(devices: &[(PublicKey, &'static str, Option<u8>)]) -> Here {
@@ -767,7 +1022,7 @@ async fn an_offer_ends_with_the_connection_that_brought_the_key() {
         drop(lane);
     };
     let (answer, ()) = tokio::join!(
-        rig.approvers.offer(device.clone(), &live),
+        rig.approvers.offer(device.clone(), None, &live),
         ends_while_waiting
     );
     assert_eq!(answer, Err(Failure::NotLive.to_string()));
@@ -775,15 +1030,66 @@ async fn an_offer_ends_with_the_connection_that_brought_the_key() {
 
     // It ends during the take-over that comes before the offer.
     let no_take_over_yet = || rig.service.take_overs() == 0;
-    let answer = rig.approvers.offer(device.clone(), &no_take_over_yet).await;
+    let answer = rig
+        .approvers
+        .offer(device.clone(), None, &no_take_over_yet)
+        .await;
     assert_eq!(answer, Err(Failure::NotLive.to_string()));
     assert_eq!(rig.service.take_overs(), 1);
     assert_eq!(rig.service.offers(), []);
 
     standing.store(true, SeqCst);
-    let answer = rig.approvers.offer(device.clone(), &live).await;
+    let answer = rig.approvers.offer(device.clone(), None, &live).await;
     assert_eq!(answer, Ok(ListedState::Waits));
     assert_eq!(rig.service.offers(), [device]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_adders_live_app_offer_waits_for_placement() {
+    let (adder, app, phone) = (peer(), peer(), peer());
+    let rig = Rig::new(Here {
+        app: Some((app, "app:1", 1)),
+        ..phones(&[(phone, "phone:1", Some(2))])
+    })
+    .with_list(Vec::new(), &[]);
+    rig.approvers.compare_in_turn().await.unwrap();
+    let device = rig
+        .stored()
+        .into_iter()
+        .find(|key| key.kind == ApproverKind::PairedDesktop)
+        .unwrap();
+    let placement = rig.approvers.prepare_place_adder(adder);
+
+    let live = AtomicBool::new(true);
+    let is_live = || live.load(SeqCst);
+    let matching = rig.approvers.offer(device.clone(), Some(adder), &is_live);
+    tokio::pin!(matching);
+    assert!(futures_util::poll!(&mut matching).is_pending());
+    assert_eq!(
+        rig.offer(&phone_key(phone, "phone:1", 2)).await,
+        Ok(ListedState::Waits)
+    );
+    assert!(futures_util::poll!(&mut matching).is_pending());
+    live.store(false, SeqCst);
+    drop(placement);
+    assert_eq!(matching.await, Err(Failure::NotLive.to_string()));
+    assert_eq!(rig.service.offers().len(), 1);
+
+    live.store(true, SeqCst);
+    let _still_placing = rig.approvers.prepare_place_adder(adder);
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        rig.approvers
+            .offer(device.clone(), Some(adder), &is_live)
+            .await,
+        Ok(ListedState::Waits)
+    );
+    assert!(started.elapsed() < OFFER_WAIT);
+    assert!(started.elapsed() >= ADDER_WAIT);
+    assert!(rig
+        .service
+        .calls()
+        .contains(&Call::Offer(device, Some(adder))));
 }
 
 #[tokio::test(start_paused = true)]
@@ -829,7 +1135,7 @@ async fn a_service_that_does_not_keep_the_list_hears_nothing_until_one_does() {
     // The answer comes even while the lane is taken.
     let lane = rig.approvers.state.lock().await;
     let device = phone_key(phone, "p:1", 1);
-    let answer = rig.approvers.offer(device, &|| true);
+    let answer = rig.approvers.offer(device, None, &|| true);
     let answer = futures_util::FutureExt::now_or_never(answer).unwrap();
     assert_eq!(answer, Err(Failure::Unsupported.to_string()));
     drop(lane);

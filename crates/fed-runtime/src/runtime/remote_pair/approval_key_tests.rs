@@ -286,13 +286,14 @@ async fn rsa_cases() -> Value {
         .decode(p256["approval_key"].as_str().unwrap())
         .unwrap();
     assert_eq!(
-        offers.take(),
+        offers.take_with_adder(),
         [
             rsa_offer.clone(),
             rsa_offer.clone(),
             expected(ApproverAlg::P256, &p256),
             rsa_offer.clone()
         ]
+        .map(|offer| (offer, Some(rig.confirmer.public())))
     );
 
     let repeat = vouch(device, STANDARD.encode(rsa::SPKI));
@@ -307,7 +308,10 @@ async fn rsa_cases() -> Value {
             ..
         }
     ));
-    assert_eq!(offers.take(), [rsa_offer]);
+    assert_eq!(
+        offers.take_with_adder(),
+        [(rsa_offer, Some(rig.confirmer.public()))]
+    );
     let invalid = vouch(device, malformed["approval_key"].as_str().unwrap().into());
     assert!(matches!(
         expect_result(&rig, &mut link, invalid).await,

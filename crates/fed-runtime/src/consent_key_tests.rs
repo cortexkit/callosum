@@ -19,7 +19,7 @@ const INCARNATION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 
 #[derive(Default)]
 pub(crate) struct RecordingOffers(
-    Mutex<Vec<ApproverKey>>,
+    Mutex<Vec<(ApproverKey, Option<PublicKey>)>>,
     /// What the service says about every key.
     pub(crate) Mutex<Option<&'static str>>,
     /// The last key that a standing query asked about, and its device.
@@ -28,6 +28,16 @@ pub(crate) struct RecordingOffers(
 
 impl RecordingOffers {
     pub(crate) fn take(&self) -> Vec<ApproverKey> {
+        self.take_with_adder()
+            .into_iter()
+            .map(|(offer, adder)| {
+                assert_eq!(adder, None);
+                offer
+            })
+            .collect()
+    }
+
+    pub(crate) fn take_with_adder(&self) -> Vec<(ApproverKey, Option<PublicKey>)> {
         std::mem::take(&mut *self.0.lock().unwrap())
     }
 }
@@ -37,9 +47,14 @@ impl LiveApproverOffers for RecordingOffers {
     async fn before_registration(&self) -> bool {
         true
     }
-    async fn offer_live(&self, device: ApproverKey, live: &(dyn Fn() -> bool + Send + Sync)) {
+    async fn offer_live(
+        &self,
+        device: ApproverKey,
+        added_by: Option<PublicKey>,
+        live: &(dyn Fn() -> bool + Send + Sync),
+    ) {
         assert!(live(), "a closed route cannot offer a key");
-        self.0.lock().unwrap().push(device);
+        self.0.lock().unwrap().push((device, added_by));
     }
     async fn standing(&self, key: &str, device: Option<&str>) -> Option<&'static str> {
         *self.2.lock().unwrap() = Some((key.into(), device.map(Into::into)));

@@ -446,6 +446,30 @@ async fn computer_update_validates_only_param_shape_and_keeps_refusal_detail() {
         "bad_request"
     );
     assert_eq!(service.requests.lock().unwrap().len(), 2);
+
+    let accept = params(&fixture["accept"]["request"]);
+    let awaiting_permission = Recorded::new(Err(json!({
+        "code": "approver_waiting", "message": "Allow this device on the computer first. It asks there now."
+    })));
+    assert_eq!(
+        ask_sample(Some(&awaiting_permission), ACCEPT, &accept).await,
+        (
+            "error",
+            json!({
+                "code": "approver_waiting",
+                "message": "This device needs permission on that computer first. It asks there now."
+            })
+        ),
+    );
+    let accepted = Recorded::new(Ok(fixture["accept"]["reply"].clone()));
+    assert_eq!(
+        ask_sample(Some(&accepted), ACCEPT, &accept).await.0,
+        "reply"
+    );
+    assert_eq!(
+        *awaiting_permission.requests.lock().unwrap(),
+        *accepted.requests.lock().unwrap()
+    );
 }
 
 /// An approval can arrive after its withdrawal. The signed time lets the service know it then.

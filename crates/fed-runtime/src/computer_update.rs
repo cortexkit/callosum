@@ -256,10 +256,10 @@ async fn serve<F: Future<Output = Option<String>>>(
         return bad_params();
     }
     let Some(pairing_id) = lookup_pairing(class, device.to_owned()).await else {
-        return refusal(ServiceError::NotReady);
+        return refusal(method, ServiceError::NotReady);
     };
     let Some(service) = service else {
-        return refusal(ServiceError::NotReady);
+        return refusal(method, ServiceError::NotReady);
     };
     let (call, time_limit) = match approval {
         Some(approval) => (
@@ -295,12 +295,18 @@ async fn serve<F: Future<Output = Option<String>>>(
             }
             HandlerOutcome::Response(serde_json::to_vec(&reply).expect("JSON values serialize"))
         }
-        Ok(Err(err)) => refusal(err),
-        Err(_) => refusal(ServiceError::NotReady),
+        Ok(Err(err)) => refusal(method, err),
+        Err(_) => refusal(method, ServiceError::NotReady),
     }
 }
 
-fn refusal(err: ServiceError) -> HandlerOutcome {
+fn refusal(method: &str, mut err: ServiceError) -> HandlerOutcome {
+    if let ServiceError::Refused { code, message, .. } = &mut err {
+        if method == ACCEPT && code == "approver_waiting" {
+            *message =
+                "This device needs permission on that computer first. It asks there now.".into();
+        }
+    }
     match err {
         ServiceError::NotReady => error(
             "not_ready",

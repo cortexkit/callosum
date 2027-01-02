@@ -181,6 +181,7 @@ pub enum SaveStatement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalAcceptance {
     Accepted,
+    AlreadyAccepted,
     Over,
 }
 
@@ -1300,7 +1301,12 @@ impl FedStore {
                 )?;
             }
             let changed = !rows.is_empty();
-            Ok(((ApprovalAcceptance::Accepted, changed), changed))
+            let result = if changed {
+                ApprovalAcceptance::Accepted
+            } else {
+                ApprovalAcceptance::AlreadyAccepted
+            };
+            Ok(((result, changed), changed))
         })?;
         if changed {
             self.management_signals.introductions_changed();

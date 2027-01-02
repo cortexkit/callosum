@@ -13,10 +13,15 @@ impl LiveApproverOffers for Offers {
     async fn before_registration(&self) -> bool {
         self.0.before_registration().await
     }
-    async fn offer_live(&self, device: ApproverKey, live: &(dyn Fn() -> bool + Send + Sync)) {
+    async fn offer_live(
+        &self,
+        device: ApproverKey,
+        added_by: Option<fed_core::identity::PublicKey>,
+        live: &(dyn Fn() -> bool + Send + Sync),
+    ) {
         // The local registration already committed. A failed offer cannot undo it
         // and must not be reconstructed from the stored key on a later connection.
-        if self.0.offer(device, live).await.is_err() && live() {
+        if self.0.offer(device, added_by, live).await.is_err() && live() {
             tracing::debug!(target: "consent", "the service did not accept the approval key offer");
         }
     }
@@ -40,6 +45,46 @@ pub(super) fn proof(supported: bool, verified: Option<VerifiedProof>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_the_services_approver_placement_samples() {
+        use subc_protocol::approver::{
+            ApproverAlg, ApproverListChange, OfferRequest, PlaceRequest,
+        };
+        use subc_protocol::{approver::ApproverKind, session::OperatorConfirmRequest};
+        let adder = "a1".repeat(32);
+        let place = PlaceRequest::new(adder.clone(), vec!["phone".into(), "app".into()]);
+        let device = ApproverKey::paired(
+            ApproverKind::PairedDesktop,
+            ApproverAlg::P256,
+            URL_SAFE_NO_PAD.encode([&[4][..], &[0x11; 64]].concat()),
+            "b2".repeat(32),
+            "7f3a9c01:9".into(),
+            Some("Example laptop".into()),
+        );
+        let offer = OfferRequest::new(device).with_added_by(adder);
+        let mut confirm = OperatorConfirmRequest::new("Show a code to add this computer?", 4, 2);
+        confirm.approver_list = Some(ApproverListChange::PlaceAdder);
+        for (sample, request) in [
+            (
+                include_str!("../tests/fixtures/approver-v1/place.json"),
+                serde_json::to_value(place),
+            ),
+            (
+                include_str!("../tests/fixtures/approver-v1/offer-added-by.json"),
+                serde_json::to_value(offer),
+            ),
+            (
+                include_str!("../tests/fixtures/approver-v1/confirm-place-adder.json"),
+                serde_json::to_value(confirm),
+            ),
+        ] {
+            assert_eq!(
+                request.unwrap(),
+                serde_json::from_str::<serde_json::Value>(sample).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn proof_matches_the_service_sample_only_on_supported_connections() {

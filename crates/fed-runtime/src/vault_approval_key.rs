@@ -121,6 +121,7 @@ async fn register(
                             ApproverAlg::P256,
                             URL_SAFE_NO_PAD.encode(key.as_bytes()),
                         ),
+                        None,
                         &|| !request.is_cancelled(),
                     )
                     .await;

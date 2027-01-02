@@ -7,7 +7,7 @@
 //!
 //! What the service answered counts only for the registration in which it answered. A new
 //! registration starts with a new take-over, and an answer that comes later is dropped.
-//! One lock covers take-over, comparison and offers. No notice is posted under it.
+//! One lock covers take-over, comparison, placement and offers. No notice is posted under it.
 
 use std::{collections::BTreeSet, fmt, future::Future, sync::Arc, time::Duration};
 
@@ -52,6 +52,9 @@ const POST_RETRY: Duration = Duration::from_secs(30);
 const BACKSTOP: Duration = Duration::from_secs(300);
 /// How often one step starts again because the registration or the store changed meanwhile.
 const ATTEMPTS: usize = 4;
+const PLACE_ATTEMPTS: usize = 3;
+const PLACE_WAIT: Duration = Duration::from_secs(60);
+const ADDER_WAIT: Duration = Duration::from_secs(15);
 
 /// The service's side of the list.
 #[async_trait::async_trait]
@@ -59,11 +62,17 @@ trait Service: Send + Sync {
     /// Whether the service of the present registration keeps the list.
     fn supported(&self) -> bool;
     async fn take_over(&self, request: TakeOverRequest) -> Result<TakeOverReply, Failure>;
-    async fn offer(&self, device: ApproverKey) -> Result<ListedState, Failure>;
+    async fn offer(
+        &self,
+        device: ApproverKey,
+        added_by: Option<PublicKey>,
+    ) -> Result<ListedState, Failure>;
+    fn supports_place(&self) -> bool;
+    async fn place(&self, request: PlaceRequest) -> Result<(), Failure>;
     async fn end(&self, what: EndWhat) -> Result<(), Failure>;
     async fn announced(&self, id: String) -> Result<(), Failure>;
-    /// The keys as the service has them now. A service that can't be asked refuses.
-    async fn list(&self) -> Result<Vec<ListedKey>, Failure>;
+    /// The keys and open places as the service has them now.
+    async fn read(&self) -> Result<ReadReply, Failure>;
 }
 
 #[async_trait::async_trait]
@@ -76,8 +85,25 @@ impl Service for ModuleHandle {
         Ok(self.approver_take_over(request).await?)
     }
 
-    async fn offer(&self, device: ApproverKey) -> Result<ListedState, Failure> {
-        Ok(self.approver_offer(device).await?)
+    async fn offer(
+        &self,
+        device: ApproverKey,
+        added_by: Option<PublicKey>,
+    ) -> Result<ListedState, Failure> {
+        Ok(match added_by {
+            Some(adder) => self.approver_offer_added_by(device, adder.to_hex()).await?,
+            None => self.approver_offer(device).await?,
+        })
+    }
+
+    fn supports_place(&self) -> bool {
+        self.supports_approver_place()
+    }
+
+    async fn place(&self, request: PlaceRequest) -> Result<(), Failure> {
+        Ok(self
+            .approver_place(request.device_key, request.may_add)
+            .await?)
     }
 
     async fn end(&self, what: EndWhat) -> Result<(), Failure> {
@@ -89,8 +115,8 @@ impl Service for ModuleHandle {
         Ok(self.approver_announced(id).await?)
     }
 
-    async fn list(&self) -> Result<Vec<ListedKey>, Failure> {
-        Ok(self.approver_read().await?.keys)
+    async fn read(&self) -> Result<ReadReply, Failure> {
+        Ok(self.approver_read().await?)
     }
 }
 
@@ -99,6 +125,9 @@ trait Local: Send + Sync {
     fn snapshot(&self) -> Result<ApproverSnapshot, StoreError>;
     /// Changes that this process made.
     fn changes(&self) -> watch::Receiver<u64>;
+    fn introductions(&self) -> Option<watch::Receiver<u64>> {
+        None
+    }
     /// Changes of the file, which also come from commands in other processes.
     fn file(&self) -> Option<Arc<ExternalRevision>>;
 }
@@ -110,6 +139,10 @@ impl Local for FedStore {
 
     fn changes(&self) -> watch::Receiver<u64> {
         self.management_signals.subscribe_pairing()
+    }
+
+    fn introductions(&self) -> Option<watch::Receiver<u64>> {
+        Some(self.management_signals.subscribe_introductions())
     }
 
     fn file(&self) -> Option<Arc<ExternalRevision>> {
@@ -410,7 +443,15 @@ pub struct Approvers {
     notice: watch::Sender<Option<TakenOverNotice>>,
     /// An offer ended, whatever came of it.
     offered: Notify,
+    /// Live app offers wait for a place being opened by their vouching computer.
+    placing: std::sync::Mutex<Vec<(PublicKey, watch::Receiver<()>)>>,
     stopped: CancellationToken,
+}
+
+pub(crate) struct AdderPlacement {
+    adder: PublicKey,
+    // Dropping the sender releases live offers even if acceptance fails or the task stops.
+    _pending: watch::Sender<()>,
 }
 
 /// Lets [`Approvers::run`] compare the list after an offer, even one that was given up.
@@ -474,6 +515,7 @@ impl Approvers {
             state: Mutex::default(),
             notice: watch::Sender::new(None),
             offered: Notify::new(),
+            placing: Default::default(),
             stopped: CancellationToken::new(),
         })
     }
@@ -500,6 +542,124 @@ impl Approvers {
         }
     }
 
+    /// Register the wait before acceptance wakes the pairing worker.
+    pub(crate) fn prepare_place_adder(&self, adder: PublicKey) -> AdderPlacement {
+        let (pending, receiver) = watch::channel(());
+        let mut placing = crate::lock_poison::lock(&self.placing);
+        placing.retain(|(_, receiver)| receiver.has_changed().is_ok());
+        placing.push((adder, receiver));
+        AdderPlacement {
+            adder,
+            _pending: pending,
+        }
+    }
+
+    pub(crate) async fn place_adder(self: Arc<Self>, placement: AdderPlacement, computer: bool) {
+        let adder = placement.adder.to_hex();
+        let may_add = if computer { vec!["app".into()] } else { vec![] };
+        let request = PlaceRequest::new(adder, may_add);
+        let _changed = Offered(&self.offered);
+        let answer = tokio::select! {
+            biased;
+            () = self.stopped.cancelled() => return,
+            answer = timeout(PLACE_WAIT, self.place_in_turn(&request)) => answer,
+        };
+        if let Err(failure) = answer.unwrap_or(Err(Failure::Unanswered)) {
+            tracing::debug!(target: "approvers", error = %failure,
+                "the service did not open a place for the device that added this computer");
+        }
+        drop(placement);
+    }
+
+    async fn place_in_turn(&self, request: &PlaceRequest) -> Result<(), Failure> {
+        let mut uncertain = false;
+        let mut last = Failure::Unanswered;
+        for attempt in 0..=PLACE_ATTEMPTS {
+            if attempt != 0 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            if !self.service.supports_place() {
+                return Err(Failure::Unsupported);
+            }
+            let mut state = self.state.lock().await;
+            let registration = match self.compare(&mut state).await {
+                Ok((registration, local)) => {
+                    if pairing_of(&local, &request.device_key).is_none()
+                        && !is_being_paired(&local, &request.device_key)
+                    {
+                        return Ok(());
+                    }
+                    registration
+                }
+                Err(failure @ (Failure::Reconnected | Failure::Unanswered)) => {
+                    last = failure;
+                    continue;
+                }
+                Err(failure) => return Err(failure),
+            };
+            if uncertain {
+                // Place is not idempotent. A lost answer may have used up the person's yes.
+                match self
+                    .call(&mut state, registration, self.service.read())
+                    .await
+                {
+                    Ok(reply)
+                        if reply.open_devices.contains(&request.device_key)
+                            || reply.keys.iter().any(|key| {
+                                key.device_key.as_ref() == Some(&request.device_key)
+                                    && key.state == ListedState::Taken
+                            }) =>
+                    {
+                        return Ok(())
+                    }
+                    Ok(_) => {}
+                    Err(failure @ (Failure::Reconnected | Failure::Unanswered)) => {
+                        last = failure;
+                        continue;
+                    }
+                    Err(failure) => return Err(failure),
+                }
+            }
+            if attempt == PLACE_ATTEMPTS {
+                break;
+            }
+            let view = state.view.take();
+            let answer = self
+                .call(
+                    &mut state,
+                    registration,
+                    self.service.place(request.clone()),
+                )
+                .await;
+            match answer {
+                Err(failure @ (Failure::Reconnected | Failure::Unanswered)) => {
+                    uncertain = true;
+                    last = failure;
+                }
+                answer => {
+                    state.view = view;
+                    return answer;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    async fn wait_for_adder(&self, adder: PublicKey) {
+        let pending: Vec<_> = crate::lock_poison::lock(&self.placing)
+            .iter()
+            .filter(|(device, _)| *device == adder)
+            .map(|(_, receiver)| receiver.clone())
+            .collect();
+        let _ = timeout(ADDER_WAIT, async {
+            for mut receiver in pending {
+                // The sender closes without sending when placement finishes.
+                let _ = receiver.changed().await;
+            }
+        })
+        .await;
+    }
+
     /// Offer a key while its device registers it. Call this only with what came in over the
     /// device's own connection, from the computer that vouches for it now, or from an app or
     /// the vault on this computer, after it was stored. `live` says whether that connection
@@ -507,6 +667,7 @@ impl Approvers {
     pub async fn offer(
         &self,
         device: ApproverKey,
+        added_by: Option<PublicKey>,
         live: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<ListedState, String> {
         if !self.service.supported() {
@@ -516,7 +677,12 @@ impl Approvers {
         let answer = tokio::select! {
             biased;
             () = self.stopped.cancelled() => return Err("Connected Devices is stopping".into()),
-            answer = timeout(OFFER_WAIT, self.offer_in_turn(device, live)) => answer,
+            answer = timeout(OFFER_WAIT, async {
+                if let Some(adder) = added_by {
+                    self.wait_for_adder(adder).await;
+                }
+                self.offer_in_turn(device, added_by, live).await
+            }) => answer,
         };
         answer
             .unwrap_or(Err(Failure::Unanswered))
@@ -530,10 +696,11 @@ impl Approvers {
     /// This asks the service each time instead of using what it answered before, because a
     /// person can say yes or no to a waiting key at any moment.
     pub async fn standing(&self, key: &str, device: Option<&str>) -> Option<&'static str> {
-        let listed = timeout(STANDING_WAIT, self.service.list())
+        let listed = timeout(STANDING_WAIT, self.service.read())
             .await
             .ok()?
-            .ok()?;
+            .ok()?
+            .keys;
         let mine = listed
             .iter()
             .find(|listed| listed.key == key && listed.device_key.as_deref() == device);
@@ -549,6 +716,7 @@ impl Approvers {
     async fn offer_in_turn(
         &self,
         device: ApproverKey,
+        added_by: Option<PublicKey>,
         live: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<ListedState, Failure> {
         let mut state = self.state.lock().await;
@@ -557,7 +725,7 @@ impl Approvers {
             if !live() {
                 return Err(Failure::NotLive);
             }
-            match self.try_offer(&mut state, &device, live).await {
+            match self.try_offer(&mut state, &device, added_by, live).await {
                 Err(failure) if failure.starts_again() => last = failure,
                 answer => return answer,
             }
@@ -569,6 +737,7 @@ impl Approvers {
         &self,
         state: &mut State,
         device: &ApproverKey,
+        added_by: Option<PublicKey>,
         live: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<ListedState, Failure> {
         // An ended pairing of this device must be gone first. Otherwise its key would keep
@@ -581,7 +750,7 @@ impl Approvers {
         if !live() {
             return Err(Failure::NotLive);
         }
-        let offer = self.service.offer(stored);
+        let offer = self.service.offer(stored, added_by);
         let mut view = state.view.take().ok_or(Failure::Reconnected)?;
         let answer = match self.call(state, registration, offer).await {
             Err(failure) if failure.is_final() => {
@@ -714,6 +883,7 @@ impl Approvers {
     async fn read(&self) -> Result<(ApproverSnapshot, u64), Failure> {
         for _ in 0..ATTEMPTS {
             let changes = self.local.changes();
+            let introductions = self.local.introductions();
             let revision = *changes.borrow();
             let local = Arc::clone(&self.local);
             let read = run_blocking("read the approval keys for the service", move || {
@@ -722,7 +892,9 @@ impl Approvers {
             let Ok(Ok(snapshot)) = read.await else {
                 return Err(Failure::Unreadable);
             };
-            if !changes.has_changed().unwrap_or(false) {
+            if !changes.has_changed().unwrap_or(false)
+                && !introductions.is_some_and(|watch| watch.has_changed().unwrap_or(false))
+            {
                 return Ok((snapshot, revision));
             }
         }
@@ -748,6 +920,7 @@ impl Approvers {
         let file = self.local.file();
         let mut file_changes = file.as_ref().map(|file| file.changes());
         let mut changes = self.local.changes();
+        let mut introductions = self.local.introductions();
         let mut pairing_revision = *changes.borrow_and_update();
         let mut registrations = self.registrations.clone();
         let mut logged = None;
@@ -769,6 +942,9 @@ impl Approvers {
                 pairing_revision = current;
             }
             registrations.mark_unchanged();
+            if let Some(changes) = &mut introductions {
+                changes.mark_unchanged();
+            }
             if let Some(changes) = &mut file_changes {
                 changes.mark_unchanged();
             }
@@ -788,6 +964,7 @@ impl Approvers {
             let wait = failure.map_or(BACKSTOP, |failure| failure.pause());
             tokio::select! {
                 () = changed(Some(&mut changes)) => {}
+                () = changed(introductions.as_mut()) => {}
                 () = changed(Some(&mut registrations)) => {}
                 () = changed(file_changes.as_mut()) => {}
                 () = self.offered.notified() => {}

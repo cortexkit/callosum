@@ -173,7 +173,12 @@ pub(crate) fn add_management_operations(
 #[async_trait::async_trait]
 pub trait LiveApproverOffers: Send + Sync {
     async fn before_registration(&self) -> bool;
-    async fn offer_live(&self, device: ApproverKey, live: &(dyn Fn() -> bool + Send + Sync));
+    async fn offer_live(
+        &self,
+        device: ApproverKey,
+        added_by: Option<PublicKey>,
+        live: &(dyn Fn() -> bool + Send + Sync),
+    );
     /// See [`crate::approvers::Approvers::standing`].
     async fn standing(&self, key: &str, device: Option<&str>) -> Option<&'static str>;
 }
@@ -451,7 +456,7 @@ impl ConsentKeys {
             let live = || !session.is_cancelled();
             tokio::select! { biased;
                 () = session.cancelled() => {},
-                () = approvers.offer_live(offer, &live) => {},
+                () = approvers.offer_live(offer, None, &live) => {},
             }
         }
         if outcome == ConsentKeyRegistration::Replaced {

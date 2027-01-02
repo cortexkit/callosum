@@ -103,6 +103,7 @@ pub struct Context {
     pub(crate) join_poll_floor: std::sync::Mutex<Option<crate::pair_join::PollFloor>>,
     pub(crate) new_computer_join: std::sync::Mutex<crate::new_computer_join::State>,
     pub(crate) new_computer_connection: Option<NewComputerConnection>,
+    pub(crate) approvers: Option<Arc<crate::approvers::Approvers>>,
     pub(crate) signing_keys: Option<Arc<dyn SigningKeyList>>,
     renewal: Arc<Renewal>,
     // Enrollment, login and withdrawal share staged state. Serialize local
@@ -149,6 +150,7 @@ impl Context {
             join_poll_floor: Default::default(),
             new_computer_join: Default::default(),
             new_computer_connection: None,
+            approvers: None,
             signing_keys: None,
             renewal,
             writer: Default::default(),
@@ -157,6 +159,11 @@ impl Context {
 
     pub fn with_modules(mut self, modules: Arc<dyn crate::subc::LocalManagementCall>) -> Self {
         self.modules = Some(modules);
+        self
+    }
+
+    pub fn with_approvers(mut self, approvers: Arc<crate::approvers::Approvers>) -> Self {
+        self.approvers = Some(approvers);
         self
     }
 

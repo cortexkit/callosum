@@ -2894,9 +2894,11 @@ and plan. Only the service interprets and verifies the statement.
 | `service_too_old` | CortexKit there doesn't know this operation. Update it on that computer once. |
 | `bad_request` | The params don't have the form above. |
 | `not_authorized` | The caller may not ask. |
+| `approver_waiting` | The signature is valid, but this device still needs permission. The service is asking on the computer to be updated. Retry `updates.accept` with the same signed bytes after a yes. |
 
-Replies omit the service's `op`. Its refusals keep their `code`, `message` and optional
-`detail`, such as `detail.run_id` for `update_running`. An operation can be switched off on
+Replies omit the service's `op`. Its refusals keep their `code` and optional `detail`, such as
+`detail.run_id` for `update_running`. They also keep the service's message, except that
+Connected Devices explains `approver_waiting` in plain language. An operation can be switched off on
 the computer for each device. Access is checked on every call, so switching off start still
 refuses it after a successful accept. If the `callosum` catalog entry has `computer-update/v1`
 in `provides` but an operation is missing, it was switched off for this device.
@@ -4890,6 +4892,10 @@ local app enrollment names the key digest in `approver_key`. A new key is
 offered with `approver.offer` during live registration or a live vouch, never
 by replaying a stored row. A tap key is never offered. The service can answer
 `waits`: a locally verified yes still goes to the service for its decision.
+
+When you add a computer with a code, `approver.place` makes room for the first
+approval key of the computer or phone that added it. That computer can also
+vouch for one app; `added_by` names the computer that vouched for the app's key.
 
 For a settings approval, a device confirmation, an any-device confirmation
 or a full review, `proof` beside a yes contains `statement` and `signature`

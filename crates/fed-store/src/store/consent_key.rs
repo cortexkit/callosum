@@ -429,7 +429,7 @@ pub(super) fn read_key_identity(
     }))
 }
 
-/// The devices that the running pairing windows, by QR code or by words, name.
+/// Devices named by open pairing windows and adders of accepted approvals that can still pair.
 fn being_paired_conn(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<std::collections::BTreeSet<PublicKey>> {
@@ -437,9 +437,15 @@ fn being_paired_conn(
         "SELECT target_pubkey_hex FROM cpair_windows
          WHERE state IN ('open', 'held', 'owned', 'consumed')
          UNION SELECT peer_pubkey_hex FROM qr_pairing_windows
-         WHERE state IN ('claimed', 'pending') AND peer_pubkey_hex IS NOT NULL",
+         WHERE state IN ('claimed', 'pending') AND peer_pubkey_hex IS NOT NULL
+         UNION SELECT device_key FROM computer_approvals
+         WHERE source = 'exchange_new' AND device_key = approver_key
+         AND new_join_material IS NOT NULL AND new_join_ended = 0
+         AND accepted_ms IS NOT NULL AND state = 'waiting' AND expires_ms > ?1",
     )?
-    .query_map([], |row| row.get::<_, String>(0))?
+    .query_map([sql_integer(fed_core::time::now_ms())?], |row| {
+        row.get::<_, String>(0)
+    })?
     .map(|hex| {
         PublicKey::from_hex(&hex?)
             .map_err(|error| domain_error(StoreDomain::Pairing, &error.to_string()))

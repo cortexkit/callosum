@@ -156,6 +156,7 @@ pub(crate) fn start_question() -> confirmation::Question {
         "Show the code for adding this computer to an account?",
         [],
     )
+    .with_approver_place_adder()
 }
 
 pub async fn start<F, Fut>(
@@ -856,26 +857,55 @@ async fn accept(context: &Arc<Context>, value: Value) -> Result<Value, JoinError
     let params: AcceptParams = parameters(value)?;
     request_id(&params.request)?;
     let store = context.secrets.store();
+    let approvers = context.approvers.clone();
     blocking(LocalStore, "accept the add-computer approval", move || {
-        let Some(saved) = store
-            .new_computer_saved(Some(&params.request), now_ms())
-            .map_err(|_| store_unavailable())?
-            .filter(|saved| !saved.ended)
-        else {
-            return Err(over());
-        };
-        match store
-            .computer_approval_accept(saved.rows[0].id, now_ms)
-            .map_err(|_| store_unavailable())?
-        {
-            ApprovalAcceptance::Accepted => {
-                tracing::info!(target: "add-computer", request = %params.request, "the person accepted here that this computer was added to an account");
-                Ok(json!({"accepted": true}))
-            }
-            ApprovalAcceptance::Over => Err(over()),
-        }
+        accept_saved(&store, &params.request, approvers)
     })
     .await
+}
+
+fn accept_saved(
+    store: &FedStore,
+    request: &str,
+    approvers: Option<Arc<crate::approvers::Approvers>>,
+) -> Result<Value, JoinError> {
+    let Some(saved) = store
+        .new_computer_saved(Some(request), now_ms())
+        .map_err(|_| store_unavailable())?
+        .filter(|saved| !saved.ended)
+    else {
+        return Err(over());
+    };
+    let adder = &saved.rows[0]; // The saved approval sorts the adder before the introduced peers.
+    let placement = approvers.as_ref().and_then(|approvers| {
+        (!saved.accepted).then(|| approvers.prepare_place_adder(adder.device))
+    });
+    match store
+        .computer_approval_accept(adder.id, now_ms)
+        .map_err(|_| store_unavailable())?
+    {
+        ApprovalAcceptance::Accepted => {
+            if let (Some(approvers), Some(placement)) = (approvers, placement) {
+                tokio::spawn(approvers.place_adder(placement, saved.phone != Some(adder.device)));
+            }
+        }
+        ApprovalAcceptance::AlreadyAccepted => {}
+        ApprovalAcceptance::Over => return Err(over()),
+    }
+    tracing::info!(target: "add-computer", request = %request, "the person accepted here that this computer was added to an account");
+    Ok(json!({"accepted": true}))
+}
+
+#[cfg(test)]
+pub(crate) fn accept_saved_for_test(
+    store: &FedStore,
+    request: &str,
+    approvers: Arc<crate::approvers::Approvers>,
+) -> HandlerOutcome {
+    explain(outcome(
+        ACCEPT,
+        accept_saved(store, request, Some(approvers)),
+    ))
 }
 
 async fn stop(context: &Arc<Context>, value: Value) -> Result<Value, JoinError> {
@@ -958,6 +988,94 @@ pub(super) async fn status(context: &Arc<Context>, mut plain: Value) -> Result<V
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_question_before_showing_the_code_names_the_adders_place() {
+        super::confirmation::test_support::assert_enrollment_matches(
+            &super::start_question(),
+            subc_client_rs::OperatorQuestion::place_adder,
+        );
+    }
+
+    #[tokio::test]
+    async fn the_code_question_only_sends_placement_metadata_to_a_capable_service() {
+        use crate::subc::scripted_daemon::{register_module, reply};
+        use serde_json::{json, Value};
+        use std::{
+            sync::{Arc, OnceLock},
+            time::Duration,
+        };
+        use subc_client_rs::{
+            BindDecision, HandlerOutcome, ModuleHandle, ModuleHandler, RequestCtx, RouteBindRequest,
+        };
+        use subc_protocol::{
+            approver::LIST_PLACE_ADDER_V1, session::OPERATOR_CONFIRM_WORDS_CAPABILITY, FrameType,
+            Principal,
+        };
+        use subc_transport::{read_frame, write_frame};
+        use tokio::time::timeout;
+
+        #[derive(Default, Clone)]
+        struct Handler(Arc<OnceLock<ModuleHandle>>);
+        #[async_trait::async_trait]
+        impl ModuleHandler for Handler {
+            async fn on_bind(&self, _: &RouteBindRequest) -> BindDecision {
+                BindDecision::accept()
+            }
+            async fn handle(&self, ctx: RequestCtx, _: Vec<u8>) -> HandlerOutcome {
+                self.0
+                    .get()
+                    .unwrap()
+                    .ask_operator(super::start_question().enrollment(), &ctx.route_handle())
+                    .await
+                    .unwrap();
+                HandlerOutcome::Response(b"{}".to_vec())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("adder-question-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        for supported in [false, true] {
+            let handler = Handler::default();
+            let mut capabilities = vec![OPERATOR_CONFIRM_WORDS_CAPABILITY];
+            if supported {
+                capabilities.push(LIST_PLACE_ADDER_V1);
+            }
+            let (handle, serve, mut stream) =
+                register_module(&dir, handler.clone(), &["operator.confirm"], &capabilities).await;
+            assert_eq!(handle.supports_approver_list_place_adder(), supported);
+            assert!(handler.0.set(handle).is_ok());
+            let task = tokio::spawn(serve);
+            timeout(Duration::from_secs(30), async {
+                let bind = json!({
+                    "op": "route.bind", "route_channel": 4, "epoch": 2,
+                    "target": {"kind": "management_surface", "module_id": "callosum"},
+                    "identity": subc_client_rs::test_support::BindIdentity::new("test", "test"),
+                    "principal": Principal::Direct,
+                });
+                write_frame(&mut stream, &reply(FrameType::Request, 0, 0, 1, serde_json::to_vec(&bind).unwrap())).await.unwrap();
+                assert_eq!(read_frame(&mut stream).await.unwrap().unwrap().header.ty, FrameType::Response);
+                write_frame(&mut stream, &reply(FrameType::Request, 4, 2, 2, b"{}".to_vec())).await.unwrap();
+                let question = read_frame(&mut stream).await.unwrap().unwrap();
+                assert_eq!((question.header.ty, question.header.channel), (FrameType::Request, 0));
+                let mut expected = json!({
+                    "op": "operator.confirm", "kind": "enrollment", "route_channel": 4, "route_epoch": 2,
+                    "summary": "Show the code for adding this computer to an account?",
+                    "words": super::start_question().words().unwrap(),
+                });
+                if supported {
+                    expected["approver_list"] = json!("place_adder");
+                }
+                assert_eq!(serde_json::from_slice::<Value>(&question.body).unwrap(), expected);
+                let yes = json!({"op":"operator.confirm", "outcome":"confirmed", "answered_at":"this_computer", "interactive":true});
+                write_frame(&mut stream, &reply(FrameType::Response, 0, 0, question.header.corr, serde_json::to_vec(&yes).unwrap())).await.unwrap();
+                assert_eq!(read_frame(&mut stream).await.unwrap().unwrap().header.ty, FrameType::Response);
+            }).await.unwrap();
+            task.abort();
+            let _ = task.await;
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_yes_lasts_from_code_to_code_but_never_longer_than_an_hour() {
         use super::*;

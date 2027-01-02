@@ -622,7 +622,7 @@ impl RemotePairHub {
                         );
                         tokio::select! { biased;
                             () = control.ended.cancelled() => {},
-                            () = approvers.offer_live(offer, &live) => {},
+                            () = approvers.offer_live(offer, Some(confirmer), &live) => {},
                         }
                     }
                 }

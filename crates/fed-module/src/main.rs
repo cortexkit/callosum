@@ -1419,6 +1419,12 @@ async fn run_module(
             }),
         );
     }
+    let approvers = fed_runtime::approvers::Approvers::new(
+        handle.clone(),
+        Arc::clone(&store),
+        keypair.public(),
+        handler_state.registrations.subscribe(),
+    );
     if let (Some(config), Some(renewal)) = (profile.rendezvous.as_ref(), renewal.as_ref()) {
         if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
             let connection_state = Arc::downgrade(&handler_state);
@@ -1431,6 +1437,7 @@ async fn run_module(
                 Arc::clone(renewal),
             )?
             .with_modules(Arc::clone(&dispatch) as Arc<dyn fed_module::subc::LocalManagementCall>)
+            .with_approvers(Arc::clone(&approvers))
             .with_new_computer_connections(move |key| {
                 connection_state.upgrade().is_some_and(|state| {
                     state
@@ -1600,12 +1607,6 @@ async fn run_module(
     handler_state.set_startup_stage(Some(("listener", "Starting device connections")));
     // Phones' consent-key operations are answered by callosum itself, from
     // its own store, on the peer dispatch path.
-    let approvers = fed_runtime::approvers::Approvers::new(
-        handle.clone(),
-        Arc::clone(&store),
-        keypair.public(),
-        handler_state.registrations.subscribe(),
-    );
     let offers = Arc::new(approval_service::Offers(Arc::clone(&approvers)));
     let _ = handler_state.approver_offers.set(offers.clone());
     shared.dispatch.install_consent_keys(Arc::new(

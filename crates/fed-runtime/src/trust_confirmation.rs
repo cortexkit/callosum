@@ -33,6 +33,7 @@ pub struct Question {
 enum EnrollmentApprover {
     Pairing(ApproverPairing),
     LocalKey(String),
+    PlaceAdder,
 }
 
 impl Question {
@@ -70,6 +71,11 @@ impl Question {
         self
     }
 
+    pub(crate) fn with_approver_place_adder(mut self) -> Self {
+        self.approver = Some(EnrollmentApprover::PlaceAdder);
+        self
+    }
+
     pub fn english(&self) -> &str {
         &self.english
     }
@@ -96,6 +102,7 @@ impl Question {
             Some(EnrollmentApprover::LocalKey(fingerprint)) => {
                 question.approver_key(fingerprint.clone())
             }
+            Some(EnrollmentApprover::PlaceAdder) => question.place_adder(),
             None => question,
         }
     }

@@ -54,7 +54,7 @@ impl DesktopRoute {
             tokio::select! { biased;
                 () = self.app.cancelled() => {},
                 () = self.request.cancelled() => {},
-                () = approvers.offer_live(offer, &live) => {},
+                () = approvers.offer_live(offer, None, &live) => {},
             }
         }
     }
