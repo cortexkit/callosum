@@ -25,6 +25,8 @@ pub(super) const STORE_INSTANCE: &str = "store_instance";
 
 pub(super) const STORE_INSTANCE_FILE: &str = "store-instance.json";
 
+const EFFECT_ROLLBACK_RESTART_INTERVAL_MS: u64 = 60 * 60 * 1000;
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct NamedInstances {
     /// `null` stands for a store that has no id yet.
@@ -32,6 +34,9 @@ struct NamedInstances {
     /// An account has removed a device from this computer at some time. Never taken back.
     #[serde(default)]
     account_removed_devices: bool,
+    /// Local restart limit, separate from the store identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effect_rollback_restart_ms: Option<u64>,
 }
 
 /// What the file beside the store says about the store that was opened.
@@ -94,12 +99,27 @@ fn write_names(
     instances: Vec<Option<String>>,
     removed: bool,
 ) -> std::io::Result<()> {
+    let previous = read_file(store_dir);
+    write_file(
+        store_dir,
+        &NamedInstances {
+            instances,
+            account_removed_devices: removed
+                || previous.as_ref().map_or(true, |named| {
+                    named.as_ref().is_some_and(|n| n.account_removed_devices)
+                }),
+            effect_rollback_restart_ms: previous
+                .ok()
+                .flatten()
+                .and_then(|n| n.effect_rollback_restart_ms),
+        },
+    )
+}
+
+fn write_file(store_dir: &Path, named: &NamedInstances) -> std::io::Result<()> {
     use fed_core::atomic_file::{AtomicFile, FileMode};
 
-    let mut contents = serde_json::to_vec(&NamedInstances {
-        instances,
-        account_removed_devices: removed || removed_devices_noted(store_dir),
-    })?;
+    let mut contents = serde_json::to_vec(named)?;
     contents.push(b'\n');
     let mut staged = AtomicFile::new(&store_dir.join(STORE_INSTANCE_FILE), FileMode::OwnerOnly)?;
     staged.write_all(&contents)?;
@@ -143,6 +163,32 @@ pub(super) fn forget_for_import_tx(
 }
 
 impl FedStore {
+    /// Record a restart attempt before asking the service, so even a restart
+    /// that closes the connection before replying cannot start a restart loop.
+    pub fn reserve_effect_rollback_restart(&self, now_ms: u64) -> Result<bool, StoreError> {
+        // Use the same write lock as renewal so renaming cannot lose the limit.
+        with_maybe_write_transaction(self, |_tx| {
+            let result = (|| {
+                let Some(mut named) = read_file(self.data_dir())? else {
+                    // This store was never named. Do not give it a name here.
+                    return Ok(false);
+                };
+                if named.effect_rollback_restart_ms.is_some_and(|previous| {
+                    now_ms
+                        .checked_sub(previous)
+                        .is_some_and(|age| age < EFFECT_ROLLBACK_RESTART_INTERVAL_MS)
+                }) {
+                    return Ok(false);
+                }
+                named.effect_rollback_restart_ms = Some(now_ms);
+                write_file(self.data_dir(), &named)?;
+                Ok::<_, std::io::Error>(true)
+            })();
+            Ok((result, false))
+        })?
+        .map_err(|error| StoreError::Backend(format!("save effect rollback restart time: {error}")))
+    }
+
     /// Whether the opened store is another copy than the one that was used here last. Without the
     /// file nothing is known, and that is no reason to distrust the store. A file that can't be
     /// understood counts as another copy.

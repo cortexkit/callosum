@@ -337,6 +337,7 @@ pub struct Shared {
     pub health: Arc<HealthState>,
     pub probe_watch: ProbeWatch,
     pub shutdown: CancellationToken,
+    pub effect_rollback: Arc<Notify>,
     /// Process-wide assembled/queued/parsing catalog body budget.
     pub catalog_credit_pool: CatalogCreditPool,
     /// Process-wide catalog-parse concurrency limiter (bounds peak parse memory
@@ -2357,6 +2358,7 @@ struct OutboundTerminal {
 
 enum OutboundReply {
     Terminal(OutboundTerminal),
+    ReuseRefusal(OutboundTerminal, Arc<Notify>),
     Recovery(RecoverySettlement),
     LocalError(subc_protocol::ErrorBody),
     SentCallLost(subc_protocol::ErrorBody),
@@ -2731,6 +2733,10 @@ pub(crate) mod tests {
     include!("runtime/tests_12_tests.rs");
     include!("runtime/tests_13_tests.rs");
     include!("runtime/tests_14_tests.rs");
+    #[cfg(feature = "fault-hooks")]
+    mod effect_rollback_tests {
+        include!("runtime/effect_rollback_tests.rs");
+    }
     include!("runtime/federated_claim_regression_tests.rs");
     include!("runtime/origin_watch_tests.rs");
     include!("runtime/away_tests.rs");
@@ -2930,6 +2936,7 @@ mod cpair_dial;
 pub(crate) use cpair_dial::cpair_direct_candidates;
 
 mod dial;
+pub mod effect_rollback;
 #[cfg(test)]
 use dial::*;
 

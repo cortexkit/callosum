@@ -1172,19 +1172,28 @@ impl ReexportHandler {
                         }
                     };
                     return match reply {
-                        OutboundReply::Terminal(terminal) => {
+                        reply @ (OutboundReply::Terminal(_) | OutboundReply::ReuseRefusal(..)) => {
+                            let (terminal, reuse) = match reply {
+                                OutboundReply::Terminal(terminal) => (terminal, None),
+                                OutboundReply::ReuseRefusal(terminal, evidence) => (terminal, Some(evidence)),
+                                _ => unreachable!(),
+                            };
                             #[cfg(any(test, feature = "fault-hooks"))]
                             self.store
                                 .fault_hooks()
                                 .check(FaultPoint::AfterTerminalReceivedBeforeOriginSettle);
-                            let terminal = match mutation.take() {
-                                Some(admission) => {
-                                    match self.settle_terminal(&effect, terminal, admission).await {
-                                        Ok(terminal) => terminal,
-                                        Err(error) => return error,
-                                    }
-                                }
-                                None => terminal,
+                            let result = match mutation.take() {
+                                Some(admission) => self.settle_terminal(&effect, terminal, admission).await,
+                                None => Ok(terminal),
+                            };
+                            // Settle the refused call before asking the service
+                            // to drain the module.
+                            if let Some(evidence) = reuse {
+                                evidence.notify_one();
+                            }
+                            let terminal = match result {
+                                Ok(terminal) => terminal,
+                                Err(error) => return error,
                             };
                             binary_reply.store(terminal.binary, Ordering::Relaxed);
                             terminal_to_handler_outcome(terminal)
