@@ -35,6 +35,7 @@ const TABLES: &[TableRule] = table_rules! {
         "ledger_confirmed_ranges", // Expire uncertain confirmations before forgetting the ranges.
         "ledger_meta", // Settlement raises floors here; any doubt about an original row is fatal.
         "ledger_peer_usage", // Expire affected effects and recount surviving reservations.
+        "rdv_relay_attempts", // Notes on past connections for a search for faults; nothing is decided by them.
         "send_log", // Count uncertain outcomes; the origin's sequence counter is separate.
         "share_calls", // Advance the UUID boundary so a missing call cannot be admitted again.
         "share_prune_boundary", // Replace uncertain share boundaries conservatively.
@@ -138,7 +139,6 @@ const TABLES: &[TableRule] = table_rules! {
         "rdv_peer_accounts",
         "rdv_registry_approval_keys",
         "rdv_registry_platform",
-        "rdv_relay_attempts",
         "rdv_supersession",
         "rdv_tombstone_revision",
         "rdv_tombstone_summary",
@@ -296,18 +296,18 @@ fn settle_shares(tx: &Transaction<'_>, now_ms: u64) -> rusqlite::Result<()> {
     let now = super::core::sql_integer(now_ms)?;
     let min_lead = super::core::sql_integer(MIN_SHARE_LEAD_MS)?;
     let max_lead = super::core::sql_integer(SHARE_ID_WINDOW.as_millis())?;
-    let mut phones =
-        tx.prepare("SELECT peer_pubkey_hex FROM roster WHERE device_class = 'phone'")?;
-    let mut mark_phone = tx.prepare(
+    // Of every class: the boundary does nothing to a device that never shares.
+    let mut devices = tx.prepare("SELECT peer_pubkey_hex FROM roster")?;
+    let mut mark_device = tx.prepare(
         "INSERT INTO share_prune_boundary (peer_fp, through_uuid_ms) VALUES (?1, ?2)
          ON CONFLICT(peer_fp) DO UPDATE SET
             through_uuid_ms = MAX(through_uuid_ms, excluded.through_uuid_ms)",
     )?;
-    for phone in phones.query_map([], |row| row.get::<_, String>(0))? {
-        let key = PublicKey::from_hex(&phone?).map_err(|error| {
-            rusqlite::Error::InvalidParameterName(format!("phone roster key: {error}"))
+    for device in devices.query_map([], |row| row.get::<_, String>(0))? {
+        let key = PublicKey::from_hex(&device?).map_err(|error| {
+            rusqlite::Error::InvalidParameterName(format!("roster key: {error}"))
         })?;
-        mark_phone.execute(params![key.fingerprint(), now + min_lead.min(max_lead)])?;
+        mark_device.execute(params![key.fingerprint(), now + min_lead.min(max_lead)])?;
     }
     tx.execute(
         "WITH peers AS (
