@@ -385,6 +385,37 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_reports_the_name_that_the_account_stored() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../test-vectors/device-names-v1/device-names.json"
+        ))
+        .unwrap();
+        let renames: Vec<_> = cases
+            .iter()
+            .filter(|case| case["request"].is_object())
+            .collect();
+        assert!(renames
+            .iter()
+            .any(|case| case["reply"]["headers"].is_object()));
+        for case in renames {
+            let body = case["request"]["body"].as_str().unwrap();
+            let rename = Rename::parse(serde_json::from_str(body).unwrap()).unwrap();
+            let built = name_request("wss://registry.example/v1/ws", "token", &rename)
+                .unwrap()
+                .build()
+                .unwrap();
+            let sent = built.body().and_then(reqwest::Body::as_bytes);
+            assert_eq!(sent, Some(body.as_bytes()), "{case}");
+            let mut headers = reqwest::header::HeaderMap::new();
+            if let Some(value) = case["reply"]["headers"][STORED_NAME_HEADER].as_str() {
+                headers.insert(STORED_NAME_HEADER, value.parse().unwrap());
+            }
+            let reported = stored_name(&headers).unwrap_or(rename.name);
+            assert_eq!(case["stored_name"], reported, "{case}");
+        }
+    }
+
+    #[test]
     fn the_account_can_store_a_numbered_name() {
         let headers = |value: &str| {
             let mut headers = reqwest::header::HeaderMap::new();

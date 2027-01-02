@@ -1,0 +1,123 @@
+[
+  {
+    "case": "second of a name",
+    "sent_name": "iPhone",
+    "status": "active",
+    "snapshot_name": "iPhone-2",
+    "device_joined_name": "iPhone-2"
+  },
+  {
+    "case": "third of a name",
+    "sent_name": "iPhone",
+    "status": "active",
+    "snapshot_name": "iPhone-3",
+    "device_joined_name": "iPhone-3"
+  },
+  {
+    "case": "shorten at 64 UTF-8 bytes",
+    "sent_name": "ééééééééééééééééééééééééééééééé👩‍💻",
+    "status": "active",
+    "snapshot_name": "ééééééééééééééééééééééééééééééé-2",
+    "device_joined_name": "ééééééééééééééééééééééééééééééé-2"
+  },
+  {
+    "case": "rename to a free name",
+    "name_before": "iPhone-3",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "body": "{\"name\":\"Kitchen phone\"}"
+    },
+    "reply": {
+      "status": 200,
+      "body": "{\"ok\":true}"
+    },
+    "stored_name": "Kitchen phone"
+  },
+  {
+    "case": "sign in again after rename",
+    "sent_name": "iPhone",
+    "status": "active",
+    "snapshot_name": "Kitchen phone",
+    "device_joined_name": "Kitchen phone"
+  },
+  {
+    "case": "rename to a taken name",
+    "name_before": "Kitchen phone",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "body": "{\"name\":\"iPhone\"}"
+    },
+    "reply": {
+      "status": 200,
+      "body": "{\"ok\":true}",
+      "headers": {
+        "CK-Device-Name": "aVBob25lLTM"
+      }
+    },
+    "stored_name": "iPhone-3"
+  },
+  {
+    "case": "send the stored name again",
+    "name_before": "iPhone-3",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "body": "{\"name\":\"iPhone-3\"}"
+    },
+    "reply": {
+      "status": 200,
+      "body": "{\"ok\":true}"
+    },
+    "stored_name": "iPhone-3"
+  },
+  {
+    "case": "send the wanted name again",
+    "name_before": "iPhone-2",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "body": "{\"name\":\"iPhone\"}"
+    },
+    "reply": {
+      "status": 200,
+      "body": "{\"ok\":true}",
+      "headers": {
+        "CK-Device-Name": "aVBob25lLTI"
+      }
+    },
+    "stored_name": "iPhone-2"
+  },
+  {
+    "case": "free a lower number",
+    "name_before": "iPhone-2",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "body": "{\"name\":\"Hall phone\"}"
+    },
+    "reply": {
+      "status": 200,
+      "body": "{\"ok\":true}"
+    },
+    "stored_name": "Hall phone"
+  },
+  {
+    "case": "keep the own number when a lower one is free",
+    "name_before": "iPhone-3",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "body": "{\"name\":\"iPhone\"}"
+    },
+    "reply": {
+      "status": 200,
+      "body": "{\"ok\":true}",
+      "headers": {
+        "CK-Device-Name": "aVBob25lLTM"
+      }
+    },
+    "stored_name": "iPhone-3"
+  }
+]

@@ -784,6 +784,7 @@ lower number has become free: `iPhone-3` stays `iPhone-3`, and nothing changes. 
 the `200` has the header `CK-Device-Name` with the stored name's UTF-8 bytes in
 base64url without padding. Its body stays `{"ok":true}`, which clients read
 strictly.
+Recorded exchanges are in `test-vectors/device-names-v1/`.
 
 The replies are those of §3.5: `200` with `{"ok":true}`, and the same refusals
 with the same meaning. `bad_request` also answers a name that breaks the rule

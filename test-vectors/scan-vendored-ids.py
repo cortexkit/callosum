@@ -3137,6 +3137,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (device-name-put-v1 vectors)",
         "source_path": "test-vectors/device-name-put-v1/SHA256SUMS",
     },
+    "test-vectors/device-names-v1/device-names.json": {
+        "sha256": "223b37ee4960e8b735c1ac35b57d21530021dee1095d98b78fe853a1c5e02c6a",
+        "source_repo": "cortexkit-cloud (device-names-v1)",
+        "source_path": "test-vectors/rendezvous/device-names.json",
+    },
+    "test-vectors/device-names-v1/README.md": {
+        "sha256": "3a764060c9992c20f97cc37bf68e4df018ce82f5ef594247a13547dd50ca8caa",
+        "source_repo": "callosum (device-names-v1 vectors)",
+        "source_path": "test-vectors/device-names-v1/README.md",
+    },
+    "test-vectors/device-names-v1/SHA256SUMS": {
+        "sha256": "6010db6a0b3355e1b4fa676819d880a2ea8065f7d9cdb299cf8a67127baccb6d",
+        "source_repo": "callosum (device-names-v1 vectors)",
+        "source_path": "test-vectors/device-names-v1/SHA256SUMS",
+    },
     "test-vectors/rename-ops-v1/README.md": {
         "sha256": "d185ab4504fc8cf9421bb19b4fa11e0f975e41afb26589314a216d6ea71a6742",
         "source_repo": "callosum (rename-ops-v1 vectors)",
