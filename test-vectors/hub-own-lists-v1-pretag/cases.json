@@ -1,0 +1,462 @@
+{
+  "cases": {
+    "bus-read-after-cancelling-first-join": {
+      "operation": "callosum.hub_read",
+      "params": {
+        "resume_hub": true
+      },
+      "reply": {
+        "hub": {
+          "candidates": [],
+          "fingerprint": "a0289810032eb417274eebc4a38e6899",
+          "generation": "1",
+          "source": "self"
+        }
+      }
+    },
+    "cancel-first-join": {
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Call off syncing with \"Studio\"? This computer goes on alone with what it last had. Permissions for all your computers stop here until you confirm them again.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {},
+          "reply": {
+            "own_hub": null
+          }
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {
+            "own_lists": true
+          },
+          "reply": {
+            "result": {
+              "hub_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "installed_hub_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "join_id": "cccccccccccccccccccccccccccccccc"
+            }
+          }
+        },
+        {
+          "method": "hub.admit_move",
+          "params": {
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "own_lists": true,
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_machine_id": "fefefefefefefefefefefefefefefefe"
+          },
+          "reply": {
+            "result": {
+              "admitted": true,
+              "persistent": true
+            }
+          }
+        },
+        {
+          "method": "hub.move_committed",
+          "no_answer": true,
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_hub_id": null
+          }
+        },
+        {
+          "method": "hub.move_committed",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_hub_id": null
+          },
+          "reply": {
+            "result": {}
+          }
+        }
+      ],
+      "reply": {}
+    },
+    "cancel-first-join-admission-refused": {
+      "earlier_move_calls": [
+        {
+          "error": {
+            "code": "join_not_cancellable",
+            "message": "(any text)"
+          },
+          "method": "hub.admit_move",
+          "params": {
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "own_lists": true,
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_machine_id": "fefefefefefefefefefefefefefefefe"
+          }
+        }
+      ],
+      "error": {
+        "code": "join_not_cancellable",
+        "message": "This join can no longer be cancelled."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Call off syncing with \"Studio\"? This computer goes on alone with what it last had. Permissions for all your computers stop here until you confirm them again.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {
+            "own_lists": true
+          }
+        }
+      ]
+    },
+    "cancel-first-join-changed-before-admission": {
+      "earlier_move_calls": [
+        {
+          "error": {
+            "code": "join_report_changed",
+            "message": "(any text)"
+          },
+          "method": "hub.admit_move",
+          "params": {
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "own_lists": true,
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_machine_id": "fefefefefefefefefefefefefefefefe"
+          }
+        }
+      ],
+      "error": {
+        "code": "join_report_changed",
+        "message": "This computer couldn't confirm what would change if it stopped syncing. Try again."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Call off syncing with \"Studio\"? This computer goes on alone with what it last had. Permissions for all your computers stop here until you confirm them again.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {
+            "own_lists": true
+          }
+        }
+      ]
+    },
+    "cancel-first-join-local-removal-before-commit": {
+      "earlier_move_calls": [
+        {
+          "method": "hub.admit_move",
+          "params": {
+            "join_id": "cccccccccccccccccccccccccccccccc",
+            "own_lists": true,
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_machine_id": "fefefefefefefefefefefefefefefefe"
+          },
+          "reply": {
+            "result": {
+              "admitted": true,
+              "persistent": true
+            }
+          }
+        },
+        {
+          "method": "hub.cancel_move",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          },
+          "reply": {
+            "result": {
+              "cleared": true
+            }
+          }
+        }
+      ],
+      "error": {
+        "code": "fed_not_ready",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_in_account",
+              "group": "sign_in"
+            }
+          ]
+        },
+        "message": "this computer was removed from its account"
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "prompt": "Call off syncing with \"Studio\"? This computer goes on alone with what it last had. Permissions for all your computers stop here until you confirm them again.",
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {
+            "own_lists": true
+          }
+        }
+      ]
+    },
+    "cancel-first-join-local-removal-before-question": {
+      "error": {
+        "code": "fed_not_ready",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_in_account",
+              "group": "sign_in"
+            }
+          ]
+        },
+        "message": "this computer was removed from its account"
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        }
+      ]
+    },
+    "cancel-first-join-unreadable-own-record": {
+      "error": {
+        "code": "hub_record_unreadable",
+        "message": "CortexKit couldn't read what this computer had before."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        }
+      ]
+    },
+    "cancel-first-join-without-capability": {
+      "error": {
+        "code": "hub_record_unreadable",
+        "message": "CortexKit couldn't read what this computer had before."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {},
+          "reply": {
+            "own_hub": null
+          }
+        }
+      ]
+    },
+    "move-main-computer-still-paired-but-offline": {
+      "operation": "callosum.hub_move",
+      "params": {
+        "self": true,
+        "shown_main": "9af183c4066937e2faa2a82c4ef71c160f52902f6e968787ce1a52eb5e21a37b"
+      },
+      "prompt": "Make \"Workshop\" the main computer for all your computers?",
+      "provider_calls": [
+        {
+          "method": "hub.admit_move",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_machine_id": "fefefefefefefefefefefefefefefefe",
+            "target_must_be_member": true
+          },
+          "reply": {
+            "result": {
+              "admitted": true,
+              "hold_until_ms": 4102444800000
+            }
+          }
+        }
+      ],
+      "reply": {}
+    },
+    "move-pairing-arrived-before-commit": {
+      "confirm_hub_change": false,
+      "error": {
+        "code": "hub_choice_changed",
+        "detail": {
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649"
+        },
+        "message": "The main computer was changed meanwhile. Check it, then try again."
+      },
+      "operation": "callosum.hub_move",
+      "params": {
+        "self": true,
+        "shown_main": "9af183c4066937e2faa2a82c4ef71c160f52902f6e968787ce1a52eb5e21a37b"
+      },
+      "prompt": "Make this computer its own main computer? It goes on alone with what it has. Permissions for all your computers stop here until you confirm them again.",
+      "provider_calls": [
+        {
+          "method": "hub.admit_move",
+          "params": {
+            "own_lists": true,
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_machine_id": "fefefefefefefefefefefefefefefefe"
+          },
+          "reply": {
+            "result": {
+              "admitted": true,
+              "persistent": true
+            }
+          }
+        },
+        {
+          "method": "hub.cancel_move",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef"
+          },
+          "reply": {
+            "result": {
+              "cleared": true
+            }
+          }
+        }
+      ]
+    },
+    "move-to-self-with-own-lists": {
+      "confirm_hub_change": false,
+      "operation": "callosum.hub_move",
+      "params": {
+        "self": true,
+        "shown_main": "9af183c4066937e2faa2a82c4ef71c160f52902f6e968787ce1a52eb5e21a37b"
+      },
+      "prompt": "Make this computer its own main computer? It goes on alone with what it has. Permissions for all your computers stop here until you confirm them again.",
+      "provider_calls": [
+        {
+          "method": "hub.admit_move",
+          "params": {
+            "own_lists": true,
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_machine_id": "fefefefefefefefefefefefefefefefe"
+          },
+          "reply": {
+            "result": {
+              "admitted": true,
+              "persistent": true
+            }
+          }
+        },
+        {
+          "method": "hub.move_committed",
+          "no_answer": true,
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_hub_id": null
+          }
+        },
+        {
+          "method": "hub.move_committed",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_hub_id": null
+          },
+          "reply": {
+            "result": {}
+          }
+        }
+      ],
+      "reply": {}
+    },
+    "move-without-capability": {
+      "operation": "callosum.hub_move",
+      "params": {
+        "self": true,
+        "shown_main": "9af183c4066937e2faa2a82c4ef71c160f52902f6e968787ce1a52eb5e21a37b"
+      },
+      "prompt": "Make \"Workshop\" the main computer for all your computers?",
+      "provider_calls": [
+        {
+          "method": "hub.admit_move",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_machine_id": "fefefefefefefefefefefefefefefefe",
+            "target_must_be_member": true
+          },
+          "reply": {
+            "result": {
+              "admitted": true,
+              "hold_until_ms": 4102444800000
+            }
+          }
+        }
+      ],
+      "reply": {}
+    },
+    "no-unfinished-join-to-cancel": {
+      "error": {
+        "code": "no_join_pending",
+        "message": "There is no unfinished join to cancel."
+      },
+      "operation": "callosum.hub_leave",
+      "params": {},
+      "provider_calls": [
+        {
+          "method": "ckbus.own_hub_read",
+          "params": {}
+        },
+        {
+          "method": "hub.leave_preview",
+          "params": {
+            "own_lists": true
+          }
+        }
+      ]
+    },
+    "set-self-with-own-lists": {
+      "confirm_hub_change": false,
+      "operation": "callosum.hub_set",
+      "params": {
+        "self": true
+      },
+      "prompt": "Make this computer its own main computer? It goes on alone with what it has. Permissions for all your computers stop here until you confirm them again.",
+      "provider_calls": [
+        {
+          "method": "hub.admit_move",
+          "params": {
+            "own_lists": true,
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_machine_id": "fefefefefefefefefefefefefefefefe"
+          },
+          "reply": {
+            "result": {
+              "admitted": true,
+              "persistent": true
+            }
+          }
+        },
+        {
+          "method": "hub.move_committed",
+          "no_answer": true,
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_hub_id": null
+          }
+        },
+        {
+          "method": "hub.move_committed",
+          "params": {
+            "request_key": "0123456789abcdef0123456789abcdef",
+            "target_hub_id": null
+          },
+          "reply": {
+            "result": {}
+          }
+        }
+      ],
+      "reply": {}
+    }
+  },
+  "version": "hub-own-lists-v1-pretag"
+}

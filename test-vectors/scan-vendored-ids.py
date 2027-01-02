@@ -1673,6 +1673,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated hub-move-v2 vectors)",
         "source_path": "crates/fed-runtime/src/runtime/hub_selection_vectors_tests.rs:hub_selection_vectors_active_and_detached_match_published_samples",
     },
+    "test-vectors/hub-own-lists-v1-pretag/README.md": {
+        "sha256": "3584a703d7208ebe2ac2e5518b5d08b343115e18d81b12c22f93b373671bce1c",
+        "source_repo": "callosum (hub-own-lists-v1-pretag vectors)",
+        "source_path": "test-vectors/hub-own-lists-v1-pretag/README.md",
+    },
+    "test-vectors/hub-own-lists-v1-pretag/SHA256SUMS": {
+        "sha256": "757478920b0431d81cbe021fd85e4e2209b7dc0774178229119d096f52ea0846",
+        "source_repo": "callosum (hub-own-lists-v1-pretag vectors)",
+        "source_path": "test-vectors/hub-own-lists-v1-pretag/SHA256SUMS",
+    },
+    "test-vectors/hub-own-lists-v1-pretag/cases.json": {
+        "sha256": "9b42e8a4eef39a57c2ba688bc9e2a88476a398541a0eda0ec08f0c66e9167f29",
+        "source_repo": "callosum (production-generated hub-own-lists-v1-pretag vectors)",
+        "source_path": "crates/fed-runtime/src/runtime/hub_leave_vectors_tests.rs:hub_own_lists_vectors_production_matches_pretag_samples",
+    },
     "test-vectors/presence-v1/README.md": {
         "sha256": "28f0c7f8753b815b906be7adb4f5df222b1c9809611f60870f9dc42cb9935029",
         "source_repo": "callosum (presence-v1 vectors)",
