@@ -778,9 +778,9 @@ sends it in Unicode's composed form (NFC). The current name is accepted again.
 
 A name that another live device of the account has isn't refused, because apps send
 the name of their phone without a person being asked. The service stores a numbered
-one instead, by the rule of §3.1. The caller's own row doesn't count: a device that
-stands as `iPhone-2` and sends `iPhone` while another one has that keeps
-`iPhone-2`, and nothing changes. If the stored name isn't the one that was sent,
+one instead, by the rule of §3.1. A device that has such a number already and sends
+the name without it keeps its number as long as another one has the name, even if a
+lower number has become free: `iPhone-3` stays `iPhone-3`, and nothing changes. If the stored name isn't the one that was sent,
 the `200` has the header `CK-Device-Name` with the stored name's UTF-8 bytes in
 base64url without padding. Its body stays `{"ok":true}`, which clients read
 strictly.
