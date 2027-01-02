@@ -609,7 +609,7 @@ fn before_intent(program: Program, why: ProviderError) -> HandlerOutcome {
             "hub_leave_unavailable",
             match program {
                 Program::Bus => "Update CortexKit before cancelling this join.",
-                Program::Ento => "Update Agents and Projects before cancelling this join.",
+                Program::Ento => "Update Fonsos and Projects before cancelling this join.",
             },
         ),
         ProviderError::Refused { code, .. } => match (program, code.as_str()) {
@@ -637,7 +637,7 @@ fn leave_refusal(code: &str) -> Option<HandlerOutcome> {
         "hub_move_held" => move_held(),
         "request_key_reused" => error(
             "request_key_reused",
-            "Agents and Projects could not use this cancellation request. Try again.",
+            "Fonsos and Projects could not use this cancellation request. Try again.",
         ),
         "hub_not_ready" => not_ready(),
         _ => return None,
@@ -663,7 +663,7 @@ fn unusable(program: Program) -> HandlerOutcome {
         match program {
             Program::Bus => "CortexKit could not report the hubs needed to cancel this join.",
             Program::Ento => {
-                "Agents and Projects could not report whether this join can be cancelled."
+                "Fonsos and Projects could not report whether this join can be cancelled."
             }
         },
     )

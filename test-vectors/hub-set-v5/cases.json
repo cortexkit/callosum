@@ -30,7 +30,7 @@
             }
           ]
         },
-        "message": "Agents and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again."
+        "message": "Fonsos and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again."
       },
       "operation": "callosum.hub_set",
       "params": {
@@ -75,7 +75,7 @@
     "agents_and_projects_not_running": {
       "error": {
         "code": "hub_move_unavailable",
-        "message": "Update Agents and Projects before changing the main computer."
+        "message": "Update Fonsos and Projects before changing the main computer."
       },
       "operation": "callosum.hub_set",
       "params": {
@@ -85,7 +85,7 @@
     "agents_and_projects_without_admission_capability": {
       "error": {
         "code": "hub_move_unavailable",
-        "message": "Update Agents and Projects before changing the main computer."
+        "message": "Update Fonsos and Projects before changing the main computer."
       },
       "operation": "callosum.hub_set",
       "params": {
@@ -95,7 +95,7 @@
     "agents_and_projects_without_pin": {
       "error": {
         "code": "hub_move_unavailable",
-        "message": "Update Agents and Projects before changing the main computer."
+        "message": "Update Fonsos and Projects before changing the main computer."
       },
       "operation": "callosum.hub_set",
       "params": {
@@ -500,7 +500,7 @@
             }
           ]
         },
-        "message": "Agents and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again."
+        "message": "Fonsos and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again."
       },
       "operation": "callosum.hub_set",
       "params": {
@@ -540,7 +540,7 @@
             }
           ]
         },
-        "message": "Agents and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again."
+        "message": "Fonsos and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again."
       },
       "operation": "callosum.hub_set",
       "params": {
@@ -741,7 +741,7 @@
             }
           ]
         },
-        "message": "Agents and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again."
+        "message": "Fonsos and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again."
       },
       "operation": "callosum.hub_set",
       "params": {
@@ -795,7 +795,7 @@
             }
           ]
         },
-        "message": "Agents and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again."
+        "message": "Fonsos and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again."
       },
       "operation": "callosum.hub_set",
       "params": {

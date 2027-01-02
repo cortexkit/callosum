@@ -11,8 +11,8 @@ use subc_protocol::Principal;
 /// The capability for `after_pairing` in `callosum.hub_set`.
 pub const HUB_SET_AFTER_PAIRING_CAPABILITY: &str = "hub-set-after-pairing/v1";
 
-/// Enabled for private integration only. Public packages must use reader mode
-/// until upgrade and undo tests prove a rollback cannot discard durable state.
+/// On since 0.1.25. Going back to an older version is safe: every public version from 0.1.15 on
+/// finishes a leave that a newer one began.
 pub const HUB_LEAVE_ACTIVATION: HubLeaveActivation = HubLeaveActivation(true);
 
 #[derive(Clone, Copy)]

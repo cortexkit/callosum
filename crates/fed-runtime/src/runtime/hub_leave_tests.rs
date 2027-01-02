@@ -1342,7 +1342,7 @@ async fn hub_leave_classifies_unavailable_programs_and_refusals() {
         (
             ProviderRequirement::Leave,
             &PREFLIGHT[..2],
-            "Agents and Projects",
+            "Fonsos and Projects",
         ),
     ] {
         for (why, expected) in [
@@ -1393,7 +1393,7 @@ async fn hub_leave_classifies_unavailable_programs_and_refusals() {
             .map(|code| (Err(provider_refusal(code)), code))
             .collect(),
             PREFLIGHT,
-            "Agents and Projects",
+            "Fonsos and Projects",
         ),
     ] {
         for (reply, expected) in answers.into_iter().chain([

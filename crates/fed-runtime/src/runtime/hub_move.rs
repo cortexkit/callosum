@@ -42,25 +42,25 @@ use subc_protocol::Principal;
 
 pub const READ: &str = "callosum.hub_move_read";
 pub const MOVE: &str = "callosum.hub_move";
-/// Says that both operations exist, not that Agents and Projects can hold moves now.
+/// Says that both operations exist, not that Fonsos and Projects can hold moves now.
 pub const CAPABILITY: &str = "hub-move/v1";
 
-/// Agents and Projects lets this module request and cancel a hold.
+/// Fonsos and Projects lets this module request and cancel a hold.
 const HOLD_CAPABILITY: &str = "hub-move-callosum/v1";
 const TARGET_NOT_JOINED: &str = "target_not_joined";
 const UNAVAILABLE: &str = "hub_move_unavailable";
 const HOLD_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
 /// What held up the main computer change after an account move, for example a Fonso on its way to
-/// another computer, usually ends without a new registration of Agents and Projects.
+/// another computer, usually ends without a new registration of Fonsos and Projects.
 const ACCOUNT_MOVE_RETRY: Duration = Duration::from_secs(10 * 60);
 const RESTORED_HUB_RETRY: Duration = Duration::from_secs(15);
 
-/// Agents and Projects on this computer, which keeps Fonsos from moving between
+/// Fonsos and Projects on this computer, which keeps Fonsos from moving between
 /// computers while the main computer changes.
 #[async_trait::async_trait]
 pub(crate) trait MoveHolds: Send + Sync {
-    /// Whether the running Agents and Projects takes requests from this module.
+    /// Whether the running Fonsos and Projects takes requests from this module.
     async fn usable(&self) -> bool;
     async fn call(&self, body: Vec<u8>) -> Result<Vec<u8>, LocalManagementCallError>;
     async fn connect(
@@ -1020,14 +1020,14 @@ where
         {
             Ok(pinned) => Some(pinned),
             Err(_) => {
-                return unavailable("Update Agents and Projects before changing the main computer.")
+                return unavailable("Update Fonsos and Projects before changing the main computer.")
             }
         }
     } else if holds.usable().await {
         None
     } else {
         return unavailable(
-            "Agents and Projects on this computer can't take part in this change now.",
+            "Fonsos and Projects on this computer can't take part in this change now.",
         );
     };
     let question = if wanted.plan.is_rejoin() {
@@ -1149,7 +1149,7 @@ async fn carry_out(
             .await;
         match answer {
             Err(ProviderError::Refused { code, .. }) if code == TARGET_NOT_JOINED => {
-                tracing::info!(target: "runtime", %code, "Agents and Projects refused admission");
+                tracing::info!(target: "runtime", %code, "Fonsos and Projects refused admission");
                 let here = target.fingerprint.as_deref() == Some(&runtime.own_fingerprint());
                 Admission::Refused(Some(plain(&code, &not_joined(here, &name))))
             }
@@ -1272,7 +1272,7 @@ async fn carry_out(
 fn not_holding(own: &str) -> HandlerOutcome {
     refused(
         "fed_target_unavailable",
-        "Agents and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again.",
+        "Fonsos and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again.",
         part_not_answering(
             fed_core::causes::target(own, None),
             fed_core::causes::Value::thing(ENTORHINAL_MODULE),
@@ -1302,7 +1302,7 @@ async fn on_store<T: Send + 'static>(
 
 enum Admission {
     Held(HubMoveHold),
-    /// Agents and Projects said that it doesn't hold anything under this key. Holds the
+    /// Fonsos and Projects said that it doesn't hold anything under this key. Holds the
     /// answer for the caller, if this refusal has one of its own.
     Refused(Option<HandlerOutcome>),
     /// It may hold moves back, or may still start to.
@@ -1330,7 +1330,7 @@ fn read_admission(answer: Result<Vec<u8>, LocalManagementCallError>, now_ms: i64
         Err(error) => error,
     };
     // Only what this module publishes goes on to the caller, never the text or an
-    // unknown member that Agents and Projects sent.
+    // unknown member that Fonsos and Projects sent.
     let code = error.code.as_deref().unwrap_or_default();
     let until = error
         .detail
@@ -1357,7 +1357,7 @@ fn read_targeted_admission(answer: Result<HubReply, ProviderError>, now_ms: i64)
             "join_archived_agents_present" | "join_agent_archived_in_fleet"
         ) =>
         {
-            tracing::info!(target: "runtime", %code, "Agents and Projects refused admission");
+            tracing::info!(target: "runtime", %code, "Fonsos and Projects refused admission");
             Admission::Refused(Some(plain(
                 &code,
                 &archived_refusal(&code, archived_names.as_ref()),
@@ -1411,15 +1411,15 @@ fn admission_refusal(code: &str, until: Option<i64>) -> Admission {
                 code,
                 "write_not_permitted" | "caller_forbidden" | "invalid_request" | "invalid_params"
             ) {
-                tracing::info!(target: "runtime", %code, "Agents and Projects refused admission");
+                tracing::info!(target: "runtime", %code, "Fonsos and Projects refused admission");
                 Admission::Refused(None)
             } else {
-                tracing::warn!(target: "runtime", error = %code, "Agents and Projects didn't confirm a hold on Fonso moves");
+                tracing::warn!(target: "runtime", error = %code, "Fonsos and Projects didn't confirm a hold on Fonso moves");
                 Admission::Unclear
             };
         }
     };
-    tracing::info!(target: "runtime", %code, "Agents and Projects refused admission");
+    tracing::info!(target: "runtime", %code, "Fonsos and Projects refused admission");
     let until = until.filter(|_| code == "hub_move_held");
     Admission::Refused(Some(match until {
         Some(until) => HandlerOutcome::ErrorWithDetail {

@@ -195,7 +195,7 @@
     "agents_and_projects_caller_forbidden": {
       "error": {
         "code": "fed_target_unavailable",
-        "message": "Agents and Projects could not report whether this join can be cancelled."
+        "message": "Fonsos and Projects could not report whether this join can be cancelled."
       },
       "operation": "callosum.hub_leave",
       "params": {},
@@ -283,7 +283,7 @@
     "agents_and_projects_malformed_reply": {
       "error": {
         "code": "fed_target_unavailable",
-        "message": "Agents and Projects could not report whether this join can be cancelled."
+        "message": "Fonsos and Projects could not report whether this join can be cancelled."
       },
       "operation": "callosum.hub_leave",
       "params": {},
@@ -345,7 +345,7 @@
     "agents_and_projects_unrecognized_refusal": {
       "error": {
         "code": "fed_target_unavailable",
-        "message": "Agents and Projects could not report whether this join can be cancelled."
+        "message": "Fonsos and Projects could not report whether this join can be cancelled."
       },
       "operation": "callosum.hub_leave",
       "params": {},
@@ -385,7 +385,7 @@
     "agents_and_projects_without_compatibility_signal": {
       "error": {
         "code": "hub_leave_unavailable",
-        "message": "Update Agents and Projects before cancelling this join."
+        "message": "Update Fonsos and Projects before cancelling this join."
       },
       "operation": "callosum.hub_leave",
       "params": {},
@@ -2801,7 +2801,7 @@
     "prepare_request_key_reused": {
       "error": {
         "code": "request_key_reused",
-        "message": "Agents and Projects could not use this cancellation request. Try again."
+        "message": "Fonsos and Projects could not use this cancellation request. Try again."
       },
       "operation": "callosum.hub_leave",
       "params": {},
@@ -2972,7 +2972,7 @@
     "preview_request_key_reused": {
       "error": {
         "code": "request_key_reused",
-        "message": "Agents and Projects could not use this cancellation request. Try again."
+        "message": "Fonsos and Projects could not use this cancellation request. Try again."
       },
       "operation": "callosum.hub_leave",
       "params": {},

@@ -1808,7 +1808,7 @@ padding; see [Adding a computer with one code](add-computer-wire.md).
 | `leave` | `{}` | `{"left":"<account id>"}`. Confirms locally, then takes this computer out of its account, or ends its saved approval while it is still waiting. |
 
 `new-start` asks the person at this computer once, unless the computer is known to be new.
-It's new if it was never in an account, was never paired, and Agents and Projects (0.1.190
+It's new if it was never in an account, was never paired, and Fonsos and Projects (0.1.190
 or later) answers `agents.ever_here {}` with `{"ever":false}`. Any other answer, and none
 within five seconds, means that the person is asked.
 That yes also covers the next codes, when one was used up or got old: each has to start
@@ -6346,7 +6346,7 @@ fingerprint. The current choice must name neither this computer nor a verified
 paired computer here, and the same recent pairing and safety checks apply. The
 newly paired computer must announce itself as its own hub in a live hello, without
 being detached, and both choices must have the same `spki_sha256` pin. The move
-requires the ordinary admission from Agents and Projects and retains that pin.
+requires the ordinary admission from Fonsos and Projects and retains that pin.
 Connected Devices also tries this move on its own when the hello arrives and
 retries a temporary refusal while the pairing is still recent. When the computers
 agree again, the old unpaired choice and the conflict clear. With no matching pin
@@ -6413,15 +6413,16 @@ before params are parsed.
 ### Changing the main computer while no Fonso moves: `hub-move/v1`
 
 While Fonsos live on several computers, one that moves during a change of hub
-could end up on neither side. With activation enabled, `callosum.hub_move` and
-`callosum.hub_set` both ask the local Agents and Projects (`entorhinal`) to admit
+could end up on neither side. With activation enabled (since Connected Devices 0.1.25),
+`callosum.hub_move` and
+`callosum.hub_set` both ask the local Fonsos and Projects (`entorhinal`) to admit
 the change, including `after_pairing` and `clear`. Only existing no-ops and the
 first standalone bootstrap skip admission. `hub-move/v1` in Connected Devices'
 `capabilities.provides` advertises the two move operations; it doesn't say that
-Agents and Projects is available or supports target-aware admission right now.
+Fonsos and Projects is available or supports target-aware admission right now.
 
 `callosum.hub_move_read {}` returns this computer's effective choice, also if that computer can't
-be used from here, and also while Agents and Projects isn't running:
+be used from here, and also while Fonsos and Projects isn't running:
 
 ```json
 {"shown_main":"<64 hex>","fingerprint":"0123456789abcdef0123456789abcdef"}
@@ -6482,7 +6483,7 @@ authorization and parameter checks:
    can't be done, or a persistent binding remains unresolved, `clear` refuses
    with `hub_move_held`. With no unresolved state, a missing local machine ID
    is `fed_not_ready` and a failed store read is `fed_target_unavailable`.
-6. Before a question, Agents and Projects must have `hub-admit-target/v1` in
+6. Before a question, Fonsos and Projects must have `hub-admit-target/v1` in
    its running catalog entry, and the call must be pinned to that registration.
    If not, the answer is `hub_move_unavailable`. With activation enabled,
    **do not fall back to `hub_set`** or retry with the old request shape.
@@ -6498,12 +6499,12 @@ Callosum saves a fresh random 32-lowercase-hex key before calling
 is the bound account machine ID, not the pairing key fingerprint. It is the
 local ID for this computer or `clear`, and the bound peer ID for a paired
 target. For a target without a bound ID, or whose name is withheld because it
-announced a contradictory ID, the value is `null`. Only Agents and Projects
+announced a contradictory ID, the value is `null`. Only Fonsos and Projects
 decides whether the target belongs to the same fleet, from verified active
 membership. An explicit `null` is cross-fleet.
 
-If Agents and Projects provides `hub-admit-member/v1`, a `hub_move` also sends
-`"target_must_be_member": true`. Agents and Projects then refuses a target that hasn't joined the
+If Fonsos and Projects provides `hub-admit-member/v1`, a `hub_move` also sends
+`"target_must_be_member": true`. Fonsos and Projects then refuses a target that hasn't joined the
 shared list, or whose ID is `null`, with `target_not_joined` and holds nothing.
 `target_must_be_member` is absent, never `false`, for `hub_set`, while this computer is
 detached and while no main computer is chosen: there, such a target is the
@@ -6521,7 +6522,7 @@ its automatic-choice conditions, including the safety level immediately before
 the transaction.
 
 `{}` means that the choice was recorded here or that the request was a no-op.
-It does not mean that a new hub is already serving or that Agents and Projects
+It does not mean that a new hub is already serving or that Fonsos and Projects
 has acknowledged the handoff. Ordinary choices propagate later; a rejoin does
 not choose a hub for other computers.
 
@@ -6557,18 +6558,18 @@ It never repeats the change by itself.
 | `hub_detached` | `clear` can't withdraw the local role while detached |
 | `hub_leave_unavailable` | activation is disabled for a rejoin: "Update Connected Devices before using another computer's hub." |
 | `fed_hub_confirmation_required` | the automatic choice isn't covered, including `after_pairing` for another computer while detached |
-| `hub_move_unavailable` | target-aware admission is unavailable: "Update Agents and Projects before changing the main computer." Nobody was asked or admitted. In reader-only mode, an unresolved null binding can also prevent another selection |
+| `hub_move_unavailable` | target-aware admission is unavailable: "Update Fonsos and Projects before changing the main computer." Nobody was asked or admitted. In reader-only mode, an unresolved null binding can also prevent another selection |
 | `hub_choice_changed` | the choice or role revision changed; or on rejoin the target's current session or announcement is missing, unsuitable or changed. `detail.fingerprint`, if present, is the effective main computer, so it names this computer while detached |
-| `join_archived_agents_present` | Agents and Projects refused a cross-fleet admission because Fonsos are archived on this computer. The message names up to five when available and asks for them to be restored here; without names it says "Restore the archived Fonsos on this computer before joining another group." There is no `detail`. |
-| `join_agent_archived_in_fleet` | Agents and Projects refused a cross-fleet admission because Fonsos of this computer are archived in the group being joined. The message names up to five when available and asks for them to be restored there first; there is no `detail`. |
-| `target_not_joined` | `hub_move` named a computer whose Agents and Projects isn't in the shared list yet: "<name> hasn't joined your shared list yet. Run ck hub join there first." There is no `detail`. |
+| `join_archived_agents_present` | Fonsos and Projects refused a cross-fleet admission because Fonsos are archived on this computer. The message names up to five when available and asks for them to be restored here; without names it says "Restore the archived Fonsos on this computer before joining another group." There is no `detail`. |
+| `join_agent_archived_in_fleet` | Fonsos and Projects refused a cross-fleet admission because Fonsos of this computer are archived in the group being joined. The message names up to five when available and asks for them to be restored there first; there is no `detail`. |
+| `target_not_joined` | `hub_move` named a computer whose Fonsos and Projects isn't in the shared list yet: "<name> hasn't joined your shared list yet. Run ck hub join there first." There is no `detail`. |
 | `agent_move_open` | a Fonso is moving; wait until it has arrived |
 | `backfill_incomplete` | this computer hasn't received everything from the present hub yet |
-| `hub_move_held` | Agents and Projects holds another change; its refusal can carry `detail.hold_until_ms`, also for `clear`. A `clear` that can't settle an earlier key or notification, would leave a binding unresolved, or gets a persistent admission is refused locally without detail |
-| `request_key_reused` | Agents and Projects had ended this request already |
+| `hub_move_held` | Fonsos and Projects holds another change; its refusal can carry `detail.hold_until_ms`, also for `clear`. A `clear` that can't settle an earlier key or notification, would leave a binding unresolved, or gets a persistent admission is refused locally without detail |
+| `request_key_reused` | Fonsos and Projects had ended this request already |
 | `fed_not_paired` | the remote target isn't an eligible paired computer, or its pairing changed meanwhile |
 | `fed_not_ready` | Connected Devices isn't ready, this computer is the target and was removed from its account (except while detached), or `clear` has no bound local machine ID |
-| `fed_target_unavailable` | the store or Agents and Projects failed, an earlier key or notification couldn't be settled for a choice other than `clear`, or the hold wasn't confirmed, was timed when a persistent hold was required, or expired. This also covers a changed target name or machine ID |
+| `fed_target_unavailable` | the store or Fonsos and Projects failed, an earlier key or notification couldn't be settled for a choice other than `clear`, or the hold wasn't confirmed, was timed when a persistent hold was required, or expired. This also covers a changed target name or machine ID |
 
 A changed name or machine ID returns `fed_target_unavailable` without a cause.
 That includes a machine ID that became known or withheld: "The computer's
@@ -6611,7 +6612,8 @@ detached cannot accept a rejoin.
 
 #### Reader-only deployment
 
-With activation disabled, and no new recovery state, ordinary first joins,
+The public versions 0.1.15 to 0.1.24 have activation disabled: they read and finish a
+leave that a newer version began, but begin none. With activation disabled, and no new recovery state, ordinary first joins,
 moves, automatic post-pair choices and clears take the legacy path from the
 start. `hub_move` uses the old timed hold under `hub-move-callosum/v1`, without
 `target_machine_id`; `hub_set` doesn't ask for target admission. Nothing falls
@@ -6648,13 +6650,13 @@ For a new cancellation, Connected Devices does the following in order:
 1. Checks for an outstanding leave, activation and a remote choice, and settles
    any earlier move key or unacknowledged notification. It requires the operation
    `ckbus.own_hub_read` in the running bus catalog, `bus-hub-renew/v1` in the bus's
-   capabilities (only such a bus tells Agents and Projects which hub is chosen) and `hub-leave/v1` in the
-   running Agents and Projects catalog. Calls use the same pinned registration
+   capabilities (only such a bus tells Fonsos and Projects which hub is chosen) and `hub-leave/v1` in the
+   running Fonsos and Projects catalog. Calls use the same pinned registration
    that advertised the operation or capability.
 2. Reads `ckbus.own_hub_read {}` for `{own_hub:{hub_id,generation}}` or
    `{own_hub:null}`, and `hub.leave_preview {}` for
    `{"result":{"fleet_id":…, "hub_id":…, "installed_hub_id":…, "join_id":…}}`.
-   Agents and Projects may omit `fleet_id` when unknown; `null` isn't valid.
+   Fonsos and Projects may omit `fleet_id` when unknown; `null` isn't valid.
    An own hub ID is 64 lowercase hex characters; its generation is text or
    null. The bus can reply bare or in a `result` envelope. Its `ckbus.hub_status`
    must report `hub.id` equal to the selected remote computer's stored pin and
@@ -6722,17 +6724,17 @@ failures retry only on a new registration of the program or another leave call.
 | `fed_not_authorized` | The caller isn't direct |
 | `fed_bad_request` | Params aren't exactly `{}` |
 | `fed_not_ready` | Connected Devices' runtime isn't ready |
-| `hub_leave_unavailable` | New cancellations are disabled ("Update Connected Devices before cancelling this join."), or the running bus or Agents and Projects needs an update |
+| `hub_leave_unavailable` | New cancellations are disabled ("Update Connected Devices before cancelling this join."), or the running bus or Fonsos and Projects needs an update |
 | `no_join_pending` | No remote choice or no unfinished join to cancel |
-| `hub_move_held` | An earlier change of main computer couldn't be settled or Agents and Projects still holds the change |
+| `hub_move_held` | An earlier change of main computer couldn't be settled or Fonsos and Projects still holds the change |
 | `hub_record_unreadable` | The bus couldn't read an installed own hub or has none |
-| `hub_not_ready` | Before asking, the choice's pin or the bus or preview hub facts don't prove the choice; or before the intent, a required program or pinned registration isn't ready or didn't answer in time, or Agents and Projects reports that the hubs aren't ready |
+| `hub_not_ready` | Before asking, the choice's pin or the bus or preview hub facts don't prove the choice; or before the intent, a required program or pinned registration isn't ready or didn't answer in time, or Fonsos and Projects reports that the hubs aren't ready |
 | `fed_target_unavailable` | Before the intent, a required program sent a malformed reply, refused this caller or gave an unrecognized refusal |
 | `fed_store_error` | The store couldn't be read or a write definitely failed; if an intent had been saved, its abort is complete |
 | `join_report_changed` | The confirmed join, hub, choice or verified name no longer matches or can't be proved, or the prepare reply was unusable or lost; if an intent had been saved, its abort is complete |
 | `join_not_cancellable` | The join can no longer be cancelled |
 | `hub_has_other_members` | Other computers still use this computer's own hub |
-| `request_key_reused` | Agents and Projects couldn't use this cancellation request |
+| `request_key_reused` | Fonsos and Projects couldn't use this cancellation request |
 | `hub_leave_aborting` | The intent still has to be aborted or its removal isn't known saved |
 | `hub_leave_pending` | The result of saving the intent or detachment isn't known, or the committed detachment isn't known finalized |
 
@@ -7295,7 +7297,7 @@ wrapper.
   book omits `hold`; the vault answers that separate call without waiting for an
   authoritative book. While outside the account, `fleet_id` is `null` and neither
   `membership` nor `hold` is present, once durable state can be read.
-  Every reader gets `hold`, including Approvals and Agents and Projects. A guard
+  Every reader gets `hold`, including Approvals and Fonsos and Projects. A guard
   that supports `record-hold/v1` pauses shared allows on observation; verification
   keys remain available to check signed answers, and local permissions and denies
   still count. Connected Devices sends no `fleet.records_caught_up` for a held fleet,
@@ -7870,7 +7872,7 @@ A device can have a second key, which signs without asking the person
 A module that tells the two apart lists `fleet-guard-tap/v1` in the
 `capabilities.provides` of its manifest. Its key book then has a third array,
 `tap_devices`, with rows of the same form as `devices`. Approvals gets it by the
-same rule, Agents and Projects never. Every other reader gets the book without this member and can't mistake
+same rule, Fonsos and Projects never. Every other reader gets the book without this member and can't mistake
 a tap for a check, but a record that a second key signed has an unknown signer
 there.
 

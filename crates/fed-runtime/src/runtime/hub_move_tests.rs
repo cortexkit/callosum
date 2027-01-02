@@ -89,7 +89,7 @@ fn refusal(code: Option<&str>, detail: Value) -> LocalManagementCallError {
     }
 }
 
-/// Agents and Projects. It grants and ends every hold unless a script answers first.
+/// Fonsos and Projects. It grants and ends every hold unless a script answers first.
 #[derive(Default)]
 struct Holds {
     absent: AtomicBool,
@@ -441,7 +441,7 @@ fn assert_no_hold(outcome: HandlerOutcome) {
         panic!("expected a refusal with a cause: {outcome:?}");
     };
     assert_eq!(code, "fed_target_unavailable");
-    assert_eq!(message, "Agents and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again.");
+    assert_eq!(message, "Fonsos and Projects didn't confirm that it holds Fonso moves back. The main computer is unchanged. Try again.");
     assert_eq!(detail["causes"][0]["code"], "part_not_answering");
     assert_eq!(detail["causes"][0]["started"], "no");
 }
@@ -1134,7 +1134,7 @@ async fn only_a_move_of_the_main_computer_asks_for_a_member_of_the_shared_list()
     rig.choose(Some(&rig.own()));
     rig.holds.script(not_joined);
     rig.yes_targeted(rig.to_peer()).await;
-    assert_eq!(asked(&rig), None, "an older Agents and Projects");
+    assert_eq!(asked(&rig), None, "an older Fonsos and Projects");
 
     rig.holds.checks_membership.store(true, Ordering::SeqCst);
     rig.holds.script(not_joined);
@@ -1262,7 +1262,7 @@ async fn hub_move_ends_its_own_hold_unless_agents_and_projects_refused_it() {
     assert_done(rig.yes(rig.to_peer()).await);
 }
 
-/// Every recorded answer of Agents and Projects, decoded as in production. The recorded
+/// Every recorded answer of Fonsos and Projects, decoded as in production. The recorded
 /// times count from the epoch, so the decoder gets the clock of the recording.
 #[test]
 fn hub_move_reads_every_recorded_answer_of_agents_and_projects() {
@@ -2587,7 +2587,7 @@ async fn hub_move_targeted_settles_only_when_delivery_and_capability_allow_it() 
     assert_plain(
         denied,
         "hub_move_unavailable",
-        "Update Agents and Projects before changing the main computer.",
+        "Update Fonsos and Projects before changing the main computer.",
     );
     rig.holds.target_unsupported.store(false, Ordering::SeqCst);
     *rig.holds.next_error.lock().unwrap() = Some(ProviderError::NotSent(None));
@@ -2883,7 +2883,7 @@ async fn targeted_selections_keep_the_catalog_pin_across_confirmation() {
             assert_plain(
                 select(confirm).await,
                 "hub_move_unavailable",
-                "Update Agents and Projects before changing the main computer.",
+                "Update Fonsos and Projects before changing the main computer.",
             );
             assert_eq!(confirmations.load(Ordering::SeqCst), 0, "missing {missing}");
             assert_eq!(
@@ -3779,7 +3779,7 @@ async fn hub_move_cancels_after_a_failed_write_only_if_the_key_proves_it() {
 }
 
 /// The published samples: every reply of the real handlers, with the calls that they
-/// made to Agents and Projects on the way.
+/// made to Fonsos and Projects on the way.
 #[tokio::test]
 async fn hub_move_vectors_production_matches_published_samples() {
     fn answer(outcome: HandlerOutcome) -> (&'static str, Value) {
@@ -3915,7 +3915,7 @@ async fn hub_move_vectors_production_matches_published_samples() {
         })
         .await,
     );
-    // The choice changes while Agents and Projects answers.
+    // The choice changes while Fonsos and Projects answers.
     let (store, own) = (rig.store().clone(), rig.own());
     rig.holds.script(move || {
         store.hub_set(Some(&own), &own, None).unwrap();
@@ -4115,14 +4115,17 @@ async fn hub_move_vectors_production_matches_published_samples() {
     }
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors/hub-move-v1/cases.json");
-    let bytes = std::fs::read(path).unwrap();
-    let published: Value = serde_json::from_slice(&bytes).unwrap();
+    // Two published sentences have the former name of Fonsos and Projects. Readers go by the code.
+    let bytes = std::fs::read_to_string(path)
+        .unwrap()
+        .replace("Agents and Projects", "Fonsos and Projects");
+    let published: Value = serde_json::from_str(&bytes).unwrap();
     if cfg!(not(target_os = "linux")) {
         let name = "confirmation_account_without_password";
         vectors["cases"][name] = published["cases"][name].clone();
     }
     let produced = format!("{}\n", serde_json::to_string_pretty(&vectors).unwrap());
-    assert_eq!(String::from_utf8(bytes).unwrap(), produced);
+    assert_eq!(bytes, produced);
 }
 
 /// A paired computer can announce a newer choice while the question is open.

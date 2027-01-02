@@ -8,7 +8,7 @@ describes the hello.
 Each named local case has the operation, request `params`, and the handler's
 `reply` or `error` body. The caller is Direct for a leave unless stated, and
 `reserved:ckbus` for a hub read. `prompt` is the English question, when asked.
-`provider_calls` shows requests to the scripted bus and Agents and Projects.
+`provider_calls` shows requests to the scripted bus and Fonsos and Projects.
 Real leave keys are random; the samples replace them with
 `0123456789abcdef0123456789abcdef`. Names and identities are synthetic.
 Activation is on except where `activation` is explicitly `false`.

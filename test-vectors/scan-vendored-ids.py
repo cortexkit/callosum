@@ -1549,17 +1549,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-runtime/src/hub_tests.rs",
     },
     "test-vectors/hub-leave-v1/README.md": {
-        "sha256": "011ad046f57532c8a203ed643806f314abd1000cfa59d43f068357a1d943b58d",
+        "sha256": "09b5f1480557ba0e352c34ffdd8c410c36e34987570a96116d097ed5ae81a3a5",
         "source_repo": "callosum (hub-leave-v1 vectors)",
         "source_path": "test-vectors/hub-leave-v1/README.md",
     },
     "test-vectors/hub-leave-v1/SHA256SUMS": {
-        "sha256": "f32ad14e46e7a6663a5ad32c4e8f9ab7f4f964a09687dff7a3a0d485eb9b0428",
+        "sha256": "dd8d09fb6a14e4f04d93c767663bd9965c03c062e21d85b2d43da6dce896808f",
         "source_repo": "callosum (hub-leave-v1 vectors)",
         "source_path": "test-vectors/hub-leave-v1/SHA256SUMS",
     },
     "test-vectors/hub-leave-v1/cases.json": {
-        "sha256": "75250e59d98491587c600e9ad2520c20fceaa51210879ed25329796e00c925d0",
+        "sha256": "eaef82ab02b7f8649439a518cefff4cff99cf3ee14caa0767a0e62fb1262d924",
         "source_repo": "callosum (production-generated hub-leave-v1 vectors)",
         "source_path": "crates/fed-runtime/src/runtime/hub_leave_vectors_tests.rs:hub_leave_vectors_production_matches_published_samples",
     },
@@ -1614,12 +1614,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/hub-set-v5/README.md",
     },
     "test-vectors/hub-set-v5/SHA256SUMS": {
-        "sha256": "64df4d4e37bc8cb144235dcde5748ebea17f0a89fe5d305b8f551e1a59f6843e",
+        "sha256": "ae8ad6774d9832784d708670553c68b077260a645e0c06f4a3307e52b03e8ad7",
         "source_repo": "callosum (hub-set-v5 vectors)",
         "source_path": "test-vectors/hub-set-v5/SHA256SUMS",
     },
     "test-vectors/hub-set-v5/cases.json": {
-        "sha256": "a3c235eda4d53789d25ef283ecf8aa3cf6ef59ae673995a81a1baaab066b983d",
+        "sha256": "eb4f573ff128d2e8e9f2d68d3e10728555d20214c5ccd70d602cccb671a061ec",
         "source_repo": "callosum (production-generated hub-set-v5 vectors)",
         "source_path": "crates/fed-runtime/src/runtime/hub_selection_vectors_tests.rs:hub_selection_vectors_active_and_detached_match_published_samples",
     },
@@ -1664,12 +1664,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/hub-move-v2/README.md",
     },
     "test-vectors/hub-move-v2/SHA256SUMS": {
-        "sha256": "78fe00e1ff7b4ee2e790a5b4d162321e518473a6c32e1002cec7c27a278daf09",
+        "sha256": "7aa81d9aaf736e1cde8fc3a298dae1c9c5f9cbabdd39f2e5f3e32d5ba7fc1c91",
         "source_repo": "callosum (hub-move-v2 vectors)",
         "source_path": "test-vectors/hub-move-v2/SHA256SUMS",
     },
     "test-vectors/hub-move-v2/cases.json": {
-        "sha256": "9cc53eeecae7a452ebfed34ed5a12cf0a3a3836a28dff8aeba68780a73b92fd0",
+        "sha256": "8496845158e2c518ba5c383271f98b55ef4769ca6989814849b154c1b74aa250",
         "source_repo": "callosum (production-generated hub-move-v2 vectors)",
         "source_path": "crates/fed-runtime/src/runtime/hub_selection_vectors_tests.rs:hub_selection_vectors_active_and_detached_match_published_samples",
     },

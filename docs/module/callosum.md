@@ -620,8 +620,10 @@ changing or clearing the hub asks for your approval. When you pair two computers
 that each run a hub, one that has nothing of its own yet joins the other by
 itself: no Fonso, no project and no workspace. If both have something, you
 choose. Pick the hub to keep and run `ck hub join <name or fingerprint>` on the
-computer that must switch. It shows what comes along before you confirm. To move
-a hub's data to another computer, use `ck hub move`.
+computer that must switch. It shows what comes along before you confirm. If you
+don't want it after all, `ck hub join --cancel` takes you back to this computer's own
+hub, as long as you haven't confirmed the join. To move a hub's data to another computer,
+use `ck hub move`.
 
 ### Approve a new device joining your account
 
