@@ -1,7 +1,9 @@
 //! Local remote-tool targets for prefrontal, backed by registered re-exports.
 
 use crate::{
-    runtime::RendezvousRuntime, REMOTE_PROVIDERS_READ_OPERATION, REMOTE_PROVIDERS_WATCH_OPERATION,
+    runtime::RendezvousRuntime,
+    watch_snapshot::{masked_key, Reply, Snapshot},
+    REMOTE_PROVIDERS_READ_OPERATION, REMOTE_PROVIDERS_WATCH_OPERATION,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -29,39 +31,60 @@ pub(crate) struct Computer {
 #[derive(Default)]
 pub(crate) struct Revision {
     version: u64,
-    last: Option<Value>,
+    last: Option<Inventory>,
+}
+
+struct Inventory {
+    change: Reply,
+    reachable: Vec<bool>,
+    snapshot: Snapshot,
 }
 
 impl Revision {
-    pub(crate) fn snapshot(&mut self, mut computers: Vec<Computer>) -> Value {
+    #[cfg(test)]
+    pub(crate) fn snapshot(&mut self, computers: Vec<Computer>) -> Value {
+        self.snapshot_reply(computers).body.value()
+    }
+
+    pub(crate) fn snapshot_reply(&mut self, mut computers: Vec<Computer>) -> Snapshot {
         computers.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
         for computer in &mut computers {
             computer.modules.sort();
             computer.modules.dedup();
         }
         let mut snapshot = json!({"computers": computers});
-        let key = change_key(&snapshot);
-        if self.last.as_ref() != Some(&key) {
+        let change = change_key(&snapshot);
+        let same_revision = self.last.as_ref().filter(|last| last.change == change);
+        let reachable = || computers.iter().map(|row| row.reachable);
+        if let Some(last) = same_revision {
+            if reachable().eq(last.reachable.iter().copied()) {
+                return last.snapshot.clone();
+            }
+        } else {
             self.version = self
                 .version
                 .checked_add(1)
                 .expect("inventory revision exhausted");
-            self.last = Some(key);
         }
         snapshot["version"] = json!(self.version.to_string());
+        // The inventory revision already compares every field that can wake a watch.
+        let key = same_revision.map_or_else(
+            || Reply::new(&self.version),
+            |last| last.snapshot.key.clone(),
+        );
+        let snapshot = Snapshot::new(Reply::new(&snapshot), key);
+        self.last = Some(Inventory {
+            change,
+            reachable: reachable().collect(),
+            snapshot: snapshot.clone(),
+        });
         snapshot
     }
 }
 
-pub(crate) fn change_key(snapshot: &Value) -> Value {
-    let mut key = snapshot.clone();
-    if let Some(computers) = key["computers"].as_array_mut() {
-        for computer in computers.iter_mut().filter_map(Value::as_object_mut) {
-            // Raw session churn is not an inventory change. Keep the grace-qualified away state.
-            computer.remove("reachable");
-        }
-    }
-    key
+pub(crate) fn change_key(snapshot: &Value) -> Reply {
+    // A tunnel flap is not an inventory change. Keep the away state once the grace period ends.
+    masked_key(snapshot, "computers", &["reachable"])
 }
 
 fn check_request(
@@ -133,7 +156,7 @@ pub async fn handle_value(
         return refusal;
     }
     match read_reply(runtime).await {
-        Ok(reply) => HandlerOutcome::Response(serde_json::to_vec(&reply).expect("inventory JSON")),
+        Ok(reply) => HandlerOutcome::Response(reply.body.to_vec()),
         Err(refusal) => refusal,
     }
 }
@@ -145,14 +168,14 @@ fn not_looked_yet() -> HandlerOutcome {
     )
 }
 
-async fn read_reply(runtime: Option<&Arc<RendezvousRuntime>>) -> Result<Value, HandlerOutcome> {
+async fn read_reply(runtime: Option<&Arc<RendezvousRuntime>>) -> Result<Snapshot, HandlerOutcome> {
     let Some(runtime) = runtime.cloned() else {
         return Err(error("fed_not_ready", "peer runtimes are not ready yet"));
     };
     match crate::blocking::run_blocking("remote providers read", move || {
         runtime
             .remote_providers_ready()
-            .then(|| runtime.remote_providers_read())
+            .then(|| runtime.remote_providers_snapshot())
             .transpose()
     })
     .await
@@ -216,7 +239,7 @@ where
         signals,
         interval,
         backstop,
-        change_key,
+        std::convert::identity,
     )
     .await
 }

@@ -11,6 +11,7 @@ use fed_core::catalog::{validate_class_a_counts, RemoteModule};
 pub(crate) use fed_core::catalog::{
     CLASS_A_MODULES_PER_PEER, CLASS_A_OPERATIONS_PER_MODULE, CLASS_A_TOOLS_PER_MODULE,
 };
+use std::sync::Arc;
 use subc_protocol::manifest::{
     CapabilityDeclarations, Concurrency, ManagementOperation, ModuleManifest, ProviderRole, Tool,
 };
@@ -69,7 +70,7 @@ struct CachedManifestSize {
     /// the incoming module to equal it field for field, so every input
     /// `reexport_manifest` reads is part of the key; a hash of selected
     /// fields could miss one, or collide.
-    module: RemoteModule,
+    module: Arc<RemoteModule>,
     /// The manifest's compact JSON length.
     bytes: usize,
 }
@@ -89,13 +90,13 @@ impl std::io::Write for ByteCount {
     }
 }
 
-/// Build every module's re-export manifest, and measure the byte length of
-/// the compact JSON array holding them all, which the per-peer manifest byte
-/// cap is checked against.
+/// Measure the compact JSON array of manifests for the per-peer cap. Return
+/// only the manifests built to measure a miss; the caller builds other
+/// manifests only if a module needs a new registration.
 pub(crate) fn preflight_manifests<'a>(
     cache: &mut ManifestCache,
     fingerprint: &str,
-    modules: impl Iterator<Item = &'a RemoteModule>,
+    modules: impl Iterator<Item = &'a Arc<RemoteModule>>,
 ) -> Result<(usize, std::collections::HashMap<String, ModuleManifest>), serde_json::Error> {
     // Manifests embed the peer fingerprint, so sizes measured for another
     // fingerprint do not apply.
@@ -108,24 +109,29 @@ pub(crate) fn preflight_manifests<'a>(
     let mut manifest_count: usize = 0;
     let mut manifest_bytes: usize = 0;
     for module in modules {
-        let manifest = reexport_manifest(fingerprint, module);
-        let entry = match previous.remove(&module.module_id) {
-            Some(entry) if entry.module == *module => entry,
+        let bytes = match previous.remove(&module.module_id) {
+            Some(entry) if Arc::ptr_eq(&entry.module, module) || entry.module == *module => {
+                entry.bytes
+            }
             _ => {
                 #[cfg(test)]
                 MANIFEST_SIZINGS.with(|count| count.set(count.get() + 1));
                 let mut count = ByteCount(0);
+                let manifest = reexport_manifest(fingerprint, module);
                 serde_json::to_writer(&mut count, &manifest)?;
-                CachedManifestSize {
-                    module: module.clone(),
-                    bytes: count.0,
-                }
+                manifests.insert(module.module_id.clone(), manifest);
+                count.0
             }
         };
         manifest_count += 1;
-        manifest_bytes += entry.bytes;
-        manifests.insert(module.module_id.clone(), manifest);
-        cache.entries.insert(module.module_id.clone(), entry);
+        manifest_bytes += bytes;
+        cache.entries.insert(
+            module.module_id.clone(),
+            CachedManifestSize {
+                module: Arc::clone(module),
+                bytes,
+            },
+        );
     }
     // Compact JSON array syntax: the two brackets plus one comma between
     // each pair of manifests.
@@ -260,16 +266,7 @@ fn tool_provider_role(fp: &str, module: &RemoteModule) -> Option<ProviderRole> {
     };
 
     Some(ProviderRole::ToolProvider {
-        tools: module
-            .tools
-            .iter()
-            .map(|t| Tool {
-                name: t.name.clone(),
-                description: t.description.clone(),
-                execution_mode: to_subc_execution_mode(t.execution_mode),
-                schema: t.schema.to_value(),
-            })
-            .collect(),
+        tools: module.tools.iter().map(sdk_tool).collect(),
         identity_scope: vec![],
         concurrency: to_subc_concurrency(concurrency),
         emits_push: false,
@@ -277,26 +274,21 @@ fn tool_provider_role(fp: &str, module: &RemoteModule) -> Option<ProviderRole> {
     })
 }
 
+pub(crate) fn sdk_tool(tool: &fed_core::catalog::RemoteTool) -> Tool {
+    Tool {
+        name: tool.name.clone(),
+        description: tool.description.clone(),
+        execution_mode: to_subc_execution_mode(tool.execution_mode),
+        schema: tool.schema.to_value(),
+    }
+}
+
 fn management_provider_role(
     module: &RemoteModule,
     management: &fed_core::catalog::ManagementSurface,
 ) -> ProviderRole {
     ProviderRole::ManagementSurface {
-        operations: management
-            .operations
-            .iter()
-            .map(|operation| ManagementOperation {
-                name: operation.name.clone(),
-                description: Some(
-                    match operation.kind {
-                        WireOpKind::Query => "Forwards this query to the remote module and returns its response without changing local federation state.",
-                        WireOpKind::Mutate => "Forwards this mutation to the remote module, where it may change the peer module's state.",
-                    }
-                    .to_string(),
-                ),
-                kind: to_subc_operation_kind(operation.kind),
-            })
-            .collect(),
+        operations: management.operations.iter().map(sdk_operation).collect(),
         config_schema: management.config_schema.to_value(),
         observability: vec![],
         identity_scope: vec![],
@@ -320,6 +312,20 @@ fn management_provider_role(
             },
             to_subc_concurrency,
         ),
+    }
+}
+
+pub(crate) fn sdk_operation(operation: &fed_core::catalog::ManagementOp) -> ManagementOperation {
+    ManagementOperation {
+        name: operation.name.clone(),
+        description: Some(
+            match operation.kind {
+                WireOpKind::Query => "Forwards this query to the remote module and returns its response without changing local federation state.",
+                WireOpKind::Mutate => "Forwards this mutation to the remote module, where it may change the peer module's state.",
+            }
+            .to_string(),
+        ),
+        kind: to_subc_operation_kind(operation.kind),
     }
 }
 

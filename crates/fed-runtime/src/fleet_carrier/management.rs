@@ -919,7 +919,7 @@ async fn watch(
         .subscribe_shared_permissions();
     let ended = crate::devices_watch::until_ended(carrier.runtime.as_ref(), ctx);
     tokio::pin!(ended);
-    let mut last: Option<(Value, u64)> = None;
+    let mut last: Option<(crate::watch_snapshot::Reply, u64)> = None;
     loop {
         // Seen before the read, so that a change during it wakes the loop again.
         guards.borrow_and_update();
@@ -941,16 +941,17 @@ async fn watch(
         };
         let value =
             tokio::select! { biased; () = &mut ended => return Ok(()), result = read => result? };
+        let reply = crate::watch_snapshot::Reply::new(&value.0);
         match &watched {
             Watched::KeyBook(reader, route) => {
                 // A new answer of the vault makes the same book worth sending
                 // again, because a guard acknowledges a hold for one answer.
                 // Without a group there is nothing to acknowledge.
                 let is_known = last.as_ref().is_some_and(|(book, generation)| {
-                    *book == value.0 && (*generation == value.1 || !book["fleet_id"].is_string())
+                    *book == reply && (*generation == value.1 || !value.0["fleet_id"].is_string())
                 });
                 if !is_known {
-                    let bytes = body(&value.0);
+                    let bytes = reply.to_vec();
                     let ctx = ctx.clone();
                     let send = carrier.hand_off_book(reader, route.as_ref(), &value, async move {
                         ctx.emit(bytes).await.is_ok()
@@ -967,7 +968,7 @@ async fn watch(
                             last = None;
                             continue;
                         }
-                        BookSend::Sent => last = Some(value),
+                        BookSend::Sent => last = Some((reply, value.1)),
                     }
                 } else if let (Reader::Guard(guard), Some(_)) = (reader, route) {
                     let live = carrier.guards.borrow();
@@ -980,12 +981,13 @@ async fn watch(
             }
             Watched::Status(reader, _) => {
                 reader.check_live(&carrier.guards.borrow())?;
-                if last.as_ref() != Some(&value) {
-                    tokio::select! { biased; () = &mut ended => return Ok(()), sent = ctx.emit(body(&value.0)) => if sent.is_err() { return Ok(()); } }
-                    last = Some(value);
+                if last.as_ref().is_none_or(|(body, _)| *body != reply) {
+                    tokio::select! { biased; () = &mut ended => return Ok(()), sent = ctx.emit(reply.to_vec()) => if sent.is_err() { return Ok(()); } }
+                    last = Some((reply, 0));
                 }
             }
         }
+        drop(value);
         tokio::select! {
             biased;
             () = &mut ended => return Ok(()),

@@ -1,6 +1,6 @@
 //! Direct-only review and consent for cloud device approvals. Secrets stay in callosum.
 
-use crate::trust_confirmation::Question;
+use crate::{trust_confirmation::Question, watch_snapshot::Reply};
 use cortexkit_causes::Value as Word;
 use fed_core::{identity::DeviceKeypair, pairing::display_safe, rdv::approval_wire::*};
 use serde::Deserialize;
@@ -180,7 +180,7 @@ pub(crate) struct UnreadableRow {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ApprovalSnapshot {
     pub(crate) account: Option<String>,
-    pub(crate) body: Value,
+    pub(crate) body: Reply,
 }
 
 pub(crate) struct RequestFailure {
@@ -279,12 +279,22 @@ async fn read_with<B: Backend>(
 }
 
 pub(crate) async fn snapshot<B: Backend>(backend: &B) -> Result<Value, HandlerOutcome> {
-    Ok(tagged_snapshot(backend).await?.body)
+    Ok(build_snapshot(backend).await?.1)
 }
 
 pub(crate) async fn tagged_snapshot<B: Backend>(
     backend: &B,
 ) -> Result<ApprovalSnapshot, HandlerOutcome> {
+    let (account, body) = build_snapshot(backend).await?;
+    Ok(ApprovalSnapshot {
+        account,
+        body: Reply::new(&body),
+    })
+}
+
+async fn build_snapshot<B: Backend>(
+    backend: &B,
+) -> Result<(Option<String>, Value), HandlerOutcome> {
     let PendingList {
         account,
         rows,
@@ -296,7 +306,7 @@ pub(crate) async fn tagged_snapshot<B: Backend>(
     if unreadable > 0 {
         body["unreadable"] = json!(unreadable);
     }
-    Ok(ApprovalSnapshot { account, body })
+    Ok((account, body))
 }
 
 pub async fn answer<F, Fut>(

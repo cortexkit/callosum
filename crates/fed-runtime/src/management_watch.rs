@@ -4,6 +4,7 @@ use crate::{
     computer_pairing,
     device_approvals::{self, ApprovalSnapshot},
     runtime::RendezvousRuntime,
+    watch_snapshot::{masked_key, Reply, Snapshot},
 };
 pub(crate) use fed_store::management_watch::{ExternalRevision, Signals};
 use serde_json::{json, Value};
@@ -120,7 +121,6 @@ where
             snapshots(
                 subscription.snapshots.clone(),
                 |snapshot| subscription.visible(snapshot),
-                PartialEq::ne,
                 emit,
                 ended,
             )
@@ -137,29 +137,19 @@ fn error(code: &str, message: &str) -> HandlerOutcome {
     }
 }
 
-/// Whether two candidate lists differ in more than when a device was last
-/// seen. That time moves on by itself and is worth no notice of its own; the
-/// next notice carries the new one.
-fn candidates_differ(a: &Value, b: &Value) -> bool {
-    let without_last_seen = |list: &Value| {
-        let mut list = list.clone();
-        for device in list["devices"].as_array_mut().into_iter().flatten() {
-            if let Some(device) = device.as_object_mut() {
-                device.remove("last_seen_ms");
-            }
-        }
-        list
-    };
-    without_last_seen(a) != without_last_seen(b)
+/// A candidate's last-seen time moves on by itself. A notice sent for another
+/// reason still carries the latest time.
+fn candidate_snapshot(body: Vec<u8>) -> Snapshot {
+    let body = Reply::from_bytes(body);
+    let key = masked_key(&body.value(), "devices", &["last_seen_ms"]);
+    Snapshot::new(body, key)
 }
 
 /// Send only changed full snapshots, folding updates inside the notice
-/// interval. `differ` says whether a snapshot is a change from the last one
-/// sent.
+/// interval. Each watcher remembers the key of the last snapshot it sent.
 async fn snapshots<T, E, EF>(
     mut updates: watch::Receiver<Option<T>>,
-    visible: impl Fn(Option<T>) -> Option<Value>,
-    differ: impl Fn(&Value, &Value) -> bool,
+    visible: impl Fn(Option<T>) -> Option<Snapshot>,
     mut emit: E,
     ended: impl Future<Output = ()>,
 ) -> HandlerOutcome
@@ -169,30 +159,25 @@ where
     EF: Future<Output = bool>,
 {
     tokio::pin!(ended);
-    let changed = |current: &Option<Value>, last: &Option<Value>| match (current, last) {
-        (Some(current), Some(last)) => differ(current, last),
-        (current, last) => current.is_some() != last.is_some(),
-    };
     let mut last = None;
     let mut next = Instant::now();
     loop {
         let snapshot = updates.borrow_and_update().clone();
         let snapshot = visible(snapshot);
-        if snapshot.is_some() && changed(&snapshot, &last) {
+        if snapshot.is_some_and(|snapshot| last.as_ref() != Some(&snapshot.key)) {
             tokio::select! { biased; () = &mut ended => return HandlerOutcome::Streamed, () = tokio::time::sleep_until(next) => {} }
             // Read after the wait so several changes become one current snapshot.
             let current = updates.borrow_and_update().clone();
             let current = visible(current);
-            if changed(&current, &last) {
-                if let Some(ref snapshot) = current {
-                    let body =
-                        serde_json::to_vec(snapshot).expect("management snapshot serializes");
+            if let Some(snapshot) = current {
+                if last.as_ref() != Some(&snapshot.key) {
+                    let body = snapshot.body.to_vec();
                     let delivered = tokio::select! { biased; () = &mut ended => return HandlerOutcome::Streamed, result = emit(body) => result };
                     if !delivered {
                         return HandlerOutcome::Streamed;
                     }
                     next = Instant::now() + crate::devices_watch::NOTICE_INTERVAL;
-                    last = current;
+                    last = Some(snapshot.key);
                 }
             }
         }
@@ -222,19 +207,19 @@ where
     });
     tokio::select! {
         outcome = refresh => outcome,
-        outcome = snapshots(snapshots_rx, std::convert::identity, candidates_differ, emit, ended) => outcome,
+        outcome = snapshots(snapshots_rx, std::convert::identity, emit, ended) => outcome,
     }
 }
 
-async fn candidate_updates<Snapshot>(
+async fn candidate_updates<Read>(
     mut changes: watch::Receiver<u64>,
     mut online: watch::Receiver<crate::account_online::Reports>,
     mut external: watch::Receiver<u64>,
-    snapshots: &watch::Sender<Option<Value>>,
-    read_snapshot: impl Fn() -> Snapshot,
+    snapshots: &watch::Sender<Option<Snapshot>>,
+    read_snapshot: impl Fn() -> Read,
 ) -> HandlerOutcome
 where
-    Snapshot: Future<Output = HandlerOutcome>,
+    Read: Future<Output = HandlerOutcome>,
 {
     let mut last_read: Option<Instant> = None;
     loop {
@@ -250,8 +235,7 @@ where
         last_read = Some(Instant::now());
         match snapshot {
             HandlerOutcome::Response(body) => {
-                snapshots
-                    .send_replace(Some(serde_json::from_slice(&body).expect("candidate JSON")));
+                snapshots.send_replace(Some(candidate_snapshot(body)));
             }
             refusal => return refusal,
         }
@@ -286,7 +270,7 @@ struct Subscription {
     accounts: watch::Receiver<Option<String>>,
 }
 impl Subscription {
-    fn visible(&self, snapshot: Option<ApprovalSnapshot>) -> Option<Value> {
+    fn visible(&self, snapshot: Option<ApprovalSnapshot>) -> Option<Snapshot> {
         visible_approval_snapshot(snapshot, &self.accounts)
     }
 }
@@ -294,10 +278,10 @@ impl Subscription {
 fn visible_approval_snapshot(
     snapshot: Option<ApprovalSnapshot>,
     accounts: &watch::Receiver<Option<String>>,
-) -> Option<Value> {
+) -> Option<Snapshot> {
     snapshot
         .filter(|snapshot| snapshot.account == *accounts.borrow())
-        .map(|snapshot| snapshot.body)
+        .map(|snapshot| Snapshot::exact(snapshot.body))
 }
 
 fn discard_previous_account(

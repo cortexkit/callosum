@@ -92,7 +92,6 @@ fn watch_snapshots(
         snapshots(
             updates,
             |snapshot| visible_approval_snapshot(snapshot, &accounts),
-            PartialEq::ne,
             move |body| {
                 let delivered = tx.send(serde_json::from_slice(&body).unwrap()).is_ok();
                 async move { delivered }
@@ -132,7 +131,7 @@ async fn approvals_share_refreshes_keep_cache_and_stop_when_idle() {
         "five subscribers share the first read"
     );
     let first = subscriptions[0].snapshots.borrow().clone().unwrap();
-    assert!(first.body["approvals"][0].get("code").is_none());
+    assert!(first.body.value()["approvals"][0].get("code").is_none());
     assert_eq!(cloud.renewals.load(Ordering::SeqCst), 0);
     signals.approvals_changed();
     settle().await;
@@ -274,7 +273,7 @@ async fn approvals_watch_does_not_publish_a_fetch_for_the_previous_account() {
                         finish_old_request.acquire().await.unwrap().forget();
                     }
                     Ok(ApprovalSnapshot {
-                        body: json!({"approvals":[{"device_name":account}]}),
+                        body: Reply::new(&json!({"approvals":[{"device_name":account}]})),
                         account,
                     })
                 }
@@ -340,8 +339,8 @@ async fn approvals_failure_retains_snapshot_and_retries_soon_only_after_a_signal
             .snapshots
             .borrow()
             .as_ref()
-            .map(|snapshot| &snapshot.body),
-        Some(&first)
+            .map(|snapshot| snapshot.body.value()),
+        Some(first)
     );
     let reads = cloud.reads.load(Ordering::SeqCst);
     let joined = subscribe(&hub, &cloud, &signals, &shutdown);
@@ -436,8 +435,7 @@ async fn snapshots_are_throttled_coalesced_and_never_repeated() {
     let task = tokio::spawn(async move {
         snapshots(
             rx,
-            std::convert::identity,
-            PartialEq::ne,
+            |snapshot| snapshot.map(|value| Snapshot::exact(Reply::new(&value))),
             move |body| {
                 out.send((
                     Instant::now(),
@@ -899,7 +897,7 @@ async fn approvals_subscribers_join_one_in_flight_read_even_after_reconnect() {
                     gate.acquire().await.unwrap().forget();
                     Ok(ApprovalSnapshot {
                         account: None,
-                        body: json!({"approvals":[]}),
+                        body: Reply::new(&json!({"approvals":[]})),
                     })
                 }
             },
@@ -928,8 +926,8 @@ async fn approvals_subscribers_join_one_in_flight_read_even_after_reconnect() {
             .snapshots
             .borrow()
             .as_ref()
-            .map(|snapshot| &snapshot.body),
-        Some(&json!({"approvals":[]}))
+            .map(|snapshot| snapshot.body.value()),
+        Some(json!({"approvals":[]}))
     );
     assert_eq!(reads.load(Ordering::SeqCst), 1);
     drop(reconnected);

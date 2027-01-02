@@ -230,7 +230,7 @@ where
         signals,
         crate::devices_watch::NOTICE_INTERVAL,
         backstop,
-        Value::clone,
+        crate::watch_snapshot::Snapshot::from_value,
     );
     let Some(runtime) = &runtime else {
         return stream.await;

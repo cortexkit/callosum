@@ -75,6 +75,7 @@ fn preflight(
     usize,
 ) {
     let before = manifest_sizings_for_test();
+    let modules: Vec<_> = modules.iter().cloned().map(Arc::new).collect();
     let (bytes, manifests) = preflight_manifests(cache, FINGERPRINT, modules.iter()).unwrap();
     (bytes, manifests, manifest_sizings_for_test() - before)
 }
@@ -108,6 +109,7 @@ fn an_unchanged_catalog_serializes_no_manifest_again() {
     let mut cache = ManifestCache::default();
     let (first_bytes, first_manifests, first_sizings) = preflight(&mut cache, &modules);
     assert_eq!(first_sizings, modules.len());
+    assert_eq!(first_manifests.len(), modules.len());
 
     let (bytes, manifests, sizings) = preflight(&mut cache, &modules);
     assert_eq!(
@@ -115,9 +117,9 @@ fn an_unchanged_catalog_serializes_no_manifest_again() {
         "unchanged modules must reuse their measured size"
     );
     assert_eq!(bytes, first_bytes);
-    assert_eq!(
-        manifests, first_manifests,
-        "every module still gets its manifest"
+    assert!(
+        manifests.is_empty(),
+        "unchanged modules need no manifest until there is a new registration"
     );
 }
 
@@ -200,10 +202,11 @@ fn the_cache_holds_only_the_latest_catalog() {
 
 #[test]
 fn another_fingerprint_does_not_reuse_measured_sizes() {
-    let modules = vec![module("files", 2)];
+    let modules = [module("files", 2)];
     let mut cache = ManifestCache::default();
     preflight(&mut cache, &modules);
     let before = manifest_sizings_for_test();
+    let modules = modules.map(Arc::new);
     let (bytes, _) = preflight_manifests(&mut cache, "longer-fingerprint", modules.iter()).unwrap();
     assert_eq!(manifest_sizings_for_test() - before, 1);
     let manifest = reexport_manifest("longer-fingerprint", &modules[0]);

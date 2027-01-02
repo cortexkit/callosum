@@ -314,7 +314,16 @@ where
             Ok(body(row))
         }
     };
-    run_on_signals(read, emit, ended, signals, interval, backstop, Value::clone).await
+    run_on_signals(
+        read,
+        emit,
+        ended,
+        signals,
+        interval,
+        backstop,
+        crate::watch_snapshot::Snapshot::from_value,
+    )
+    .await
 }
 
 #[derive(Deserialize)]

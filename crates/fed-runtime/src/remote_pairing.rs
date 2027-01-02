@@ -511,35 +511,39 @@ where
             let mut updates = hub.confirmer.subscribe();
             // With an attempt id the watch follows only that attempt, and once
             // a newer attempt replaced it, reports its retained terminal state.
-            let mut last: Option<Value> = None;
+            let mut last = None;
             loop {
                 let current = updates.borrow_and_update().clone();
                 let state = match params.attempt_id.as_deref() {
-                    None if current.is_null() => json!({"state": "idle"}),
                     None => current,
-                    Some(id) if current["attempt_id"] == id => current,
+                    Some(id)
+                        if current
+                            .as_ref()
+                            .is_some_and(|snapshot| snapshot.attempt == id) =>
+                    {
+                        current
+                    }
                     Some(id) => match hub.confirmer.retained(id) {
-                        Some(terminal) => terminal,
+                        Some(terminal) => Some(terminal),
                         // Never seen here, or ended too long ago.
                         None if last.is_none() => return error("fed_pairing_expired"),
                         None => break,
                     },
                 };
-                if params.attempt_id.is_none() || last.as_ref() != Some(&state) {
-                    let body = serde_json::to_vec(&state).expect("watch state serializes");
+                let body = state.as_ref().map(|snapshot| &snapshot.body);
+                if params.attempt_id.is_none() || last.as_ref() != body {
+                    let body =
+                        body.map_or_else(|| br#"{"state":"idle"}"#.to_vec(), |body| body.to_vec());
                     tokio::select! {
                         biased;
                         () = &mut ended => break,
                         delivered = emit(body) => if !delivered { break; },
                     }
                 }
-                if matches!(
-                    state["state"].as_str(),
-                    Some("granted" | "declined" | "expired" | "failed" | "result_unknown")
-                ) {
+                if state.as_ref().is_some_and(|snapshot| snapshot.terminal) {
                     break;
                 }
-                last = Some(state);
+                last = body.cloned();
                 tokio::select! {
                     biased;
                     () = &mut ended => break,
