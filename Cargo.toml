@@ -94,10 +94,3 @@ publish = false
 # oldest toolchain the full build, lint and test gates have actually passed on;
 # lower it only after those gates pass on the lower version.
 rust-version = "1.99"
-
-# Only until CortexKit 0.25.81 is published: take this section out before a push.
-[patch.crates-io]
-subc-protocol = { path = "../subc-next1311/crates/subc-protocol" }
-subc-control = { path = "../subc-next1311/crates/subc-control" }
-subc-client-rs = { path = "../subc-next1311/crates/subc-client-rs" }
-subc-transport = { path = "../subc-next1311/crates/subc-transport" }
