@@ -644,7 +644,7 @@ impl FleetCarrier {
                         "This computer hasn't received everything from the main computer yet."
                     }
                     AccountHubMoveIssue::Unavailable => {
-                        "Agents and Projects couldn't confirm the change."
+                        "Fonsos and Projects couldn't confirm the change."
                     }
                 };
                 return Some((format!("The main computer has not changed. {why} To try again, run ck callosum hub set self."), None));

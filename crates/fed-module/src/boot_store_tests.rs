@@ -1,19 +1,159 @@
 //! Boot opens the managed store off the async worker.
 
 use super::*;
+use cortexkit_store::repair::kit::{Damager, PageUse};
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+use fed_module::store::{
+    repair::{repair_store, StoreRepairOutcome},
+    AuditEvent,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
     StorageDescriptor {
-        module_id: "callosum-boot-store-test".to_string(),
+        module_id: "callosum".to_string(),
         storage_namespace: "default".to_string(),
         isolation: Isolation::Module,
         backend: StorageBackend::Sqlite {
             path: dir.join("store.db").to_string_lossy().into_owned(),
         },
     }
+}
+
+fn audit_row(seq: u64) -> AuditEvent {
+    AuditEvent {
+        ts_unix_ms: seq,
+        peer_fingerprint: String::new(),
+        incarnation: "test-audit".into(),
+        seq,
+        module: "notes".into(),
+        tool: "write".into(),
+        decision: "allowed".into(),
+        outcome: None,
+        duration_ms: None,
+        detail: None,
+    }
+}
+
+fn seed_damaged_audit(root: &std::path::Path) -> StorageDescriptor {
+    let path = root.join("store.db");
+    let descriptor = descriptor(root);
+    let store = FedStore::open(&descriptor).unwrap();
+    store
+        .append_audit_rows(&(1..=192).map(audit_row).collect::<Vec<_>>())
+        .unwrap();
+    drop(store);
+    let mut damager = Damager::new(&path, 410).unwrap();
+    let page = damager.any_page_of("fed_audit", PageUse::Leaf).unwrap();
+    damager.noise(page).unwrap();
+    descriptor
+}
+
+#[tokio::test]
+async fn boot_store_acknowledges_the_repair_once_even_after_an_interrupted_start() {
+    for interrupted in [false, true] {
+        let root = super::tests::temp_dir("boot-store-report-repair");
+        let descriptor = seed_damaged_audit(&root);
+        let path = root.join("store.db");
+        let StoreRepairOutcome::Repaired(summary) = repair_store(&path, &mut |_| {}).unwrap()
+        else {
+            panic!("expected a repaired store");
+        };
+        assert!(summary.audit_gap);
+        if interrupted {
+            let sqlite = cortexkit_store::open_sqlite(&descriptor).unwrap();
+            let repair = sqlite.finished_repair().unwrap().unwrap();
+            drop(sqlite);
+            // The interrupted process committed the row but never acknowledged the report.
+            let store = FedStore::open(&descriptor).unwrap();
+            store
+                .append_audit(&AuditEvent {
+                    incarnation: repair.kept.name,
+                    module: "callosum".into(),
+                    tool: "store_repair".into(),
+                    decision: "store_repaired".into(),
+                    detail: Some("audit_gap=true;unknown_send_outcomes=0".into()),
+                    ..audit_row(0)
+                })
+                .unwrap();
+        }
+        let (store, _) = open_boot_store_off_worker(descriptor, None, None)
+            .await
+            .unwrap();
+        let reader = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let rows: Vec<String> = reader
+            .prepare("SELECT detail FROM fed_audit WHERE decision = 'store_repaired'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, ["audit_gap=true;unknown_send_outcomes=0"]);
+        assert_eq!(store.acknowledge_finished_repair().unwrap(), None);
+        drop((reader, store));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn boot_store_clears_a_damage_notice_if_the_store_is_sound() {
+    let root = super::tests::temp_dir("boot-store-clear-notice");
+    let marker = root.join("store-damaged");
+    let desc = descriptor(&root);
+    let store = FedStore::open_for_serving(&desc).unwrap();
+    store.write_damage_notice().unwrap();
+    assert!(fed_module::store::has_damage_notice(&root));
+    drop(store);
+    let (store, check_after) = open_boot_store_off_worker(desc, None, None).await.unwrap();
+    assert!(!marker.exists());
+    assert!(!store.store_is_damaged());
+    assert_eq!(check_after, Duration::from_secs(86_400));
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn boot_store_health_reports_damage_found_while_serving_but_keeps_working() {
+    let root = super::tests::temp_dir("serving-store-damaged");
+    let descriptor = seed_damaged_audit(&root);
+    let (store, check_after) = open_boot_store_off_worker(descriptor, None, None)
+        .await
+        .unwrap();
+    let handler = super::tests::test_handler();
+    *handler.state.store.lock().unwrap() = Some(Arc::clone(&store));
+    assert!(!handler.state.store_damaged());
+    let (before, _) = handler.health_report_and_causes().await;
+    assert_ne!(before.summary.as_deref(), Some(STORE_DAMAGED.1));
+
+    let shutdown = CancellationToken::new();
+    assert_eq!(check_after, Duration::from_secs(3_600));
+    let task = boot_store::spawn_daily_check(Arc::clone(&store), shutdown.clone(), check_after);
+    assert!(store.verify_audit_chain().unwrap_err().is_damaged());
+    assert!(store.roster_entries().unwrap().is_empty());
+    let (after, causes) = handler.health_report_and_causes().await;
+    assert_eq!(after.status, subc_protocol::session::HealthStatus::Failing);
+    assert_eq!(after.summary.as_deref(), Some(STORE_DAMAGED_LIVE));
+    assert_eq!(causes.unwrap().first(), &fed_core::causes::store_damaged());
+    assert!(
+        !handler.state.store_damaged(),
+        "only damage at startup refuses all calls"
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !fed_module::store::has_damage_notice(&root) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    shutdown.cancel();
+    task.await.unwrap();
+    drop((handler, store));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// On a single-threaded runtime, the store open must not run on the worker:
@@ -28,16 +168,19 @@ async fn boot_store_open_leaves_the_async_worker_free() {
     let observed = Arc::clone(&worker_ran);
     *BOOT_STORE_OPEN_HOOK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(move || {
-        let received = ping_rx.recv_timeout(Duration::from_secs(30)).is_ok();
-        observed.store(received, Ordering::SeqCst);
-    }));
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((
+        root.join("store.db").to_string_lossy().into_owned(),
+        Box::new(move || {
+            let received = ping_rx.recv_timeout(Duration::from_secs(30)).is_ok();
+            observed.store(received, Ordering::SeqCst);
+        }),
+    ));
     let ping = tokio::spawn(async move {
         let _ = ping_tx.send(());
     });
 
     let machine_id = MachineId::parse("fedcba9876543210fedcba9876543210").unwrap();
-    let store = open_boot_store_off_worker(descriptor(&root), Some(machine_id.clone()), None)
+    let (store, _) = open_boot_store_off_worker(descriptor(&root), Some(machine_id.clone()), None)
         .await
         .unwrap();
     ping.await.unwrap();
@@ -97,6 +240,7 @@ async fn a_damaged_store_differs_from_one_of_a_newer_version() {
         Err(BootStoreError::Damaged(_))
     ));
     assert_eq!(std::fs::read(&path).unwrap(), garbage);
+    assert!(fed_module::store::has_damage_notice(&root));
 
     std::fs::remove_file(&path).unwrap();
     drop(
@@ -104,6 +248,7 @@ async fn a_damaged_store_differs_from_one_of_a_newer_version() {
             .await
             .unwrap(),
     );
+    assert!(!root.join("store-damaged").exists());
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
         .execute_batch(

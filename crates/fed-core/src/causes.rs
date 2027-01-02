@@ -454,7 +454,7 @@ define_causes! {
             cause.with_value("target", target)
         };
     store_damaged() => DISK,
-        "The database of Connected Devices with the paired devices and their permissions is damaged or can't be read. A backup doesn't bring it back: the person starts with an empty one and pairs the devices again.";
+        "The database of Connected Devices is damaged or can't be read. The person can try to repair it with `ck doctor --fix` and keep their paired devices and permissions.";
     store_log_large() => LIMIT,
         "The log of recent changes beside the database has grown over 256 MiB. A restart of Connected Devices shrinks it.";
     target_left_account(target: Value) => NOT_FOUND,

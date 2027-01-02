@@ -188,6 +188,13 @@ pub use replacement::{
     replacement_id, KeepReplacement, NewReplacement, Replacement, ReplacementState,
 };
 
+#[path = "store/repair.rs"]
+pub mod repair;
+mod store_health;
+pub use store_health::{
+    clear_damage_notice, has_damage_notice, write_startup_damage_notice, StoreCheck,
+};
+
 #[path = "store/shared_permissions.rs"]
 mod shared_permissions;
 pub use shared_permissions::CATCHING_UP_AFTER_RETURN;
@@ -1932,7 +1939,7 @@ pub struct FedStore {
     hub_hello_revision: std::sync::Mutex<u64>,
     #[cfg(any(test, feature = "fault-hooks"))]
     pub remote_pair_grant_busy: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    store: SqliteStore,
+    store: store_health::LiveSqlite,
     pub management_signals: crate::management_watch::Signals,
     unpaired_devices: unpaired_devices::Snapshot,
     vault_group: shared_permissions::VaultGroup,

@@ -6647,7 +6647,8 @@ For a new cancellation, Connected Devices does the following in order:
 
 1. Checks for an outstanding leave, activation and a remote choice, and settles
    any earlier move key or unacknowledged notification. It requires the operation
-   `ckbus.own_hub_read` in the running bus catalog and `hub-leave/v1` in the
+   `ckbus.own_hub_read` in the running bus catalog, `bus-hub-renew/v1` in the bus's
+   capabilities (only such a bus tells Agents and Projects which hub is chosen) and `hub-leave/v1` in the
    running Agents and Projects catalog. Calls use the same pinned registration
    that advertised the operation or capability.
 2. Reads `ckbus.own_hub_read {}` for `{own_hub:{hub_id,generation}}` or

@@ -31,7 +31,7 @@ rand = { workspace = true }
 cortexkit-approval-statement = { workspace = true }
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
-cortexkit-doctor = "=0.7.8"
+cortexkit-doctor = "=0.7.10"
 cortexkit-lease = { workspace = true }
 cortexkit-claustrum-client = { workspace = true, features = ["consumer"] }
 cortexkit-bus-client = { workspace = true }
@@ -83,6 +83,7 @@ winnet = { path = "../winnet" }
 
 [dev-dependencies]
 p256 = { workspace = true }
+cortexkit-store = { workspace = true, features = ["test-support"] }
 cortexkit-log-manifest = "=0.3.5"
 cortexkit-fleet-records = { version = "=0.2.7", features = ["test-vectors"] }
 subc-config = "0.2"

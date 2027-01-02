@@ -101,8 +101,10 @@ signal-hook = "0.3"
 winnet = { path = "../winnet" }
 
 [dev-dependencies]
+cortexkit-store = { workspace = true, features = ["test-support", "repair"] }
 cortexkit-add-computer = { path = "../add-computer" }
-cortexkit-doctor-conformance = "=0.7.8"
+cortexkit-doctor = "=0.7.10"
+cortexkit-doctor-conformance = "=0.7.10"
 subc-jsonc = "=0.1.9"
 subc-os = "0.1.69"
 cortexkit-claustrum-client = { workspace = true, features = ["consumer"] }

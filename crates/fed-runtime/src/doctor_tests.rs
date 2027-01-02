@@ -1,5 +1,6 @@
 use super::*;
 use crate::store::{AuditEvent, FedStore, TestDir};
+use cortexkit_store::repair::kit::{Damager, PageUse};
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 use std::{
     collections::BTreeMap,
@@ -403,7 +404,41 @@ fn store_held_open_is_in_use_and_never_changed() {
         assert_eq!(store_in_use.fix().class(), cortexkit_doctor::FixClass::None);
     }
     assert_eq!(folder_snapshot(module_dir), before);
+
+    let marker = module_dir.join("store-damaged");
+    fs::write(
+        module_dir.join("store-instance.json"),
+        r#"{"instances":["current"]}"#,
+    )
+    .unwrap();
+    fs::write(&marker, r#"{"instance":"old","noted_at_ms":1}"#).unwrap();
+    assert_eq!(ids(&module_held.check(Mode::Quick)), ["store.in_use"]);
+    fs::write(&marker, r#"{"instance":"current","noted_at_ms":1}"#).unwrap();
+    let offered = module_held.check(Mode::Quick);
+    assert_eq!(ids(&offered), ["store.corrupt"]);
+    assert_repair_offered(&offered[0]);
+    assert_eq!(
+        repair::apply_at(&module_held.paths.store, &mut |_| {}),
+        cortexkit_doctor::module::FixOutcome::refused(
+            cortexkit_doctor::module::FixRefusal::FilesInUse
+        )
+        .with_sentence("Connected Devices is still running. Stop it and try again.")
+        .unwrap()
+    );
+    assert!(marker.exists());
     holder.stop();
+    // The doctor rechecks the plan after stopping the module.
+    assert_eq!(module_held.check(Mode::Quick), offered);
+    store::write_startup_damage_notice(module_dir).unwrap();
+    assert_eq!(module_held.check(Mode::Quick), offered);
+    assert_eq!(
+        repair::apply_at(&module_held.paths.store, &mut |_| {}),
+        cortexkit_doctor::module::FixOutcome::fixed(Vec::new())
+            .unwrap()
+            .with_sentence("The database is in order. Nothing had to be repaired.")
+            .unwrap()
+    );
+    assert!(!marker.exists());
     assert!(module_held.check(Mode::Full).is_empty());
 
     // Another process holding a SQLite connection open without the lease.
@@ -422,6 +457,73 @@ fn store_held_open_is_in_use_and_never_changed() {
     assert_eq!(folder_snapshot(module_dir), before);
     holder.stop();
     assert!(!ids(&sqlite_held.check(Mode::Full)).contains(&"store.in_use"));
+}
+
+fn assert_repair_offered(finding: &Finding) {
+    assert_eq!(finding.fix().class(), cortexkit_doctor::FixClass::Risky);
+    assert!(finding.fix().needs_stop());
+    assert_eq!(finding.fix().plan().unwrap().steps(), [
+        "Build the store anew from what can still be read. The damaged one is kept for 30 days."
+    ]);
+    assert!(repair::preflight(finding).is_ok());
+}
+
+#[test]
+fn doctor_repairs_an_audit_page_but_refuses_a_damaged_roster() {
+    use crate::roster::{LocalTrust, RosterEntry};
+    use cortexkit_doctor::module::FixOutcome;
+    use fed_core::identity::DeviceKeypair;
+
+    for table in ["fed_audit", "roster"] {
+        let fixture = Fixture::migrated(table);
+        let store = FedStore::open(&descriptor(&fixture.paths.store)).unwrap();
+        let device = DeviceKeypair::generate().unwrap().public();
+        store
+            .roster_commit(device, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        let original_roster = store.roster_entries().unwrap();
+        let rows: Vec<_> = (1..=192)
+            .map(|seq| AuditEvent {
+                ts_unix_ms: seq,
+                peer_fingerprint: "peer".into(),
+                incarnation: "incarnation".into(),
+                seq,
+                module: "notes".into(),
+                tool: "write".into(),
+                decision: "allowed".into(),
+                outcome: None,
+                duration_ms: None,
+                detail: None,
+            })
+            .collect();
+        store.append_audit_rows(&rows).unwrap();
+        drop(store);
+
+        let mut damager = Damager::new(&fixture.paths.store, 410).unwrap();
+        let page = damager.any_page_of(table, PageUse::Leaf).unwrap();
+        damager.noise(page).unwrap();
+        assert_repair_offered(finding(&fixture.check(Mode::Full), repair::CORRUPT));
+        let files = [
+            &fixture.paths.store,
+            &fixture.paths.wal,
+            &shm_path(&fixture.paths.store),
+        ];
+        let before = files.map(|path| fs::read(path).ok());
+        let mut steps = Vec::new();
+        let outcome = repair::apply_at(&fixture.paths.store, &mut |step| steps.push(step.phase));
+        if table == "fed_audit" {
+            assert_eq!(outcome, FixOutcome::fixed(Vec::new()).unwrap()
+                .with_sentence("Repaired. Your devices and what they may do are as before. The log of calls has a gap.").unwrap());
+            assert!(steps.contains(&cortexkit_store::repair::RepairPhase::Exchanging));
+            let store = FedStore::open(&descriptor(&fixture.paths.store)).unwrap();
+            assert!(!original_roster.is_empty());
+            assert_eq!(store.roster_entries().unwrap(), original_roster);
+        } else {
+            assert_eq!(outcome, FixOutcome::failed("promise_missing", Vec::new()).unwrap()
+                .with_sentence("This store can't be repaired: a list of your paired devices or of removed ones is damaged. Nothing was changed. See https://docs.cortexkit.io/callosum/#repair-a-damaged-store").unwrap());
+            assert_eq!(files.map(|path| fs::read(path).ok()), before);
+        }
+    }
 }
 
 #[test]
