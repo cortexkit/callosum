@@ -421,7 +421,7 @@ impl HubQuestion<'_> {
             } => Some(paired_hub_question(true, paired_name, name_withheld)),
             Self::StartOwnMainComputer => Some(crate::trust_confirmation::Question::new(
                 "start_own_main_computer",
-                "Make this computer its own main computer? It goes on alone with what it has. Permissions for all your computers stop here, and its Fonsos ask you again.",
+                "Make this computer its own main computer? It goes on alone with what it has. Permissions for all your computers stop here until you confirm them again.",
                 [],
             )),
             Self::CancelJoinAndGoOnAlone { paired_name } => Some(cancel_join_question(paired_name)),
@@ -461,7 +461,7 @@ fn cancel_join_question(paired_name: Option<&str>) -> crate::trust_confirmation:
     use crate::trust_confirmation::{fit_prompt, Question};
     use cortexkit_causes::Value as Word;
     const KIND: &str = "cancel_join_and_go_on_alone";
-    const EFFECT: &str = "This computer goes on alone with what it last had. Permissions for all your computers stop here, and its Fonsos ask you again.";
+    const EFFECT: &str = "This computer goes on alone with what it last had. Permissions for all your computers stop here until you confirm them again.";
     match paired_name
         .map(fed_core::pairing::display_safe)
         .filter(|name| !name.is_empty())

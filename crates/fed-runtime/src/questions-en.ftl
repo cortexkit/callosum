@@ -58,10 +58,10 @@ allow_unnamed_computer_to_add_devices = May the computer with key { $key } { $de
     }
     }
 cancel_join_and_go_on_alone = { $choice ->
-    [named] Call off syncing with "{ $target }"? This computer goes on alone with what it last had. Permissions for all your computers stop here, and its Fonsos ask you again.
-   *[unnamed] Call off syncing with the other computer? This computer goes on alone with what it last had. Permissions for all your computers stop here, and its Fonsos ask you again.
+    [named] Call off syncing with "{ $target }"? This computer goes on alone with what it last had. Permissions for all your computers stop here until you confirm them again.
+   *[unnamed] Call off syncing with the other computer? This computer goes on alone with what it last had. Permissions for all your computers stop here until you confirm them again.
     }
-start_own_main_computer = Make this computer its own main computer? It goes on alone with what it has. Permissions for all your computers stop here, and its Fonsos ask you again.
+start_own_main_computer = Make this computer its own main computer? It goes on alone with what it has. Permissions for all your computers stop here until you confirm them again.
 choose_computer_hub = { $choice ->
     [set] Make "{ $target }" the main computer for all your computers?
     [rejoin] Keep this computer in sync with "{ $target }" from now on? Your other computers don't change.

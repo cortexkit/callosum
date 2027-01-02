@@ -639,8 +639,8 @@ computer, use `ck hub move`.
 
 If you've unpaired every other computer here and choose this computer as its
 own main computer, it goes on alone. In either case your Fonsos, projects, chats
-and saved keys stay, but permissions shared across computers stop here and your
-Fonsos ask again; if you have a backup, restoring it is the better way to recover.
+and saved keys stay, but permissions for all your computers stop here until you
+confirm them again; if you have a backup, restoring it is the better way to recover.
 
 ### Approve a new device joining your account
 

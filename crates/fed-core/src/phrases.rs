@@ -107,7 +107,7 @@ pub static PHRASES: &[Phrase] = &[
             Spec::choice("computers", &["no", "yes"]),
         ]),
     Phrase::new("cancel_join_and_go_on_alone", "sentence",
-        "Asked before cancelling an unfinished join on a computer that never had its own main computer. This computer goes on alone and the other computers do not change. Permissions shared across computers stop here. The unnamed variant does not supply a target name.")
+        "Asked before cancelling an unfinished join on a computer that never had its own main computer. This computer goes on alone and the other computers do not change. Permissions shared across computers stop here until the person confirms them again. The unnamed variant does not supply a target name.")
         .with_values(&[
             Spec::choice("choice", &["named", "unnamed"]),
             Spec::new("target", ValueType::Name).optional(),
@@ -253,7 +253,7 @@ pub static PHRASES: &[Phrase] = &[
     Phrase::new("set_local_approval_key_on_computers", "sentence",
         "Asked before Alfonso gains a new approval key on a computer that is paired with other computers. Yes also lets what the person allows with the key count on those computers that let this computer add apps."),
     Phrase::new("start_own_main_computer", "sentence",
-        "Asked before making this unpaired computer its own main computer. This computer goes on with what it has, and permissions shared across computers stop here."),
+        "Asked before making this unpaired computer its own main computer. This computer goes on with what it has, and permissions shared across computers stop here until the person confirms them again."),
     Phrase::new("use_shared_permissions_before_sync", "sentence",
         "Asked before a returned computer uses shared permissions without hearing from the other computers. Yes starts using them here again; the warning says that permissions taken away meanwhile can count here temporarily."),
 ];

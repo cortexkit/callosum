@@ -1120,7 +1120,7 @@ async fn cancel_first_join_cases(cases: &mut Cases) {
         run(&rig, &services, yes),
         restart_after_saving_admission(&rig, gate)
     );
-    assert_eq!(sample["prompt"], "Call off syncing with \"Studio\"? This computer goes on alone with what it last had. Permissions for all your computers stop here, and its Fonsos ask you again.");
+    assert_eq!(sample["prompt"], "Call off syncing with \"Studio\"? This computer goes on alone with what it last had. Permissions for all your computers stop here until you confirm them again.");
     assert_eq!(rig.choice(), choice);
     assert_eq!(rig.store().roster_entry(rig.peer).unwrap(), roster);
     assert!(

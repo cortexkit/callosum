@@ -6312,7 +6312,8 @@ don't change.
 The questions that start this computer's own shared state also require a real
 yes. `start_own_main_computer` takes no values. `cancel_join_and_go_on_alone`
 takes `choice: "named"` with `target` of type `name`, or `choice: "unnamed"`
-without a target name.
+without a target name. Both say, "Permissions for all your computers stop here
+until you confirm them again."
 
 `{"self":true}` skips confirmation and admission on the first standalone
 bootstrap. The write transaction checks that there is no hub choice (not even
