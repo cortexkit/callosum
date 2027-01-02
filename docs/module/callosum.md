@@ -1327,6 +1327,10 @@ them only if there is no other reason. The sentences are:
   phones also ask whether to use those permissions anyway. On a computer without a
   screen, run `ck callosum use-shared-permissions`. What you took away meanwhile is then
   allowed here again until that other computer is on.
+- **Permissions for all your computers are paused for Browser and Computer Use until
+  your main computer is on again** (or for other parts of CortexKit). Those parts can't
+  use the permissions you share across your computers yet. This is normal (`ok`). Turn
+  that computer on; if it's gone for good, run `ck callosum hub set self`.
 - **Connected Devices couldn't check its own health.** The check ended with an error,
   so nothing is known about the other reasons in this list. The Connected Devices log
   has the error. If the line stays, restart Connected Devices.

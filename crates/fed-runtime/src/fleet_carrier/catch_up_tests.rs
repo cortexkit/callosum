@@ -413,6 +413,236 @@ async fn a_returned_computer_names_whom_it_waits_for() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn named_resync_health_waits_for_the_main_computer_even_when_signed_out() {
+    use crate::subc::{LocalCatalog, ModulePhoneDeclaration};
+    use fed_core::causes;
+
+    let mut computer = Computer::new();
+    let part_name = "Browser and Computer Use";
+    Arc::get_mut(&mut computer.fixture.carrier)
+        .unwrap()
+        .part_catalog = watch::channel(Some(Ok(Arc::new(LocalCatalog {
+        generation: 1,
+        outbound_projection_revision: None,
+        modules: Vec::new(),
+        sharing: Default::default(),
+        phone_declarations: Arc::new(BTreeMap::from([(
+            ISSUER.into(),
+            ModulePhoneDeclaration {
+                operations: BTreeMap::new(),
+                module_name: part_name.into(),
+                management_descriptions: BTreeMap::new(),
+                incarnation: Some("1".into()),
+                spawn: Some(1),
+                effective_digest: None,
+                unread: false,
+            },
+        )])),
+        operation_metadata: BTreeMap::new(),
+        drain_offers: None,
+    }))))
+    .1;
+
+    computer.use_others_hub();
+    computer.set_hub_disconnected(true);
+    let carrier = computer.fixture.carrier.clone();
+    let guard = computer.fixture.guards.borrow()[ISSUER].clone();
+    carrier.name_resync(&guard, Some("first".into()));
+    for minute in 1..=5 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        carrier.name_resync(&guard, Some(format!("minute-{minute}")));
+        assert_eq!(
+            carrier.shared_permissions_health().await,
+            None,
+            "minute {minute}"
+        );
+    }
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let expect_wait = |name: Option<&str>| {
+        let computer = name.unwrap_or("your main computer");
+        Some((
+            format!("Permissions for all your computers are paused for {part_name} until {computer} is on again."),
+            Some(causes::permissions_wait_for_main(causes::target(OTHER, name))),
+        ))
+    };
+    assert_eq!(carrier.shared_permissions_health().await, expect_wait(None));
+
+    let peer = key(OTHER_KEY);
+    computer
+        .store()
+        .edit_device_configuration(|config| {
+            config.devices.retain(|entry| entry.public_key != peer);
+            config.devices.push(crate::store::PairedDevice {
+                public_key: peer,
+                name: "Studio".into(),
+                address: None,
+                bind_session: "test-session".into(),
+                permission_group: None,
+            });
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        carrier.shared_permissions_health().await,
+        expect_wait(Some("Studio"))
+    );
+    computer.store().record_deleted_account(HOME, 1).unwrap();
+    assert_eq!(
+        computer.store().enrollment_field("account_id").unwrap(),
+        None
+    );
+    assert_eq!(
+        carrier.shared_permissions_health().await,
+        expect_wait(Some("Studio"))
+    );
+
+    computer.use_own_hub();
+    assert_eq!(carrier.shared_permissions_health().await, None);
+    computer.use_others_hub();
+    computer.set_hub_disconnected(false);
+    assert_eq!(
+        carrier.shared_permissions_health().await,
+        None,
+        "there is a link"
+    );
+
+    let wait = || {
+        carrier
+            .resyncs
+            .lock()
+            .unwrap()
+            .get(ISSUER)
+            .and_then(|r| r.wait)
+    };
+    computer.start();
+    until("the successful named reply ends the wait", || {
+        wait().is_none()
+    })
+    .await;
+    assert!(computer
+        .guarded
+        .caught_up_params
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, reply)| { module == ISSUER && reply["request"] == "minute-5" }));
+    computer.stop().await;
+    computer.set_hub_disconnected(true);
+    assert_eq!(carrier.shared_permissions_health().await, None);
+
+    carrier.name_resync(&guard, Some("after-an-answer".into()));
+    assert_eq!(
+        carrier.shared_permissions_health().await,
+        None,
+        "a new wait starts"
+    );
+    let overdue = Duration::from_secs(301);
+    tokio::time::advance(overdue).await;
+    assert_eq!(
+        carrier.shared_permissions_health().await,
+        expect_wait(Some("Studio"))
+    );
+    let mut new = guard.clone();
+    new.pin.spawn += 1;
+    new.takes_shown = true;
+    computer.fixture.guards.send_modify(|guards| {
+        guards.insert(ISSUER.into(), new.clone());
+    });
+    carrier.name_resync(&new, Some("new-registration".into()));
+    assert_eq!(
+        carrier.shared_permissions_health().await,
+        None,
+        "a new guard starts its own wait"
+    );
+    tokio::time::advance(overdue).await;
+    assert_eq!(
+        carrier.shared_permissions_health().await,
+        expect_wait(Some("Studio"))
+    );
+    carrier.name_resync(&new, None);
+    tokio::time::advance(overdue).await;
+    assert_eq!(
+        carrier.shared_permissions_health().await,
+        None,
+        "an unnamed request never counts"
+    );
+
+    carrier.name_resync(&new, Some("last".into()));
+    tokio::time::advance(overdue).await;
+    assert_eq!(
+        carrier.shared_permissions_health().await,
+        expect_wait(Some("Studio"))
+    );
+    computer.fixture.guards.send_modify(|guards| {
+        guards.remove(ISSUER);
+    });
+    assert_eq!(
+        carrier.shared_permissions_health().await,
+        None,
+        "the guard is gone"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn named_resync_health_gives_other_permission_pauses_priority() {
+    let computer = Computer::new();
+    computer.use_others_hub();
+    computer.set_hub_disconnected(true);
+    let carrier = &computer.fixture.carrier;
+    let issuer = computer.fixture.guards.borrow()[ISSUER].clone();
+    carrier.name_resync(&issuer, Some("first".into()));
+    tokio::time::advance(Duration::from_secs(301)).await;
+    let cause = || async {
+        carrier
+            .shared_permissions_health()
+            .await
+            .unwrap()
+            .1
+            .unwrap()
+            .code
+    };
+    assert_eq!(cause().await, "permissions_wait_for_main");
+    let (line, _) = carrier.shared_permissions_health().await.unwrap();
+    assert!(line.contains("paused for a part of CortexKit until your main computer"));
+
+    computer.return_with_other_computers();
+    computer.age_return(11 * 60 * 1000);
+    assert_eq!(cause().await, "permissions_paused");
+
+    let store = computer.store();
+    let binding = store.qr_account_binding().unwrap().unwrap();
+    store
+        .rdv_apply_authoritative_registry_snapshot_bound(
+            &[(
+                key(OTHER_KEY),
+                &[],
+                Some(1),
+                Some("former-enrollment"),
+                false,
+            )],
+            1,
+            &[],
+            &[],
+            Some(&binding),
+            &[],
+        )
+        .unwrap();
+    computer.remove(HOME);
+    computer.sign_in(STRANGERS);
+    assert_eq!(cause().await, "work_not_confirmed");
+
+    let asked = store.account_move(None).unwrap().unwrap();
+    store.accept_account_move(&asked).unwrap();
+    let pending = store.account_hub_move().unwrap().unwrap();
+    store
+        .note_account_hub_move_issue(&pending.id, crate::store::AccountHubMoveIssue::Unavailable)
+        .unwrap();
+    let (line, cause) = carrier.shared_permissions_health().await.unwrap();
+    assert!(line.starts_with("The main computer has not changed."));
+    assert_eq!(cause, None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn returned_computer_card_yes_with_a_hub_waits_for_removals_before_ending_the_return() {
     let mut computer = Computer::new();
     computer.use_own_hub();

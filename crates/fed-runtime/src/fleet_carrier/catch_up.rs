@@ -23,18 +23,23 @@
 //! A computer that was in the account all the time but switched off passes for a witness,
 //! although it may have missed the same as this one. Nothing on the hub tells the two apart.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use fed_core::identity::PublicKey;
 use serde_json::Value;
+use tokio::time::Instant;
 
 use super::{
     protocol::id_hex, publish::PublishError, service_reads::ReadsLines, signer_lines::SignerLines,
-    BucketEntry, FleetBucket, FleetCarrier, FleetLease, HubLink,
+    BucketEntry, FleetBucket, FleetCarrier, FleetLease, Guard, GuardResync, HubLink,
 };
 use crate::{
     blocking::run_blocking,
-    store::{ConnectedHub, SharedStanding},
+    store::{ConnectedHub, HubOwner, SharedStanding},
 };
 
 /// How often a cut looks again at what holds back "caught up" after a return: the account's
@@ -46,8 +51,10 @@ const CHECK_OUTSIDE: Duration = Duration::from_secs(60);
 const LINES_RETRY: Duration = Duration::from_secs(30);
 /// How long a returned computer waits before people are told what it waits for.
 pub(super) const TELL_PEOPLE_AFTER_MS: u64 = 10 * 60 * 1000;
+const RESYNC_WAIT: Duration = Duration::from_secs(5 * 60);
 
 const WAITS_FOR_OTHERS: &str = "This computer was away from your account. Permissions for all your computers count here again once it has heard from the others. Turn them on, or run ck callosum use-shared-permissions.";
+const UNKNOWN_PART: &str = "a part of CortexKit";
 
 /// What a cut stands on, taken before it begins and again before each step that relies on it.
 #[derive(Clone, Debug, PartialEq)]
@@ -619,6 +626,86 @@ impl FleetCarrier {
         )
     }
 
+    pub(super) async fn watch_resync_waits(&self) {
+        let mut guards = self.guards.clone();
+        loop {
+            guards.borrow_and_update();
+            let next = self.report_resync_waits();
+            tokio::select! {
+                changed = guards.changed() => if changed.is_err() { return; },
+                () = self.resync_changed.notified() => {},
+                () = async {
+                    match next {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {},
+            }
+        }
+    }
+
+    fn report_resync_waits(&self) -> Option<Instant> {
+        let now = Instant::now();
+        let guards = self.guards.borrow();
+        let mut resyncs = self.resyncs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut next = None;
+        for (module, resync) in resyncs.iter_mut() {
+            if !guards
+                .get(module)
+                .is_some_and(|guard| guard.token() == resync.token)
+            {
+                resync.wait = None;
+            }
+            if let Some(wait) = resync.wait.as_mut().filter(|wait| !wait.reported) {
+                let deadline = wait.since + RESYNC_WAIT;
+                if now > deadline {
+                    self.log_resync_wait(module);
+                    wait.reported = true;
+                } else {
+                    // Report after a full five minutes, not at the boundary.
+                    let at = deadline + Duration::from_millis(1);
+                    next = Some(next.map_or(at, |earliest: Instant| earliest.min(at)));
+                }
+            }
+        }
+        next
+    }
+
+    pub(super) fn resync_answered(&self, guard: &Guard, answer: &GuardResync) {
+        let guards = self.guards.borrow();
+        let mut resyncs = self.resyncs.lock().unwrap_or_else(|p| p.into_inner());
+        if guards
+            .get(&guard.module)
+            .is_none_or(|live| live.pin != guard.pin)
+        {
+            return;
+        }
+        if let Some(resync) = resyncs.get_mut(&guard.module).filter(|resync| {
+            resync.token == answer.token
+                && resync.serial == answer.serial
+                && resync.request == answer.request
+        }) {
+            if let Some(wait) = resync.wait.take() {
+                if Instant::now().duration_since(wait.since) > RESYNC_WAIT {
+                    if !wait.reported {
+                        self.log_resync_wait(&guard.module);
+                    }
+                    let module = &guard.module;
+                    tracing::info!(target: "runtime", %module, "a shared permissions request was answered after a long wait");
+                }
+            }
+        }
+    }
+
+    fn log_resync_wait(&self, module: &str) {
+        let why = if self.record_bucket_link().is_some() {
+            "records are still waiting for an answer"
+        } else {
+            "no connection to the main computer"
+        };
+        tracing::info!(target: "runtime", %module, %why, "a shared permissions request has waited more than five minutes");
+    }
+
     pub async fn shared_permissions_health(
         self: &Arc<Self>,
     ) -> Option<(String, Option<fed_core::causes::Cause>)> {
@@ -650,9 +737,71 @@ impl FleetCarrier {
                 return Some((format!("The main computer has not changed. {why} To try again, run ck callosum hub set self."), None));
             }
         }
-        self.waits_for_other_computers()
+        if let Some(waiting) = self.waits_for_other_computers().await {
+            return Some((waiting.into(), Some(causes::permissions_paused())));
+        }
+        self.waits_for_main_computer().await
+    }
+
+    async fn waits_for_main_computer(&self) -> Option<(String, Option<fed_core::causes::Cause>)> {
+        let parts = self.resync_waiting_parts();
+        if parts.is_empty() || self.record_bucket_link().is_some() {
+            return None;
+        }
+        let store = self.store.clone();
+        let (name, computer) =
+            run_blocking("read main computer for shared permissions", move || {
+                let HubOwner::Another(peer) = store.hub_for_shared_permissions().ok()?? else {
+                    return None;
+                };
+                let name = store
+                    .paired_device_name(peer)
+                    .ok()
+                    .flatten()
+                    .and_then(|name| {
+                        crate::devices_read::paired_display_name(&name, &peer.fingerprint())
+                    });
+                let computer = crate::cause_reply::paired_target(&store, peer, name.as_deref());
+                Some((name, computer))
+            })
             .await
-            .map(|waiting| (waiting.into(), Some(causes::permissions_paused())))
+            .ok()??;
+        if self.record_bucket_link().is_some() {
+            return None;
+        }
+        Some((
+            main_computer_wait_line(&parts, name.as_deref().unwrap_or("your main computer")),
+            Some(fed_core::causes::permissions_wait_for_main(computer)),
+        ))
+    }
+
+    fn resync_waiting_parts(&self) -> Vec<String> {
+        let now = Instant::now();
+        let guards = self.guards.borrow();
+        let catalog = self.part_catalog.borrow();
+        let catalog = catalog.as_ref().and_then(|result| result.as_ref().ok());
+        let resyncs = self.resyncs.lock().unwrap_or_else(|p| p.into_inner());
+        resyncs
+            .iter()
+            .filter_map(|(module, resync)| {
+                let wait = resync.wait?;
+                let guard = guards.get(module)?;
+                if now.duration_since(wait.since) <= RESYNC_WAIT || guard.token() != resync.token {
+                    return None;
+                }
+                let name = catalog
+                    .and_then(|catalog| catalog.phone_declarations.get(module))
+                    .filter(|part| part.module_name != *module)
+                    .map(|part| fed_core::pairing::display_safe(&part.module_name));
+                Some(
+                    name.filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| UNKNOWN_PART.into()),
+                )
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .take(3)
+            .collect()
     }
 
     /// One line for people if this computer has waited for its other computers for a while. That
@@ -672,9 +821,41 @@ impl FleetCarrier {
     }
 
     pub(super) async fn current_footing(self: &Arc<Self>) -> Result<Footing, String> {
-        let link = self
-            .active()
-            .and_then(|lease| self.bucket.as_ref()?.link(&lease.id));
-        self.read_footing(link).await
+        self.read_footing(self.record_bucket_link()).await
     }
+
+    fn record_bucket_link(&self) -> Option<HubLink> {
+        self.active()
+            .and_then(|lease| self.bucket.as_ref()?.link(&lease.id))
+    }
+}
+
+fn main_computer_wait_line(parts: &[String], computer: &str) -> String {
+    let limit = subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS;
+    let line = |parts: &str, computer: &str| {
+        format!("Permissions for all your computers are paused for {parts} until {computer} is on again.")
+    };
+    for count in (1..=parts.len()).rev() {
+        let (last, first) = parts[..count].split_last().expect("at least one part");
+        let names = if first.is_empty() {
+            last.clone()
+        } else {
+            format!("{} and {last}", first.join(", "))
+        };
+        let candidate = line(&names, computer);
+        if candidate.chars().count() <= limit {
+            return candidate;
+        }
+    }
+    let room = limit - line("", "").chars().count();
+    let shorten = |name: &str, limit| {
+        if name.chars().count() <= limit {
+            return name.to_owned();
+        }
+        let text: String = name.chars().take(limit - 1).collect();
+        format!("{}…", text.trim_end())
+    };
+    let computer = shorten(computer, room / 2);
+    let part = shorten(&parts[0], room - computer.chars().count());
+    line(&part, &computer)
 }

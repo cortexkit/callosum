@@ -389,6 +389,11 @@ define_causes! {
         ], |cause| {
             cause.with_value("since", Value::time(since))
         };
+    permissions_wait_for_main(computer: Value) => WAIT,
+        "Parts of CortexKit here can't use the permissions for all the person's computers until the main computer can be reached. They ask for them again by themselves.",
+        [StaticValueSpec::thing("computer", "computer")], |cause| {
+            cause.with_value("computer", computer)
+        };
     phone_not_verified() => PERMISSION,
         "The phone isn't a paired and verified phone here any more.";
     port_moved(taken: &str, used: &str) => SETTINGS,

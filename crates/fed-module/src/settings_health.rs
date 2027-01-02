@@ -9,6 +9,7 @@ const SEPARATOR: &str = "; ";
 /// The pause in a few words, for a line that a fault already fills.
 const PAUSED_SHORT: &str =
     "permissions for all your computers are paused here: run ck callosum use-shared-permissions";
+const WAITS_FOR_MAIN_SHORT: &str = "permissions for all your computers wait for your main computer";
 
 /// `may_start` says whether settings have come that Connected Devices can start
 /// with. Until then a failure means that it's off.
@@ -94,11 +95,10 @@ pub(super) fn with_pause(
     let Some(mut fault) = summary.filter(|_| is_fault) else {
         return (Some(pause), prepend(cause, causes));
     };
-    // A pause without a cause ends with another command than the short words name.
-    let words = if cause.is_some() {
-        PAUSED_SHORT
-    } else {
-        &pause
+    let words = match cause.as_ref().map(|cause| cause.code.as_str()) {
+        Some("permissions_wait_for_main") => WAITS_FOR_MAIN_SHORT,
+        Some("permissions_paused" | "work_not_confirmed") => PAUSED_SHORT,
+        _ => &pause,
     };
     if fits(&fault, words) {
         append(&mut fault, words);
@@ -208,6 +208,18 @@ mod tests {
             assert_eq!(summary.as_deref(), Some("It waits."));
             assert_eq!(codes(list)[..2], [paused.clone(), waiting.clone()]);
         }
+
+        let main = causes::permissions_wait_for_main(causes::target("1", Some("Studio")));
+        let (summary, list) = with_pause(
+            (Some("A fault".into()), faults()),
+            true,
+            ("It waits for Studio.".to_owned(), Some(main.clone())),
+        );
+        assert_eq!(
+            summary.as_deref(),
+            Some("A fault; permissions for all your computers wait for your main computer")
+        );
+        assert_eq!(codes(list)[..2], [waiting, main.code]);
     }
 
     #[test]

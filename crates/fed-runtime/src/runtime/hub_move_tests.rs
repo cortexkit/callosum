@@ -1747,6 +1747,19 @@ async fn hub_set_active_admits_explicit_reselection_and_clear_but_not_no_ops() {
         Some(saved)
     );
     assert!(rig.settle().await);
+
+    let account = rig.store().enrollment_field("account_id").unwrap().unwrap();
+    rig.store()
+        .record_deleted_account(account.as_str().unwrap(), 1)
+        .unwrap();
+    assert_eq!(rig.store().enrollment_field("account_id").unwrap(), None);
+    assert_eq!(
+        rig.choice().unwrap().fingerprint,
+        Some(rig.peer.fingerprint())
+    );
+    rig.holds.script(persistent_hold);
+    assert_done(rig.set(json!({"self": true}), true, confirm).await);
+    assert_eq!(rig.choice().unwrap().fingerprint, Some(rig.own()));
 }
 
 #[tokio::test]
