@@ -1567,6 +1567,7 @@ async fn run_module(
         health: Arc::clone(&health),
         probe_watch: probe_watch.clone(),
         shutdown: shutdown.clone(),
+        effect_rollback: fed_module::runtime::effect_rollback::watch(&handle, &store, &shutdown),
         catalog_credit_pool: fed_module::runtime::new_catalog_credit_pool(),
         catalog_parse_permits: fed_module::runtime::new_catalog_parse_permits(),
         startup_buffer_budget: fed_module::runtime::new_startup_buffer_budget(),
@@ -1588,7 +1589,6 @@ async fn run_module(
     }
     // Health degrades while this store's audit rows go unrecorded.
     health.attach_audit_store(&store);
-
     handler_state.set_startup_stage(Some(("catalog", "Waiting for the local module catalog")));
     if !shared
         .dispatch

@@ -2804,12 +2804,24 @@ impl PeerSession {
                         .lock()
                         .expect("terminal task-id lock poisoned") = Some(tokio::task::id());
                 }
-                let _ = entry.reply.send(OutboundReply::Terminal(OutboundTerminal {
+                let terminal = OutboundTerminal {
                     kind,
                     body: frame.body,
                     body_omitted,
                     binary,
-                }));
+                };
+                // Only newly minted calls install a waiter for a call frame.
+                // A reply from a different session may still settle the call,
+                // but it is not evidence that the first send hit a used number.
+                let reply = if entry.mutating
+                    && entry.written_on.get() == Some(&self.admission_generation)
+                    && effect_rollback::refusal(&terminal)
+                {
+                    OutboundReply::ReuseRefusal(terminal, Arc::clone(&self.shared.effect_rollback))
+                } else {
+                    OutboundReply::Terminal(terminal)
+                };
+                let _ = entry.reply.send(reply);
             }
             FedHeader::Catalog { generation } => {
                 let Some(credit) = catalog_credit else {

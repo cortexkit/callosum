@@ -93,6 +93,7 @@ impl Fixture {
             catalog_credit_pool: runtime::new_catalog_credit_pool(),
             catalog_parse_permits: runtime::new_catalog_parse_permits(),
             startup_buffer_budget: runtime::new_startup_buffer_budget(),
+            effect_rollback: Default::default(),
             leaf_bridges: Default::default(),
             local_pairing: Default::default(),
             transient_tombstones: Arc::default(),

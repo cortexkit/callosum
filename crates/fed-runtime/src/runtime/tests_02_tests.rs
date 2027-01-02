@@ -497,6 +497,7 @@ impl Shared {
             catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
             startup_buffer_budget: new_startup_buffer_budget(),
+            effect_rollback: Default::default(),
             leaf_bridges: Default::default(),
         }
     }
@@ -2136,8 +2137,24 @@ impl Harness {
         serving_identity: Option<DeviceKeypair>,
     ) -> Self {
         let root = temp_dir("runtime");
+        Self::new_at(
+            root, false, serving_features, with_exposure, phone, fixture_identity, serving_identity,
+        )
+        .await
+    }
+
+    async fn new_at(
+        root: PathBuf,
+        starts_serving: bool,
+        serving_features: &[&str],
+        with_exposure: bool,
+        phone: PhoneHello,
+        fixture_identity: Option<(DeviceKeypair, &str)>,
+        serving_identity: Option<DeviceKeypair>,
+    ) -> Self {
         let desc = descriptor(&root);
-        let mut store = FedStore::open(&desc).unwrap();
+        let open = if starts_serving { FedStore::open_for_serving } else { FedStore::open };
+        let mut store = open(&desc).unwrap();
         let bob = match fixture_identity {
             Some((key, incarnation)) => {
                 drop(store);
@@ -2148,7 +2165,7 @@ impl Harness {
                         [incarnation],
                     )
                     .unwrap();
-                store = FedStore::open(&desc).unwrap();
+                store = open(&desc).unwrap();
                 key
             }
             None => DeviceKeypair::generate().unwrap(),
