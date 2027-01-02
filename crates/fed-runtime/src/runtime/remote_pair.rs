@@ -118,6 +118,7 @@ pub(crate) struct Control {
     pub own_app_heard: Arc<tokio::sync::Mutex<Option<String>>>,
     /// Introductions between computers travel on this session.
     pub introduce: bool,
+    pub introduce_added: bool,
     /// Asks the ordinary session to rotate, when its driver supplied one.
     pub rotate: Option<fed_core::session::RekeyTrigger>,
 }

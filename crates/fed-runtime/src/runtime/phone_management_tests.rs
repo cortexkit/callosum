@@ -1161,6 +1161,7 @@ async fn report_links(
         our_app: None,
         own_app_heard: Default::default(),
         introduce: true,
+        introduce_added: false,
         rotate: None,
     };
     assert!(

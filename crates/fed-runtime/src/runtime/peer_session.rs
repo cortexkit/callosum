@@ -412,6 +412,9 @@ pub(super) fn settled_features(negotiated: &NegotiatedSession) -> Vec<&'static s
     if negotiated.peer_supports_introductions() {
         features.push(fed_core::introduce::FEATURE);
     }
+    if negotiated.peer_supports_introduction_added() {
+        features.push(fed_core::introduce::ADDED_FEATURE);
+    }
     features
 }
 

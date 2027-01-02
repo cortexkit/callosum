@@ -609,6 +609,7 @@ impl SessionPreparation {
                         fed_core::approval_key::RSA_FEATURE,
                         fed_core::approval_key::OWN_APP_FEATURE,
                         fed_core::introduce::FEATURE,
+                        fed_core::introduce::ADDED_FEATURE,
                     ])
                     .into_iter()
                     .flatten()

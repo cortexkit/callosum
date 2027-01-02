@@ -16,6 +16,13 @@ fn every_frame() -> Vec<Frame> {
             introduction_id,
             device_key: [0x33; 32],
             machine_id: [0x44; 16],
+            added: false,
+        },
+        Frame::Open {
+            introduction_id,
+            device_key: [0x33; 32],
+            machine_id: [0x44; 16],
+            added: true,
         },
         Frame::Commit(introduction_id),
         Frame::Cancel(introduction_id),
@@ -46,7 +53,14 @@ fn every_frame_reads_back_and_refuses_a_missing_or_an_extra_member() {
         {
             let mut less = value.clone();
             less.as_object_mut().unwrap().remove(member);
-            assert!(parse_header(less.to_string().as_bytes()).is_err(), "{less}");
+            if member == "added" {
+                assert!(matches!(
+                    parse_header(less.to_string().as_bytes()),
+                    Ok(FedHeader::Introduce(Frame::Open { added: false, .. }))
+                ));
+            } else {
+                assert!(parse_header(less.to_string().as_bytes()).is_err(), "{less}");
+            }
             let mut wrong = value.clone();
             wrong[member] = json!(7);
             assert!(

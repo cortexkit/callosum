@@ -38,8 +38,11 @@ fn an_accepted_introduction_pairs_only_on_the_commit() {
     let (rig, a, c, at) = receiver();
     assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
     assert!(!rig.paired(c), "accepted gives nothing");
-    // A repeat changes nothing.
-    assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+    // A repeat with a newly negotiated member does not change the first open.
+    assert_eq!(
+        rig.open_with_origin(at, c, &machine(0xc0), true),
+        State::Accepted
+    );
 
     let commit = rig.commit(at);
     assert_eq!((commit.state, commit.granted), (State::Paired, Some(c)));
@@ -91,13 +94,32 @@ fn an_accepted_introduction_pairs_only_on_the_commit() {
         rig.store().remote_pair_permission(c).unwrap().unwrap().1,
         RemotePairPermission::default()
     );
+
+    let (rig, _, c, at) = receiver_with(PairingAllows {
+        remote_pairing: false,
+        introductions: true,
+    });
+    assert_eq!(
+        rig.open_with_origin(at, c, &machine(0xc0), true),
+        State::Accepted
+    );
+    assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+    assert_eq!(rig.commit(at).granted, Some(c));
+    assert_eq!(
+        rig.store().remote_pair_permission(c).unwrap().unwrap().1,
+        RemotePairPermission {
+            computer: true,
+            ..Default::default()
+        },
+        "the first open supplies the origin, and the computer permission needs no app permission"
+    );
 }
 
 #[test]
 fn without_the_permission_a_person_decides() {
     for allows in [PairingAllows::from(true), PairingAllows::default()] {
-        let (rig, _, c, at) = receiver_with(allows);
-        assert_eq!(rig.open(at, c, &machine(0xc0)), PERSON);
+        let (mut rig, _, c, at) = receiver_with(allows);
+        assert_eq!(rig.open_with_origin(at, c, &machine(0xc0), true), PERSON);
         assert_eq!(rig.commit(at).state, PERSON, "a commit without a yes");
         assert!(!rig.paired(c));
         let question = rig
@@ -116,6 +138,17 @@ fn without_the_permission_a_person_decides() {
                 one_app: true,
                 ..Default::default()
             }
+        );
+        let next = key(0x44);
+        rig.list(&[at.introducer, c, next]);
+        let another = ReceivedId {
+            introducer: c,
+            generation: rig.generation(c),
+            id: [2; 16],
+        };
+        assert_eq!(
+            rig.open_with_origin(another, next, &machine(0x44), true),
+            PERSON
         );
     }
 }
@@ -166,7 +199,10 @@ fn a_no_is_remembered_and_a_missing_answer_is_not() {
         refused(Refused::NoAnswer)
     );
     assert!(!rig.marked(c));
-    assert_eq!(rig.open(second, c, &machine(0xc0)), PERSON);
+    assert_eq!(
+        rig.open_with_origin(second, c, &machine(0xc0), true),
+        PERSON
+    );
     assert_eq!(
         rig.answer(second, QuestionAnswer::No),
         refused(Refused::Declined)
@@ -497,7 +533,18 @@ fn unpairing_by_hand_marks_the_computer_and_a_code_clears_it() {
         rig.store().introduced_computers().unwrap().is_empty(),
         "a person compared its code now"
     );
-    assert_eq!(rig.open(second, c, &machine(0xc0)), State::Paired);
+    assert_eq!(
+        rig.open_with_origin(second, c, &machine(0xc0), true),
+        State::Paired
+    );
+    assert!(
+        !rig.store()
+            .remote_pair_permission(c)
+            .unwrap()
+            .unwrap()
+            .1
+            .computer
+    );
 }
 
 #[test]
@@ -1782,7 +1829,7 @@ fn a_store_from_before_a_pairing_still_asks_after_the_unpairing() {
     let released = store.trust_restore_release_listed(binding.as_deref(), &[a, c]);
     assert!(released.unwrap().contains(&a));
     let state = store
-        .introduction_open(rig.own(), at, c, &machine(0xc0), now_unix_ms())
+        .introduction_open(rig.own(), at, c, &machine(0xc0), false, now_unix_ms())
         .unwrap();
     assert_eq!(state, PERSON);
 

@@ -2960,6 +2960,15 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             END;
         ",
     },
+    Migration {
+        version: INTRODUCTION_ADDED_SCHEMA,
+        statements: "
+            ALTER TABLE introductions_made ADD COLUMN added INTEGER NOT NULL DEFAULT 0
+                CHECK (added IN (0, 1));
+            ALTER TABLE introductions_received ADD COLUMN added INTEGER NOT NULL DEFAULT 0
+                CHECK (added IN (0, 1));
+        ",
+    },
 ];
 
 /// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store
@@ -3019,6 +3028,10 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
     HarmlessStep {
         version: WAITING_INTRODUCTIONS_SCHEMA,
         because: "Older programs decide a waiting introduction themselves the next time they look at it, and a removed computer stays refused there. The changed triggers only leave it undecided until then, and grant no trust.",
+    },
+    HarmlessStep {
+        version: INTRODUCTION_ADDED_SCHEMA,
+        because: "Older programs ignore the origin of an introduction and their own rows default to not added. The computer permission granted by a new program is already understood by older programs, and this step changes no existing permission.",
     },
 ];
 

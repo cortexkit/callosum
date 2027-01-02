@@ -166,8 +166,18 @@ impl Rig {
     }
 
     pub fn open(&self, at: ReceivedId, device: PublicKey, id: &MachineId) -> State {
+        self.open_with_origin(at, device, id, false)
+    }
+
+    pub fn open_with_origin(
+        &self,
+        at: ReceivedId,
+        device: PublicKey,
+        id: &MachineId,
+        added: bool,
+    ) -> State {
         self.store()
-            .introduction_open(self.own(), at, device, id, now_unix_ms())
+            .introduction_open(self.own(), at, device, id, added, now_unix_ms())
             .unwrap()
     }
 

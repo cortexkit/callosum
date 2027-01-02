@@ -1005,6 +1005,7 @@ fn write_grant_tx(
                 pins,
                 person_said_yes: saved.person_said_yes,
                 one_app_without_hold: Some(true),
+                may_introduce: true,
                 introducer: saved.approver,
                 introducer_pairing_id: generation
                     .map(|generation| pairing_id_for_approval(tx, generation))

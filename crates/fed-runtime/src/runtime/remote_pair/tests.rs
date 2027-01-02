@@ -254,6 +254,7 @@ impl Rig {
             our_app: None,
             own_app_heard: Arc::default(),
             introduce: false,
+            introduce_added: false,
             rotate: Some(target_driver.rekey_trigger()),
         };
         control.observe_driver(&mut target_driver);

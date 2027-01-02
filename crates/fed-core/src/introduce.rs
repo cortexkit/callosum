@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use crate::pairing::decode_lower_hex;
 
 pub const FEATURE: &str = "introduce-v1";
+pub const ADDED_FEATURE: &str = "introduce-added-v1";
 
 /// The most computers that one `computer_links` frame names.
 pub const MAX_LINKS: usize = 50;
@@ -132,6 +133,8 @@ pub enum Frame {
         /// The named computer's machine id, as bound at its pairing with the
         /// introducer.
         machine_id: [u8; 16],
+        /// The introduction comes from a computer addition, not a six-digit pairing.
+        added: bool,
     },
     State {
         introduction_id: IntroductionId,
@@ -166,12 +169,16 @@ impl Frame {
                 introduction_id,
                 device_key,
                 machine_id,
-            } => format!(
-                r#"{{"type":"{kind}","introduction_id":"{}","device_key":"{}","machine_id":"{}"}}"#,
-                hex::encode(introduction_id),
-                hex::encode(device_key),
-                hex::encode(machine_id),
-            ),
+                added,
+            } => {
+                let added = if *added { r#","added":true"# } else { "" };
+                format!(
+                    r#"{{"type":"{kind}","introduction_id":"{}","device_key":"{}","machine_id":"{}"{added}}}"#,
+                    hex::encode(introduction_id),
+                    hex::encode(device_key),
+                    hex::encode(machine_id),
+                )
+            }
             Self::State {
                 introduction_id,
                 state,
@@ -213,15 +220,23 @@ impl Frame {
         }
         let introduction_id = decode_lower_hex(text("introduction_id")?)?;
         match kind {
-            OPEN if members.len() == 4 => {
+            OPEN => {
+                let added = match members.get("added") {
+                    None => false,
+                    Some(Value::Bool(true)) => true,
+                    Some(_) => return None,
+                };
                 let machine_id = text("machine_id")?;
-                if !crate::frame::valid_machine_id(machine_id) {
+                if members.len() != 4 + usize::from(added)
+                    || !crate::frame::valid_machine_id(machine_id)
+                {
                     return None;
                 }
                 Some(Self::Open {
                     introduction_id,
                     device_key: decode_lower_hex(text("device_key")?)?,
                     machine_id: decode_lower_hex(machine_id)?,
+                    added,
                 })
             }
             STATE => {

@@ -174,6 +174,19 @@ async fn connect(a: &Node, b: &Node) -> Link {
 }
 
 async fn connect_versions(a: &Node, b: &Node, both_know: bool) -> Link {
+    connect_offers(
+        a,
+        b,
+        if both_know {
+            &[frames::FEATURE, frames::ADDED_FEATURE]
+        } else {
+            &[]
+        },
+    )
+    .await
+}
+
+async fn connect_offers(a: &Node, b: &Node, b_offers: &[&str]) -> Link {
     let (mut sa, mut sb) = tokio::io::duplex(1 << 16);
     let pinned = [b.key()];
     let (na, nb) = tokio::join!(
@@ -195,15 +208,16 @@ async fn connect_versions(a: &Node, b: &Node, both_know: bool) -> Link {
         quantum_safe_link: true,
         app_version: None,
     };
-    let pa = hello(&[frames::FEATURE]);
-    let pb = hello(if both_know { &[frames::FEATURE] } else { &[] });
+    let pa = hello(&[frames::FEATURE, frames::ADDED_FEATURE]);
+    let pb = hello(b_offers);
     let (ha, hb) = tokio::join!(
         exchange_hello(&mut sa, &mut na, &pa),
         exchange_hello(&mut sb, &mut nb, &pb),
     );
     let (ha, hb) = (ha.unwrap(), hb.unwrap());
     let introduce = ha.peer_supports_introductions();
-    assert_eq!(introduce, both_know);
+    let introduce_added = ha.peer_supports_introduction_added();
+    assert_eq!(introduce, b_offers.contains(&frames::FEATURE));
     let (mut da, handle_a, mut events_a) = SessionDriver::new(sa, na, ha, pa);
     let (mut db, handle_b, mut events_b) = SessionDriver::new(sb, nb, hb, pb);
     let control = |node: &Node, peer: &Node, handle, rotate| Control {
@@ -224,6 +238,7 @@ async fn connect_versions(a: &Node, b: &Node, both_know: bool) -> Link {
         our_app: None,
         own_app_heard: Default::default(),
         introduce,
+        introduce_added,
         rotate: Some(rotate),
     };
     let ca = control(a, b, handle_a, da.rekey_trigger());
@@ -784,6 +799,31 @@ async fn a_frame_on_a_session_without_the_feature_is_refused() {
     );
 }
 
+#[tokio::test]
+async fn an_added_open_only_sends_its_member_to_a_peer_with_the_feature() {
+    let [mut a, b, c] = star(true, true);
+    a.idle();
+    let mut made = a.made();
+    made.added = true;
+    let ids = a.rig.store().introduction_machine_ids().unwrap();
+    for (peer, offers, added) in [
+        (&b, &[frames::FEATURE][..], false),
+        (&c, &[frames::FEATURE, frames::ADDED_FEATURE][..], true),
+    ] {
+        let _link = connect_offers(&a, peer, offers).await;
+        let control = crate::lock_poison::lock(&a.hub.controls)[&peer.key()].clone();
+        let frames = a
+            .hub
+            .frames_for(&control, vec![], std::slice::from_ref(&made), &ids, &[]);
+        let open = frames
+            .iter()
+            .find(|frame| matches!(frame, IntroduceFrame::Open { .. }))
+            .expect("an open for the new computer");
+        let header: Value = serde_json::from_str(&open.header()).unwrap();
+        assert_eq!(header.get("added"), added.then_some(&Value::Bool(true)));
+    }
+}
+
 fn code(outcome: &HandlerOutcome) -> &str {
     match outcome {
         HandlerOutcome::Error { code, .. } | HandlerOutcome::ErrorWithDetail { code, .. } => code,
@@ -1025,6 +1065,16 @@ mod vectors {
                     introduction_id: id(),
                     device_key: *laptop.as_bytes(),
                     machine_id: [0x44; 16],
+                    added: false,
+                },
+            ),
+            (
+                "introduce_open_added",
+                IntroduceFrame::Open {
+                    introduction_id: id(),
+                    device_key: *laptop.as_bytes(),
+                    machine_id: [0x44; 16],
+                    added: true,
                 },
             ),
             ("introduce_commit", IntroduceFrame::Commit(id())),
@@ -1079,6 +1129,16 @@ mod vectors {
                 "open_without_machine_id",
                 json!({"type": "introduce_open", "introduction_id": hex_id,
                     "device_key": "32".repeat(32)}),
+            ),
+            (
+                "open_with_added_false",
+                json!({"type": "introduce_open", "introduction_id": hex_id,
+                    "device_key": "32".repeat(32), "machine_id": "44".repeat(16), "added": false}),
+            ),
+            (
+                "open_with_added_string",
+                json!({"type": "introduce_open", "introduction_id": hex_id,
+                    "device_key": "32".repeat(32), "machine_id": "44".repeat(16), "added": "true"}),
             ),
             (
                 "waiting_without_reason",
@@ -1619,43 +1679,18 @@ mod vectors {
         let files = [
             (
                 "frames.json",
-                json!({"feature": frames::FEATURE, "frames": frames}),
+                json!({"feature": frames::FEATURE, "added_feature": frames::ADDED_FEATURE, "frames": frames}),
             ),
             ("operations.json", json!({"cases": operation_cases().await})),
         ];
         let published =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/introduce-v1.1");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/introduce-v1.2-pretag");
         for (name, value) in files {
             let generated = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
             if let Some(output) = std::env::var_os(OUTPUT) {
                 std::fs::write(Path::new(&output).join(name), generated).unwrap();
             } else {
-                // A published set never changes, so it keeps the question's older words.
-                let expected = std::fs::read_to_string(published.join(name))
-                    .unwrap()
-                    .replace("(80b4 6baa) add new", "(key 80b4 6baa) add new")
-                    .replace("phones, desktops and", "phones, desktop apps and")
-                    .replace("Phones and desktops can", "Phones and desktop apps can");
-                let mut expected: serde_json::Value = serde_json::from_str(&expected).unwrap();
-                if name == "operations.json" {
-                    // Since then, an introduced computer may bring its own Alfonso.
-                    let case = expected["cases"]
-                        .as_array_mut()
-                        .unwrap()
-                        .iter_mut()
-                        .find(|case| case["name"] == "introduced_by")
-                        .unwrap();
-                    let introduced = case["reply"]["devices"]
-                        .as_array_mut()
-                        .unwrap()
-                        .iter_mut()
-                        .find(|device| device.get("introduced_by").is_some())
-                        .unwrap();
-                    introduced["remote_pairing"] = json!({
-                        "confirm_classes": ["app"], "confirmed_devices": [], "one_app": true
-                    });
-                }
-                let expected = format!("{}\n", serde_json::to_string_pretty(&expected).unwrap());
+                let expected = std::fs::read_to_string(published.join(name)).unwrap();
                 assert_eq!(expected, generated, "{name}");
             }
         }

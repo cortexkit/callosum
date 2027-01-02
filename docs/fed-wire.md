@@ -466,7 +466,12 @@ The new device **D** (a phone or desktop app) pairs with a target computer **T**
 
 **Authority to confirm.** The permission is per direction and defaults off. While pairing two computers (§3.8), each computer can ask its own operator, independently of the mandatory codes-match answer, whether the other computer may confirm new phones and desktops for it. An explicit yes grants both classes; no answer grants neither. The question that the operator confirms names this permission, the sign-ins and keys that the first app may then use (§3.10, vault hold), and that an app may then confirm things here (§3.10, vouching for an approval key). This optional answer is carried only with the local operator's answer into the local durable grant transaction, where it is stored against that peer's new pairing generation. There is no new §3.8 frame, field, or transcript input: the published `computer-pairing-v1.*` wire stays unchanged. Neither a peer's answer nor its `pair_confirm` can grant this permission locally.
 
-Previously paired computers have the permission off. T's operator may change it later using a confirmation prompt on T, independently for each class. T clears it on unpair or re-pair and never inherits an old answer. T's `devices_read` lists the enabled permissions and pairings each confirmer confirmed; revocation stops new confirmations but does not remove devices already paired. C learns it is not allowed for a class from `remote_pair_open`'s `fed_not_allowed` refusal. A later version could add an advisory hint for C's picker.
+An upgrade does not change the permission of an existing pairing. T's operator may change it later using a confirmation prompt on T, independently for each class. T clears it on unpair or re-pair and never inherits an old answer. T's `devices_read` lists the enabled permissions and pairings each confirmer confirmed; revocation stops new confirmations but does not remove devices already paired. C learns it is not allowed for a class from `remote_pair_open`'s `fed_not_allowed` refusal. A later version could add an advisory hint for C's picker.
+
+The separate `computer` class is for introductions (§3.12), not for these remote
+pairing frames. A new computer-to-computer pairing from an addition with a code
+([add-computer-wire](add-computer-wire.md)) can grant that class in both directions.
+It doesn't turn on `phone` or change the rules for the computer's own app.
 
 **Control session (C ↔ T).** Both ordinary hellos MUST negotiate `remote-pair-v1` (§6), and only ordinary computer sessions carry these frames. A computer may act as C for one ceremony and T for another; directions below refer to a single ceremony. C sends an open to, and shows a code only from, the selected T's locally verified, current `computer` pairing, on the same pinned ordinary session. Negotiating the feature and finding a `computer` class label are not enough: C checks the current verified pairing and its pinned key and generation. C sends at most one unanswered open on that session. T keeps a window bound to the opening session; neither endpoint moves it to a successor. Loss or rotation of that session cancels the window, counts as a decline on C, and ends D's attempt. Ordinary rotation, including after key records or the hub choice change, is not held for a ceremony. The person must start again.
 
@@ -1010,8 +1015,9 @@ organization, verified, class `computer`, not removed, not gone from the account
 not ended because one of the two joined the account again, and not held after a
 restore.
 
-**What each side trusts.** B takes A's word for two things only: that this static
-key belongs to a computer that is paired on A, and that computer's machine id. A
+**What each side trusts.** B takes A's word that this static key belongs to a
+computer that is paired on A, for that computer's machine id, and, when A says
+so with `added`, that the introduction comes from an addition with a code. A
 passes on the values that were bound at its own pairing, never ones that it read
 from the account's device list. B checks the rest against its own signed device
 list: the key is a live, approved device of the account, its record lists
@@ -1022,17 +1028,24 @@ onto the account can get it paired where A has the permission below.
 
 **The permission.** The remote pairing permission (§3.10) has a third class,
 `computer`, beside `phone` and `app`. It's kept per direction, and unpairing or
-pairing again clears it. Only a yes to a question that names computers sets it; a
-permission for phones or apps never includes it. B accepts an introduction
-without a question only while A has this permission on B, B has no mark (below)
-for the introduced computer, and B isn't unsure about that mark. B is unsure about
-a computer that it holds back since its store was restored, and about every
-computer while an older store is in place and B can't read whom its person has
-unpaired. Otherwise B asks its person. An introduced computer gets no permission of
-its own.
+pairing again clears it. A yes to a question that names this permission can set it;
+a permission for phones or apps never includes it. A pairing written from a saved
+approval for an addition with a code sets it for the other computer. Without such
+an approval, an introduction sets it only if the first open carried `added: true`
+and B accepted on A's permission, without asking B's person. A yes just to the
+introduction does not give the new computer that permission.
 
-**When A introduces.** After a pairing by code (§3.8) with a computer X, A creates
-one introduction of X with each other computer that is paired on A. An
+B accepts an introduction without a question only if A has this permission on B
+or B has a saved approval ready for this pairing, and B has no mark (below) for
+the introduced computer and isn't unsure about that mark. B is unsure about a
+computer that it holds back since its store was restored, and about every computer
+while an older store is in place and B can't read whom its person has unpaired.
+Otherwise B asks its person. No upgrade changes the permission of an existing pairing.
+
+**When A introduces.** After a six-digit pairing (§3.8) with a computer X, A creates
+one introduction of X with each other computer that is paired on A. After an
+addition with a code, the approving computer creates introductions only for the
+pairings it reviewed for that addition, and stores their origin with them. An
 introduction never causes another one. Otherwise A introduces only when a person
 asks for it; it never does so because it notices that two older computers aren't
 paired. A pair has at most one live introduction, and at most one automatic one
@@ -1055,6 +1068,11 @@ a protocol violation (§12).
 `introduction_id` is 16 fresh random bytes and is never used again. The receiver
 keys everything by A's key, A's pairing generation there, and the id. A frame
 counts only for the peer and the generation of the session on which it came.
+
+For an introduction from an addition with a code, A appends `"added":true` to
+`introduce_open` if both hellos also list `introduce-added-v1`. It omits the member
+otherwise. Any value other than the JSON boolean `true`, or the member without
+that negotiation, is a protocol violation.
 
 | `state` | `reason` | Meaning |
 | --- | --- | --- |
@@ -1084,7 +1102,9 @@ counts only for the peer and the generation of the session on which it came.
 2. **Repeat.** A sends the same open again after each reconnect, and every 10
    minutes while the side is `waiting`. This asks for the state: the side reports
    the present one, asks nobody again, and extends no deadline. A side also
-   reports by itself when its state changes.
+   reports by itself when its state changes. Whether the open carried `added` is
+   saved at the first open; a change in that member on a repeat is not an error
+   and does not change the stored value.
 3. **Commit.** When each side is `accepted` or `paired`, at least one is
    `accepted`, and both have reported it on their present sessions, A stores that
    it commits. It then sends `introduce_commit` to every side that isn't `paired`,
@@ -1108,8 +1128,9 @@ as for the other ways to pair. It checks again that:
 
 - the introduction is stored as `accepted`, for this A at this generation, and is
   at most 30 days old;
-- A is paired there now, and either still has the permission or this side's person
-  said yes to this very introduction;
+- A is paired there now, and either still has the permission, this side has a
+  saved approval ready for the pairing, or this side's person said yes to this
+  very introduction;
 - the introduced computer is still in the signed device list as above, with the
   enrollment id and roster version stored when it was first found there. A
   supersession generation that has risen since doesn't matter (§3.8). So neither a person's yes nor an acceptance outlives a removal, a rejoin,
@@ -1168,7 +1189,7 @@ without repeats, at most 50. It's for the person's page only: it never grants,
 starts or ends anything.
 
 A choice of different message hubs doesn't hold up an introduction. The samples are
-in [`test-vectors/introduce-v1.1`](../test-vectors/introduce-v1.1/README.md), and
+in [`test-vectors/introduce-v1.2-pretag`](../test-vectors/introduce-v1.2-pretag/README.md), and
 push-wire.md describes the local operations.
 
 ## 4. Peer identity and fingerprints
@@ -1356,6 +1377,7 @@ The responder reads it, logs the reason and closes. If the initiator doesn't lik
   - **`approval-key-rsa-v1`**: this computer accepts the RSA-2048 SPKI key form in desktop approval-key vouches (§3.10). List it alongside `approval-key-v1`; both hellos must offer both features to send RSA vouches.
   - **`own-app-key-v1`**: this computer can name and receive the approval key of a paired computer's own Alfonso for shared records (§3.10). List it only to verified computers; both hellos must offer it. It does not confer permission to add apps or grant a key for answers.
   - **`introduce-v1`**: this computer understands the frames with which a computer introduces two of its paired computers to each other (§3.12). List it only in ordinary hellos to current verified roster computers. Both hellos must list it. Negotiation alone gives no permission to introduce.
+  - **`introduce-added-v1`**: this computer understands `"added":true` on `introduce_open` (§3.12). Only offer it alongside `introduce-v1`; both hellos must list both features before a sender uses the member.
   - **`framed-calls-v1`**: the peer understands framed management calls: a `call` with `framed: true` whose body is the §8.1 length-prefixed JSON head followed by raw payload bytes (§8.3), and the catalog's operation `payload` declarations (§7.1). It is negotiated only when both hellos list `framed-calls-v1` and `mgmt-v1` (only management operations accept payloads), the same both-sides rule as `subscribe-v1`. An origin (a phone) sends a framed call only on a session where it is negotiated; receiving one on any other session is a §12 protocol violation, closed before anything is admitted or dispatched. On a session without it the serving side shows no `payload` declarations, so the catalog bytes are exactly those of a module that declares none. Callosum lists it in every hello as a serving side; it never originates framed calls.
   - **`echo-v1`**: this side answers echo requests on keepalives (§9). Negotiated only when both hellos list it, and only on ordinary sessions. A share session, a leaf bridge and a pairing session never use it, whatever their hellos list. Without it, both sides ignore the `echo` and `echoed` members like any unknown member.
 
@@ -3149,6 +3171,7 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | `tap-key-v1` | Added `callosum.tap_key_register` and `callosum.tap_key_status` for a device's second key, which signs without asking the person (§8.3), and the attestation challenge for that key of an Android phone. push-wire.md describes the operations. No frame changes. |
 | Quantum-safe links | Added a second key exchange, ML-KEM-768, inside the hellos (§3.11), with the optional hello member `link_kem` (§6), the setting `quantum_safe_link` (§13), the violations and closes that go with it (§12), a checklist (§14f) and the `link-kem-v1` vectors. The accepting side's hello now goes first and the dialing side answers it (§6); before, both were sent at once. A dialing side that can't use that hello sends a `bye` instead of its own (§6), and an accepting side that can't read the dialing side's first frame closes without one (§12). A phone that dials a computer without share sessions closes before its hello (§3.7). A version without this change connects as before, under the Noise keys alone. `fed-pairing-v1.2` replaces the one published case that had both hellos at once. |
 | `introduce-v1` | Added introductions (§3.12): a computer that two others trust pairs them with each other without another code. Five closed frames on ordinary sessions between computers (§5.1, §6), and the class `computer` of the remote pairing permission (§3.10). The §3.8 wire is unchanged. A computer without this change takes no part. |
+| `introduce-added-v1` | Added the optional `added` member on `introduce_open` (§3.12). A peer without the feature receives the original frame and does not grant the new computer permission on the strength of the introduction. Existing pairings are unchanged. |
 | Names for machine ids | Said how a phone or an app finds the paired computer that a machine id means, if the pairing carried none (§6). No frame has changed. |
 | Time for the second yes | The first yes starts the clock of a computer pairing's confirmation anew (§3.8). No frame changes, and a side without this ends the attempt 120 s after the claim as before. |
 | Silent bridges | Corrected how a dead side of a leaf bridge is found (§3.9): a bridge that receives nothing ends with the silent ordinary session beside it, because the write-progress bound doesn't see small writes fail. No frame changes. |
