@@ -2875,8 +2875,11 @@ computer or a direct caller cannot use them; to start there, use `ck upgrade` on
   `{run_id, plan_digest}` when the update writes its first run record. Allow 60 seconds for
   the service to answer. Repeating the call for the same approved start returns the same run;
   use a new call if the answer was lost.
-- `callosum.computer_update_withdraw {plan_digest}` calls `updates.withdraw` and returns
-  `{withdrawn: true}`, even if no approval was kept. It does not stop a run.
+- `callosum.computer_update_withdraw {plan_digest, issued_at_ms?}` calls `updates.withdraw` and
+  returns `{withdrawn: true}`, or `false` if there was nothing to withdraw; either way,
+  nothing is kept afterwards. It does not stop a run. `issued_at_ms` is the signed time of the
+  approval, the same text as in the statement. Send it: then the service also refuses that
+  approval if it arrives after its withdrawal.
 
 `plan_digest` is 64 lowercase hex characters. `statement` and `signature` are nonempty
 unpadded base64url strings, at most 32 KiB and 512 bytes as encoded, respectively. Unknown

@@ -430,6 +430,41 @@ async fn computer_update_validates_only_param_shape_and_keeps_refusal_detail() {
     assert_eq!(service.requests.lock().unwrap().len(), 2);
 }
 
+/// An approval can arrive after its withdrawal. The signed time lets the service know it then.
+#[tokio::test]
+async fn a_withdrawal_carries_the_signed_time_of_its_approval() {
+    let fixture = service_samples();
+    let plan = params(&fixture["withdraw"]["request"]);
+    let service = Recorded::new(Ok(json!({"op":"updates.withdraw","withdrawn":false})));
+    for time in ["0", "1798816500000"] {
+        let mut params = plan.clone();
+        params["issued_at_ms"] = json!(time);
+        assert_eq!(
+            ask_sample(Some(&service), WITHDRAW, &params).await,
+            ("reply", json!({"withdrawn":false}))
+        );
+        let sent = service.requests.lock().unwrap().pop().unwrap();
+        assert_eq!(sent["issued_at_ms"], time);
+    }
+    for time in [
+        json!(null),
+        json!(1_798_816_500_000_u64),
+        json!(""),
+        json!("01"),
+        json!("+1"),
+        json!("18446744073709551616"),
+    ] {
+        let mut params = plan.clone();
+        params["issued_at_ms"] = time.clone();
+        assert_eq!(
+            ask_sample(Some(&service), WITHDRAW, &params).await.1["code"],
+            "bad_request",
+            "{time}"
+        );
+    }
+    assert!(service.requests.lock().unwrap().is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn computer_update_waits_longer_for_the_first_run_record() {
     let fixture = service_samples();

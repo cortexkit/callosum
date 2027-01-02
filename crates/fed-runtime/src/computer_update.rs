@@ -92,6 +92,10 @@ pub struct StartRequest<'a> {
 pub struct WithdrawRequest<'a> {
     pub device: &'a str,
     pub plan_digest: &'a str,
+    /// The signed time of the approval. With it, the service also refuses this approval if it
+    /// arrives after its withdrawal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issued_at_ms: Option<&'a str>,
 }
 
 #[async_trait::async_trait]
@@ -113,6 +117,20 @@ struct AcceptParams<'a> {
 #[serde(deny_unknown_fields)]
 struct PlanParams<'a> {
     plan_digest: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WithdrawParams<'a> {
+    plan_digest: &'a str,
+    #[serde(borrow)]
+    issued_at_ms: Option<&'a str>,
+}
+
+/// A time as the signed statement has it: milliseconds in decimal, without a leading zero.
+fn is_time(text: &str) -> bool {
+    text.parse::<u64>()
+        .is_ok_and(|time| time.to_string() == text)
 }
 
 fn is_hex(text: &str, len: usize) -> bool {
@@ -195,6 +213,7 @@ async fn serve<F: Future<Output = Option<String>>>(
             "The params of this update do not have the required form.",
         )
     };
+    let mut issued_at_ms = None;
     let (plan_digest, approval) = match method {
         ACCEPT if params.is_object() && params["approval"].is_object() => {
             let Ok(params) = AcceptParams::deserialize(params) else {
@@ -207,7 +226,24 @@ async fn serve<F: Future<Output = Option<String>>>(
             }
             (params.plan_digest, Some(params.approval))
         }
-        START | WITHDRAW if params.is_object() => {
+        START if params.is_object() => {
+            let Ok(params) = PlanParams::deserialize(params) else {
+                return bad_params();
+            };
+            (params.plan_digest, None)
+        }
+        WITHDRAW if params.is_object() && !params["issued_at_ms"].is_null() => {
+            let Ok(params) = WithdrawParams::deserialize(params) else {
+                return bad_params();
+            };
+            issued_at_ms = params.issued_at_ms;
+            if !issued_at_ms.is_some_and(is_time) {
+                return bad_params();
+            }
+            (params.plan_digest, None)
+        }
+        WITHDRAW if params.is_object() => {
+            // Also refuses a `null` time, which would silently withdraw less than asked for.
             let Ok(params) = PlanParams::deserialize(params) else {
                 return bad_params();
             };
@@ -246,6 +282,7 @@ async fn serve<F: Future<Output = Option<String>>>(
             service.withdraw(WithdrawRequest {
                 device,
                 plan_digest,
+                issued_at_ms,
             }),
             CALL_TIMEOUT,
         ),
