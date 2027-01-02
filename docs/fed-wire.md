@@ -1189,7 +1189,7 @@ without repeats, at most 50. It's for the person's page only: it never grants,
 starts or ends anything.
 
 A choice of different message hubs doesn't hold up an introduction. The samples are
-in [`test-vectors/introduce-v1.2-pretag`](../test-vectors/introduce-v1.2-pretag/README.md), and
+in [`test-vectors/introduce-v1.2`](../test-vectors/introduce-v1.2/README.md), and
 push-wire.md describes the local operations.
 
 ## 4. Peer identity and fingerprints

@@ -1684,7 +1684,7 @@ mod vectors {
             ("operations.json", json!({"cases": operation_cases().await})),
         ];
         let published =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/introduce-v1.2-pretag");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/introduce-v1.2");
         for (name, value) in files {
             let generated = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
             if let Some(output) = std::env::var_os(OUTPUT) {

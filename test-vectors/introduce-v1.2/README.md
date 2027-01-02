@@ -1,8 +1,7 @@
-# Introductions between computers, version 1.2 (pretag)
+# Introductions between computers, version 1.2
 
 These samples extend [version 1.1](../introduce-v1.1/README.md) for introductions
-from an addition with a code. This set is for the protocol before the release
-tag. The production code of Connected Devices makes both JSON files. The keys,
+from an addition with a code. The production code of Connected Devices makes both JSON files. The keys,
 machine ids, times and names are synthetic.
 
 ## `frames.json`
