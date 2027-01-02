@@ -33,7 +33,7 @@ subc-client-rs = "=0.52.54"
 # release would break `--locked` gates here until the lock is refreshed. Move
 # with `cargo update -p <crate>` when a release is wanted.
 cortexkit-approval-statement = "=0.1.0"
-cortexkit-store = "0.5.19"
+cortexkit-store = "0.5.20"
 cortexkit-store-types = "0.2"
 cortexkit-lease = "0.1.16"
 # Verifies CortexKit's signed list of signing keys. It holds no key of its own.
@@ -94,3 +94,7 @@ publish = false
 # oldest toolchain the full build, lint and test gates have actually passed on;
 # lower it only after those gates pass on the lower version.
 rust-version = "1.99"
+
+# Only until cortexkit-store 0.5.20 is published: take this section out before a push.
+[patch.crates-io]
+cortexkit-store = { path = "../commons-repair-absent/crates/cortexkit-store" }

@@ -9,7 +9,7 @@ use crate::{
 use cortexkit_store::{
     open_sqlite,
     repair::{
-        check_rules,
+        check_rules, check_rules_since,
         kit::{damage_wal, leave_wal, wal_entries, Contents, Damager, PageUse, Random},
     },
 };
@@ -47,6 +47,39 @@ fn repair_rules_cover_migrated_store() {
         "promise tables without a full index: {:?}",
         gaps.promises_without_full_index
     );
+}
+
+/// Damage is often found by an update. Every public version's database has to be repairable
+/// before the steps of this version have run.
+#[test]
+fn repair_rules_cover_the_databases_of_all_public_versions() {
+    const FIRST_PUBLIC: u32 = 114;
+    let rules = Rules { now_ms: || NOW };
+    for (version, gaps) in check_rules_since(&rules, "fed", FIRST_PUBLIC).unwrap() {
+        assert!(gaps.is_empty() && !gaps.no_steps, "{version}: {gaps:?}");
+    }
+
+    for version in [FIRST_PUBLIC, STORE_SCHEMA_VERSION as u32 - 1] {
+        let dir = TestDir::new("repair-older");
+        let path = dir.join("store.db");
+        let old = open_sqlite(&trust_store_descriptor(&path)).unwrap();
+        old.migrate_marked("fed", super::super::migrations::chain_before(version + 1))
+            .unwrap();
+        old.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            append_audit_rows_tx(&tx, &(1..=192).map(event).collect::<Vec<_>>())?;
+            tx.commit()
+        })
+        .unwrap();
+        drop(old);
+        // `settle` has to work with the tables of that time.
+        for owner in ["fed_audit", "dedup_ledger", "share_calls", "send_log"] {
+            noise(&path, owner, 0);
+        }
+        assert!(repaired(&path).audit_gap, "{version}");
+        let store = FedStore::open(&trust_store_descriptor(&path)).unwrap();
+        assert!(store.acknowledge_finished_repair().unwrap().is_some());
+    }
 }
 
 #[test]

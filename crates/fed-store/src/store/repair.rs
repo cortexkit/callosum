@@ -1,13 +1,18 @@
 //! Repair policy for the Connected Devices store.
 
 use super::{
-    audit::append_audit_rows_tx, core::with_write_transaction, ledger::retire_serving_ledger_conn,
-    migrations::CHAIN, now_unix_ms, trust::trust_store_descriptor, AuditEvent, FedStore,
+    audit::append_audit_rows_tx,
+    core::with_write_transaction,
+    ledger::retire_serving_ledger_conn,
+    migrations::{CHAIN, MIGRATIONS},
+    now_unix_ms,
+    trust::trust_store_descriptor,
+    AuditEvent, FedStore,
 };
 use cortexkit_store::{
     repair::{
         acknowledge_repair, refusal, repair_sqlite, Missing, RepairEnd, RepairRefusal, RepairRules,
-        RepairStep, Repaired, Settled, TableKind, TableRule,
+        RepairStep, Repaired, Settled, Steps, TableKind, TableRule,
     },
     StoreError,
 };
@@ -167,6 +172,14 @@ struct Rules<F> {
 impl<F: Fn() -> u64> RepairRules for Rules<F> {
     fn tables(&self) -> &[TableRule] {
         TABLES
+    }
+
+    fn steps(&self) -> &[Steps<'_>] {
+        const STEPS: &[Steps<'static>] = &[Steps {
+            namespace: "fed",
+            migrations: MIGRATIONS,
+        }];
+        STEPS
     }
 
     fn accept(&self, new: &Connection) -> Result<(), RepairRefusal> {
