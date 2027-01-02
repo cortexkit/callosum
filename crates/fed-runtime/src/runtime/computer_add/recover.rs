@@ -32,7 +32,9 @@ pub(super) fn followup(journal: &[(ComputerAddJournal, Saved)]) -> Followup {
 impl Hub {
     pub(super) async fn recover(self: Arc<Self>) {
         let mut account = self.secrets.enrollment_changes();
-        let mut news = self.store().management_signals.account_adds.subscribe();
+        let signals = &self.store().management_signals;
+        let mut news = signals.account_adds.subscribe();
+        let mut grants = signals.subscribe_introductions();
         let mut work = Followup::Idle;
         let mut backoff = POLL;
         loop {
@@ -73,6 +75,9 @@ impl Hub {
                     if result.is_err() { return }
                     self.changed.notify_waiters();
                 },
+                // Account news can wake recovery before the local approval is granted.
+                // The grant signals introductions again after it commits.
+                Ok(()) = grants.changed(), if work == Followup::Waiting => {},
                 result = account.changed() => {
                     if result.is_err() { return }
                     backoff = POLL;

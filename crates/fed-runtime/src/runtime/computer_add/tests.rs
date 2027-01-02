@@ -483,6 +483,156 @@ fn input(network: NetworkKind) -> ConfirmParams {
 }
 
 #[tokio::test]
+async fn granting_the_approval_introduces_the_second_computer_without_more_account_news() {
+    use fed_core::introduce::State;
+    use fed_core::rdv::{RegistryRow, FED_SERVE_CAPABILITY};
+    use fed_store::store::{
+        introduce_test_support::{code_outcome_in, code_window_in, machine, Rig as StoreRig},
+        CpairGrantOutcome, PairingAllows, ReceivedId,
+    };
+
+    let rig = Rig::start(false).await;
+    let store = rig.fixture.store.as_ref();
+    let own = rig.runtime.shared.keypair.public();
+    let second = StoreRig::new(&[own]);
+    let other = second.own();
+    let registry_row =
+        |key: PublicKey, ed25519: String, name: String, enrollment: &str| RegistryRow {
+            x25519_pubkey_hex: key.to_hex(),
+            ed25519_pubkey_hex: ed25519,
+            name,
+            platform: "macos".into(),
+            capabilities: vec![FED_SERVE_CAPABILITY.into()],
+            candidates: Vec::new(),
+            last_seen_ms: now_ms().into(),
+            online: false,
+            reenrolled_after_tombstone: false,
+            enrollment_id: enrollment.into(),
+            supersession_generation: None,
+        };
+    let list_device = |store: &FedStore, key, seq, row: &RegistryRow| {
+        let binding = store.qr_account_binding().unwrap().unwrap();
+        store
+            .rdv_apply_authoritative_registry_row_bound(
+                (key, &row.candidates, None, None, false),
+                seq,
+                Some(&row.platform),
+                Some(&row.name),
+                Some(&binding),
+                Some(&row.ed25519_pubkey_hex),
+                Some(row),
+            )
+            .unwrap();
+    };
+    let allows = PairingAllows {
+        introductions: true,
+        ..PairingAllows::default()
+    };
+    let generation = second.pair_by_code(own, &machine(0x55), allows);
+    rig.fixture.seed(&[]);
+    list_device(
+        store,
+        other,
+        2,
+        &registry_row(
+            other,
+            DeviceKeypair::generate()
+                .unwrap()
+                .cloud_signing_public_hex()
+                .unwrap(),
+            "Second computer".into(),
+            "01J00000000000000000000004",
+        ),
+    );
+    let window = code_window_in(store, own, other);
+    assert_eq!(
+        code_outcome_in(store, own, &window, &machine(0x66), allows),
+        CpairGrantOutcome::Granted
+    );
+
+    let about = rig.script.lock().unwrap().about.clone();
+    let new = PublicKey::from_hex(&about.device_key).unwrap();
+    let hub = rig.hub();
+    assert!(rig.open(&hub).await.step == Step::Asking);
+    test_result(
+        hub.confirm(
+            ConfirmParams {
+                computers: vec![other.fingerprint()],
+                ..input(NetworkKind::Same)
+            },
+            std::future::pending(),
+            |_| async { Ok(()) },
+        )
+        .await,
+    );
+    wait_for(|| {
+        rig.saved(&hub)
+            .is_some_and(|(_, saved)| matches!(saved.work, Work::Introduce(_)))
+    })
+    .await;
+
+    // Both computers see the joined device with no LAN candidates yet.
+    let row = registry_row(new, about.ed25519, about.name, REQUEST);
+    for store in [store, second.store()] {
+        list_device(store, new, 3, &row);
+    }
+    rig.script.lock().unwrap().approved.as_mut().unwrap()["state"] = json!("joined");
+    store.management_signals.account_adds.changed();
+    // Let recovery finish handling the join before the independent evaluator grants the approval.
+    wait_for(|| rig.saved(&hub).unwrap().0.ended_ms.is_some()).await;
+    let work = hub.work.lock().await;
+    assert!(matches!(
+        rig.saved(&hub).unwrap().1.work,
+        Work::Introduce(_)
+    ));
+    assert!(store.introductions_made(now_ms()).unwrap().is_empty());
+
+    let mut introductions = store.management_signals.subscribe_introductions();
+    tokio::time::pause();
+    let before = tokio::time::Instant::now();
+    rig.runtime.evaluate_computer_approvals(now_ms).unwrap();
+    drop(work);
+    let made = tokio::time::timeout(GUARD, async {
+        loop {
+            if let Some(made) = store.introductions_made(now_ms()).unwrap().pop() {
+                return made;
+            }
+            introductions.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("a grant should start the introduction");
+    assert_eq!(
+        tokio::time::Instant::now(),
+        before,
+        "a grant should start the introduction without a recovery tick"
+    );
+
+    let at = ReceivedId {
+        introducer: own,
+        generation,
+        id: made.id,
+    };
+    let new_machine = &store.introduction_machine_ids().unwrap()[new.as_bytes()].1;
+    assert_eq!(
+        second
+            .store()
+            .introduction_open(other, at, new, new_machine, now_ms())
+            .unwrap(),
+        State::Accepted
+    );
+    assert_eq!(
+        second
+            .store()
+            .introduction_commit(other, at, now_ms())
+            .unwrap()
+            .granted,
+        Some(new)
+    );
+    hub.stop.cancel();
+}
+
+#[tokio::test]
 async fn retries_really_use_the_same_messages_and_restart_replays_the_same_signed_approval() {
     let rig = Rig::start(true).await;
     let log_mark = crate::rdv_control::install_test_logger();
