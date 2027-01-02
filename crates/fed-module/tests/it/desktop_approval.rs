@@ -212,6 +212,7 @@ async fn confirm_desktop_approval_key(key: &[u8]) {
     let body =
         serde_json::to_vec(&json!({"method": APPROVAL_KEY_CONFIRM_OPERATION, "params": params}))
             .unwrap();
+    let mut withdrawn = false;
     let confirmed: Value = tokio::time::timeout(WAIT, async {
         loop {
             let result = confirmer_client
@@ -229,8 +230,22 @@ async fn confirm_desktop_approval_key(key: &[u8]) {
                 .await;
             match result {
                 Ok(bytes) => break serde_json::from_slice(&bytes).unwrap(),
+                // Until the two computers are connected, the question is withdrawn.
                 Err(CallError::Module(error)) if error.code == "fed_peer_unreachable" => {
+                    withdrawn = true;
                     tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                // The stand-in for the prompt can still be closing the withdrawn question
+                // and then fails to ask the next one.
+                Err(CallError::Module(error))
+                    if std::mem::take(&mut withdrawn)
+                        && error.code == "fed_operator_confirmation_refused"
+                        && error
+                            .detail
+                            .as_ref()
+                            .is_some_and(|d| d["reason"] == "unavailable") =>
+                {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
                 Err(other) => panic!("desktop key confirmation failed: {other:?}"),
             }
