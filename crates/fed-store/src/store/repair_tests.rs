@@ -93,7 +93,7 @@ fn noise(path: &Path, owner: &str, leaf: usize) {
 }
 
 fn repair_at(path: &Path, now_ms: u64) -> Result<StoreRepairOutcome, StoreError> {
-    repair_with_clock(path, || now_ms)
+    repair_with_clock(path, || now_ms, &mut |_| {})
 }
 
 fn repaired(path: &Path) -> StoreRepairSummary {

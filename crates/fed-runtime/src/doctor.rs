@@ -13,7 +13,7 @@ use std::{
 };
 
 use cortexkit_doctor::{
-    module::{self, CheckError, FixOutcome, PreflightError},
+    module::{self, CheckError},
     store::{Store, READ_PRAGMAS},
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, Severity,
 };
@@ -21,6 +21,8 @@ use fed_core::causes::{self, Cause};
 use rusqlite::{config::DbConfig, Connection, OpenFlags};
 
 use crate::store::{self, AuditChainState, STORE_SCHEMA_VERSION};
+
+mod repair;
 
 const STORE_UNREADABLE_SUMMARY: &str = "Connected Devices' store can't be read, so your devices can't connect. The page about Connected Devices says what to do, under 'Repair a damaged store'.";
 const STORE_NEWER_SUMMARY: &str = "Connected Devices' store was upgraded by a newer version, so this version won't start on it. Run `ck upgrade` to install the newest release.";
@@ -45,7 +47,13 @@ pub fn run(args: &[OsString]) -> ExitCode {
     if let Some(exit) = run_with_conformance_presence(args) {
         return exit;
     }
-    module::run(args, check, preflight, apply_fix, DOCTOR_MANIFEST)
+    module::run(
+        args,
+        check,
+        repair::preflight,
+        repair::apply,
+        DOCTOR_MANIFEST,
+    )
 }
 
 /// The doctor conformance test runner supplies these markers only to fix
@@ -71,18 +79,19 @@ fn run_with_conformance_presence(args: &[OsString]) -> Option<ExitCode> {
     Some(module::run_with(
         args,
         check,
-        preflight,
-        apply_fix,
+        repair::preflight,
+        repair::apply,
         DOCTOR_MANIFEST,
         hooks,
     ))
 }
 
 fn check(mode: Mode) -> Result<Vec<Finding>, CheckError> {
-    Ok(check_at(
-        &PathBuf::from(cortexkit_store_types::resolve_data_home()),
-        mode,
-    ))
+    Ok(check_at(&data_home(), mode))
+}
+
+fn data_home() -> PathBuf {
+    PathBuf::from(cortexkit_store_types::resolve_data_home())
 }
 
 struct DoctorPaths {
@@ -298,13 +307,7 @@ fn has_sqlite_header(path: &Path) -> bool {
 }
 
 fn store_unreadable_finding() -> Finding {
-    no_fix_finding(
-        "store.unreadable",
-        Severity::Error,
-        STORE_UNREADABLE_SUMMARY,
-        Vec::new(),
-        causes::store_damaged(),
-    )
+    repair::finding(repair::UNREADABLE, STORE_UNREADABLE_SUMMARY)
 }
 
 fn catalog_is_current(path: &Path) -> bool {
@@ -362,22 +365,17 @@ fn integrity_rows_failed(connection: &Connection) -> rusqlite::Result<bool> {
 }
 
 fn integrity_finding(result: rusqlite::Result<bool>) -> Option<Finding> {
-    let (id, severity, summary, cause) = match result {
-        Ok(false) => return None,
-        Ok(true) => (
-            "store.corrupt",
-            Severity::Error,
-            STORE_CORRUPT_SUMMARY,
-            causes::store_damaged(),
-        ),
-        Err(_) => (
+    match result {
+        Ok(false) => None,
+        Ok(true) => Some(repair::finding(repair::CORRUPT, STORE_CORRUPT_SUMMARY)),
+        Err(_) => Some(no_fix_finding(
             "store.integrity_unchecked",
             Severity::Warning,
             STORE_CHECK_UNAVAILABLE,
+            Vec::new(),
             causes::check_unfinished(),
-        ),
-    };
-    Some(no_fix_finding(id, severity, summary, Vec::new(), cause))
+        )),
+    }
 }
 
 fn finding_id(id: &str) -> FindingId {
@@ -411,14 +409,6 @@ fn no_fix_finding(
     )
     .and_then(|finding| finding.with_causes(vec![cause]))
     .expect("the static finding is valid")
-}
-
-fn preflight(_finding: &Finding) -> Result<(), PreflightError> {
-    Err(PreflightError::Failed)
-}
-
-fn apply_fix(_finding: Finding) -> FixOutcome {
-    FixOutcome::failed("unknown_finding", Vec::new()).expect("the static fix failure is valid")
 }
 
 #[cfg(test)]

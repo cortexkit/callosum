@@ -7,7 +7,7 @@ use super::{
 use cortexkit_store::{
     repair::{
         acknowledge_repair, refusal, repair_sqlite, Missing, RepairEnd, RepairRefusal, RepairRules,
-        Repaired, Settled, TableKind, TableRule,
+        RepairStep, Repaired, Settled, TableKind, TableRule,
     },
     StoreError,
 };
@@ -333,20 +333,26 @@ fn settle_shares(tx: &Transaction<'_>, now_ms: u64) -> rusqlite::Result<()> {
 pub struct StoreRepairSummary {
     pub audit_gap: bool,
     pub unknown_send_outcomes: u64,
+    pub send_outcome_bound_exceeds_capacity: bool,
 }
 
 impl From<&Repaired> for StoreRepairSummary {
     fn from(report: &Repaired) -> Self {
+        let unknown_send_outcomes = report
+            .missing
+            .iter()
+            .find(|entry| entry.table == "send_log")
+            .map_or(0, |entry| send_outcome_bound(entry, report.kept.bytes));
         Self {
             audit_gap: report
                 .missing
                 .iter()
                 .any(|entry| entry.table == "fed_audit"),
-            unknown_send_outcomes: report
-                .missing
-                .iter()
-                .find(|entry| entry.table == "send_log")
-                .map_or(0, |entry| send_outcome_bound(entry, report.kept.bytes)),
+            unknown_send_outcomes,
+            // Even the smallest send_log row needs more than 16 bytes: the
+            // SQLite record header for 11 columns and at least five bytes of
+            // text for its state. Allow the entire kept copy for those rows.
+            send_outcome_bound_exceeds_capacity: unknown_send_outcomes > report.kept.bytes / 16,
         }
     }
 }
@@ -390,16 +396,20 @@ pub enum StoreRepairOutcome {
 }
 
 /// Repair an offline Connected Devices store without migrating it.
-pub fn repair_store(path: &Path) -> Result<StoreRepairOutcome, StoreError> {
-    repair_with_clock(path, now_unix_ms)
+pub fn repair_store(
+    path: &Path,
+    progress: &mut dyn FnMut(RepairStep),
+) -> Result<StoreRepairOutcome, StoreError> {
+    repair_with_clock(path, now_unix_ms, progress)
 }
 
 fn repair_with_clock(
     path: &Path,
     now_ms: impl Fn() -> u64,
+    progress: &mut dyn FnMut(RepairStep),
 ) -> Result<StoreRepairOutcome, StoreError> {
     let descriptor = trust_store_descriptor(path);
-    let result = repair_sqlite(&descriptor, &Rules { now_ms }, &mut |_| {})?;
+    let result = repair_sqlite(&descriptor, &Rules { now_ms }, progress)?;
     match result {
         RepairEnd::Repaired(report) => Ok(StoreRepairOutcome::Repaired((&report).into())),
         RepairEnd::NotDamaged => Ok(StoreRepairOutcome::NotDamaged),
