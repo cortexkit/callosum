@@ -1,5 +1,6 @@
 //! This computer's device-token-authenticated registry rename.
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_fed_client::device_name::{checked_device_name, DeviceNameUpdate, DEVICE_NAME_PATH};
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
@@ -15,6 +16,9 @@ pub(crate) const NOT_SIGNED_IN: &str = "fed_rename_not_signed_in";
 const UNAVAILABLE: &str = "fed_target_unavailable";
 const FAILED: &str = "fed_rename_failed";
 const MAX_ERROR_BYTES: usize = 8 * 1024;
+/// On a 200: the name that the account stored, if it isn't the one that was sent because
+/// another of its devices has that one (docs/rdv-wire.md §3.5.1). Base64url without padding.
+const STORED_NAME_HEADER: &str = "CK-Device-Name";
 
 fn refused(reason: &str, message: impl Into<String>) -> ErrorBody {
     let mut error = ErrorBody::new(REFUSED, message);
@@ -81,8 +85,8 @@ async fn rename(context: &Context, params: Value) -> Result<String, ErrorBody> {
             "this computer is not signed in to an account",
         )
     })?;
-    put_name(&context.control_url, &credential.device_token, &rename).await?;
-    Ok(rename.name)
+    let stored = put_name(&context.control_url, &credential.device_token, &rename).await?;
+    Ok(stored.unwrap_or(rename.name))
 }
 
 fn name_request(
@@ -120,7 +124,12 @@ fn build_name_request(
         .json(&DeviceNameUpdate { name: &rename.name }))
 }
 
-async fn put_name(control_url: &str, device_token: &str, rename: &Rename) -> Result<(), ErrorBody> {
+/// Returns the stored name if the service says that it's another one.
+async fn put_name(
+    control_url: &str,
+    device_token: &str,
+    rename: &Rename,
+) -> Result<Option<String>, ErrorBody> {
     let response = name_request(control_url, device_token, rename)?
         .send()
         .await
@@ -130,7 +139,17 @@ async fn put_name(control_url: &str, device_token: &str, rename: &Rename) -> Res
                 format!("device rename request failed: {error}"),
             )
         })?;
-    name_reply(response.status(), read_refusal_body(response)).await
+    let stored = stored_name(response.headers());
+    name_reply(response.status(), read_refusal_body(response)).await?;
+    Ok(stored)
+}
+
+/// A header that this version can't read costs only the better answer: the signed device list
+/// brings the name to every computer, this one included.
+fn stored_name(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let encoded = headers.get(STORED_NAME_HEADER)?.as_bytes();
+    let name = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()?;
+    checked_device_name(&name).ok()
 }
 
 /// A phone must distinguish a refusal from an attempt that may have renamed
@@ -219,7 +238,7 @@ async fn read_refusal_body(mut response: Response) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use base64::engine::general_purpose::STANDARD;
 
     #[derive(Deserialize)]
     struct RecordedExchange {
@@ -362,6 +381,25 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_account_can_store_a_numbered_name() {
+        let headers = |value: &str| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(STORED_NAME_HEADER, value.parse().unwrap());
+            headers
+        };
+        // "Büro-2"
+        assert_eq!(
+            stored_name(&headers("QsO8cm8tMg")).as_deref(),
+            Some("Büro-2")
+        );
+        assert_eq!(stored_name(&reqwest::header::HeaderMap::new()), None);
+        // Padding, not base64url, not UTF-8, empty, and a line break.
+        for unreadable in ["QsO8cm8tMg==", "B\"", "_w", "", "QQpC"] {
+            assert_eq!(stored_name(&headers(unreadable)), None, "{unreadable:?}");
         }
     }
 

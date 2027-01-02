@@ -328,6 +328,17 @@ in §3.3, before either step saves anything.
      payloads; the service refuses another form. People type names in both forms,
      so a client composes a name before it signs or sends it, here, at
      `/v1/device/pair` and in a rename.
+   - Each name stands once in an account. If another live device of the account
+     has the name, compared in NFC and without regard to capitals, the device
+     list stores the first free one of `<name>-2`, `<name>-3` and so on. If that
+     has more than 64 UTF-8 bytes, the part before the number is shortened at a
+     whole character. This goes for every way to join. The enrollment's proof, its
+     approval and its receipt keep the name that the device gave; the signed
+     list and `device_joined` carry the stored one. A removed device doesn't hold
+     its name. Accounts that had the same name twice before this rule keep it, so a
+     client that shows names must still cope with two equal ones.
+   - A device that signs in again keeps the name that the list has, whatever it
+     sends. A device that was removed counts as new.
 
    The Worker verifies the JWT through its account verifier (the CortexKit
    account service's JWKS in production; §1 R7 governs dev), resolves
@@ -764,6 +775,15 @@ request changes it. A name that a device only says elsewhere, for example in the
 
 The name has 1 to 64 UTF-8 bytes, no control characters and no `|`. The client
 sends it in Unicode's composed form (NFC). The current name is accepted again.
+
+A name that another live device of the account has isn't refused, because apps send
+the name of their phone without a person being asked. The service stores a numbered
+one instead, by the rule of §3.1. The caller's own row doesn't count: a device that
+stands as `iPhone-2` and sends `iPhone` while another one has that keeps
+`iPhone-2`, and nothing changes. If the stored name isn't the one that was sent,
+the `200` has the header `CK-Device-Name` with the stored name's UTF-8 bytes in
+base64url without padding. Its body stays `{"ok":true}`, which clients read
+strictly.
 
 The replies are those of §3.5: `200` with `{"ok":true}`, and the same refusals
 with the same meaning. `bad_request` also answers a name that breaks the rule
@@ -2934,3 +2954,4 @@ escapes.
 | r7, later amendments | The capability `approval-rows-v1`, and the rule that new values in the lists of joins and removals go only to programs that announced a capability for them (§3.6). The route with which a device changes its name, which computers already used (§3.5.1). |
 | r7, device copy | Optional `CK-Device-Copy` on enrollment, renewal, pair challenge and control upgrade; same-key replacement refusals and local sign-out (§3.3, §4). |
 | r7, dispatch in memory | §4 states what a client may rely on instead of how the service stores its queue. The queue of a session may live in memory. A service that lost it with something owed closes the session with `1012`, and `server_seq` may jump between sessions. No message changed, and a client of any earlier revision copes with both. |
+| r7, one name once | The service numbers the name of a device if another live device of the account has it, when it joins (§3.1) and when it is renamed (§3.5.1, with the header `CK-Device-Name`), and a device that signs in again keeps the name in the list. No message changed. |

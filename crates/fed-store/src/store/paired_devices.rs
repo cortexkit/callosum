@@ -355,10 +355,13 @@ pub(super) fn forget_replaced_device(
 /// Store a confirmed peer with its grant. A retry or re-pair preserves the
 /// configured address, local session name and user-selected display name.
 pub(super) fn record_paired_device(
-    tx: &rusqlite::Connection,
+    tx: &rusqlite::Transaction<'_>,
     own: PublicKey,
     mut peer: PairedDevice,
 ) -> rusqlite::Result<()> {
+    if paired_device_name_conn(tx, peer.public_key)?.is_none() {
+        free_name_of_departed_devices(tx, peer.public_key, &peer.name)?;
+    }
     let mut policy = read(tx)?;
     if let Some(old) = policy
         .devices
@@ -371,6 +374,14 @@ pub(super) fn record_paired_device(
             Ok(policy.devices.iter().any(|other| other.name == name))
         })?;
         peer.bind_session = format!("fed-peer-{}", peer.name);
+        // A renamed device keeps its session name, so another one may hold this one.
+        if policy
+            .devices
+            .iter()
+            .any(|other| other.bind_session == peer.bind_session)
+        {
+            peer.bind_session = format!("fed-peer-{}", peer.public_key.fingerprint());
+        }
         policy.devices.push(peer);
     }
     let classes = super::roster::roster_entries_conn(tx)?
@@ -394,6 +405,70 @@ fn available_name(
         suffix += 1;
     }
     Ok(name)
+}
+
+/// Give `name` up for `peer` if it's held by a device that was removed from the account and
+/// whose pairing is still here. The name of a removed device is free in the account, so a new
+/// computer can carry it there, and all computers have to show the same name for it. The
+/// removed one keeps its name with the beginning of its fingerprint.
+fn free_name_of_departed_devices(
+    tx: &rusqlite::Transaction<'_>,
+    peer: PublicKey,
+    name: &str,
+) -> rusqlite::Result<()> {
+    let holders = tx
+        .prepare_cached(
+            "SELECT public_key_hex FROM paired_devices WHERE name = ?1 AND public_key_hex <> ?2",
+        )?
+        .query_map(rusqlite::params![name, peer.to_hex()], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    for holder in holders {
+        if !rendezvous::rdv_is_tombstoned_conn(tx, &holder)? && !gone_device::is_gone(tx, &holder)?
+        {
+            continue;
+        }
+        let key = PublicKey::from_hex(&holder).map_err(|error| decode_error(0, error))?;
+        let free = available_name(
+            &format!("{name}-{}", &key.fingerprint()[..4]),
+            |candidate| name_is_taken(tx, candidate, &holder),
+        )?;
+        tx.execute(
+            "UPDATE paired_devices SET name = ?2 WHERE public_key_hex = ?1",
+            rusqlite::params![holder, free],
+        )?;
+        bump_revision(tx)?;
+        append_audit_rows_tx(
+            tx,
+            &[rename_event(key, "gave_name_to_new_device", name, &free)],
+        )?;
+    }
+    Ok(())
+}
+
+fn name_is_taken(
+    tx: &rusqlite::Connection,
+    name: &str,
+    except_hex: &str,
+) -> rusqlite::Result<bool> {
+    tx.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM paired_devices WHERE name = ?1 AND public_key_hex <> ?2)",
+    )?
+    .query_row(rusqlite::params![name, except_hex], |row| row.get(0))
+}
+
+fn rename_event(peer: PublicKey, decision: &str, previous: &str, name: &str) -> AuditEvent {
+    AuditEvent {
+        ts_unix_ms: fed_core::time::now_ms(),
+        peer_fingerprint: peer.fingerprint(),
+        incarnation: String::new(),
+        seq: 0,
+        module: "callosum".into(),
+        tool: "rename".into(),
+        decision: decision.into(),
+        outcome: Some("renamed".into()),
+        duration_ms: None,
+        detail: Some(serde_json::json!({"previous_name": previous, "name": name}).to_string()),
+    }
 }
 
 pub(super) fn computer_display_name(peer: PublicKey, name: &str) -> String {
@@ -424,14 +499,9 @@ pub(super) fn follow_computer_name(
     let Some(previous) = previous else {
         return Ok(None);
     };
-    let name = {
-        let mut taken = tx.prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM paired_devices WHERE name = ?1 AND public_key_hex <> ?2)",
-        )?;
-        available_name(&computer_display_name(peer, name), |candidate| {
-            taken.query_row(rusqlite::params![candidate, hex], |row| row.get(0))
-        })?
-    };
+    let wanted = computer_display_name(peer, name);
+    free_name_of_departed_devices(tx, peer, &wanted)?;
+    let name = available_name(&wanted, |candidate| name_is_taken(tx, candidate, &hex))?;
     if name == previous {
         return Ok(None);
     }
@@ -442,18 +512,12 @@ pub(super) fn follow_computer_name(
     bump_revision(tx)?;
     append_audit_rows_tx(
         tx,
-        &[AuditEvent {
-            ts_unix_ms: fed_core::time::now_ms(),
-            peer_fingerprint: peer.fingerprint(),
-            incarnation: String::new(),
-            seq: 0,
-            module: "callosum".into(),
-            tool: "rename".into(),
-            decision: "followed_registry_name".into(),
-            outcome: Some("renamed".into()),
-            duration_ms: None,
-            detail: Some(serde_json::json!({"previous_name": previous, "name": name}).to_string()),
-        }],
+        &[rename_event(
+            peer,
+            "followed_registry_name",
+            &previous,
+            &name,
+        )],
     )?;
     Ok(Some(name))
 }

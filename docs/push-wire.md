@@ -2030,7 +2030,10 @@ A computer not signed in to an account refuses with `fed_rename_not_signed_in`
 without a cloud request. The daemon otherwise sends `PUT /v1/device/name`
 with just `{"name":"Studio"}` and this computer's device token. Any 2xx
 returns `{"name":"Studio"}` locally, including when that was already the
-registry name. Other computers learn a changed name from the signed registry.
+registry name. If another device of the account is called so, the account
+stores a numbered name, and the reply has that one: `{"name":"Studio-2"}`
+(rdv-wire §3.5.1). So show the name from the reply, not the one that was typed.
+Other computers learn a changed name from the signed registry.
 
 ## Local device inventory: `callosum.devices_read`
 
@@ -3983,7 +3986,8 @@ UTF-8 bytes, with no control characters, surrogate code points or `|`. It does
 not prompt and is the only one of the four mutations that requires an account
 credential.
 
-HTTP 200 from the account service gives `{}`. Failure to connect for that HTTP
+HTTP 200 from the account service gives `{}`. The account can have stored a
+numbered name, as for `callosum.rename`; the device list shows it. Failure to connect for that HTTP
 attempt is `not_available`, as are 400, 401 and 404; the status of the standing
 service connection does not tell whether this attempt connected. A request
 that might have been sent without an answer, and any other HTTP status

@@ -419,3 +419,70 @@ fn both_account_move_paths_take_access_and_queue_the_computer_removal() {
         std::fs::remove_dir_all(dir).ok();
     }
 }
+
+/// A new computer with the name of a removed one is shown by that name on every computer, as in
+/// the account. A computer that is still in the account keeps its name.
+#[test]
+fn a_removed_computer_gives_its_name_to_a_new_one() {
+    let dir = temp_dir("gone-device-name");
+    let [own, removed, other, new, late] = devices();
+    let store = store_with(
+        &dir,
+        &[(removed, "computer"), (other, "computer"), (new, "computer"), (late, "computer")],
+    );
+    let home = sign_in_to(&store, HOME);
+    let record = |peer: PublicKey, name: &str| {
+        store
+            .store
+            .with_conn(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                super::paired_devices::record_paired_device(
+                    &tx,
+                    own,
+                    PairedDevice {
+                        public_key: peer,
+                        name: name.to_owned(),
+                        address: None,
+                        bind_session: String::new(),
+                        permission_group: None,
+                    },
+                )?;
+                tx.commit()
+            })
+            .unwrap();
+    };
+    let name = |peer| store.paired_device_name(peer).unwrap().unwrap();
+    let old_name = format!("ubuntu-26-04-{}", &removed.fingerprint()[..4]);
+
+    record(removed, "ubuntu-26-04");
+    record(other, "pine-laptop");
+    list_devices(&store, &home, &[removed, other, new, late], &[]);
+    record(late, "ubuntu-26-04");
+    assert_eq!(name(late), "ubuntu-26-04-2", "both are in the account");
+
+    list_devices(&store, &home, &[other, new, late], &[]);
+    record(new, "ubuntu-26-04");
+    assert_eq!(name(new), "ubuntu-26-04");
+    assert_eq!(name(removed), old_name);
+    assert_eq!(name(other), "pine-laptop");
+
+    let devices = store.device_configuration().unwrap().devices;
+    let sessions: std::collections::BTreeSet<_> =
+        devices.iter().map(|device| &device.bind_session).collect();
+    assert_eq!(sessions.len(), devices.len(), "each keeps a session of its own");
+
+    // The list's name also wins when the numbered computer is renamed there later.
+    list_devices(&store, &home, &[other, late], &[]);
+    let renamed = store
+        .store
+        .with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let renamed = super::paired_devices::follow_computer_name(&tx, late, "ubuntu-26-04")?;
+            tx.commit()?;
+            Ok(renamed)
+        })
+        .unwrap();
+    assert_eq!(renamed.as_deref(), Some("ubuntu-26-04"));
+    assert_eq!(name(new), format!("ubuntu-26-04-{}", &new.fingerprint()[..4]));
+    fs::remove_dir_all(dir).ok();
+}
