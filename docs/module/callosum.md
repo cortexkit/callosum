@@ -637,8 +637,15 @@ If both have something, you choose. Pick the main computer to keep and run
 `ck hub join <name or fingerprint>` on the computer that must switch. It shows
 what comes along before you confirm. If you don't want to sync after all,
 `ck hub join --cancel` takes you back to what this computer had before, as long as
-you haven't confirmed the join. To move the main computer's data to another
+you haven't confirmed the join. If this computer never had a main computer of
+its own, calling off the join lets it go on alone instead; your other computers
+stay in sync as before. To move the main computer's data to another
 computer, use `ck hub move`.
+
+If you've unpaired every other computer here and choose this computer as its
+own main computer, it goes on alone. In either case your Fonsos, projects, chats
+and saved keys stay, but permissions for all your computers stop here until you
+confirm them again; if you have a backup, restoring it is the better way to recover.
 
 ### Approve a new device joining your account
 

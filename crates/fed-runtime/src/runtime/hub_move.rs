@@ -79,6 +79,10 @@ pub(crate) trait PinnedHolds: Send + Sync {
         false
     }
 
+    fn supports_own_lists(&self) -> bool {
+        false
+    }
+
     async fn call(&self, request: HubRequest<'_>) -> Result<HubReply, ProviderError>;
 }
 
@@ -126,6 +130,10 @@ impl PinnedHolds for LocalPinnedHolds {
 
     fn checks_membership(&self) -> bool {
         self.provider.checks_membership()
+    }
+
+    fn supports_own_lists(&self) -> bool {
+        self.provider.supports_own_lists()
     }
 
     async fn call(&self, request: HubRequest<'_>) -> Result<HubReply, ProviderError> {
@@ -1037,7 +1045,19 @@ where
             "Fonsos and Projects on this computer can't take part in this change now.",
         );
     };
-    let question = if wanted.plan.is_rejoin() {
+    let own_lists = wanted.plan.can_start_own_lists()
+        && pinned
+            .as_ref()
+            .is_some_and(|pinned| pinned.supports_own_lists());
+    if own_lists && wanted.plan.target_machine_id().is_none() {
+        return plain(
+            "fed_not_ready",
+            "This computer doesn't have a machine ID yet. Try again later.",
+        );
+    }
+    let question = if own_lists {
+        HubQuestion::StartOwnMainComputer
+    } else if wanted.plan.is_rejoin() {
         HubQuestion::Rejoin {
             paired_name: wanted.plan.target_name(),
             name_withheld: wanted.plan.target_name_withheld(),
@@ -1057,7 +1077,12 @@ where
         Err(refusal) => return refusal,
     };
     let wanted = Wanted {
-        plan: wanted.plan.with_confirmation(confirmed),
+        plan: if own_lists {
+            wanted.plan.with_own_lists()
+        } else {
+            wanted.plan
+        }
+        .with_confirmation(confirmed),
         ..wanted
     };
     // A caller that goes away after the question must not stop the write or its abort.
@@ -1149,18 +1174,28 @@ async fn carry_out(
             .call(HubRequest::AdmitMove {
                 request_key: &key,
                 target_machine_id: plan.target_machine_id(),
-                target_must_be_member: selection == Selection::Move
+                target_must_be_member: !plan.own_lists()
+                    && selection == Selection::Move
                     && plan.has_shared_main()
                     && pinned.checks_membership(),
+                own_lists: plan.own_lists(),
+                join_id: None,
             })
             .await;
-        match answer {
-            Err(ProviderError::Refused { code, .. }) if code == TARGET_NOT_JOINED => {
+        let own_lists_refusal = match &answer {
+            Err(ProviderError::Refused { code, .. }) if plan.own_lists() => {
+                super::hub_leave::own_lists_refusal(code)
+            }
+            _ => None,
+        };
+        match (own_lists_refusal, answer) {
+            (Some(refusal), _) => Admission::Refused(Some(refusal)),
+            (_, Err(ProviderError::Refused { code, .. })) if code == TARGET_NOT_JOINED => {
                 tracing::info!(target: "runtime", %code, "Fonsos and Projects refused admission");
                 let here = target.fingerprint.as_deref() == Some(&runtime.own_fingerprint());
                 Admission::Refused(Some(plain(&code, &not_joined(here, &name))))
             }
-            answer => read_targeted_admission(answer, now_ms()),
+            (_, answer) => read_targeted_admission(answer, now_ms()),
         }
     } else {
         let answer = holds.call(hold_call("hub.admit_move", &key)).await;
@@ -1442,7 +1477,7 @@ fn admission_refusal(code: &str, until: Option<i64>) -> Admission {
     }))
 }
 
-async fn cancel_key(
+pub(super) async fn cancel_key(
     store: &Arc<FedStore>,
     holds: &Arc<dyn MoveHolds>,
     pending: PendingHubMove,

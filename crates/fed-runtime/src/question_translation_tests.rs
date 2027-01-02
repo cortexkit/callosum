@@ -110,6 +110,7 @@ fn question_phrases_render_the_same_english() {
         "set_local_approval_key_on_computers",
         "show_add_computer_code",
         "start_as_new_computer",
+        "start_own_main_computer",
         "use_shared_permissions_before_sync",
     ];
     for code in codes {
@@ -126,6 +127,7 @@ fn question_phrases_render_the_same_english() {
         "allow_device_sign_ins_and_keys",
         "allow_named_computer_to_add_devices",
         "allow_sharing_switch",
+        "cancel_join_and_go_on_alone",
         "confirm_pairing_with_other_computer",
         "give_device_more_operations",
         "give_future_devices_more_operations",
@@ -201,6 +203,17 @@ fn question_samples(name: &str) -> Vec<Question> {
         }
         .summary()
         .unwrap(),
+        crate::hub::HubQuestion::StartOwnMainComputer
+            .summary()
+            .unwrap(),
+        crate::hub::HubQuestion::CancelJoinAndGoOnAlone {
+            paired_name: Some(name),
+        }
+        .summary()
+        .unwrap(),
+        crate::hub::HubQuestion::CancelJoinAndGoOnAlone { paired_name: None }
+            .summary()
+            .unwrap(),
         crate::replacement::question(None),
         crate::replacement::question(Some(name)),
         crate::sharing::sharing_question("Studio", "Share notes", key, 1),

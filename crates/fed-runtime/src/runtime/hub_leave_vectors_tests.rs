@@ -852,6 +852,425 @@ async fn unreachable_target_case(cases: &mut Cases) {
     record_case(cases, "target_unreachable_without_fleet_id", captured, None);
 }
 
+const MACHINE: &str = "fefefefefefefefefefefefefefefefe";
+
+fn prepare_own_lists_rig(rig: &Rig, supported: bool) {
+    rig.holds
+        .own_lists_supported
+        .store(supported, Ordering::SeqCst);
+    rig.holds.checks_membership.store(true, Ordering::SeqCst);
+    rig.sql(&format!("UPDATE fed_identity SET machine_id = '{MACHINE}'"));
+}
+
+fn move_samples(rig: &Rig) -> Vec<Value> {
+    std::mem::take(&mut *rig.holds.recorded.lock().unwrap())
+}
+
+async fn settle_own_lists_after_restart(rig: &Rig) {
+    let holds: Arc<dyn MoveHolds> = rig.holds.clone();
+    let restarted = restart_from_saved_store(rig);
+    let saved = restarted.shared.store.hub_move_recovery().unwrap();
+    assert!(matches!(saved.notification, Some(sent) if sent.target_hub_id.is_none()));
+    rig.holds
+        .script(|| Err(super::super::refusal(None, Value::Null)));
+    assert!(!settle_previous(&restarted.shared.store, &holds, &restarted.shared.health).await);
+    let restarted = restart_from_saved_store_as(rig, "after-send");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        recover(&restarted.shared, &holds, true),
+    )
+    .await
+    .expect("the restarted notification is acknowledged");
+    assert_eq!(
+        restarted.shared.store.hub_move_recovery().unwrap(),
+        Default::default()
+    );
+    assert!(restarted
+        .shared
+        .store
+        .hub_move_refinement()
+        .unwrap()
+        .is_none());
+    assert!(restarted.shared.store.hub_move_pending().unwrap().is_none());
+}
+
+async fn restart_after_saving_admission(rig: &Rig, gate: Arc<tokio::sync::Semaphore>) {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        rig.holds.entered.notified(),
+    )
+    .await
+    .unwrap();
+    let restarted = restart_from_saved_store_as(rig, "before-admission-reply");
+    let pending = restarted
+        .shared
+        .store
+        .hub_move_recovery()
+        .unwrap()
+        .pending
+        .unwrap();
+    assert!(pending.targeted && pending.own_lists);
+    assert_eq!(pending.target_machine_id.as_deref(), Some(MACHINE));
+    *rig.holds.gate.lock().unwrap() = None;
+    // Recover the saved-but-uncommitted copy with its own provider. The original
+    // call continues independently so we can sample the commit too.
+    let holds_impl = Arc::new(Holds::default());
+    let holds: Arc<dyn MoveHolds> = holds_impl.clone();
+    assert!(settle_previous(&restarted.shared.store, &holds, &restarted.shared.health).await);
+    assert_eq!(
+        *holds_impl.calls.lock().unwrap(),
+        [("hub.cancel_move".to_owned(), pending.request_key)]
+    );
+    assert_eq!(
+        restarted.shared.store.hub_move_recovery().unwrap(),
+        Default::default()
+    );
+    gate.add_permits(1);
+}
+
+async fn own_main_case(
+    cases: &mut Cases,
+    set: bool,
+    supported: bool,
+    paired: bool,
+    pairing_arrives: bool,
+) {
+    let rig = joined("own-lists-move");
+    prepare_own_lists_rig(&rig, supported);
+    let ask_own_lists = supported && !paired;
+    if !paired {
+        rig.store().roster_delete(rig.peer).unwrap();
+    }
+    if ask_own_lists {
+        rig.f
+            .apply_settings(json!({"devices": {"confirm_hub_change": false}}));
+        let store = rig.store().clone();
+        let peer = rig.peer;
+        rig.holds.script(move || {
+            if pairing_arrives {
+                store
+                    .roster_upsert(peer, RosterEntry::local(LocalTrust::Verified, 5))
+                    .unwrap();
+            }
+            persistent_hold()
+        });
+    }
+    let before = rig.choice();
+    let (method, params) = if set {
+        ("callosum.hub_set", json!({"self": true}))
+    } else {
+        ("callosum.hub_move", rig.to_self())
+    };
+    let mut prompt = None;
+    let confirm = |question: Question| {
+        prompt = Some(question.english().to_owned());
+        let Some(cortexkit_causes::Text::Phrase(phrase)) = question.words() else {
+            panic!("expected a typed question");
+        };
+        assert_eq!(
+            phrase.code,
+            if ask_own_lists {
+                "start_own_main_computer"
+            } else {
+                "choose_computer_hub"
+            }
+        );
+        std::future::ready(Ok(()))
+    };
+    let run = async {
+        if set {
+            rig.set(params.clone(), true, confirm).await
+        } else {
+            rig.ask_with_activation(params.clone(), true, confirm).await
+        }
+    };
+    let outcome = if ask_own_lists && !pairing_arrives {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *rig.holds.gate.lock().unwrap() = Some(gate.clone());
+        let (outcome, ()) = tokio::join!(run, restart_after_saving_admission(&rig, gate));
+        outcome
+    } else {
+        run.await
+    };
+    let mut sample = unary_sample(method, params, outcome);
+    sample["prompt"] = json!(prompt.expect("a real answer was requested"));
+    if ask_own_lists {
+        sample["confirm_hub_change"] = json!(false);
+    }
+    if pairing_arrives {
+        assert_eq!(rig.choice(), before);
+    } else {
+        assert_eq!(
+            rig.choice().unwrap().fingerprint.as_deref(),
+            Some(rig.own().as_str())
+        );
+        if ask_own_lists {
+            settle_own_lists_after_restart(&rig).await;
+        }
+    }
+    let calls = move_samples(&rig);
+    assert_eq!(calls[0]["params"]["target_machine_id"], MACHINE);
+    assert!(calls[0]["params"].get("join_id").is_none());
+    assert_eq!(
+        calls[0]["params"].get("own_lists"),
+        ask_own_lists.then_some(&Value::Bool(true))
+    );
+    assert_eq!(
+        calls[0]["params"].get("target_must_be_member"),
+        (!ask_own_lists && !set).then_some(&Value::Bool(true))
+    );
+    if pairing_arrives {
+        assert_eq!(calls[1]["method"], "hub.cancel_move");
+        assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+    }
+    sample["provider_calls"] = json!(calls);
+    let name = match (set, supported, paired, pairing_arrives) {
+        (_, _, _, true) => "move-pairing-arrived-before-commit",
+        (_, false, _, _) => "move-without-capability",
+        (_, _, true, _) => "move-main-computer-still-paired-but-offline",
+        (true, _, _, _) => "set-self-with-own-lists",
+        _ => "move-to-self-with-own-lists",
+    };
+    record_case(
+        cases,
+        name,
+        sample,
+        pairing_arrives.then_some("hub_choice_changed"),
+    );
+}
+
+async fn cancel_first_join_cases(cases: &mut Cases) {
+    let rig = joined("own-lists-first-join");
+    // The preview proves the join, even when the shared choice has no pin.
+    rig.sql("UPDATE hub SET spki_sha256 = NULL, leaf_port = NULL");
+    let choice = rig.choice();
+    let role_revision = rig.f.runtime.hub_role().unwrap().role_revision;
+    let roster = rig.store().roster_entry(rig.peer).unwrap();
+    let services = Services::new(&rig);
+    let no_hub = json!({"own_hub": null});
+
+    services.script("ckbus.own_hub_read", Ok(no_hub.clone()));
+    let mut missing = run(&rig, &services, no_prompt).await;
+    missing["provider_calls"][0]["reply"] = no_hub.clone();
+    refuse(
+        cases,
+        "cancel-first-join-without-capability",
+        "hub_record_unreadable",
+        missing,
+    );
+
+    prepare_own_lists_rig(&rig, true);
+    services.script(
+        "ckbus.own_hub_read",
+        Err(provider_refusal("hub_record_unreadable")),
+    );
+    let unreadable = run(&rig, &services, no_prompt).await;
+    refuse(
+        cases,
+        "cancel-first-join-unreadable-own-record",
+        "hub_record_unreadable",
+        unreadable,
+    );
+
+    services.script("ckbus.own_hub_read", Ok(no_hub.clone()));
+    services.script(
+        "hub.leave_preview",
+        Err(provider_refusal("no_join_pending")),
+    );
+    let no_join = run(&rig, &services, no_prompt).await;
+    refuse(
+        cases,
+        "no-unfinished-join-to-cancel",
+        "no_join_pending",
+        no_join,
+    );
+
+    let preview = json!({"result": {"join_id": JOIN, "hub_id": REMOTE, "installed_hub_id": OWN}});
+    for (name, code) in [
+        ("cancel-first-join-changed-before-admission", CHANGED),
+        (
+            "cancel-first-join-admission-refused",
+            "join_not_cancellable",
+        ),
+    ] {
+        services.script("ckbus.own_hub_read", Ok(no_hub.clone()));
+        services.script("hub.leave_preview", Ok(preview.clone()));
+        rig.holds
+            .script(move || Err(super::super::refusal(Some(code), Value::Null)));
+        let refusal = run(&rig, &services, yes).await;
+        assert_eq!(refusal["earlier_move_calls"].as_array().unwrap().len(), 1);
+        assert_eq!(refusal["earlier_move_calls"][0]["params"]["join_id"], JOIN);
+        assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+        refuse(cases, name, code, refusal);
+    }
+
+    services.script("ckbus.own_hub_read", Ok(no_hub.clone()));
+    services.script("hub.leave_preview", Ok(preview.clone()));
+    rig.holds.script(persistent_hold);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.holds.gate.lock().unwrap() = Some(gate.clone());
+    // The previous refused admission also signalled this notifier.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        rig.holds.entered.notified(),
+    )
+    .await
+    .unwrap();
+    let (mut sample, ()) = tokio::join!(
+        run(&rig, &services, yes),
+        restart_after_saving_admission(&rig, gate)
+    );
+    assert_eq!(sample["prompt"], "Call off syncing with \"Studio\"? This computer goes on alone with what it last had. Permissions for all your computers stop here until you confirm them again.");
+    assert_eq!(rig.choice(), choice);
+    assert_eq!(rig.store().roster_entry(rig.peer).unwrap(), roster);
+    assert!(
+        matches!(rig.store().hub_leave_status().unwrap(), HubLeaveStatus::Finalized { role_revision: saved } if saved == role_revision + 1)
+    );
+    let admit = sample
+        .as_object_mut()
+        .unwrap()
+        .remove("earlier_move_calls")
+        .unwrap();
+    let provider_calls = sample["provider_calls"].as_array_mut().unwrap();
+    assert_eq!(provider_calls.len(), 2);
+    assert_eq!(provider_calls[1]["params"], json!({"own_lists": true}));
+    provider_calls[0]["reply"] = no_hub;
+    provider_calls[1]["reply"] = preview;
+    assert_eq!(
+        admit[0]["params"],
+        json!({"request_key": SAMPLE_KEY, "target_machine_id": MACHINE, "own_lists": true, "join_id": JOIN})
+    );
+    provider_calls.extend(admit.as_array().unwrap().iter().cloned());
+    settle_own_lists_after_restart(&rig).await;
+    let notifications = move_samples(&rig);
+    assert_eq!(notifications.len(), 2);
+    for notification in &notifications {
+        assert_eq!(notification["method"], "hub.move_committed");
+        assert_eq!(
+            notification["params"],
+            json!({"request_key": SAMPLE_KEY, "target_hub_id": null})
+        );
+    }
+    provider_calls.extend(notifications);
+    record_case(cases, "cancel-first-join", sample, None);
+
+    let bus = read_sample(true, bus_read(&rig, true).await);
+    assert_eq!(bus["reply"]["hub"]["source"], "self");
+    assert_eq!(
+        bus["reply"]["hub"]["generation"],
+        choice.unwrap().generation.to_string()
+    );
+    assert!(bus["reply"]["hub"].get("resume_hub_id").is_none());
+    record_case(cases, "bus-read-after-cancelling-first-join", bus, None);
+}
+
+async fn cancel_first_join_local_removal_cases(cases: &mut Cases) {
+    let rig = joined("own-lists-first-join-removed");
+    prepare_own_lists_rig(&rig, true);
+    let before = rig.choice();
+    let services = Services::new(&rig);
+    let no_hub = json!({"own_hub": null});
+    services.script("ckbus.own_hub_read", Ok(no_hub.clone()));
+    let (own, store) = (rig.account.local.public(), rig.store().clone());
+    rig.holds.script(move || {
+        store
+            .rdv_append_tombstone(&fed_core::rdv::LocalTombstoneRecord {
+                x25519_pubkey_hex: own.to_hex(),
+                enrollment_id: "old".into(),
+                generation: 1_u64.into(),
+                supersession_generation: None,
+                issued_at_ms: 1_u64.into(),
+            })
+            .unwrap();
+        persistent_hold()
+    });
+    let raced = run(&rig, &services, yes).await;
+    assert_eq!(raced["earlier_move_calls"][1]["method"], "hub.cancel_move");
+    assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+    assert_eq!(
+        rig.store().hub_leave_status().unwrap(),
+        HubLeaveStatus::None
+    );
+    assert_eq!(rig.choice(), before);
+    refuse(
+        cases,
+        "cancel-first-join-local-removal-before-commit",
+        "fed_not_ready",
+        raced,
+    );
+
+    services.script("ckbus.own_hub_read", Ok(no_hub));
+    let already_removed = run(&rig, &services, no_prompt).await;
+    assert_eq!(
+        already_removed["provider_calls"].as_array().unwrap().len(),
+        1
+    );
+    refuse(
+        cases,
+        "cancel-first-join-local-removal-before-question",
+        "fed_not_ready",
+        already_removed,
+    );
+}
+
+#[tokio::test]
+async fn hub_own_lists_vectors_production_matches_pretag_samples() {
+    let mut cases = Cases::new();
+    own_main_case(&mut cases, false, true, false, false).await;
+    own_main_case(&mut cases, true, true, false, false).await;
+    own_main_case(&mut cases, false, true, false, true).await;
+    own_main_case(&mut cases, false, false, false, false).await;
+    own_main_case(&mut cases, false, true, true, false).await;
+    cancel_first_join_cases(&mut cases).await;
+    cancel_first_join_local_removal_cases(&mut cases).await;
+    publish_cases("hub-own-lists-v1-pretag", cases);
+}
+
+#[tokio::test]
+async fn hub_own_lists_keeps_the_registry_refusal_and_forgets_the_unadmitted_key() {
+    const REMOVED: &str = "This computer was removed from your account, so its Fonsos may work on another computer now. They rest here.";
+    let move_rig = joined("own-lists-move-registry-refusal");
+    prepare_own_lists_rig(&move_rig, true);
+    move_rig.store().roster_delete(move_rig.peer).unwrap();
+    let leave_rig = joined("own-lists-leave-registry-refusal");
+    prepare_own_lists_rig(&leave_rig, true);
+    let services = Services::new(&leave_rig);
+    for (rig, leaving) in [(&move_rig, false), (&leave_rig, true)] {
+        let before = rig.choice();
+        for code in ["computer_removed", "join_report_changed"] {
+            rig.holds
+                .script(move || Err(super::super::refusal(Some(code), Value::Null)));
+            let result = if leaving {
+                services.script("ckbus.own_hub_read", Ok(json!({"own_hub": null})));
+                run(rig, &services, yes).await
+            } else {
+                unary_sample(
+                    "callosum.hub_move",
+                    rig.to_self(),
+                    rig.yes_targeted(rig.to_self()).await,
+                )
+            };
+            assert_eq!(result["error"]["code"], code);
+            if code == "computer_removed" {
+                assert_eq!(result["error"]["message"], REMOVED);
+            }
+            assert_eq!(rig.choice(), before);
+            assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+        }
+        rig.holds.script(persistent_hold);
+        if leaving {
+            services.script("ckbus.own_hub_read", Ok(json!({"own_hub": null})));
+            assert_eq!(run(rig, &services, yes).await["reply"], json!({}));
+        } else {
+            assert_done(rig.yes_targeted(rig.to_self()).await);
+        }
+        assert_eq!(rig.holds.methods(), ["hub.admit_move"; 3]);
+        let calls = rig.holds.calls.lock().unwrap();
+        let keys: std::collections::BTreeSet<_> = calls.iter().map(|(_, key)| key).collect();
+        assert_eq!(keys.len(), 3, "each confirmed request uses a fresh key");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn hub_leave_vectors_production_matches_published_samples() {
     let mut cases = Cases::new();

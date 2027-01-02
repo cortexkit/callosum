@@ -691,7 +691,8 @@ fn hub_local_trust_import_keeps_local_state_and_restores_only_ordinary_membershi
                 }
                 "intent" => insert_intent(tx)?,
                 "key" => {
-                    tx.execute("INSERT INTO hub_move_pending VALUES (1, ?1, 1, NULL)", [REQUEST])?;
+                    tx.execute("INSERT INTO hub_move_pending (singleton, request_key, target_admission)
+                                VALUES (1, ?1, 1)", [REQUEST])?;
                 }
                 "notification" | "null binding" => {
                     tx.execute("INSERT INTO hub_move_binding (singleton, request_key, target_fingerprint, null_acknowledged)

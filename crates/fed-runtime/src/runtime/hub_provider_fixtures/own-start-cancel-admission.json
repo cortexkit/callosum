@@ -1,0 +1,6 @@
+[
+  {"op":"hub.leave_preview","request":{"own_lists":true},"principal":{"kind":"reserved","moduleId":"callosum"},"reply":{"result":{"fleet_id":"cccccccccccccccccccccccccccccccc","hub_id":"0202020202020202020202020202020202020202020202020202020202020202","installed_hub_id":"0101010101010101010101010101010101010101010101010101010101010101","join_id":"00000000000000000000000000000001"}}},
+  {"op":"hub.admit_move","request":{"join_id":"00000000000000000000000000000001","own_lists":true,"request_key":"51515151515151515151515151515151","target_machine_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"principal":{"kind":"reserved","moduleId":"callosum"},"reply":{"result":{"admitted":true,"persistent":true}}},
+  {"op":"hub.cancel_move","request":{"request_key":"51515151515151515151515151515151"},"principal":{"kind":"reserved","moduleId":"callosum"},"reply":{"result":{"cleared":true}}},
+  {"op":"hub.admit_move","request":{"join_id":"00000000000000000000000000000001","own_lists":true,"request_key":"52525252525252525252525252525252","target_machine_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"principal":{"kind":"reserved","moduleId":"callosum"},"reply":{"code":"join_not_cancellable","detail":null,"message":"This computer has started changing its keys. Let it finish."}}
+]

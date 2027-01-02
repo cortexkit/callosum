@@ -149,18 +149,36 @@ fn ento_replays_production_recordings_at_the_raw_boundary() {
         serde_json::from_str(include_str!("hub_provider_fixtures/target-admission.json")).unwrap();
     let leave: Vec<Value> =
         serde_json::from_str(include_str!("hub_provider_fixtures/standalone-leave.json")).unwrap();
+    let own_move: Vec<Value> =
+        serde_json::from_str(include_str!("hub_provider_fixtures/own-start-move.json")).unwrap();
+    let own_leave: Vec<Value> =
+        serde_json::from_str(include_str!("hub_provider_fixtures/own-start-leave.json")).unwrap();
+    let own_cancel: Vec<Value> = serde_json::from_str(include_str!(
+        "hub_provider_fixtures/own-start-cancel-admission.json"
+    ))
+    .unwrap();
     assert_eq!((target.len(), leave.len()), (30, 26));
+    assert_eq!(
+        (own_move.len(), own_leave.len(), own_cancel.len()),
+        (14, 9, 4)
+    );
     let mut contextual = Vec::new();
     for (source, row) in target
         .iter()
         .map(|row| ("target", row))
         .chain(leave.iter().map(|row| ("leave", row)))
+        .chain(own_move.iter().map(|row| ("own-move", row)))
+        .chain(own_leave.iter().map(|row| ("own-leave", row)))
+        .chain(own_cancel.iter().map(|row| ("own-cancel", row)))
     {
         let name = row["op"].as_str().unwrap();
         let operation = match name {
             "hub.admit_move" => Operation::AdmitMove,
             "hub.cancel_move" => Operation::CancelMove,
             "hub.move_committed" => Operation::MoveCommitted,
+            "hub.leave_preview" if row["request"]["own_lists"] == true => {
+                Operation::LeavePreviewForOwnLists
+            }
             "hub.leave_preview" => Operation::LeavePreview,
             "hub.leave_prepare" => Operation::LeavePrepare,
             "hub.leave_abort" => Operation::LeaveAbort,
@@ -200,6 +218,10 @@ fn ento_replays_production_recordings_at_the_raw_boundary() {
             (_, "hub.cancel_move") => HubReply::Cleared(
                 row["request"]["request_key"] != "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
             ),
+            ("own-leave", "hub.leave_preview") => HubReply::JoinId("53".repeat(16)),
+            ("own-cancel", "hub.leave_preview") => {
+                HubReply::JoinId("00000000000000000000000000000001".into())
+            }
             ("leave", "hub.leave_preview") => {
                 let join_id = reply["result"]["join_id"].as_str().unwrap();
                 assert!(matches!(
@@ -483,6 +505,8 @@ fn provider_requests_encode_the_key_and_explicit_targets() {
                 request_key: KEY,
                 target_machine_id: Some(KEY),
                 target_must_be_member: false,
+                own_lists: false,
+                join_id: None,
             },
             "hub.admit_move",
             json!({"request_key": KEY, "target_machine_id": KEY}),
@@ -492,6 +516,8 @@ fn provider_requests_encode_the_key_and_explicit_targets() {
                 request_key: KEY,
                 target_machine_id: None,
                 target_must_be_member: false,
+                own_lists: false,
+                join_id: None,
             },
             "hub.admit_move",
             json!({"request_key": KEY, "target_machine_id": null}),
@@ -501,9 +527,33 @@ fn provider_requests_encode_the_key_and_explicit_targets() {
                 request_key: KEY,
                 target_machine_id: Some(KEY),
                 target_must_be_member: true,
+                own_lists: false,
+                join_id: None,
             },
             "hub.admit_move",
             json!({"request_key": KEY, "target_machine_id": KEY, "target_must_be_member": true}),
+        ),
+        (
+            HubRequest::AdmitMove {
+                request_key: KEY,
+                target_machine_id: Some(KEY),
+                target_must_be_member: false,
+                own_lists: true,
+                join_id: None,
+            },
+            "hub.admit_move",
+            json!({"request_key": KEY, "target_machine_id": KEY, "own_lists": true}),
+        ),
+        (
+            HubRequest::AdmitMove {
+                request_key: KEY,
+                target_machine_id: Some(KEY),
+                target_must_be_member: false,
+                own_lists: true,
+                join_id: Some(KEY),
+            },
+            "hub.admit_move",
+            json!({"request_key": KEY, "target_machine_id": KEY, "own_lists": true, "join_id": KEY}),
         ),
         (
             HubRequest::CancelMove {
@@ -539,6 +589,11 @@ fn provider_requests_encode_the_key_and_explicit_targets() {
         ),
         (HubRequest::LeavePreview, "hub.leave_preview", json!({})),
         (
+            HubRequest::LeavePreviewForOwnLists,
+            "hub.leave_preview",
+            json!({"own_lists": true}),
+        ),
+        (
             HubRequest::LeavePrepare {
                 request_key: KEY,
                 preview: &preview,
@@ -572,6 +627,22 @@ fn provider_requests_encode_the_key_and_explicit_targets() {
             request_key: KEY,
             target_machine_id: Some(HUB),
             target_must_be_member: false,
+            own_lists: false,
+            join_id: None,
+        },
+        HubRequest::AdmitMove {
+            request_key: KEY,
+            target_machine_id: None,
+            target_must_be_member: false,
+            own_lists: true,
+            join_id: None,
+        },
+        HubRequest::AdmitMove {
+            request_key: KEY,
+            target_machine_id: Some(KEY),
+            target_must_be_member: false,
+            own_lists: false,
+            join_id: Some(KEY),
         },
         HubRequest::MoveCommitted {
             request_key: KEY,
@@ -700,7 +771,12 @@ async fn provider_catalog_does_not_mix_advertisements_and_pins() {
 #[tokio::test]
 async fn provider_pins_the_original_registration_and_keeps_whole_call_proof() {
     let old = provider_entry(ENTORHINAL_MODULE, 10, &["hub-admit-target/v1"], &[]);
-    let new = provider_entry(ENTORHINAL_MODULE, 11, &["hub-admit-target/v1"], &[]);
+    let new = provider_entry(
+        ENTORHINAL_MODULE,
+        11,
+        &["hub-admit-target/v1", "hub-own-lists/v1"],
+        &[],
+    );
     let bus = provider_entry("ckbus", 20, &["bus-hub-renew/v1"], &[OWN_HUB_READ]);
     let (catalog, server, _, reads) = phone_catalog_script_modules(vec![
         (None, 1, vec![old], Duration::ZERO),
@@ -714,6 +790,8 @@ async fn provider_pins_the_original_registration_and_keeps_whole_call_proof() {
     let new = HubProvider::connect(&catalog, ProviderRequirement::TargetAdmission)
         .await
         .unwrap();
+    assert!(!old.supports_own_lists());
+    assert!(new.supports_own_lists());
     let bus = HubProvider::connect(&catalog, ProviderRequirement::OwnHubRead)
         .await
         .unwrap();
@@ -722,6 +800,8 @@ async fn provider_pins_the_original_registration_and_keeps_whole_call_proof() {
         request_key: KEY,
         target_machine_id: None,
         target_must_be_member: false,
+        own_lists: false,
+        join_id: None,
     };
     assert_eq!(
         bus.call(&dispatch, admit()).await,

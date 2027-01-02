@@ -2969,6 +2969,16 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 CHECK (added IN (0, 1));
         ",
     },
+    Migration {
+        version: HUB_OWN_LISTS_SCHEMA,
+        statements: "
+            ALTER TABLE hub_move_pending ADD COLUMN own_lists INTEGER NOT NULL DEFAULT 0
+                CHECK (own_lists = 0 OR (own_lists = 1 AND target_admission = 1
+                    AND target_machine_id IS NOT NULL));
+            ALTER TABLE hub_move_binding ADD COLUMN own_lists INTEGER NOT NULL DEFAULT 0
+                CHECK (own_lists IN (0, 1));
+        ",
+    },
 ];
 
 /// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store
@@ -3032,6 +3042,10 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
     HarmlessStep {
         version: INTRODUCTION_ADDED_SCHEMA,
         because: "Older programs ignore the origin of an introduction and their own rows default to not added. The computer permission granted by a new program is already understood by older programs, and this step changes no existing permission.",
+    },
+    HarmlessStep {
+        version: HUB_OWN_LISTS_SCHEMA,
+        because: "Older programs leave the columns alone, and their own rows default to not starting new lists. If such a start is under way, they cancel an uncommitted key as for any move, and otherwise repeat its notification, which Fonsos and Projects accepts with the hub's pin, without it, or both. The step grants no trust.",
     },
 ];
 

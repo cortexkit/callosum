@@ -1210,6 +1210,26 @@
       ]
     },
     {
+      "code": "cancel_join_and_go_on_alone",
+      "as": "sentence",
+      "about": "Asked before cancelling an unfinished join on a computer that never had its own main computer. This computer goes on alone and the other computers do not change. Permissions shared across computers stop here until the person confirms them again. The unnamed variant does not supply a target name.",
+      "values": [
+        {
+          "name": "choice",
+          "type": "choice",
+          "options": [
+            "named",
+            "unnamed"
+          ]
+        },
+        {
+          "name": "target",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
       "code": "choose_computer_hub",
       "as": "sentence",
       "about": "Asked when changing the main computer. Set and clear concern all the person's computers. Rejoin keeps only this computer in sync with the other computer; leave takes only this computer back to what it had before. The unnamed variants do not supply a target name.",
@@ -2015,6 +2035,11 @@
       "code": "start_as_new_computer",
       "as": "sentence",
       "about": "Asked when starting over and the vault no longer holds the computer's identity. Yes gives the computer a new identity and ends its pairings."
+    },
+    {
+      "code": "start_own_main_computer",
+      "as": "sentence",
+      "about": "Asked before making this unpaired computer its own main computer. This computer goes on with what it has, and permissions shared across computers stop here until the person confirms them again."
     },
     {
       "code": "stop_asking",

@@ -1,7 +1,7 @@
 //! The durable intent for cancelling an unfinished join on this computer.
 
 use super::*;
-use fed_core::frame::HubPin;
+use fed_core::frame::{HubChoice, HubPin};
 
 #[derive(Default)]
 pub struct HubMoveTurn {
@@ -51,6 +51,15 @@ pub struct HubLeaveIntent {
     pub target: HubLeaveTarget,
 }
 
+/// A choice that this computer is trying to join, even without a usable pin.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OwnListsLeavePlan {
+    role_revision: u64,
+    choice: HubChoice,
+    pub target_name: Option<String>,
+    pub machine_id: Option<String>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum HubLeaveBegin {
     Saved,
@@ -64,6 +73,7 @@ pub enum HubLeaveBegin {
 pub enum HubLeaveCommit {
     Saved,
     Changed,
+    OutsideAccount,
     SaveUnknown,
 }
 
@@ -153,7 +163,133 @@ fn target(
     Ok(Unproved)
 }
 
+fn own_lists_plan(
+    conn: &rusqlite::Connection,
+    own: &str,
+    incarnation: &str,
+) -> rusqlite::Result<Option<OwnListsLeavePlan>> {
+    let Some(hub) = hub::read(conn)? else {
+        return Ok(None);
+    };
+    let Some(fingerprint) = hub.choice.fingerprint.as_deref().filter(|fp| *fp != own) else {
+        return Ok(None);
+    };
+    if hub.choice.kind != "computer" {
+        return Ok(None);
+    }
+    let mut target_name = None;
+    for (peer, _) in roster::roster_entries_conn(conn)? {
+        if peer.fingerprint() == fingerprint {
+            if remote_pair::verified_generation(conn, peer, "computer")?.is_some()
+                && !roster::learned_facts_conn(conn, &peer.to_hex(), incarnation)?
+                    .is_some_and(|facts| facts.name_withheld)
+            {
+                target_name = paired_devices::paired_device_name_conn(conn, peer)?;
+            }
+            break;
+        }
+    }
+    let machine_id = conn.query_row(
+        "SELECT machine_id FROM fed_identity WHERE id = 0",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(Some(OwnListsLeavePlan {
+        role_revision: hub_local::hello_role_state(conn)?.0,
+        choice: hub.choice,
+        target_name,
+        machine_id,
+    }))
+}
+
 impl FedStore {
+    pub fn hub_own_lists_leave_plan(
+        &self,
+        own: &str,
+    ) -> Result<Option<OwnListsLeavePlan>, StoreError> {
+        self.store.with_conn(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            own_lists_plan(&snapshot, own, self.incarnation())
+        })
+    }
+
+    pub fn hub_own_lists_leave_begin(
+        &self,
+        own: &str,
+        plan: &OwnListsLeavePlan,
+        request_key: &str,
+    ) -> Result<HubLeaveBegin, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let state = status(&tx)?;
+            if state != HubLeaveStatus::None {
+                return Ok(HubLeaveBegin::Outstanding(state));
+            }
+            let earlier = hub_move::move_recovery(&tx)?;
+            if earlier.pending.is_some() || earlier.notification.is_some() {
+                return Ok(HubLeaveBegin::MoveHeld);
+            }
+            if plan.machine_id.is_none()
+                || own_lists_plan(&tx, own, self.incarnation())?.as_ref() != Some(plan)
+            {
+                return Ok(HubLeaveBegin::Changed);
+            }
+            hub_move::save_pending(&tx, request_key, true, plan.machine_id.as_deref(), true)?;
+            if let Err(error) = tx.commit() {
+                tracing::warn!(target: "store", %error, "could not confirm saving the hold key to cancel the join");
+                return Ok(HubLeaveBegin::SaveUnknown);
+            }
+            Ok(HubLeaveBegin::Saved)
+        })
+    }
+
+    pub fn hub_own_lists_leave_commit(
+        &self,
+        own: PublicKey,
+        plan: &OwnListsLeavePlan,
+        request_key: &str,
+    ) -> Result<HubLeaveCommit, StoreError> {
+        let written = self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            if rendezvous::rdv_is_tombstoned_conn(&tx, &own.to_hex())? {
+                return Ok(HubLeaveCommit::OutsideAccount);
+            }
+            let own = own.fingerprint();
+            let saved = hub_move::move_recovery(&tx)?;
+            if status(&tx)? != HubLeaveStatus::None
+                || own_lists_plan(&tx, &own, self.incarnation())?.as_ref() != Some(plan)
+                || saved.notification.is_some()
+                || !saved.pending.is_some_and(|pending| {
+                    pending.request_key == request_key && pending.own_lists
+                        && pending.target_machine_id == plan.machine_id
+                })
+            {
+                return Ok(HubLeaveCommit::Changed);
+            }
+            // There is no previous hub to resume and no reservation to finalize.
+            // The insert advances the role revision without changing the shared choice.
+            tx.execute(
+                "INSERT INTO hub_detachment (singleton, previous_generation, finalized)
+                 VALUES (1, ?1, 1)",
+                [plan.choice.generation.to_string()],
+            )?;
+            tx.execute("DELETE FROM hub_move_pending WHERE request_key = ?1", [request_key])?;
+            hub_move::save_binding(&tx, request_key, &own, None, true)?;
+            if let Err(error) = self.commit_hub_hello(tx) {
+                tracing::warn!(target: "store", %error, "could not confirm saving the detachment after cancelling the join");
+                return Ok(HubLeaveCommit::SaveUnknown);
+            }
+            Ok(HubLeaveCommit::Saved)
+        });
+        if matches!(
+            written,
+            Ok(HubLeaveCommit::Saved | HubLeaveCommit::SaveUnknown)
+        ) {
+            self.management_signals.hub_changed();
+        }
+        written
+    }
+
     pub fn hub_leave_status(&self) -> Result<HubLeaveStatus, StoreError> {
         self.store.with_conn(|conn| {
             let snapshot = conn.unchecked_transaction()?;
