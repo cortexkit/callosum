@@ -1719,6 +1719,7 @@ async fn run_module(
             machine_id.as_str().into(),
             rendezvous_runtime.clone(),
             shared.catalog.fleet_guards(),
+            shared.catalog_tx.subscribe(),
             shared.catalog.approvals_takes_taps(),
             shared.catalog.approvals_takes_own_apps(),
             handler_state.service_reads.subscribe(),

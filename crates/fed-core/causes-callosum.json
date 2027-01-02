@@ -692,6 +692,18 @@
       ]
     },
     {
+      "code": "permissions_wait_for_main",
+      "group": "wait",
+      "about": "Parts of CortexKit here can't use the permissions for all the person's computers until the main computer can be reached. They ask for them again by themselves.",
+      "values": [
+        {
+          "name": "computer",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
       "code": "phone_not_verified",
       "group": "permission",
       "about": "The phone isn't a paired and verified phone here any more."

@@ -7416,6 +7416,10 @@ wrapper.
   refuses it with `fed_bad_request`. The name is kept in memory only. After a restart of
   Connected Devices "caught up" comes without it, and you ask again.
 
+  The request normally waits for a complete read of the records on your main
+  computer, not for every computer to come online. Signing in to an account
+  isn't required.
+
   Each call begins the delivery anew, also while one is under way. So if you ask again
   because no answer came, count the wait from the last delivery that you got and not
   from your question. Otherwise a long delivery never reaches its end.
@@ -7686,6 +7690,11 @@ can't tell, and goes on waiting.
 After ten minutes of waiting the module's health has the status `ok` with this summary:
 "This computer was away from your account. Permissions for all your computers count here again
 once it has heard from the others. Turn them on, or run ck callosum use-shared-permissions."
+
+If a part has waited more than five minutes for an answer to a named request and
+Connected Devices can't reach the records on another computer chosen as the main
+one, health stays `ok` and names the parts that are waiting. The cause is
+`permissions_wait_for_main`. Asking again doesn't restart the wait.
 
 #### Use the permissions without waiting for the others
 

@@ -61,6 +61,7 @@ impl FleetCarrier {
                     self.drive_republish(),
                     self.drive_kept_settings(),
                     self.drive_lines(),
+                    self.watch_resync_waits(),
                     self.drive_returned_card(),
                     self.watch_reading(),
                     self.track_keys(),
@@ -902,13 +903,19 @@ impl FleetCarrier {
         // The guard may adopt a new fleet while this call is in flight; naming
         // the cut's fleet lets it ignore a caught-up that belongs to the old one.
         let mut params = json!({"through":through.unwrap_or(0), "fleet_id":lease.id});
-        if let Some(name) = debt_question
+        let name = debt_question
             .as_ref()
             .map(|question| &question.name)
-            .or(key.request.as_ref())
-        {
+            .or(key.request.as_ref());
+        if let Some(name) = name {
             params["request"] = json!(name);
         }
+        let answer = name.and_then(|name| {
+            start
+                .resyncs
+                .get(&guard.module)
+                .filter(|entry| entry.token == key.token && entry.request.as_ref() == Some(name))
+        });
         let offline_nonce = now.nonce().filter(|_| offline).map(str::to_owned);
         let module = guard.module.clone();
         let caller = self.caller.clone();
@@ -981,6 +988,9 @@ impl FleetCarrier {
                 result = send => Some(result),
             },
         };
+        if let (Some(answer), Some(Ok(_))) = (answer, &sent) {
+            self.resync_answered(&completion_guard, answer);
+        }
         if let Some(candidate) = debt_question.filter(|_| matches!(sent, Some(Ok(_)))) {
             let lease = lease.clone();
             let module = module.clone();

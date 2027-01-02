@@ -486,6 +486,13 @@ struct GuardResync {
     request: Option<String>,
     /// Two requests with the same name still start separate rounds of shown copies.
     serial: u64,
+    wait: Option<ResyncWait>,
+}
+
+#[derive(Clone, Copy)]
+struct ResyncWait {
+    since: tokio::time::Instant,
+    reported: bool,
 }
 
 pub struct FleetCarrier {
@@ -495,6 +502,7 @@ pub struct FleetCarrier {
     runtime: Option<Arc<RendezvousRuntime>>,
     connections: Arc<dyn Connections>,
     guards: watch::Receiver<Guards>,
+    part_catalog: watch::Receiver<crate::runtime::CatalogWatchValue>,
     approvals_takes_taps: watch::Receiver<bool>,
     approvals_takes_own_apps: watch::Receiver<bool>,
     /// What the CortexKit service here said last that it can read. `None` until it has.
@@ -533,6 +541,7 @@ pub struct FleetCarrier {
     /// The newest name that each guard gave to a question for all its records,
     /// with the process that asked.
     resyncs: Mutex<BTreeMap<String, GuardResync>>,
+    resync_changed: tokio::sync::Notify,
     recovery_mode: RecoveryMode,
     recovery_books: Mutex<recovery_ack::Books>,
     recovery_run: uuid::Uuid,
@@ -577,6 +586,7 @@ impl FleetCarrier {
         machine: String,
         runtime: Arc<RendezvousRuntime>,
         guards: watch::Receiver<Guards>,
+        part_catalog: watch::Receiver<crate::runtime::CatalogWatchValue>,
         approvals_takes_taps: watch::Receiver<bool>,
         approvals_takes_own_apps: watch::Receiver<bool>,
         service_reads: watch::Receiver<Option<Reads>>,
@@ -598,6 +608,7 @@ impl FleetCarrier {
             health: runtime.health().clone(),
             runtime: Some(runtime),
             guards,
+            part_catalog,
             approvals_takes_taps,
             approvals_takes_own_apps,
             service_reads,
@@ -620,6 +631,7 @@ impl FleetCarrier {
             returned_card: returned_card::ReturnedCard::new(approvals),
             broken_reads: Mutex::default(),
             resyncs: Mutex::default(),
+            resync_changed: tokio::sync::Notify::new(),
             recovery_mode,
             recovery_books: Mutex::default(),
             recovery_run: uuid::Uuid::new_v4(),
@@ -700,19 +712,31 @@ impl FleetCarrier {
         let mut resyncs = self.resyncs.lock().unwrap_or_else(|p| p.into_inner());
         if name.is_none() && !guard.takes_shown {
             resyncs.remove(&guard.module);
+            self.resync_changed.notify_one();
             return;
         }
-        let serial = resyncs
-            .get(&guard.module)
-            .map_or(1, |old| old.serial.wrapping_add(1));
+        let token = guard.token();
+        let old = resyncs.get(&guard.module);
+        let serial = old.map_or(1, |old| old.serial.wrapping_add(1));
+        let wait = name.as_ref().map(|_| {
+            // Asking again for records must not hide how long the guard has waited.
+            old.filter(|old| old.token == token)
+                .and_then(|old| old.wait)
+                .unwrap_or_else(|| ResyncWait {
+                    since: tokio::time::Instant::now(),
+                    reported: false,
+                })
+        });
         resyncs.insert(
             guard.module.clone(),
             GuardResync {
-                token: guard.token(),
+                token,
                 request: name,
                 serial,
+                wait,
             },
         );
+        self.resync_changed.notify_one();
     }
 
     fn recut(&self) {
