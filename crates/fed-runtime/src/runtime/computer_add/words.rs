@@ -209,9 +209,9 @@ pub(super) fn question(review: &Review) -> Question {
             1 => english.push_str(" and one other"),
             n => english.push_str(&format!(" and {n} others")),
         }
-        english.push('.');
+        english.push_str(". It may add others later.");
         if other {
-            english.push_str(" It isn't on your network, so it has to wait ten minutes.");
+            english.push_str(" It's on another network and waits ten minutes.");
         }
         let mut values = vec![
             ("name", Word::name(new)),
@@ -235,6 +235,6 @@ pub(super) fn question(review: &Review) -> Question {
             english.push_str(&format!(" It replaces \"{old}\"."));
             values.push(("replaces", Word::name(old)));
         }
-        Question::new("add_computer_to_account", english, values)
+        Question::new("add_computer_that_may_add", english, values)
     })
 }

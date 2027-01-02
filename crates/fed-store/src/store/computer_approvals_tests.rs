@@ -131,6 +131,14 @@ fn computer_add_introduces_only_the_reviewed_pairing_after_the_ten_minutes() {
         "the evaluator must not run the pairing-by-code fanout"
     );
     assert_eq!(state(&rig, 1), ApprovalState::Granted);
+    assert!(
+        rig.store()
+            .remote_pair_permission(new)
+            .unwrap()
+            .unwrap()
+            .1
+            .computer
+    );
     for _ in 0..2 {
         assert!(rig
             .store()
@@ -138,9 +146,116 @@ fn computer_add_introduces_only_the_reviewed_pairing_after_the_ten_minutes() {
             .unwrap());
         let made = made();
         assert_eq!(made.len(), 1);
+        assert!(made[0].added);
         assert!([made[0].left.key, made[0].right.key].contains(&named));
         assert!(![made[0].left.key, made[0].right.key].contains(&not_named));
     }
+}
+
+#[test]
+fn computers_added_by_either_computer_accept_later_additions() {
+    use fed_core::introduce::State;
+
+    let rigs: [_; 5] = std::array::from_fn(|i| {
+        let mut rig = Rig::new(&[]);
+        let mut secret = [0x20 + i as u8; 65];
+        secret[0] = 1;
+        rig.fixture.local =
+            Arc::new(fed_core::identity::DeviceKeypair::from_secret_bytes(&secret).unwrap());
+        rig
+    });
+    let listed = rigs.each_ref().map(|rig| (rig.own(), "macos", REQUEST));
+    for rig in &rigs {
+        list(
+            rig,
+            &listed
+                .iter()
+                .copied()
+                .filter(|row| row.0 != rig.own())
+                .collect::<Vec<_>>(),
+        );
+    }
+    let [studio, server, first, second, third] =
+        std::array::from_fn(|i| (&rigs[i], 0x20 + i as u8));
+    let (main, main_machine) = studio;
+    let (other, other_machine) = server;
+    main.pair_by_code(
+        other.own(),
+        &machine(other_machine),
+        PairingAllows::default(),
+    );
+    other.pair_by_code(
+        main.own(),
+        &machine(main_machine),
+        PairingAllows {
+            remote_pairing: false,
+            introductions: true,
+        },
+    );
+
+    type Computer<'a> = (&'a Rig, u8);
+    let add = |id, from: Computer<'_>, new: Computer<'_>, reviewed: &[Computer<'_>]| {
+        let now = now_unix_ms();
+        let ((from, from_machine), (new, new_machine)) = (from, new);
+        let approver = approval(from, id, new.own(), new_machine);
+        let mut joining = approval(new, id, from.own(), from_machine);
+        joining.source = ApprovalSource::ExchangeNew;
+        joining.approver = from.own();
+        joining.devices.extend(
+            reviewed
+                .iter()
+                .map(|(rig, byte)| approval(new, id, rig.own(), *byte).devices.remove(0)),
+        );
+        save(from, &approver, now);
+        save(new, &joining, now);
+        assert_eq!(
+            new.store()
+                .computer_approval_accept(joining.id, || now)
+                .unwrap(),
+            ApprovalAcceptance::Accepted
+        );
+        evaluate(from, now);
+        evaluate(new, now);
+
+        let reviewed_pairings: Vec<_> = reviewed
+            .iter()
+            .map(|(rig, _)| (rig.own(), from.generation(rig.own())))
+            .collect();
+        assert!(from
+            .store()
+            .computer_add_introduce(approver.id, new.own(), &reviewed_pairings, now)
+            .unwrap());
+        let made = from.store().introductions_made(now).unwrap();
+        for (recipient, _) in reviewed {
+            let introduction = made
+                .iter()
+                .find(|made| {
+                    made.sides()
+                        .iter()
+                        .any(|(side, named)| side.key == recipient.own() && named.key == new.own())
+                })
+                .unwrap();
+            let at = ReceivedId {
+                introducer: from.own(),
+                generation: recipient.generation(from.own()),
+                id: introduction.id,
+            };
+            assert_eq!(
+                recipient.open_with_origin(
+                    at,
+                    new.own(),
+                    &machine(new_machine),
+                    introduction.added
+                ),
+                State::Accepted,
+                "the addition must not ask the recipient's person"
+            );
+            assert_eq!(recipient.commit(at).granted, Some(new.own()));
+        }
+    };
+    add(1, studio, first, &[server]);
+    add(2, studio, second, &[first]);
+    add(3, first, third, &[studio, server]);
 }
 
 fn reopen(rig: &mut Rig) {
@@ -1143,6 +1258,7 @@ fn companion_acceptance_matches_the_current_signed_enrollment() {
 fn a_computer_added_by_code_or_from_a_phone_counts_as_confirmed_by_a_person() {
     let (here, accepted, by_phone) = (key(0x61), key(0x62), key(0x63));
     let (studio, introduced, phone) = (key(0x64), key(0x65), key(0x66));
+    let later = key(0x67);
     let rig = Rig::new(&[]);
     list(
         &rig,
@@ -1153,6 +1269,7 @@ fn a_computer_added_by_code_or_from_a_phone_counts_as_confirmed_by_a_person() {
             (introduced, "macos", REQUEST),
             (studio, "macos", LATER),
             (phone, "ios", LATER),
+            (later, "macos", LATER),
         ],
     );
     let now = now_unix_ms();
@@ -1195,14 +1312,50 @@ fn a_computer_added_by_code_or_from_a_phone_counts_as_confirmed_by_a_person() {
     };
     for peer in [here, accepted, by_phone, studio] {
         assert!(confirmed(peer), "{}", peer.fingerprint());
+        assert!(
+            rig.store()
+                .remote_pair_permission(peer)
+                .unwrap()
+                .unwrap()
+                .1
+                .computer
+        );
     }
     assert!(!confirmed(introduced));
+    assert!(rig.store().remote_pair_permission(phone).unwrap().is_none());
+
+    let through_the_computer_approved_by_phone = ReceivedId {
+        introducer: by_phone,
+        generation: rig.generation(by_phone),
+        id: [0x35; 16],
+    };
+    assert_eq!(
+        rig.open_with_origin(
+            through_the_computer_approved_by_phone,
+            later,
+            &machine(0x67),
+            true
+        ),
+        fed_core::introduce::State::Accepted
+    );
+    assert_eq!(
+        rig.commit(through_the_computer_approved_by_phone).granted,
+        Some(later)
+    );
+    assert!(
+        rig.store()
+            .remote_pair_permission(later)
+            .unwrap()
+            .unwrap()
+            .1
+            .computer
+    );
 }
 
 #[test]
 fn accepted_exchange_can_answer_an_introduction_without_another_question() {
     use fed_core::introduce::{State, Waiting};
-    for evaluation_first in [false, true] {
+    for (evaluation_first, marked) in [(false, false), (true, false), (false, true)] {
         let (peer, introducer) = (key(0x56), key(0x57));
         let rig = Rig::new(&[]);
         list(
@@ -1230,10 +1383,30 @@ fn accepted_exchange_can_answer_an_introduction_without_another_question() {
                 .unwrap(),
             ApprovalAcceptance::Accepted
         );
+        if marked {
+            // Acceptance clears older marks; this one arrived afterward.
+            with_write_transaction(rig.store(), |tx| {
+                introduce::mark_tx(tx, &peer.to_hex(), now)
+            })
+            .unwrap();
+        }
         assert_eq!(
             rig.store().introductions_evaluate(now).unwrap(),
-            vec![(received, State::Accepted)]
+            vec![(
+                received,
+                if marked {
+                    State::Waiting(Waiting::Person)
+                } else {
+                    State::Accepted
+                }
+            )]
         );
+        if marked {
+            assert_eq!(
+                rig.answer(received, introduce::QuestionAnswer::Yes),
+                State::Accepted
+            );
+        }
         if evaluation_first {
             evaluate(&rig, now);
         }
@@ -1244,7 +1417,7 @@ fn accepted_exchange_can_answer_an_introduction_without_another_question() {
         assert!(rig.paired(peer));
         let (_, permission) = rig.store().remote_pair_permission(peer).unwrap().unwrap();
         assert!(permission.app && permission.one_app);
-        assert!(!permission.phone && !permission.computer);
+        assert!(!permission.phone && permission.computer);
         assert!(rig
             .store()
             .store

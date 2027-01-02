@@ -83,6 +83,26 @@ fn question_phrases_render_the_same_english() {
         ) {
             assert!(rendered.chars().count() <= MAX_PROMPT_CHARS, "{rendered}");
         }
+        if phrase.code == "add_computer_that_may_add" {
+            assert!(rendered.contains("It may add others later."), "{rendered}");
+            assert!(rendered.chars().count() <= 200, "{rendered}");
+            // Older senders still use the published phrase with these same values.
+            let old = "add_computer_to_account";
+            let mut used = BTreeSet::new();
+            let previous = render(&messages[old], phrase, &mut used);
+            assert_eq!(used.len(), phrase.values.len());
+            assert_eq!(
+                previous,
+                rendered.replace(" It may add others later.", "").replace(
+                    "It's on another network and waits ten minutes.",
+                    "It isn't on your network, so it has to wait ten minutes."
+                )
+            );
+            *counts.entry(old.to_owned()).or_default() += 1;
+            if previous.contains('…') {
+                shortened.insert(old.to_owned());
+            }
+        }
     }
     let fixed = [
         "accept_new_account_key",
@@ -100,6 +120,7 @@ fn question_phrases_render_the_same_english() {
         );
     }
     for code in [
+        "add_computer_that_may_add",
         "add_computer_to_account",
         "allow_device_actions",
         "allow_device_sign_ins_and_keys",

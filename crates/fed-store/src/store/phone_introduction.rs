@@ -1,4 +1,6 @@
-use super::{made_conn, make_tx, running_conn, sweep_tx, working_computer, Made, LIFETIME_MS};
+use super::{
+    made_conn, make_tx, running_conn, sweep_tx, working_computer, Made, MadeFrom, LIFETIME_MS,
+};
 use crate::store::phone_management::{current_device_conn, current_phone_conn, CurrentPhoneStatus};
 use crate::store::{with_write_transaction, DeviceClass, FedStore, PublicKey};
 
@@ -64,7 +66,8 @@ impl FedStore {
                 return Ok(Err(NotAvailable));
             }
             sweep_tx(tx, now)?;
-            let id = make_tx(tx, left, right, false, now)?.ok_or(rusqlite::Error::InvalidQuery)?;
+            let id = make_tx(tx, left, right, MadeFrom::Request, now)?
+                .ok_or(rusqlite::Error::InvalidQuery)?;
             let made = made_conn(tx, id)?.ok_or(rusqlite::Error::InvalidQuery)?;
             committing_introduction = true;
             Ok(Ok(made))

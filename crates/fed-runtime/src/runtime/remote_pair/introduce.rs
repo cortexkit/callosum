@@ -858,6 +858,7 @@ impl RemotePairHub {
                                 introduction_id: made.id,
                                 device_key: *other.key.as_bytes(),
                                 machine_id: id,
+                                added: made.added && control.introduce_added,
                             });
                         }
                     }
@@ -1024,7 +1025,11 @@ impl RemotePairHub {
                 introduction_id,
                 device_key,
                 machine_id,
+                added,
             } => {
+                if added && !control.introduce_added {
+                    return false;
+                }
                 let at = received(introduction_id);
                 let state = match PublicKey::try_from_bytes(device_key) {
                     Ok(device) => run_blocking("introduction open", move || {
@@ -1033,6 +1038,7 @@ impl RemotePairHub {
                             at,
                             device,
                             &MachineId::from_bytes(machine_id),
+                            added,
                             now,
                         )
                     })

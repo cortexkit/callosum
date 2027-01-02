@@ -3023,6 +3023,7 @@ impl ConnectionManager {
                     our_app: our_app.clone(),
                     own_app_heard: Arc::default(),
                     introduce,
+                    introduce_added: introduce && negotiated.peer_supports_introduction_added(),
                     rotate: Some(rotate.clone()),
                 };
                 control.observe_driver(&mut driver);

@@ -679,7 +679,7 @@ fn one_app_permission_travels_with_trust_but_is_off_in_an_older_document() {
     let rig = FirstAppRig::new();
     rig.pair(rig.laptop, "typed", false);
     with_write_transaction(&rig.store, |tx| {
-        grant_one_app_tx(tx, &rig.laptop.to_hex(), true)
+        grant_computer_permissions_tx(tx, &rig.laptop.to_hex(), Some(true), false)
     })
     .unwrap();
     let backup = rig.fixture.dir.join("one-app-backup");
@@ -1017,7 +1017,7 @@ fn one_app_allows_one_live_app_including_the_same_app_again() {
                 .one_app
         );
         with_write_transaction(&rig.store, |tx| {
-            grant_one_app_tx(tx, &rig.laptop.to_hex(), without_hold)
+            grant_computer_permissions_tx(tx, &rig.laptop.to_hex(), Some(without_hold), false)
         })
         .unwrap();
         assert_eq!(

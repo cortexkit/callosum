@@ -18,7 +18,7 @@ service's routes are not part of it.
   in the account. The **service** carries the messages.
 - The service must not be able to put a device of its own in the place of N or P. It can
   stop the exchange at any time.
-- What a person saw on P is the upper limit of what N is connected with.
+- What a person saw on P is the upper limit of which existing computers N is connected with.
 
 ## 2. The code
 
@@ -253,3 +253,13 @@ hex characters. The line is signed like a statement.
   `stored: true`. Without that it forgets it.
 
 What a computer checks before a statement counts is part of Connected Devices' contract.
+
+When a saved approval from the exchange or a phone's statement writes a pairing
+between two computers, each computer grants the other the `computer` class of
+its remote pairing permission. This lets the two computers introduce computers
+added later, without another question where the permission applies. When an
+approving computer introduces N to another computer, that other computer grants
+the class only if it receives `"added":true` and accepts on the introducer's
+permission without a question (fed-wire §3.12). A mark or an unconfirmed restore
+still calls for a question. A pairing that already stands is unchanged; this rule
+does not give a phone or an app any new permission.

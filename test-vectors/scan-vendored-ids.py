@@ -3616,6 +3616,26 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated introduce-v1.1 vectors)",
         "source_path": "crates/fed-runtime/src/runtime/remote_pair/introduce_tests.rs",
     },
+    "test-vectors/introduce-v1.2-pretag/README.md": {
+        "sha256": "194f9e3931f1b8510f4364550a7584aae921f27ce7881c1728c7e9eff5813345",
+        "source_repo": "callosum (production-generated introduce-v1.2-pretag vectors)",
+        "source_path": "test-vectors/introduce-v1.2-pretag/README.md",
+    },
+    "test-vectors/introduce-v1.2-pretag/SHA256SUMS": {
+        "sha256": "dec207d965dc3f8c78ec7d114aef992382b5cd8a1353ed3fec8c10b57a4def5e",
+        "source_repo": "callosum (production-generated introduce-v1.2-pretag vectors)",
+        "source_path": "crates/fed-runtime/src/runtime/remote_pair/introduce_tests.rs",
+    },
+    "test-vectors/introduce-v1.2-pretag/frames.json": {
+        "sha256": "391b6dca518616e258d6d5bd09275930704fce5ce9b3bff0b9ac00928671589f",
+        "source_repo": "callosum (production-generated introduce-v1.2-pretag vectors)",
+        "source_path": "crates/fed-runtime/src/runtime/remote_pair/introduce_tests.rs",
+    },
+    "test-vectors/introduce-v1.2-pretag/operations.json": {
+        "sha256": "7a23b8873ab3cdd7d976a7771516f19a1db92827a7212b5f8e32ab499ec2516a",
+        "source_repo": "callosum (production-generated introduce-v1.2-pretag vectors)",
+        "source_path": "crates/fed-runtime/src/runtime/remote_pair/introduce_tests.rs",
+    },
     "test-vectors/computers-read-v1.4/README.md": {
         "sha256": "ce1063b857dd14eabe826bf2076933a8bd49bee2998b3c83fd84cc4669e6f788",
         "source_repo": "callosum (production-generated computers-read-v1.4 vectors)",

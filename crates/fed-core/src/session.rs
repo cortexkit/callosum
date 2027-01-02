@@ -260,6 +260,15 @@ impl NegotiatedSession {
                 .any(|feature| feature == crate::introduce::FEATURE)
     }
 
+    /// True only when both ordinary hellos also offered the added member.
+    pub fn peer_supports_introduction_added(&self) -> bool {
+        self.peer_supports_introductions()
+            && self
+                .peer_features
+                .iter()
+                .any(|feature| feature == crate::introduce::ADDED_FEATURE)
+    }
+
     /// Computer eligibility is checked by the runtime, not by the hello.
     pub fn peer_supports_approval_key(&self) -> bool {
         self.peer_session_kind == SessionKind::Ordinary
@@ -1507,6 +1516,11 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
                             .features
                             .iter()
                             .any(|offered| offered == crate::introduce::FEATURE))
+                    && (*feature != crate::introduce::ADDED_FEATURE
+                        || ours
+                            .features
+                            .iter()
+                            .any(|offered| offered == crate::introduce::ADDED_FEATURE))
                     && (*feature != crate::approval_key::FEATURE
                         || ours
                             .features
@@ -3293,6 +3307,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             FedHeader::Introduce(_) if !self.negotiated.peer_supports_introductions() => {
                 Dispatch::Close(CloseReason::Violation {
                     what: "introduction frame without introduce-v1".into(),
+                })
+            }
+            FedHeader::Introduce(crate::introduce::Frame::Open { added: true, .. })
+                if !self.negotiated.peer_supports_introduction_added() =>
+            {
+                Dispatch::Close(CloseReason::Violation {
+                    what: "introduction added member without introduce-added-v1".into(),
                 })
             }
             FedHeader::SessionAssertion { assertion } => match assertion {

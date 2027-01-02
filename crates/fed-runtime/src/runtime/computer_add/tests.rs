@@ -71,7 +71,9 @@ pub(crate) fn question_samples(name: &str) -> Vec<Question> {
     let one = words::question(&review);
     review.computers.push(computer("33"));
     let several = words::question(&review);
-    vec![same, other, one, several]
+    review.computers.resize(50, computer("44"));
+    let maximum = words::question(&review);
+    vec![same, other, one, several, maximum]
 }
 
 struct Script {
@@ -617,7 +619,7 @@ async fn granting_the_approval_introduces_the_second_computer_without_more_accou
     assert_eq!(
         second
             .store()
-            .introduction_open(other, at, new, new_machine, now_ms())
+            .introduction_open(other, at, new, new_machine, false, now_ms())
             .unwrap(),
         State::Accepted
     );
@@ -840,8 +842,30 @@ fn check_vectors(
         std::fs::write(workspace.join(path), output).unwrap();
     } else {
         let path = workspace.join("test-vectors/computer-add-ops-v1/cases.json");
-        assert_eq!(output, std::fs::read_to_string(path).unwrap());
+        let mut published: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        update_published_question(&mut published["question"]);
+        assert_eq!(
+            output,
+            format!("{}\n", serde_json::to_string_pretty(&published).unwrap())
+        );
     }
+}
+
+fn update_published_question(question: &mut Value) {
+    // Keep the published samples byte-for-byte, but compare their questions
+    // against the wording that the current program sends.
+    assert_eq!(question["words"]["code"], "add_computer_to_account");
+    question["words"]["code"] = json!("add_computer_that_may_add");
+    let (main, rest) = question["message"]
+        .as_str()
+        .unwrap()
+        .split_once('.')
+        .unwrap();
+    let rest = rest.replace(
+        "It isn't on your network, so it has to wait ten minutes.",
+        "It's on another network and waits ten minutes.",
+    );
+    question["message"] = json!(format!("{main}. It may add others later.{rest}"));
 }
 
 /// Rows with several computers, which the exchange above doesn't have. The type of
@@ -959,7 +983,14 @@ async fn rows_with_other_computers_match_their_samples() {
     if std::env::var_os("COMPUTER_ADD_ROWS_RECORD").is_some() {
         std::fs::write(path, output).unwrap();
     } else {
-        assert_eq!(output, std::fs::read_to_string(path).unwrap());
+        let mut published: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        for question in published["questions"].as_object_mut().unwrap().values_mut() {
+            update_published_question(question);
+        }
+        assert_eq!(
+            output,
+            format!("{}\n", serde_json::to_string_pretty(&published).unwrap())
+        );
     }
 }
 

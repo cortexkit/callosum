@@ -75,6 +75,7 @@ pub struct Made {
     pub created_ms: u64,
     pub committed: bool,
     pub ended: Option<MadeEnd>,
+    pub added: bool,
 }
 
 impl Made {
@@ -346,7 +347,7 @@ macro_rules! made_columns {
     () => {
         "introduction_id, left_key, left_generation, left_state, left_reason,
          right_key, right_generation, right_state, right_reason,
-         created_ms, committed, ended"
+         created_ms, committed, ended, added"
     };
 }
 
@@ -370,6 +371,7 @@ fn made_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Made> {
             Some("refused") => Some(MadeEnd::Refused),
             Some(_) => Some(MadeEnd::Ended),
         },
+        added: row.get(12)?,
     })
 }
 
@@ -411,7 +413,7 @@ fn make_tx(
     tx: &rusqlite::Transaction<'_>,
     a: (PublicKey, u64),
     b: (PublicKey, u64),
-    automatic: bool,
+    source: MadeFrom,
     now: u64,
 ) -> rusqlite::Result<Option<[u8; 16]>> {
     let (left, right) = if a.0.as_bytes() < b.0.as_bytes() {
@@ -422,16 +424,17 @@ fn make_tx(
     let id = new_id()?;
     let made = tx.execute(
         "INSERT OR IGNORE INTO introductions_made (introduction_id, left_key, left_generation,
-             right_key, right_generation, automatic, created_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             right_key, right_generation, automatic, created_ms, added)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         rusqlite::params![
             hex::encode(id),
             left.0.to_hex(),
             sql_integer(left.1)?,
             right.0.to_hex(),
             sql_integer(right.1)?,
-            automatic,
-            sql_integer(now)?
+            source != MadeFrom::Request,
+            sql_integer(now)?,
+            source == MadeFrom::Addition,
         ],
     )?;
     if made == 0 {
@@ -442,10 +445,17 @@ fn make_tx(
         left.0,
         "introduced",
         serde_json::json!({"introduction_id": hex::encode(id),
-            "with": right.0.fingerprint(), "automatic": automatic}),
+            "with": right.0.fingerprint(), "automatic": source != MadeFrom::Request}),
         now,
     )?;
     Ok(Some(id))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MadeFrom {
+    Request,
+    Pairing,
+    Addition,
 }
 
 /// This computer has just been paired by code with `new`: introduce it to
@@ -468,7 +478,7 @@ pub(super) fn paired_by_code_tx(
                 tx,
                 (new, paired.generation),
                 (other, working.generation),
-                true,
+                MadeFrom::Pairing,
                 now,
             )?;
         }
@@ -556,8 +566,14 @@ impl FedStore {
                 if key == new || right.generation != generation || right.machine_id.is_none() {
                     continue;
                 }
-                changed |=
-                    make_tx(tx, (new, left.generation), (key, generation), true, now)?.is_some();
+                changed |= make_tx(
+                    tx,
+                    (new, left.generation),
+                    (key, generation),
+                    MadeFrom::Addition,
+                    now,
+                )?
+                .is_some();
             }
             Ok(((true, changed), true))
         })?;
@@ -608,7 +624,7 @@ impl FedStore {
             }
             let id = match running_conn(tx, left, right)? {
                 Some(running) => running.id,
-                None => make_tx(tx, pairings[0], pairings[1], false, now)?
+                None => make_tx(tx, pairings[0], pairings[1], MadeFrom::Request, now)?
                     .ok_or(rusqlite::Error::InvalidQuery)?,
             };
             Ok(Ok(made_conn(tx, id)?.ok_or(rusqlite::Error::InvalidQuery)?))
@@ -898,9 +914,11 @@ struct Received {
     at: ReceivedId,
     device: PublicKey,
     machine_id: String,
+    added: bool,
     pins: Option<Pins>,
     person_said_yes: bool,
     one_app_without_hold: Option<bool>,
+    may_introduce: bool,
     state: State,
 }
 
@@ -908,7 +926,7 @@ macro_rules! received_columns {
     () => {
         "introducer_key, introducer_generation, introduction_id, device_key, machine_id,
          pinned, pinned_enrollment_id, pinned_lineage, pinned_roster_version, person_said_yes,
-         state, reason"
+         state, reason, added"
     };
 }
 
@@ -932,7 +950,9 @@ fn received_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Received> {
         },
         person_said_yes: row.get(9)?,
         one_app_without_hold: None,
+        may_introduce: false,
         state: state_columns(row, 10)?.ok_or(rusqlite::Error::InvalidQuery)?,
+        added: row.get(12)?,
     })
 }
 
@@ -1161,6 +1181,9 @@ fn decide_tx(
     // be read, whether or not the older store knows it.
     let ask = marked(tx, &hex) || held_after_restore(tx, &hex)? || hold_needs_journal(tx)?;
     Ok(if row.person_said_yes || (allowed && !ask) {
+        // A saved approval covers later additions. A yes to the introduction
+        // alone doesn't; only an automatic acceptance can pass on that permission.
+        row.may_introduce = approved || (row.added && permission.computer && !row.person_said_yes);
         row.one_app_without_hold = if approved || row.person_said_yes {
             Some(true)
         } else {
@@ -1185,6 +1208,7 @@ pub(super) struct ApprovedComputerGrant {
     pub pins: Pins,
     pub person_said_yes: bool,
     pub one_app_without_hold: Option<bool>,
+    pub may_introduce: bool,
     pub introducer: PublicKey,
     pub introducer_pairing_id: String,
     pub introduction_id: [u8; 16],
@@ -1238,8 +1262,13 @@ pub(super) fn write_approved_computer_tx(
         "UPDATE roster SET device_class = 'computer' WHERE peer_pubkey_hex = ?1",
         [&hex],
     )?;
-    if let Some(without_hold) = grant.one_app_without_hold {
-        super::remote_pair::grant_one_app_tx(tx, &hex, without_hold)?;
+    if grant.one_app_without_hold.is_some() || grant.may_introduce {
+        super::remote_pair::grant_computer_permissions_tx(
+            tx,
+            &hex,
+            grant.one_app_without_hold,
+            grant.may_introduce,
+        )?;
     }
     sharing::enable_paired_automatic_shares_tx(tx, &hex)?;
     for (module, share) in switched_off {
@@ -1302,6 +1331,7 @@ impl FedStore {
         at: ReceivedId,
         device: PublicKey,
         machine_id: &MachineId,
+        added: bool,
         now: u64,
     ) -> Result<State, StoreError> {
         let awaits_list = self.management_signals.account_online.awaits_list();
@@ -1314,6 +1344,8 @@ impl FedStore {
                     }
                     return Ok(State::Refused(Refused::Changed));
                 }
+                // A repeat may arrive on a session with different features.
+                // Keep the origin saved on the first open.
                 evaluate_tx(tx, &mut row, now, awaits_list)?;
                 return Ok(row.state);
             }
@@ -1335,15 +1367,16 @@ impl FedStore {
             }
             tx.execute(
                 "INSERT INTO introductions_received (introducer_key, introducer_generation,
-                     introduction_id, device_key, machine_id, opened_ms, state, reason)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting', 'account')",
+                     introduction_id, device_key, machine_id, opened_ms, state, reason, added)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting', 'account', ?7)",
                 rusqlite::params![
                     key,
                     generation,
                     id,
                     device.to_hex(),
                     machine_id.as_str(),
-                    sql_integer(now)?
+                    sql_integer(now)?,
+                    added,
                 ],
             )?;
             let mut row = received_conn(tx, &at)?.ok_or(rusqlite::Error::InvalidQuery)?;
@@ -1598,6 +1631,7 @@ impl FedStore {
                     pins,
                     person_said_yes: row.person_said_yes,
                     one_app_without_hold: row.one_app_without_hold,
+                    may_introduce: row.may_introduce,
                     introducer: at.introducer,
                     introducer_pairing_id: pairing_id(self.incarnation(), at.generation),
                     introduction_id: at.id,

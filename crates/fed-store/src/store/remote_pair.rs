@@ -245,19 +245,25 @@ fn allow_confirmer(
     Ok(Ok(without_hold))
 }
 
-/// Allow this computer to add its own app (Alfonso) in the pairing just granted.
-pub(super) fn grant_one_app_tx(
+/// Allow the computer just paired to add its own app (Alfonso), other computers, or both.
+pub(super) fn grant_computer_permissions_tx(
     tx: &rusqlite::Transaction<'_>,
     hex: &str,
-    without_hold: bool,
+    one_app_without_hold: Option<bool>,
+    computer: bool,
 ) -> rusqlite::Result<()> {
     let before = super::consent_key::voucher_before(tx, hex)?;
     tx.execute(
         "INSERT INTO remote_pair_permissions
              (peer_pubkey_hex, pairing_generation, phone, app, computer, one_app, one_app_without_hold)
-         SELECT peer_pubkey_hex, ceremony_counter, 0, 1, 0, 1, ?2
+         SELECT peer_pubkey_hex, ceremony_counter, 0, ?2, ?3, ?2, ?4
          FROM roster WHERE peer_pubkey_hex = ?1",
-        rusqlite::params![hex, without_hold],
+        rusqlite::params![
+            hex,
+            one_app_without_hold.is_some(),
+            computer,
+            one_app_without_hold.unwrap_or(false),
+        ],
     )?;
     super::consent_key::voucher_after(tx, hex, before)
 }
