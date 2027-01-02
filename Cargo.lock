@@ -1332,6 +1332,7 @@ dependencies = [
  "cortexkit-add-computer",
  "cortexkit-claustrum-client",
  "cortexkit-cli-output",
+ "cortexkit-doctor",
  "cortexkit-doctor-conformance",
  "cortexkit-fed-client",
  "cortexkit-fed-core",
