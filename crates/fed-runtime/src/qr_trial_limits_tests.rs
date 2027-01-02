@@ -1,6 +1,6 @@
 // The in-memory failed-trial limiter: how sources are keyed, that only a
 // recorded failure (not the check before a trial) creates an entry, and that
-// the table is allocated at full size.
+// the first trial check reserves enough space for every tracked source.
 use super::*;
 use std::net::Ipv4Addr;
 
@@ -58,6 +58,8 @@ fn checks_before_a_trial_create_no_source_entries() {
 #[test]
 fn recording_failures_never_grows_the_source_table() {
     let limits = TrialLimits::default();
+    assert_eq!(limits.failures.lock().unwrap().sources.capacity(), 0);
+    assert!(limits.allowed(IpAddr::V4(Ipv4Addr::LOCALHOST), false));
     let capacity = limits.failures.lock().unwrap().sources.capacity();
     assert!(capacity >= TRACKED_TRIAL_SOURCES);
     for n in 0..TRACKED_TRIAL_SOURCES as u32 {
