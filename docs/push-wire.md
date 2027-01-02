@@ -7667,7 +7667,11 @@ current fleet. Connected Devices then sends it by these rules:
 The waiting survives a restart. A trust backup doesn't carry it. A new removal ends it, because
 the computer is outside again, and a later return starts it anew. A sign-in to a different
 account doesn't end it. A return because the vault names another group doesn't start it: this
-computer never had that group's records, so there is nothing old to mistake for new.
+computer never had that group's records, so there is nothing old to mistake for new. For the
+same reason, the waiting ends when the vault names a group that this computer has never been
+in, for example after a computer from another account was added. Connected Devices notes the
+groups for this. A store that is older than these notes, or that took in a trust backup,
+can't tell, and goes on waiting.
 
 After ten minutes of waiting the module's health has the status `ok` with this summary:
 "This computer was away from your account. Permissions for all your computers count here again
