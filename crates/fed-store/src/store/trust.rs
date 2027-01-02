@@ -454,7 +454,7 @@ fn omit_local_enrollment_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) 
         // then: restored, it would sign out a later sign-in. The pairings it
         // left behind are named by ids that only this store issued. Whether it
         // stands outside the shared permissions, or is catching up after its
-        // return, belongs to that removal, too. Its membership marks this
+        // return, belongs to that removal, too. So do the groups it was in. Its membership marks this
         // store's history of removals, not portable trust. The device list isn't in the
         // document, so neither is whether it was whole or which local registration it named.
         // The known retirements
@@ -474,6 +474,7 @@ fn omit_local_enrollment_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) 
                     | super::shared_permissions::CONFIRMED_ACCOUNT
                     | super::shared_permissions::ALLOWED_ACCOUNT
                     | super::shared_permissions::NOTIFIED_ACCOUNTS
+                    | super::shared_permissions::SHARED_GROUPS
                     | super::enrollment::SIGN_IN_STAMP
                     | super::hub_move::ACCOUNT_HUB_MOVE
                     | super::shared_permissions::SHARED_MEMBERSHIP

@@ -16,6 +16,11 @@ pub(super) const CONFIRMED_ACCOUNT: &str = "confirmed_account";
 pub(super) const ALLOWED_ACCOUNT: &str = "allowed_account";
 pub(super) const NOTIFIED_ACCOUNTS: &str = "work_not_confirmed_notices";
 const ALLOW_MS: u64 = 24 * 60 * 60 * 1000;
+pub(super) const SHARED_GROUPS: &str = "shared_groups";
+/// Since this version, a store knows from its first day which groups it was in.
+const KNOWS_ITS_GROUPS_SINCE: [u32; 3] = [0, 1, 23];
+/// More than any computer sees. It only keeps the record small.
+const MOST_GROUPS: usize = 64;
 
 pub(super) const SHARED_MEMBERSHIP: &str = "shared_membership";
 
@@ -215,6 +220,95 @@ impl VaultGroup {
             .as_ref()
             .map(|answer| answer.confirmed_account.clone())
     }
+}
+
+/// The groups of the vault whose shared permissions have counted here at some time.
+///
+/// A part keeps the permissions of a group also after the computer has gone to another one, and
+/// they count again when it comes back. Meanwhile, somebody can have taken one away. In a group
+/// that the computer has never been in, it can't have missed that: it's like a new computer there.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SharedGroups {
+    /// Whether no group can be missing.
+    whole: bool,
+    ids: BTreeSet<String>,
+}
+
+impl SharedGroups {
+    fn read(conn: &rusqlite::Connection) -> rusqlite::Result<Self> {
+        if let Some(value) = read_field(conn, SHARED_GROUPS)? {
+            return serde_json::from_value(value).map_err(conversion_error);
+        }
+        // Nobody has noted the groups of a store that is older than this record. The same is true
+        // of one that took in a backup: the parts of this computer may have got theirs back, too.
+        let made_by: Option<String> = conn
+            .query_row(
+                "SELECT program_version FROM permission_recovery_schema
+                 WHERE existing_store = 0
+                   AND NOT EXISTS (SELECT 1 FROM fed_migration_markers WHERE name = ?1)",
+                [super::TRUST_IMPORT_MARKER],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let whole = made_by.is_some_and(|version| {
+            let parts: Option<Vec<u32>> =
+                version.split('.').map(|part| part.parse().ok()).collect();
+            parts.is_some_and(|parts| parts.as_slice() >= KNOWS_ITS_GROUPS_SINCE.as_slice())
+        });
+        Ok(Self {
+            whole,
+            ids: BTreeSet::new(),
+        })
+    }
+}
+
+/// Learn from the vault which account the work here belongs to, if this store doesn't know it yet.
+/// Returns whether the standing changed, and whether anything was written.
+fn learn_account(
+    tx: &rusqlite::Connection,
+    group: Option<&str>,
+    account: Option<&str>,
+    vault_group: &VaultGroup,
+) -> rusqlite::Result<(bool, bool)> {
+    if confirmed_account(tx)?.is_some() {
+        return Ok((false, false));
+    }
+    if let Some(row) = outside(tx)? {
+        confirm_account(tx, &row.account_id)?;
+        return Ok((false, true));
+    }
+    let Some(current) = current_account(tx)? else {
+        return Ok((false, false));
+    };
+    let confirmed = group.and(account).unwrap_or(&current);
+    confirm_account(tx, confirmed)?;
+    if confirmed != current {
+        begin(tx, confirmed, vault_group)?;
+        queue_unconfirmed_notice(tx, &current)?;
+    }
+    Ok((true, true))
+}
+
+/// Note the vault's group as one whose permissions count here, and end the catching up if this
+/// computer has never been in that group. Returns whether anything was written, and whether the
+/// catching up ended. Not for a computer that stands outside: nothing counts there.
+fn enter_group(tx: &rusqlite::Connection, group: &str) -> rusqlite::Result<(bool, bool)> {
+    let mut groups = SharedGroups::read(tx)?;
+    if groups.ids.contains(group) {
+        return Ok((false, false));
+    }
+    let ends = groups.whole && read_field(tx, CATCHING_UP_AFTER_RETURN)?.is_some();
+    if ends {
+        delete(tx, CATCHING_UP_AFTER_RETURN)?;
+    }
+    if groups.ids.len() < MOST_GROUPS {
+        groups.ids.insert(group.to_owned());
+    } else {
+        groups.whole = false;
+    }
+    let value = serde_json::to_value(groups).map_err(conversion_error)?;
+    write_fields(tx, &[(SHARED_GROUPS, value)])?;
+    Ok((true, ends))
 }
 
 fn conversion_error(error: serde_json::Error) -> rusqlite::Error {
@@ -636,7 +730,7 @@ pub(super) fn end_by_sign_in(
         });
     }
     if allowed_account(tx)?.is_some_and(|yes| yes.account == account && now < yes.until_ms) {
-        let former = complete_move(tx, account, now)?;
+        let former = complete_move(tx, account, vault_group, now)?;
         let title = "Everything on this computer goes on in the new account.";
         let mut notice = move_notice(title);
         if !former.names.is_empty() {
@@ -706,6 +800,7 @@ fn start_catching_up(
 fn complete_move(
     tx: &rusqlite::Transaction<'_>,
     account: &str,
+    vault_group: &VaultGroup,
     now: u64,
 ) -> rusqlite::Result<FormerDevices> {
     let binding = super::enrollment::account_binding(tx)?;
@@ -716,6 +811,11 @@ fn complete_move(
     delete(tx, ALLOWED_ACCOUNT)?;
     write_membership(tx, &new_membership())?;
     start_catching_up(tx, account, KnownComputers::new(), now)?;
+    // If the computer joined the others of this account before the person's yes, the vault is
+    // already in their group.
+    if let GroupAtRemoval::Named(group) = vault_group.at_removal() {
+        enter_group(tx, &group)?;
+    }
     Ok(former)
 }
 
@@ -1026,27 +1126,22 @@ impl FedStore {
             group: group.map(str::to_owned),
             confirmed_account: group.and(account).map(str::to_owned),
         });
-        let changed = with_maybe_write_transaction(self, |tx| {
-            if confirmed_account(tx)?.is_some() {
-                return Ok((false, false));
+        let (changed, noticed) = with_maybe_write_transaction(self, |tx| {
+            let (learned, mut written) = learn_account(tx, group, account, &self.vault_group)?;
+            let mut changed = learned;
+            if let Some(group) = group {
+                if !is_outside(tx)? {
+                    let (noted, ended) = enter_group(tx, group)?;
+                    written |= noted;
+                    changed |= ended;
+                }
             }
-            if let Some(row) = outside(tx)? {
-                confirm_account(tx, &row.account_id)?;
-                return Ok((false, true));
-            }
-            let Some(current) = current_account(tx)? else {
-                return Ok((false, false));
-            };
-            let confirmed = group.and(account).unwrap_or(&current);
-            confirm_account(tx, confirmed)?;
-            if confirmed != current {
-                begin(tx, confirmed, &self.vault_group)?;
-                queue_unconfirmed_notice(tx, &current)?;
-            }
-            Ok((true, true))
+            Ok(((changed, learned), written))
         })?;
         if changed {
             self.management_signals.shared_permissions_changed();
+        }
+        if noticed {
             self.management_signals.notice_waits();
         }
         Ok(())
@@ -1072,7 +1167,7 @@ impl FedStore {
             }
             let now = now_unix_ms();
             if asked.signed_in {
-                let former = complete_move(tx, &asked.target, now)?;
+                let former = complete_move(tx, &asked.target, &self.vault_group, now)?;
                 return Ok(((AccountMoveResult::Moved(former), true), true));
             }
             // If only the vault knows the former account, keep that fact with the yes so that

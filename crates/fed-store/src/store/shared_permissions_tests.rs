@@ -416,3 +416,77 @@ fn advance_account_approval_is_specific_to_one_sign_in_and_expires() {
         "an expired yes cannot open access"
     );
 }
+
+/// Somebody brings a computer from another account along. It can't have missed a removal in a
+/// group that it has never been in, so it doesn't wait for computers that may be off for good.
+#[test]
+fn a_computer_in_a_group_that_is_new_to_it_has_nothing_to_catch_up_with() {
+    let waits = |store: &FedStore| store.shared_standing(None).unwrap().catching_up.is_some();
+    let moves = |store: &FedStore, account| {
+        let asked = store.account_move(Some(account)).unwrap().unwrap();
+        store.accept_account_move(&asked).unwrap();
+    };
+    for yes_before_join in [true, false] {
+        let dir = TestDir::new("new-group");
+        let store = open(&dir);
+        sign_in(&store, HOME);
+        store.vault_answered_group(Some("first"), None).unwrap();
+        remove(&store, HOME);
+        if yes_before_join {
+            moves(&store, OTHER);
+            sign_in(&store, OTHER);
+            assert!(waits(&store), "still in the group that it knows");
+            store.vault_answered_group(Some("first"), None).unwrap();
+            store.vault_answered_group(None, None).unwrap();
+            assert!(waits(&store));
+            let mut changes = store.management_signals.subscribe_shared_permissions();
+            store.vault_answered_group(Some("second"), None).unwrap();
+            assert!(changes.has_changed().unwrap());
+            changes.mark_unchanged();
+            store.vault_answered_group(Some("second"), None).unwrap();
+            assert!(!changes.has_changed().unwrap());
+        } else {
+            sign_in(&store, OTHER);
+            store.vault_answered_group(Some("second"), None).unwrap();
+            assert!(store.outside_shared_permissions().unwrap());
+            moves(&store, OTHER);
+        }
+        assert!(!waits(&store), "the yes came first: {yes_before_join}");
+        assert!(!store.outside_shared_permissions().unwrap());
+        drop(store);
+
+        // Back in the first account, it may have missed something.
+        let store = open(&dir);
+        store.vault_answered_group(Some("second"), None).unwrap();
+        remove(&store, OTHER);
+        moves(&store, HOME);
+        sign_in(&store, HOME);
+        store.vault_answered_group(Some("first"), None).unwrap();
+        assert!(waits(&store));
+    }
+}
+
+/// An older store doesn't know in which groups it was, and neither does one from a backup.
+#[test]
+fn a_store_that_may_have_forgotten_a_group_goes_on_waiting() {
+    for history in [
+        "UPDATE permission_recovery_schema SET program_version = '0.1.22'",
+        "UPDATE permission_recovery_schema SET existing_store = 1",
+        "INSERT INTO fed_migration_markers VALUES ('trust_import_v1', 1)",
+        "",
+    ] {
+        let dir = TestDir::new("forgotten-group");
+        let store = open(&dir);
+        store
+            .store
+            .with_conn(|conn| conn.execute_batch(history))
+            .unwrap();
+        sign_in(&store, HOME);
+        store.vault_answered_group(Some("first"), None).unwrap();
+        remove(&store, HOME);
+        sign_in(&store, HOME);
+        store.vault_answered_group(Some("second"), None).unwrap();
+        let waits = store.shared_standing(None).unwrap().catching_up.is_some();
+        assert_eq!(waits, !history.is_empty(), "{history}");
+    }
+}
