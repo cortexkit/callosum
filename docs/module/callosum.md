@@ -28,8 +28,8 @@ id), the desktop app and the phone app.
   named sharing switch, such as `claustrum/vault` ("Use this computer's
   vault"). A switch gives one paired computer access to that set of
   operations. You turn switches on and off per computer.
-- **Chooses your message hub.** One of your computers is the hub that your
-  other computers' Message Bus connects to. You choose which one.
+- **Lets you choose your main computer.** Your other computers stay in sync
+  through the one you choose.
 - **Delivers push notifications to your phones.** Notifications go through the
   CortexKit cloud. They are sealed to the phone before they leave your
   computer, so the cloud never sees their contents. It sees only routing
@@ -40,9 +40,10 @@ These modules use Connected Devices:
 - Credential Vault: phones reach the vault for approvals and sealed secrets,
   and paired computers use each other's vaults through the `claustrum/vault`
   switch;
-- Message Bus: it reaches the hub computer through Connected Devices and uses
+- Message Bus: it reaches the main computer through Connected Devices and uses
   the `ckbus/hub` switch;
-- Fonsos and Projects: hub moves use the `entorhinal/hub-move` switch;
+- Fonsos and Projects: moving to another main computer uses the
+  `entorhinal/hub-move` switch;
 - Agent Coordination: it sends push notifications and agent notices, and sees
   which paired computers offer which modules. A notice for you, for example that a
   phone has a new approval key, waits here until Agent Coordination can show it;
@@ -611,23 +612,28 @@ share-sheet list. To edit the group's list, use `--share` with
 `ck callosum expose add|remove ... --operation <operation>` (`expose show` lists
 it by group); add the operation to regular exposure first.
 
-### Choose the message hub
+<a id="choose-the-message-hub"></a>
 
-- `ck callosum hub show` shows the current hub and any conflict.
-- `ck callosum hub set self` makes this computer the hub.
-- `ck callosum hub set <name or fingerprint>` makes a paired computer the hub.
-  This computer must already be paired with it.
-- `ck callosum hub clear` stops using a hub.
+### Choose your main computer
 
-`ck setup` makes a lone computer its own hub without asking. After that,
-changing or clearing the hub asks for your approval. When you pair two computers
-that each run a hub, one that has nothing of its own yet joins the other by
-itself: no Fonso, no project and no workspace. If both have something, you
-choose. Pick the hub to keep and run `ck hub join <name or fingerprint>` on the
-computer that must switch. It shows what comes along before you confirm. If you
-don't want it after all, `ck hub join --cancel` takes you back to this computer's own
-hub, as long as you haven't confirmed the join. To move a hub's data to another computer,
-use `ck hub move`.
+Your main computer runs the message hub, which is why these commands say `hub`.
+
+- `ck callosum hub show` shows the main computer and says if computers disagree about it.
+- `ck callosum hub set self` makes this computer its own main computer.
+- `ck callosum hub set <name or fingerprint>` makes another computer the main
+  computer. This computer must already be paired with it.
+- `ck callosum hub clear` lets you go on without a main computer.
+
+`ck setup` makes a lone computer its own main computer without asking. After that,
+choosing a main computer or going on without one asks for your approval. When you
+pair two computers that are each their own main computer, one that has nothing of
+its own yet syncs with the other by itself: no Fonso, no project and no workspace.
+If both have something, you choose. Pick the main computer to keep and run
+`ck hub join <name or fingerprint>` on the computer that must switch. It shows
+what comes along before you confirm. If you don't want to sync after all,
+`ck hub join --cancel` takes you back to what this computer had before, as long as
+you haven't confirmed the join. To move the main computer's data to another
+computer, use `ck hub move`.
 
 ### Approve a new device joining your account
 
@@ -873,8 +879,8 @@ effect:
 - cancelling a removal to keep a device in your account;
 - letting another computer add phones or desktop apps to this one
   (`remote-pair allow`), and lifting a phone's vault hold;
-- choosing or clearing the message hub, except when `ck setup` makes a lone
-  computer its own hub.
+- choosing a main computer or going on without one, except when `ck setup`
+  makes a lone computer its own main computer.
 
 Approving a join or a removal also needs the 12-digit code of that device.
 Settings changes are approved when you verify it's you on this computer. A small
@@ -892,7 +898,7 @@ a confirmation instead.
 Cancelling a removal or turning actions back on doesn't have a typed
 alternative. If the system can't ask, Connected Devices refuses the change.
 
-You can turn off Verify it's you for sharing switches and message hub changes in
+You can turn off Verify it's you for sharing switches and changes to the main computer in
 [Settings](#settings). You can also require the Alfonso app for local changes
 that give a device more access. That requirement does not remove access or stop
 an already authorized computer from confirming a remote pairing. If you choose
@@ -1044,9 +1050,10 @@ are on at once.
 
 ### `/devices/confirm_hub_change`
 
-Default: `true`. Ask you to verify it's you on this computer when choosing or
-clearing the message hub. Set it to `false` to save those changes without asking. The rules
-for setting up a lone computer as its own hub stay the same.
+Default: `true`. Ask you to verify it's you on this computer before the main
+computer is chosen or cleared. Set it to `false` to save those changes without
+asking. The rules for setting up a lone computer as its own main computer stay
+the same.
 
 ### `/devices/access_changes_from`
 
@@ -1218,9 +1225,9 @@ You can also run each command as `ck-callosum <command>`, for example when
   tell it the pairing ended the next time it connects directly within 90 days.
   Phones, desktop apps and computers that an unpaired computer had added
   stay paired; the command names them.
-- `ck callosum hub show`: shows the message hub and any conflict.
-- `ck callosum hub set <name or fingerprint|self>`: chooses the message hub.
-- `ck callosum hub clear`: stops using a message hub.
+- `ck callosum hub show`: shows the main computer and says if computers disagree about it.
+- `ck callosum hub set <name or fingerprint|self>`: chooses the main computer.
+- `ck callosum hub clear`: lets you go on without a main computer.
 - `ck callosum devices`: lists devices that joined your account and asks whether
   you know them, then paired devices that were removed from your account, and
   removed devices that need pairing again. A new device isn't listed if you pair
@@ -1314,7 +1321,8 @@ them only if there is no other reason. The sentences are:
   Nothing is deleted if you don't agree, but Fonsos can't use saved keys and
   permissions until you allow it. After you agree, pair the devices from the former
   account again if you want to use them here.
-  If the former main computer loses access, this computer tries to use its own hub.
+  If the former main computer loses access, this computer tries to make itself
+  its own main computer.
   If Fonsos and Projects cannot confirm the change, Connected Devices keeps the
   choice and tries again when Fonsos and Projects next starts. Your yes still counts.
 - **This computer was replaced by another of your computers.** You brought its data
@@ -1449,10 +1457,10 @@ them only if there is no other reason. The sentences are:
   unpaired the two on the other computer, or this computer was removed from your account
   and has joined again. Nothing is broken, and it doesn't come back by itself. Pair them
   again, or unpair the other computer here, too. The Connected Devices log names the computer.
-- **Could not exchange shared feature lists with a paired device.** The lists
-  of modules that two paired computers offer each other couldn't be exchanged,
-  so some of that computer's modules may be missing here. The health details
-  for that device name the reason.
+- **Could not update which features are shared with a paired device.** Two
+  paired computers couldn't tell each other which modules they offer, so some
+  of that computer's modules may be missing here. The health details for that
+  device name the reason.
 
 A device that isn't connected is normal and leaves the health `ok`: a phone
 that sleeps, an app that's closed, or a computer that's asleep or switched off.

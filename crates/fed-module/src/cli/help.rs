@@ -292,16 +292,16 @@ Widening a paired device's access requires approval on this computer.
   show     Show what paired devices can access.
   add      Allow access to a tool or operation in a profile.
   remove   Remove access to a tool or operation from a profile."),
-        ("hub", "show") => ("hub show", "\n\nShow the selected hub computer and report any conflicts."),
+        ("hub", "show") => ("hub show", "\n\nShow the main computer and say if computers disagree about it."),
         ("hub", "set") => ("hub set", " <computer|self>
 
-Choose a hub by computer name or fingerprint, or use self for this computer."),
-        ("hub", "clear") => ("hub clear", "\n\nClear the hub selection."),
+Choose the main computer by name or fingerprint, or use self for this computer."),
+        ("hub", "clear") => ("hub clear", "\n\nGo on without a main computer."),
         ("hub", _) => ("hub", " <command>
 
-  show    Show the selected hub computer.
-  set     Choose a hub computer.
-  clear   Clear the hub selection."),
+  show    Show the main computer.
+  set     Choose the main computer.
+  clear   Go on without one."),
         ("rename", _) => ("rename", " [--] <name>
 
 Change this computer's name in Connected Devices without changing its account label."),

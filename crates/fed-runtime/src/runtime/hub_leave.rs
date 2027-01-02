@@ -127,7 +127,7 @@ where
         paired_name: proof.target.target_name.as_deref(),
         name_withheld: false,
     })
-    .confirm(confirm, "This computer's hub is unchanged.")
+    .confirm(confirm, "Nothing has changed.")
     .await
     {
         return without_detail(refusal);
@@ -631,7 +631,7 @@ fn leave_refusal(code: &str) -> Option<HandlerOutcome> {
         ),
         "hub_has_other_members" => error(
             "hub_has_other_members",
-            "Other computers still use this computer's own hub.",
+            "Other computers still sync through this computer.",
         ),
         "join_report_changed" => report_changed(),
         "hub_move_held" => move_held(),
@@ -661,7 +661,7 @@ fn unusable(program: Program) -> HandlerOutcome {
     error(
         "fed_target_unavailable",
         match program {
-            Program::Bus => "CortexKit could not report the hubs needed to cancel this join.",
+            Program::Bus => "CortexKit couldn't say whether this join can be cancelled. Try again.",
             Program::Ento => {
                 "Fonsos and Projects could not report whether this join can be cancelled."
             }
@@ -676,14 +676,14 @@ fn no_join() -> HandlerOutcome {
 fn unreadable_hub() -> HandlerOutcome {
     error(
         "hub_record_unreadable",
-        "CortexKit could not read this computer's own hub.",
+        "CortexKit couldn't read what this computer had before.",
     )
 }
 
 fn not_ready() -> HandlerOutcome {
     error(
         "hub_not_ready",
-        "The hubs needed to cancel this join are not ready. Try again.",
+        "This computer isn't ready to cancel the join. Try again.",
     )
 }
 
@@ -696,7 +696,7 @@ fn unproved_before_question(code: &'static str) -> HandlerOutcome {
 fn report_changed() -> HandlerOutcome {
     error(
         "join_report_changed",
-        "This computer could not confirm the same join and hubs. Try again.",
+        "This computer couldn't confirm what would change if it stopped syncing. Try again.",
     )
 }
 

@@ -780,7 +780,7 @@ async fn health_summary_names_failed_shared_feature_exchange() {
     assert_health_summary(
         health.report_async().await,
         HealthStatus::Degraded,
-        "Could not exchange shared feature lists with a paired device",
+        "Could not update which features are shared with a paired device",
     );
 }
 

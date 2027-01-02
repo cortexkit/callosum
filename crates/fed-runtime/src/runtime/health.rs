@@ -2406,7 +2406,7 @@ impl HealthState {
                 }),
                 catalog_refused.then(|| {
                     HealthReason::new(
-                        "could not exchange shared feature lists with a paired device",
+                        "could not update which features are shared with a paired device",
                         causes::computer_lists_failed(),
                     )
                 }),

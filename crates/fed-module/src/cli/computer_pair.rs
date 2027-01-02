@@ -964,11 +964,11 @@ async fn hub_command(
         }
         ("clear", None) => (
             serde_json::json!({"clear": true}),
-            "No hub is chosen now.".to_owned(),
+            "No main computer is chosen now.".to_owned(),
         ),
         ("set", Some("self")) => (
             serde_json::json!({"self": true}),
-            "The hub is now this computer.".to_owned(),
+            "This computer is now its own main computer.".to_owned(),
         ),
         ("set", Some(wanted)) => {
             let inventory = ops
@@ -982,14 +982,16 @@ async fn hub_command(
                 .flatten()
                 .any(|row| row["fingerprint"].as_str() == Some(wanted) && !eligible_hub(row))
             {
-                return Err(CliError::usage("hub must be a paired computer"));
+                return Err(CliError::usage(
+                    "The main computer must be a paired computer.",
+                ));
             }
             let device = resolve_device(&devices, wanted, "paired computer")?;
             let name = fed_core::pairing::display_safe(device["name"].as_str().unwrap_or(wanted));
             let label = if name.is_empty() { wanted } else { &name };
             (
                 serde_json::json!({"fingerprint": device["fingerprint"]}),
-                format!("The hub is now {label}."),
+                format!("The main computer is now {label}."),
             )
         }
         _ => {
@@ -1094,7 +1096,7 @@ pub(super) fn hub_conflict_lines(inventory: &Value, fingerprint: &str) -> Option
         .find(|device| device["fingerprint"].as_str() == Some(fingerprint))?;
     let conflict = &device["hub_conflict"];
     let theirs = conflict["their_hub_fingerprint"].as_str()?;
-    let ours = chosen_hub_fingerprint(inventory).unwrap_or("<your hub fingerprint>");
+    let ours = chosen_hub_fingerprint(inventory).unwrap_or("<your main computer's fingerprint>");
     let computer = fed_core::pairing::display_safe(device["name"].as_str().unwrap_or(fingerprint));
     let paired_hub = devices
         .iter()
@@ -1112,7 +1114,7 @@ pub(super) fn hub_conflict_lines(inventory: &Value, fingerprint: &str) -> Option
         format!("To switch this computer, pair with {safe_name} first.")
     };
     Some([
-        format!("Hub conflict: {computer} chose {safe_name} ({theirs})."),
+        format!("Two main computers: {computer} uses {safe_name} ({theirs})."),
         switch,
         format!("To keep this computer's choice, run on {computer}: ck hub join {ours}"),
     ])

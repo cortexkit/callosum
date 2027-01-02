@@ -143,7 +143,7 @@ async fn hub_set_says_when_this_computer_is_not_set_up_to_ask() {
     .await;
     crate::trust_confirmation::test_support::assert_setup_required(
         &outcome,
-        "The hub is unchanged.",
+        "Nothing has changed.",
     );
     assert_eq!(f.shared.store.hub_read().unwrap(), before);
 
@@ -170,28 +170,28 @@ async fn hub_questions_distinguish_a_daemon_yes_from_the_direct_fallback() {
             Some("Studio"),
             false,
             "rejoin",
-            "Make this computer use \"Studio\" as its hub? Your other computers don't change.",
+            "Keep this computer in sync with \"Studio\" from now on? Your other computers don't change.",
         ),
         (
             false,
             Some("Studio"),
             true,
             "rejoin_unnamed",
-            "Make this computer use the other computer as its hub? Your other computers don't change.",
+            "Keep this computer in sync with the other computer from now on? Your other computers don't change.",
         ),
         (
             true,
             Some("Studio"),
             false,
             "leave",
-            "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+            "Don't sync this computer with \"Studio\" after all? It goes on with what it had before. Your other computers don't change.",
         ),
         (
             true,
             None,
             false,
             "leave_unnamed",
-            "Stop joining the other computer and use this computer's own hub again? Your other computers don't change.",
+            "Don't sync this computer with the other computer after all? It goes on with what it had before. Your other computers don't change.",
         ),
     ] {
         let ask = || {
@@ -215,7 +215,7 @@ async fn hub_questions_distinguish_a_daemon_yes_from_the_direct_fallback() {
                     assert_eq!(phrase.values.get("target"), expected_target.as_ref());
                     Ok(())
                 },
-                "The hub is unchanged.",
+                "Nothing has changed.",
             )
             .await
             .unwrap();
@@ -223,7 +223,7 @@ async fn hub_questions_distinguish_a_daemon_yes_from_the_direct_fallback() {
 
         for (error, reason) in [(PresenceUnsupportedPlatform, "unavailable"), (Declined, "declined")] {
             let refusal = ask()
-                .confirm(|_| async { Err(error) }, "The hub is unchanged.")
+                .confirm(|_| async { Err(error) }, "Nothing has changed.")
                 .await
                 .unwrap_err();
             assert!(matches!(refusal, HandlerOutcome::ErrorWithDetail { code, detail, .. }
@@ -248,7 +248,7 @@ async fn hub_questions_distinguish_a_daemon_yes_from_the_direct_fallback() {
                     asked = true;
                     async { answer }
                 },
-                "The hub is unchanged.",
+                "Nothing has changed.",
             )
             .await
             .unwrap();
@@ -1615,7 +1615,7 @@ async fn hub_initial_self_rechecks_roster_and_choice_before_commit() {
             matches!(
                 &refused,
                 HandlerOutcome::Error { code, message }
-                    if code == "fed_hub_confirmation_required" && message == "a computer was paired; confirm the hub choice"
+                    if code == "fed_hub_confirmation_required" && message == "A computer was paired. Confirm which one should be the main computer."
             ),
             "{refused:?}"
         );
@@ -1652,7 +1652,7 @@ async fn hub_ceremony_refuses_without_confirmation_and_increments_on_accept() {
         |summary| async move {
             assert_eq!(
                 summary.english(),
-                "Make \"phone\" the hub for all your computers?"
+                "Make \"phone\" the main computer for all your computers?"
             );
             Err(OperatorConfirmError::OperationInvalid)
         },
@@ -1676,7 +1676,10 @@ async fn hub_ceremony_refuses_without_confirmation_and_increments_on_accept() {
         Some(&Principal::Direct),
         &json!({"params": {"clear": true}}),
         |summary| async move {
-            assert_eq!(summary.english(), "Stop using a hub for your computers?");
+            assert_eq!(
+                summary.english(),
+                "Go on without a main computer? Your computers then don't stay in sync."
+            );
             Ok(())
         },
     )
@@ -3257,8 +3260,50 @@ async fn hub_set_vectors_production_matches_published_samples() {
     } else {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../test-vectors/hub-set-v4/cases.json");
-        assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
+        assert_eq!(
+            current_sample_wording(std::fs::read_to_string(path).unwrap()),
+            bytes
+        );
     }
+}
+
+pub(crate) fn current_sample_wording(mut published: String) -> String {
+    // Keep the published samples intact and compare all their fields after
+    // translating just the older wording.
+    for name in ["Studio", "Workshop", "Attic"] {
+        published = published.replace(
+            &format!(r#"Make \"{name}\" the hub for all your computers?"#),
+            &format!(r#"Make \"{name}\" the main computer for all your computers?"#),
+        );
+    }
+    for name in ["Studio", "Attic"] {
+        published = published.replace(
+            &format!(r#"Stop joining \"{name}\" and use this computer's own hub again? Your other computers don't change."#),
+            &format!(r#"Don't sync this computer with \"{name}\" after all? It goes on with what it had before. Your other computers don't change."#),
+        );
+    }
+    for (old, new) in [
+        ("Stop using a hub for your computers?", "Go on without a main computer? Your computers then don't stay in sync."),
+        ("Make this computer use the other computer as its hub? Your other computers don't change.", "Keep this computer in sync with the other computer from now on? Your other computers don't change."),
+        ("The hub is unchanged.", "Nothing has changed."),
+        ("This computer's hub is unchanged.", "Nothing has changed."),
+        ("the pairing doesn't cover this hub choice; confirm it", "The pairing doesn't cover this choice of the main computer. Confirm it."),
+        ("a computer was paired; confirm the hub choice", "A computer was paired. Confirm which one should be the main computer."),
+        ("hub choice is not ready", "This computer isn't ready to choose a main computer. Try again."),
+        ("hub must be a paired computer", "The main computer must be a paired computer."),
+        ("Update Connected Devices before using another computer's hub.", "Update Connected Devices before you sync with another computer."),
+        ("The other computer uses its own hub alone, so others can't join it. Choose another computer.", "The other computer doesn't sync with other computers. Choose another one."),
+        ("The other computer doesn't say which hub it uses. On that computer, set the hub again by its fingerprint and confirm it, then try again.", "The other computer doesn't say which one is its main computer. Choose its main computer again there, by its fingerprint, and confirm it. Then try again."),
+        ("This computer uses its own hub alone.", "This computer is its own main computer."),
+        ("The hubs needed to cancel this join are not ready. Try again.", "This computer isn't ready to cancel the join. Try again."),
+        ("CortexKit could not report the hubs needed to cancel this join.", "CortexKit couldn't say whether this join can be cancelled. Try again."),
+        ("This computer could not confirm the same join and hubs. Try again.", "This computer couldn't confirm what would change if it stopped syncing. Try again."),
+        ("Other computers still use this computer's own hub.", "Other computers still sync through this computer."),
+        ("CortexKit could not read this computer's own hub.", "CortexKit couldn't read what this computer had before."),
+    ] {
+        published = published.replace(old, new);
+    }
+    published
 }
 
 #[test]

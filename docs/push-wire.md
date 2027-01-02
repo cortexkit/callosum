@@ -6292,8 +6292,8 @@ Direct callers choose with `callosum.hub_set {"fingerprint":"<32 hex>"}`,
 `{"self":true}` or `{"clear":true}` (exactly one selector). A target must be this
 computer or a currently paired computer-class peer. By default, unless a `self`
 exception below applies, the operator must confirm
-`Make "<computer name>" the hub for all your computers?`, or
-`Stop using a hub for your computers?` for clear, using the same prompt and typed
+`Make "<computer name>" the main computer for all your computers?`, or
+`Go on without a main computer? Your computers then don't stay in sync.` for clear, using the same prompt and typed
 confirmation fallback as sharing: when the daemon reports that this platform
 has no prompt, the trusted Direct app's own confirmation counts as the operator
 act. There is no confirmation token in the request. With
@@ -6562,13 +6562,13 @@ It never repeats the change by itself.
 | `hub_leave_aborting` | an earlier leave's abort or the saving of its completion is outstanding |
 | `hub_leave_pending` | an earlier leave's commit is unknown or its finalization is not known saved |
 | `hub_detached` | `clear` can't withdraw the local role while detached |
-| `hub_leave_unavailable` | activation is disabled for a rejoin: "Update Connected Devices before using another computer's hub." |
+| `hub_leave_unavailable` | activation is disabled for a rejoin: "Update Connected Devices before you sync with another computer." |
 | `fed_hub_confirmation_required` | the automatic choice isn't covered, including `after_pairing` for another computer while detached |
 | `hub_move_unavailable` | target-aware admission is unavailable: "Update Fonsos and Projects before changing the main computer." Nobody was asked or admitted. In reader-only mode, an unresolved null binding can also prevent another selection |
 | `hub_choice_changed` | the choice or role revision changed; or on rejoin the target's current session or announcement is missing, unsuitable or changed. `detail.fingerprint`, if present, is the effective main computer, so it names this computer while detached |
 | `join_archived_agents_present` | Fonsos and Projects refused a cross-fleet admission because Fonsos are archived on this computer. The message names up to five when available and asks for them to be restored here; without names it says "Restore the archived Fonsos on this computer before joining another group." There is no `detail`. |
 | `join_agent_archived_in_fleet` | Fonsos and Projects refused a cross-fleet admission because Fonsos of this computer are archived in the group being joined. The message names up to five when available and asks for them to be restored there first; there is no `detail`. |
-| `target_not_joined` | `hub_move` named a computer whose Fonsos and Projects isn't in the shared list yet: "<name> hasn't joined your shared list yet. Run ck hub join there first." There is no `detail`. |
+| `target_not_joined` | `hub_move` named a computer whose Fonsos and Projects isn't in the shared list yet: "<name> isn't in sync with your computers yet. Run ck hub join there first." There is no `detail`. |
 | `agent_move_open` | a Fonso is moving; wait until it has arrived |
 | `backfill_incomplete` | this computer hasn't received everything from the present hub yet |
 | `recovery_open` | the computers are still repairing their shared permissions after a split history (since 0.1.25; before, this was `fed_target_unavailable`) |
@@ -6740,7 +6740,7 @@ failures retry only on a new registration of the program or another leave call.
 | `fed_store_error` | The store couldn't be read or a write definitely failed; if an intent had been saved, its abort is complete |
 | `join_report_changed` | The confirmed join, hub, choice or verified name no longer matches or can't be proved, or the prepare reply was unusable or lost; if an intent had been saved, its abort is complete |
 | `join_not_cancellable` | The join can no longer be cancelled |
-| `hub_has_other_members` | Other computers still use this computer's own hub |
+| `hub_has_other_members` | Other computers still sync through this computer. |
 | `request_key_reused` | Fonsos and Projects couldn't use this cancellation request |
 | `hub_leave_aborting` | The intent still has to be aborted or its removal isn't known saved |
 | `hub_leave_pending` | The result of saving the intent or detachment isn't known, or the committed detachment isn't known finalized |

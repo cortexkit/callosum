@@ -123,7 +123,7 @@ async fn registry_without_name_claims_and_watches_as_null() {
                         Some(&Principal::Direct),
                         &json!({"params":{"window_id":id,"words":phone.words}}),
                         |summary| async move {
-                            assert!(summary.contains("(no name from the registry)"));
+                            assert!(summary.contains("(unnamed device)"));
                             Ok(())
                         },
                     )

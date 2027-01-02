@@ -189,14 +189,14 @@ fn choice_changed_because(fingerprint: Option<String>, message: &str) -> Handler
 fn rejoin_unavailable() -> HandlerOutcome {
     plain(
         "hub_leave_unavailable",
-        "Update Connected Devices before using another computer's hub.",
+        "Update Connected Devices before you sync with another computer.",
     )
 }
 
 pub(super) fn not_covered() -> HandlerOutcome {
     plain(
         "fed_hub_confirmation_required",
-        "the pairing doesn't cover this hub choice; confirm it",
+        "The pairing doesn't cover this choice of the main computer. Confirm it.",
     )
 }
 
@@ -418,7 +418,7 @@ impl Selection {
     fn unchanged(self) -> &'static str {
         match self {
             Self::Move => "The main computer is unchanged.",
-            _ => "The hub is unchanged.",
+            _ => "Nothing has changed.",
         }
     }
 }
@@ -466,7 +466,7 @@ impl RendezvousRuntime {
             return Err(match target.cause_target() {
                 Some(target) => refused(
                     "fed_not_paired",
-                    "hub must be a paired computer",
+                    "The main computer must be a paired computer.",
                     not_paired(target),
                 ),
                 None => outside_account(),
@@ -493,8 +493,10 @@ impl RendezvousRuntime {
                 .read(peer, plan.target_pairing())
                 .ok_or_else(|| choice_changed(current()))?;
             if evidence.detached {
-                return Err(choice_changed_because(current(),
-                    "The other computer uses its own hub alone, so others can't join it. Choose another computer."));
+                return Err(choice_changed_because(
+                    current(),
+                    "The other computer doesn't sync with other computers. Choose another one.",
+                ));
             }
             if evidence
                 .hub
@@ -502,7 +504,7 @@ impl RendezvousRuntime {
                 .is_none_or(|hub| hub.choice.kind == "none")
             {
                 return Err(choice_changed_because(current(),
-                    "The other computer doesn't say which hub it uses. On that computer, set the hub again by its fingerprint and confirm it, then try again."));
+                    "The other computer doesn't say which one is its main computer. Choose its main computer again there, by its fingerprint, and confirm it. Then try again."));
             }
             if evidence.own_hub(peer).is_none() {
                 return Err(choice_changed(current()));
@@ -667,7 +669,7 @@ fn detached_selection(
     }
     Some(match wanted {
         Some(wanted) if role.fingerprint() == Some(wanted) => ok(),
-        None => plain("hub_detached", "This computer uses its own hub alone."),
+        None => plain("hub_detached", "This computer is its own main computer."),
         Some(_) if after_pairing => not_covered(),
         Some(_) if !active => rejoin_unavailable(),
         Some(_) => return None,
@@ -944,7 +946,7 @@ where
         ask: runtime.access_settings().confirm_hub_change,
         name: target.fingerprint.as_ref().map(|_| target.name.as_str()),
     };
-    let confirmed = match question.confirm(confirm, "The hub is unchanged.").await {
+    let confirmed = match question.confirm(confirm, "Nothing has changed.").await {
         Ok(confirmation) => confirmation == HubConfirmation::AnsweredYes,
         Err(refusal) => return refusal,
     };
@@ -1379,9 +1381,10 @@ fn read_targeted_admission(answer: Result<HubReply, ProviderError>, now_ms: i64)
 
 fn not_joined(here: bool, name: &str) -> String {
     if here {
-        "This computer hasn't joined the shared list of your other computers yet. Run ck hub join here first.".into()
+        "This computer isn't in sync with your other computers yet. Run ck hub join here first."
+            .into()
     } else {
-        format!("{name} hasn't joined your shared list yet. Run ck hub join there first.")
+        format!("{name} isn't in sync with your computers yet. Run ck hub join there first.")
     }
 }
 

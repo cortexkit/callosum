@@ -58,12 +58,12 @@ allow_unnamed_computer_to_add_devices = May the computer with key { $key } { $de
     }
     }
 choose_computer_hub = { $choice ->
-    [set] Make "{ $target }" the hub for all your computers?
-    [rejoin] Make this computer use "{ $target }" as its hub? Your other computers don't change.
-    [rejoin_unnamed] Make this computer use the other computer as its hub? Your other computers don't change.
-    [leave] Stop joining "{ $target }" and use this computer's own hub again? Your other computers don't change.
-    [leave_unnamed] Stop joining the other computer and use this computer's own hub again? Your other computers don't change.
-   *[clear] Stop using a hub for your computers?
+    [set] Make "{ $target }" the main computer for all your computers?
+    [rejoin] Keep this computer in sync with "{ $target }" from now on? Your other computers don't change.
+    [rejoin_unnamed] Keep this computer in sync with the other computer from now on? Your other computers don't change.
+    [leave] Don't sync this computer with "{ $target }" after all? It goes on with what it had before. Your other computers don't change.
+    [leave_unnamed] Don't sync this computer with the other computer after all? It goes on with what it had before. Your other computers don't change.
+   *[clear] Go on without a main computer? Your computers then don't stay in sync.
     }
 confirm_pairing_with_other_computer = Pair "{ $device }" ({ $platform ->
     [ios] iOS

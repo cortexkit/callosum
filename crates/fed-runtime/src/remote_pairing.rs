@@ -40,7 +40,7 @@ pub const OPERATIONS: &[(&str, &str, bool)] = &[
     ),
     (
         REMOTE_PAIRING_CANDIDATES_READ_OPERATION,
-        "Lists eligible phones and desktop apps in the signed account registry.",
+        "Shows which phones and desktop apps in your account can be paired.",
         false,
     ),
     (
@@ -137,9 +137,7 @@ fn error_for_target(code: &str, target: Option<causes::Value>) -> HandlerOutcome
         "fed_target_unavailable" => {
             "the selected computer does not have an available remote pairing session"
         }
-        "fed_not_account_device" => {
-            "the selected device is not currently eligible in the account registry"
-        }
+        "fed_not_account_device" => "The selected device can't be paired through your account.",
         "fed_class_not_allowed" => "the selected device does not match that class",
         "fed_not_allowed" => "the phone does not have a vault hold for its current pairing",
         _ => "remote pairing request refused",

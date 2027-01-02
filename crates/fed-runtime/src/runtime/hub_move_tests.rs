@@ -55,7 +55,9 @@ fn publish_cases(version: &str, cases: serde_json::Map<String, Value>) {
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("cases.json"), &bytes).unwrap();
     } else {
-        let published = std::fs::read_to_string(path.join("cases.json")).unwrap();
+        let published = crate::hub::tests::current_sample_wording(
+            std::fs::read_to_string(path.join("cases.json")).unwrap(),
+        );
         assert_eq!(published, bytes, "{version}");
     }
 }
@@ -740,7 +742,7 @@ async fn hub_move_honors_the_setting_and_the_direct_fallback() {
         .ask(rig.to_self(), |question| async move {
             assert_eq!(
                 question.english(),
-                "Make \"Workshop\" the hub for all your computers?"
+                "Make \"Workshop\" the main computer for all your computers?"
             );
             fixture.apply_settings(json!({"devices": {"confirm_hub_change": false}}));
             Err(OperatorConfirmError::Declined)
@@ -1146,7 +1148,7 @@ async fn only_a_move_of_the_main_computer_asks_for_a_member_of_the_shared_list()
     assert_eq!(code, "target_not_joined");
     assert_eq!(
         message,
-        "Studio hasn't joined your shared list yet. Run ck hub join there first."
+        "Studio isn't in sync with your computers yet. Run ck hub join there first."
     );
     assert_eq!(rig.choice().unwrap().fingerprint, Some(rig.own()));
     assert!(!rig.holds.methods().contains(&"hub.cancel_move".to_owned()));
@@ -1676,7 +1678,10 @@ async fn hub_set_active_admits_explicit_reselection_and_clear_but_not_no_ops() {
     let remote = json!({"fingerprint": rig.peer.fingerprint()});
     rig.holds.absent.store(false, Ordering::SeqCst);
     let clear = |question: Question| {
-        assert_eq!(question.english(), "Stop using a hub for your computers?");
+        assert_eq!(
+            question.english(),
+            "Go on without a main computer? Your computers then don't stay in sync."
+        );
         confirm(question)
     };
     for (prior, existing_choice) in [
@@ -2386,7 +2391,7 @@ async fn hub_selection_respects_outstanding_leaves_before_stale_tokens_and_no_op
         assert_plain(
             outcome,
             "hub_leave_unavailable",
-            "Update Connected Devices before using another computer's hub.",
+            "Update Connected Devices before you sync with another computer.",
         );
     }
     assert_done(reader_leave(&rig).await);
@@ -3400,14 +3405,14 @@ async fn hub_rejoin_adopts_the_installed_choice_and_pin_without_publishing_a_loc
             rig.ask_with_activation(rig.to_peer(), false, no_question)
                 .await,
             "hub_leave_unavailable",
-            "Update Connected Devices before using another computer's hub.",
+            "Update Connected Devices before you sync with another computer.",
         );
 
         let saved = rig.store().hub_read().unwrap();
         let expected_question = if former {
-            "Make this computer use \"Studio\" as its hub? Your other computers don't change."
+            "Keep this computer in sync with \"Studio\" from now on? Your other computers don't change."
         } else {
-            "Make this computer use the other computer as its hub? Your other computers don't change."
+            "Keep this computer in sync with the other computer from now on? Your other computers don't change."
         };
         let no_prompt = |question: Question| async move {
             assert_eq!(question.english(), expected_question);
@@ -3538,9 +3543,9 @@ async fn hub_rejoin_rejects_missing_or_replaced_session_evidence_and_rolls_back_
     let good = announces_hub(&fingerprint, 3, &fingerprint, Some(&pin));
     for (announcement, message) in [
         (HelloAnnouncement { hub_detached: true, ..Default::default() },
-            "The other computer uses its own hub alone, so others can't join it. Choose another computer."),
+            "The other computer doesn't sync with other computers. Choose another one."),
         (HelloAnnouncement::default(),
-            "The other computer doesn't say which hub it uses. On that computer, set the hub again by its fingerprint and confirm it, then try again."),
+            "The other computer doesn't say which one is its main computer. Choose its main computer again there, by its fingerprint, and confirm it. Then try again."),
         (announces_hub(OTHER, 5, &fingerprint, Some(&pin)), changed),
     ] {
         let session = announcing_session_with(&rig, remote.clone(), &announcement).await;
@@ -4136,9 +4141,11 @@ async fn hub_move_vectors_production_matches_published_samples() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors/hub-move-v1/cases.json");
     // Two published sentences have the former name of Fonsos and Projects. Readers go by the code.
-    let bytes = std::fs::read_to_string(path)
-        .unwrap()
-        .replace("Agents and Projects", "Fonsos and Projects");
+    let bytes = crate::hub::tests::current_sample_wording(
+        std::fs::read_to_string(path)
+            .unwrap()
+            .replace("Agents and Projects", "Fonsos and Projects"),
+    );
     let published: Value = serde_json::from_str(&bytes).unwrap();
     if cfg!(not(target_os = "linux")) {
         let name = "confirmation_account_without_password";

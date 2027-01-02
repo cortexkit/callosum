@@ -77,8 +77,11 @@ fn question_phrases_render_the_same_english() {
                 );
             }
         }
-        if phrase.code == "leave_account_keeps_keys" {
-            assert!(rendered.chars().count() <= 200, "{rendered}");
+        if matches!(
+            phrase.code.as_str(),
+            "choose_computer_hub" | "leave_account_keeps_keys"
+        ) {
+            assert!(rendered.chars().count() <= MAX_PROMPT_CHARS, "{rendered}");
         }
     }
     let fixed = [
@@ -152,7 +155,7 @@ fn question_samples(name: &str) -> Vec<Question> {
         crate::local_approval_key::approval_key_question(true, false),
         crate::local_approval_key::approval_key_question(false, true),
         crate::hub::hub_question(None),
-        crate::hub::hub_question(Some("Studio")),
+        crate::hub::hub_question(Some(name)),
         crate::hub::HubQuestion::Rejoin {
             paired_name: Some(name),
             name_withheld: false,

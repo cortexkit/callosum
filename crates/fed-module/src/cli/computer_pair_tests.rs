@@ -240,7 +240,7 @@ fn hub_cli_shows_conflicts_and_how_to_reach_an_unpaired_hub() {
         lines[0],
         "Pair with Workshop, or run `ck hub move <this computer>`."
     );
-    assert!(lines[1].starts_with("Hub conflict: Other's computer chose"));
+    assert!(lines[1].starts_with("Two main computers: Other's computer uses"));
     assert!(lines[2].ends_with(&format!("ck hub join {}", "22".repeat(16))));
     assert!(lines[3].ends_with(&format!("ck hub join {}", "11".repeat(16))));
 
@@ -304,9 +304,17 @@ async fn hub_edits_report_the_resulting_state_instead_of_an_empty_ack() {
         {"name": "build", "fingerprint": fingerprint, "trust": "verified", "device_class": "computer"},
     ]));
     for (action, wanted, expected) in [
-        ("set", Some(fingerprint.as_str()), "The hub is now build."),
-        ("set", Some("self"), "The hub is now this computer."),
-        ("clear", None, "No hub is chosen now."),
+        (
+            "set",
+            Some(fingerprint.as_str()),
+            "The main computer is now build.",
+        ),
+        (
+            "set",
+            Some("self"),
+            "This computer is now its own main computer.",
+        ),
+        ("clear", None, "No main computer is chosen now."),
     ] {
         let mut output = Vec::new();
         run_hub_with_ops(&ops, action, wanted, false, &mut output)
@@ -358,7 +366,7 @@ fn hub_cli_does_not_offer_to_switch_to_an_unpaired_other_hub() {
         );
         assert_eq!(
             lines[0],
-            format!("Hub conflict: Teammate chose {label} ({theirs}).")
+            format!("Two main computers: Teammate uses {label} ({theirs}).")
         );
         assert_eq!(
             lines[2],

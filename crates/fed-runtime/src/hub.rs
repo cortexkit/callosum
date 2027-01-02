@@ -350,7 +350,10 @@ where
         return crate::sharing::error("fed_bad_request", "choose exactly one hub selector");
     }
     let Some(runtime) = runtime else {
-        return crate::sharing::error("fed_not_ready", "hub choice is not ready");
+        return crate::sharing::error(
+            "fed_not_ready",
+            "This computer isn't ready to choose a main computer. Try again.",
+        );
     };
     let selector = if after_pairing {
         let fingerprint = match params.get("fingerprint") {
@@ -464,49 +467,52 @@ fn paired_hub_question(
             let name = &names[0];
             Question::new(
                 KIND,
-                format!("Make this computer use \"{name}\" as its hub? Your other computers don't change."),
+                format!("Keep this computer in sync with \"{name}\" from now on? Your other computers don't change."),
                 [("choice", Word::choice("rejoin")), ("target", Word::name(name))],
             )
         }),
         (false, None) => Question::new(
             KIND,
-            "Make this computer use the other computer as its hub? Your other computers don't change.",
+            "Keep this computer in sync with the other computer from now on? Your other computers don't change.",
             [("choice", Word::choice("rejoin_unnamed"))],
         ),
         (true, Some(name)) => fit_prompt(&[&name], |names| {
             let name = &names[0];
             Question::new(
                 KIND,
-                format!("Stop joining \"{name}\" and use this computer's own hub again? Your other computers don't change."),
+                format!("Don't sync this computer with \"{name}\" after all? It goes on with what it had before. Your other computers don't change."),
                 [("choice", Word::choice("leave")), ("target", Word::name(name))],
             )
         }),
         (true, None) => Question::new(
             KIND,
-            "Stop joining the other computer and use this computer's own hub again? Your other computers don't change.",
+            "Don't sync this computer with the other computer after all? It goes on with what it had before. Your other computers don't change.",
             [("choice", Word::choice("leave_unnamed"))],
         ),
     }
 }
 
 pub(crate) fn hub_question(name: Option<&str>) -> crate::trust_confirmation::Question {
-    use crate::trust_confirmation::Question;
+    use crate::trust_confirmation::{fit_prompt, Question};
     use cortexkit_causes::Value as Word;
     match name {
         Some(name) => {
             let name = fed_core::pairing::display_safe(name);
-            Question::new(
-                "choose_computer_hub",
-                format!("Make \"{name}\" the hub for all your computers?"),
-                [
-                    ("choice", Word::choice("set")),
-                    ("target", Word::name(name)),
-                ],
-            )
+            fit_prompt(&[&name], |names| {
+                let name = &names[0];
+                Question::new(
+                    "choose_computer_hub",
+                    format!("Make \"{name}\" the main computer for all your computers?"),
+                    [
+                        ("choice", Word::choice("set")),
+                        ("target", Word::name(name)),
+                    ],
+                )
+            })
         }
         None => Question::new(
             "choose_computer_hub",
-            "Stop using a hub for your computers?",
+            "Go on without a main computer? Your computers then don't stay in sync.",
             [("choice", Word::choice("clear"))],
         ),
     }
@@ -514,4 +520,4 @@ pub(crate) fn hub_question(name: Option<&str>) -> crate::trust_confirmation::Que
 
 #[cfg(test)]
 #[path = "hub_tests.rs"]
-mod tests;
+pub(crate) mod tests;

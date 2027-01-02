@@ -294,7 +294,7 @@ pub(crate) fn attest_prompt(row: &QrWindow, key: PublicKey) -> Question {
     let fingerprint = key.fingerprint();
     confirmation::fit_prompt(
         &[&safe_label(
-            row.name.as_deref().unwrap_or("(no name from the registry)"),
+            row.name.as_deref().unwrap_or("(unnamed device)"),
         )],
         |names| {
             let waiting = row
@@ -356,7 +356,7 @@ fn pairing_question(row: &QrWindow, fingerprint: &str) -> Question {
     // Only the two names can shrink; the key and what the device may do stay whole.
     confirmation::fit_prompt(
         &[
-            &display_safe(row.name.as_deref().unwrap_or("(no name from the registry)")),
+            &display_safe(row.name.as_deref().unwrap_or("(unnamed device)")),
             &display_safe(row.group.as_deref().unwrap_or_default()),
         ],
         |names| {

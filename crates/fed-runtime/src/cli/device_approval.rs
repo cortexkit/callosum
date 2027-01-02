@@ -507,7 +507,7 @@ fn confirm_registry_card(
         "Remove computer {id}\n  Name (untrusted): {:?}; platform: {:?}\n  Code: {code}",
         card.name, card.platform
     );
-    println!("  Sign-in method and creation time are not recorded in this registry copy; the protected removal view will show them when available.");
+    println!("  This computer hasn't received the sign-in method or creation time. You'll see them when you review the removal, if they're available.");
     retype(&code, input)?;
     Ok(ConfirmedTarget {
         id,

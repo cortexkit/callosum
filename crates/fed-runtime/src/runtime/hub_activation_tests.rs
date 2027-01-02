@@ -583,7 +583,7 @@ async fn hub_activation_stuck_join_returns_to_its_intact_hub_after_restart_and_r
         json!({"code":"caller_forbidden","message":"not finalized"}),
     );
     assert_refusal(outcome(leaving).await, "hub_leave_pending");
-    assert_eq!(asked_to_leave.await.unwrap(), "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.");
+    assert_eq!(asked_to_leave.await.unwrap(), "Don't sync this computer with \"Studio\" after all? It goes on with what it had before. Your other computers don't change.");
     let pending_status = store.hub_leave_status().unwrap();
     assert!(matches!(
         pending_status,
@@ -683,7 +683,7 @@ async fn hub_activation_stuck_join_returns_to_its_intact_hub_after_restart_and_r
     assert_ok(outcome(rejoining).await);
     assert_eq!(
         asked_to_rejoin.await.unwrap(),
-        "Make this computer use \"Loft\" as its hub? Your other computers don't change."
+        "Keep this computer in sync with \"Loft\" from now on? Your other computers don't change."
     );
     assert_eq!(store.hub_read().unwrap(), Some(loft_choice.clone()));
     assert_eq!(store.hub_leave_status().unwrap(), HubLeaveStatus::None);

@@ -594,22 +594,22 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
                 },
                 ManagementOperation {
                     name: HUB_READ_OPERATION.to_string(),
-                    description: Some("Reads the chosen hub and TLS pin; reserved:ckbus only.".into()),
+                    description: Some("Reads the main computer and TLS pin; reserved:ckbus only.".into()),
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
                     name: HUB_WATCH_OPERATION.to_string(),
-                    description: Some("Watches the chosen hub and TLS pin; reserved:ckbus only.".into()),
+                    description: Some("Watches the main computer and TLS pin; reserved:ckbus only.".into()),
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
                     name: LEAF_BRIDGE_OPEN_OPERATION.to_string(),
-                    description: Some("Opens a leaf bridge to the hub computer and returns a one-use loopback port; reserved:ckbus only.".into()),
+                    description: Some("Opens a leaf bridge to the main computer and returns a one-use loopback port; reserved:ckbus only.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
                     name: HUB_SET_OPERATION.to_string(),
-                    description: Some("Chooses or clears the hub with direct operator confirmation.".into()),
+                    description: Some("Chooses the main computer or goes on without one, with direct operator confirmation.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -624,7 +624,7 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
                 },
                 ManagementOperation {
                     name: hub_leave::LEAVE.into(),
-                    description: Some("Cancels an unfinished join and restores this computer's own hub with operator confirmation; direct caller only.".into()),
+                    description: Some("Cancels an unfinished join and takes this computer back to what it had before, with operator confirmation; direct caller only.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -684,7 +684,7 @@ fn local_manifest_with_removal(module_id: &str, removal_enabled: bool) -> Module
                 },
                 ManagementOperation {
                     name: RENAME_OPERATION.to_string(),
-                    description: Some("Renames this computer in the device registry; direct operator only.".into()),
+                    description: Some("Renames this computer on your account; direct operator only.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {

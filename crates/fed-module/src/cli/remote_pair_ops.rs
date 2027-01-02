@@ -1027,7 +1027,7 @@ fn finish(
                 "fed_target_unavailable" => "The connection to the target computer is unavailable.",
                 "fed_not_paired" => "The computers are no longer paired.",
                 "fed_not_account_device" => {
-                    "The device is no longer eligible in the account registry."
+                    "The device can no longer be paired through your account."
                 }
                 "fed_class_not_allowed" => {
                     "The account device did not match this class, or the target's permission group changed. Start a new attempt if the group changed."

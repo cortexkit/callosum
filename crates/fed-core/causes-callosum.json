@@ -1167,7 +1167,7 @@
     {
       "code": "choose_computer_hub",
       "as": "sentence",
-      "about": "Asked when changing a computer's hub. Set and clear concern all the person's computers. Rejoin makes only this computer use the other computer's hub; leave makes only this computer use its own hub. The unnamed variants do not supply a target name.",
+      "about": "Asked when changing the main computer. Set and clear concern all the person's computers. Rejoin keeps only this computer in sync with the other computer; leave takes only this computer back to what it had before. The unnamed variants do not supply a target name.",
       "values": [
         {
           "name": "choice",

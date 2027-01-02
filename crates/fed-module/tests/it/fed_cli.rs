@@ -213,10 +213,29 @@ fn help_at_every_command_level_without_a_store() {
             ],
         ),
         ("fingerprint", &["--store"]),
-        ("hub", &["show", "set", "clear"]),
-        ("hub show", &["--json"]),
-        ("hub set", &["self", "--json"]),
-        ("hub clear", &["--json"]),
+        (
+            "hub",
+            &[
+                "show    Show the main computer.",
+                "set     Choose the main computer.",
+                "clear   Go on without one.",
+            ],
+        ),
+        (
+            "hub show",
+            &[
+                "Show the main computer and say if computers disagree about it.",
+                "--json",
+            ],
+        ),
+        (
+            "hub set",
+            &[
+                "Choose the main computer by name or fingerprint, or use self for this computer.",
+                "--json",
+            ],
+        ),
+        ("hub clear", &["Go on without a main computer.", "--json"]),
         (
             "rename",
             &["<name>", "--json", "without changing its account label"],

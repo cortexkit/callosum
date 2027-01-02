@@ -647,7 +647,7 @@ impl RendezvousRuntime {
             Ok(Ok(None)) => super::hub_move::outside_account(),
             Ok(Ok(Some(UnconfirmedSelfChoice::ConfirmationRequired))) => crate::sharing::error(
                 "fed_hub_confirmation_required",
-                "a computer was paired; confirm the hub choice",
+                "A computer was paired. Confirm which one should be the main computer.",
             ),
             _ => crate::sharing::error(
                 "fed_target_unavailable",
@@ -740,7 +740,7 @@ impl RendezvousRuntime {
             .ok_or_else(|| {
                 crate::cause_reply::refused(
                     "fed_not_paired",
-                    "hub must be a paired computer",
+                    "The main computer must be a paired computer.",
                     fed_core::causes::not_paired(fed_core::causes::target(&fingerprint, None)),
                 )
             })?;
@@ -754,7 +754,7 @@ impl RendezvousRuntime {
         {
             return Err(crate::cause_reply::refused(
                 "fed_not_paired",
-                "hub must be a paired computer",
+                "The main computer must be a paired computer.",
                 fed_core::causes::not_paired(fed_core::causes::target(&fingerprint, None)),
             ));
         }

@@ -293,9 +293,7 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
 
 /// Which device scanned the code, and how it reached this computer.
 fn claimed_line(notice: &Value) -> String {
-    let name = notice["device_name"]
-        .as_str()
-        .unwrap_or("(no name from the registry)");
+    let name = notice["device_name"].as_str().unwrap_or("(unnamed device)");
     match notice["source_addr"].as_str() {
         Some(crate::qr_pairing::RELAY_SOURCE) => {
             format!("Device: {name}, connected through your account")
@@ -550,7 +548,7 @@ mod tests {
             (
                 None,
                 "relay",
-                "Device: (no name from the registry), connected through your account",
+                "Device: (unnamed device), connected through your account",
             ),
         ] {
             assert_eq!(claimed_line(&notice(name, source)), line);

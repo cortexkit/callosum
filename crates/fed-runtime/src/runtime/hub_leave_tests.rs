@@ -1254,7 +1254,7 @@ async fn hub_leave_requires_one_real_answer_even_when_confirmation_setting_is_of
         let mut questions = 0;
         let answer = ask(&rig, &services, |question| {
             questions += 1;
-            assert_eq!(question.english(), "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.");
+            assert_eq!(question.english(), "Don't sync this computer with \"Studio\" after all? It goes on with what it had before. Your other computers don't change.");
             assert_eq!(rig.store().hub_leave_status().unwrap(), HubLeaveStatus::None);
             services.take_calls(PREFLIGHT);
             std::future::ready(Err(refusal))
@@ -1615,7 +1615,7 @@ async fn hub_leave_revalidates_the_confirmed_choice_pin_pairing_and_name() {
         HubLeaveStatus::None
     );
     let answer = ask(&rig, &services, |question| {
-        assert_eq!(question.english(), "Stop joining the other computer and use this computer's own hub again? Your other computers don't change.");
+        assert_eq!(question.english(), "Don't sync this computer with the other computer after all? It goes on with what it had before. Your other computers don't change.");
         std::future::ready(Err(OperatorConfirmError::Declined))
     }).await;
     assert_eq!(error(answer).0, crate::trust_confirmation::REFUSED);
