@@ -132,6 +132,10 @@ and with your other computers, usually without another question on those. Alfons
 shows their Fonsos without being paired by itself. A computer that is switched off
 connects when it's on again.
 
+**The device that added it can also approve what the new computer asks for,** for example
+an update or a change of settings. If a computer added it, that goes for Alfonso there, too.
+Your other devices can't until you allow them on the new computer.
+
 **The code** works once and for ten minutes; then the new computer shows another one.
 After a wrong code it also shows a new one.
 
