@@ -113,6 +113,8 @@ pub struct HubMovePlan {
     restored_hub: Option<HubAnnouncement>,
     confirmed: bool,
     account_move: Option<String>,
+    can_start_own_lists: bool,
+    own_lists: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +202,19 @@ impl HubMovePlan {
     pub fn with_confirmation(mut self, confirmed: bool) -> Self {
         self.confirmed = confirmed && self.after_pairing.is_none();
         self
+    }
+
+    pub fn can_start_own_lists(&self) -> bool {
+        self.can_start_own_lists && self.account_move.is_none()
+    }
+
+    pub fn with_own_lists(mut self) -> Self {
+        self.own_lists = self.can_start_own_lists();
+        self
+    }
+
+    pub fn own_lists(&self) -> bool {
+        self.own_lists
     }
 
     fn pairing_still_covers(
@@ -300,6 +315,7 @@ pub struct PendingHubMove {
     /// Also true for an explicitly null target machine ID.
     pub targeted: bool,
     pub target_machine_id: Option<String>,
+    pub own_lists: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,16 +411,69 @@ fn leave_blocker(conn: &rusqlite::Connection) -> rusqlite::Result<Option<HubMove
     )
 }
 
+fn has_paired_computer(conn: &rusqlite::Connection, own: PublicKey) -> rusqlite::Result<bool> {
+    for (peer, entry) in roster::roster_entries_conn(conn)? {
+        if peer == own
+            || !matches!(entry.device_class, None | Some(DeviceClass::Computer))
+            || entry.provenance != Provenance::Local(LocalTrust::Verified)
+            || entry.gone_from_account
+        {
+            continue;
+        }
+        let hex = peer.to_hex();
+        if !rendezvous::rdv_is_tombstoned_conn(conn, &hex)?
+            && !cpair::computer_pairing_ended_by_rejoin(conn, &hex, Some(&entry))?
+        {
+            // A restore hold blocks use of a pairing; it doesn't end it.
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn save_pending(
+    conn: &rusqlite::Connection,
+    request_key: &str,
+    targeted: bool,
+    machine_id: Option<&str>,
+    own_lists: bool,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO hub_move_pending
+             (singleton, request_key, target_admission, target_machine_id, own_lists)
+         VALUES (1, ?1, ?2, ?3, ?4)",
+        rusqlite::params![request_key, targeted, machine_id, own_lists],
+    )?;
+    Ok(())
+}
+
+pub(super) fn save_binding(
+    conn: &rusqlite::Connection,
+    request_key: &str,
+    target: &str,
+    exact: Option<&str>,
+    own_lists: bool,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO hub_move_binding
+             (singleton, request_key, target_fingerprint, target_hub_id, own_lists)
+         VALUES (1, ?1, ?2, ?3, ?4)",
+        rusqlite::params![request_key, target, exact, own_lists],
+    )?;
+    Ok(())
+}
+
 pub(super) fn move_recovery(conn: &rusqlite::Connection) -> rusqlite::Result<HubMoveRecovery> {
     let pending = conn
         .query_row(
-            "SELECT request_key, target_admission, target_machine_id FROM hub_move_pending",
+            "SELECT request_key, target_admission, target_machine_id, own_lists FROM hub_move_pending",
             [],
             |row| {
                 Ok(PendingHubMove {
                     request_key: row.get(0)?,
                     targeted: row.get(1)?,
                     target_machine_id: row.get(2)?,
+                    own_lists: row.get(3)?,
                 })
             },
         )
@@ -601,6 +670,13 @@ impl FedStore {
         self.store.with_conn(|conn| {
             let snapshot = conn.unchecked_transaction()?;
             let role = hub_local::read_effective(&snapshot, || Ok(own.fingerprint()))?;
+            let can_start_own_lists = targeted
+                && wanted == HubMoveTarget::Own
+                && !after_pairing
+                && matches!(&role.choice, EffectiveHubChoice::Shared(Some(hub))
+                    if hub.choice.kind == "computer" && hub.choice.fingerprint.as_deref()
+                        .is_some_and(|fingerprint| fingerprint != own.fingerprint()))
+                && !has_paired_computer(&snapshot, own)?;
             let after_pairing = match (&role.choice, after_pairing) {
                 (EffectiveHubChoice::Shared(old), true) => Some(hub::after_pairing_choice(
                     &snapshot,
@@ -622,6 +698,8 @@ impl FedStore {
                 restored_hub,
                 confirmed: false,
                 account_move: None,
+                can_start_own_lists,
+                own_lists: false,
             })
         })
     }
@@ -654,14 +732,21 @@ impl FedStore {
             if !plan.pairing_still_covers(&tx, plan.restored_hub.as_ref())? {
                 return Ok(HubMoveWrite::ConfirmationRequired);
             }
-            if let Some(peer) = plan.wanted.peer().filter(|_| plan.is_rejoin() || plan.restored_hub.is_some()) {
+            if let Some(peer) = plan
+                .wanted
+                .peer()
+                .filter(|_| plan.is_rejoin() || plan.restored_hub.is_some())
+            {
                 if !hub_session_current(peer, plan.target.pairing) {
-                    return Ok(HubMoveWrite::ChoiceChanged(plan.role.fingerprint().map(str::to_owned)));
+                    return Ok(HubMoveWrite::ChoiceChanged(
+                        plan.role.fingerprint().map(str::to_owned),
+                    ));
                 }
             }
             let recovery = move_recovery(&tx)?;
             if recovery.notification.is_some()
-                || (recovery.null_binding && (!plan.targeted || plan.wanted == HubMoveTarget::Clear))
+                || (recovery.null_binding
+                    && (!plan.targeted || plan.wanted == HubMoveTarget::Clear))
                 || (recovery.pending.is_some() && plan.targeted)
             {
                 return Ok(HubMoveWrite::HoldOutstanding);
@@ -669,10 +754,15 @@ impl FedStore {
             if plan.wanted == HubMoveTarget::Clear && plan.target_machine_id().is_none() {
                 return Ok(HubMoveWrite::MachineChanged);
             }
-            tx.execute(
-                "INSERT INTO hub_move_pending (singleton, request_key, target_admission, target_machine_id)
-                 VALUES (1, ?1, ?2, ?3)",
-                rusqlite::params![request_key, plan.targeted, plan.target_machine_id()],
+            if plan.own_lists && !plan.confirmed {
+                return Ok(HubMoveWrite::ConfirmationRequired);
+            }
+            save_pending(
+                &tx,
+                request_key,
+                plan.targeted,
+                plan.target_machine_id(),
+                plan.own_lists,
             )?;
             tx.commit()?;
             Ok(HubMoveWrite::Done)
@@ -728,6 +818,11 @@ impl FedStore {
             if let Some(overtaken) = plan.overtaken(&tx, self.incarnation())? {
                 return Ok(overtaken);
             }
+            if plan.own_lists && has_paired_computer(&tx, plan.own)? {
+                return Ok(HubMoveWrite::ChoiceChanged(
+                    plan.role.fingerprint().map(str::to_owned),
+                ));
+            }
             let restoring = plan.restored_hub.is_some();
             if !restoring && !plan.pairing_still_covers(&tx, None)? {
                 return Ok(HubMoveWrite::ConfirmationRequired);
@@ -737,6 +832,7 @@ impl FedStore {
                 pending.request_key == request_key
                     && pending.targeted == plan.targeted
                     && pending.target_machine_id.as_deref() == plan.target_machine_id()
+                    && pending.own_lists == plan.own_lists
             }) {
                 return Ok(HubMoveWrite::NotPending);
             }
@@ -748,7 +844,10 @@ impl FedStore {
             let old = hub::read(&tx)?;
             match hold {
                 HubMoveHold::Timed(_) => {
-                    if recovery.null_binding || (plan.targeted && plan.target_machine_id().is_none()) {
+                    if plan.own_lists
+                        || recovery.null_binding
+                        || (plan.targeted && plan.target_machine_id().is_none())
+                    {
                         return Ok(HubMoveWrite::PersistentRequired);
                     }
                 }
@@ -759,20 +858,29 @@ impl FedStore {
                 }
             }
             let rejoin = plan.is_rejoin();
-            let remote = plan.wanted.peer()
+            let remote = plan
+                .wanted
+                .peer()
                 .filter(|_| rejoin || restoring || matches!(hold, HubMoveHold::Persistent))
                 .and_then(|peer| lock_remote_hub(peer, plan.target.pairing))
-                .filter(|(_, hub)| hub.choice.kind == "computer"
-                    && hub.choice.fingerprint.as_deref() == wanted.as_deref());
+                .filter(|(_, hub)| {
+                    hub.choice.kind == "computer"
+                        && hub.choice.fingerprint.as_deref() == wanted.as_deref()
+                });
             let remote_hub = remote.as_ref().map(|(_, hub)| hub);
             if restoring && (remote_hub.is_none() || !plan.pairing_still_covers(&tx, remote_hub)?) {
                 return Ok(HubMoveWrite::ConfirmationRequired);
             }
             let exact = match (hold, plan.wanted) {
                 // Only a pin for the choice revalidated in this transaction is usable.
-                (HubMoveHold::Persistent, HubMoveTarget::Own) => old.as_ref().filter(|hub| hub.choice.fingerprint.as_deref() == Some(&own))
-                    .and_then(|hub| hub.pin.as_ref()).map(|pin| pin.spki_sha256.clone()),
-                _ => remote_hub.and_then(|hub| hub.pin.as_ref()).map(|pin| pin.spki_sha256.clone()),
+                (HubMoveHold::Persistent, HubMoveTarget::Own) => old
+                    .as_ref()
+                    .filter(|hub| hub.choice.fingerprint.as_deref() == Some(&own))
+                    .and_then(|hub| hub.pin.as_ref())
+                    .map(|pin| pin.spki_sha256.clone()),
+                _ => remote_hub
+                    .and_then(|hub| hub.pin.as_ref())
+                    .map(|pin| pin.spki_sha256.clone()),
             };
             let can_write = || match hold {
                 HubMoveHold::Timed(until_ms) => Ok(sql_integer(clock())? < until_ms),
@@ -784,7 +892,11 @@ impl FedStore {
                 };
                 hub::adopt_rejoined(&tx, old.as_ref(), remote_hub, can_write)?
             } else {
-                let matched_pin = if restoring { remote_hub.and_then(|hub| hub.pin.clone()) } else { None };
+                let matched_pin = if restoring {
+                    remote_hub.and_then(|hub| hub.pin.clone())
+                } else {
+                    None
+                };
                 hub::choose_with_pin_if(&tx, old, wanted.as_deref(), &own, matched_pin, can_write)?
             };
             if !wrote {
@@ -799,13 +911,12 @@ impl FedStore {
             if plan.account_move.is_some() {
                 clear_account_hub_move(&tx)?;
             }
-            tx.execute("DELETE FROM hub_move_pending WHERE request_key = ?1", [request_key])?;
+            tx.execute(
+                "DELETE FROM hub_move_pending WHERE request_key = ?1",
+                [request_key],
+            )?;
             if let (HubMoveHold::Persistent, Some(wanted)) = (hold, wanted) {
-                tx.execute(
-                    "INSERT OR REPLACE INTO hub_move_binding (singleton, request_key, target_fingerprint, target_hub_id)
-                     VALUES (1, ?1, ?2, ?3)",
-                    rusqlite::params![request_key, wanted, exact],
-                )?;
+                save_binding(&tx, request_key, &wanted, exact.as_deref(), plan.own_lists)?;
             }
             self.commit_hub_hello(tx)?;
             Ok(HubMoveWrite::Done)
@@ -877,15 +988,22 @@ impl FedStore {
     /// An acknowledgment only covers the saved notification this call sent.
     pub fn hub_move_acknowledge(&self, sent: &HubMoveNotification) -> Result<(), StoreError> {
         self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let sql = if sent.target_hub_id.is_some() {
                 "DELETE FROM hub_move_binding
                  WHERE request_key = ?1 AND target_hub_id IS ?2 AND null_acknowledged = 0"
             } else {
+                // The new lists renew the hub, not the move. There is no refinement to send.
+                tx.execute(
+                    "DELETE FROM hub_move_binding WHERE request_key = ?1 AND target_hub_id IS NULL
+                     AND null_acknowledged = 0 AND own_lists = 1",
+                    [&sent.request_key],
+                )?;
                 "UPDATE hub_move_binding SET null_acknowledged = 1
                  WHERE request_key = ?1 AND target_hub_id IS ?2 AND null_acknowledged = 0"
             };
-            conn.execute(sql, rusqlite::params![sent.request_key, sent.target_hub_id])?;
-            Ok(())
+            tx.execute(sql, rusqlite::params![sent.request_key, sent.target_hub_id])?;
+            tx.commit()
         })
     }
 

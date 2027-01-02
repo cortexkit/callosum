@@ -6309,6 +6309,11 @@ name as `target`, or `rejoin_unnamed` or `leave_unnamed` without `target` when
 the name is missing or withheld. These questions say that your other computers
 don't change.
 
+The questions that start this computer's own shared state also require a real
+yes. `start_own_main_computer` takes no values. `cancel_join_and_go_on_alone`
+takes `choice: "named"` with `target` of type `name`, or `choice: "unnamed"`
+without a target name.
+
 `{"self":true}` skips confirmation and admission on the first standalone
 bootstrap. The write transaction checks that there is no hub choice (not even
 a cleared choice), computer pairing record, detachment, leave intent, move key,
@@ -6516,6 +6521,20 @@ shared list, or whose ID is `null`, with `target_not_joined` and holds nothing.
 detached and while no main computer is chosen: there, such a target is the
 beginning of a join.
 
+If the choice names another computer, but no other computer is paired here,
+choosing this computer with `hub_set` or `hub_move` starts its own shared state
+when Fonsos and Projects advertises `hub-own-lists/v1`. Verified pairings count
+even if the other computer is off or its pairing is held after a restore;
+removed, unpaired, revoked and pending computers don't count. The
+`start_own_main_computer` question needs a real yes, even when
+`/devices/confirm_hub_change` is off. Callosum sends `"own_lists":true` with the
+local `target_machine_id` and omits `target_must_be_member`. It saves the mode
+with the key and requires a persistent admission. The commit checks the
+pairings again in its transaction; if another computer is now paired, it
+refuses with `hub_choice_changed` and settles the uncommitted key. Without the
+capability the ordinary question and admission rules apply. `own_lists` is
+absent for ordinary admissions; it is never `false` on the wire.
+
 The provider admits a move with `{"result":{"admitted":true,"hold_until_ms":<integer>}}`
 or `{"result":{"admitted":true,"persistent":true}}`, never both. A timed hold
 must still be live at the write; it is not accepted for an unbound target or
@@ -6554,6 +6573,10 @@ be refined from `null` to a verified exact ID; retries send the saved value,
 and only its acknowledgment ends the binding. Acknowledgment records the
 handoff, not installation of the hub.
 
+For `own_lists`, `hub.move_committed` sends the present pin, or `null` if there
+is none, and retries until acknowledged. Acknowledgment ends the notification
+even if the ID was `null`; there is no later refinement for the renewed hub.
+
 A caller that gets no answer reads the present choice with `callosum.hub_move_read`.
 It never repeats the change by itself.
 
@@ -6565,7 +6588,7 @@ It never repeats the change by itself.
 | `hub_leave_unavailable` | activation is disabled for a rejoin: "Update Connected Devices before you sync with another computer." |
 | `fed_hub_confirmation_required` | the automatic choice isn't covered, including `after_pairing` for another computer while detached |
 | `hub_move_unavailable` | target-aware admission is unavailable: "Update Fonsos and Projects before changing the main computer." Nobody was asked or admitted. In reader-only mode, an unresolved null binding can also prevent another selection |
-| `hub_choice_changed` | the choice or role revision changed; or on rejoin the target's current session or announcement is missing, unsuitable or changed. `detail.fingerprint`, if present, is the effective main computer, so it names this computer while detached |
+| `hub_choice_changed` | the choice or role revision changed; another computer was paired before a move with `own_lists` committed; or on rejoin the target's current session or announcement is missing, unsuitable or changed. `detail.fingerprint`, if present, is the effective main computer, so it names this computer while detached |
 | `join_archived_agents_present` | Fonsos and Projects refused a cross-fleet admission because Fonsos are archived on this computer. The message names up to five when available and asks for them to be restored here; without names it says "Restore the archived Fonsos on this computer before joining another group." There is no `detail`. |
 | `join_agent_archived_in_fleet` | Fonsos and Projects refused a cross-fleet admission because Fonsos of this computer are archived in the group being joined. The message names up to five when available and asks for them to be restored there first; there is no `detail`. |
 | `target_not_joined` | `hub_move` named a computer whose Fonsos and Projects isn't in the shared list yet: "<name> isn't in sync with your computers yet. Run ck hub join there first." There is no `detail`. |
@@ -6575,7 +6598,7 @@ It never repeats the change by itself.
 | `hub_move_held` | Fonsos and Projects holds another change; its refusal can carry `detail.hold_until_ms`, also for `clear`. A `clear` that can't settle an earlier key or notification, would leave a binding unresolved, or gets a persistent admission is refused locally without detail |
 | `request_key_reused` | Fonsos and Projects had ended this request already |
 | `fed_not_paired` | the remote target isn't an eligible paired computer, or its pairing changed meanwhile |
-| `fed_not_ready` | Connected Devices isn't ready, this computer is the target and was removed from its account (except while detached), or `clear` has no bound local machine ID |
+| `fed_not_ready` | Connected Devices isn't ready, this computer is the target and was removed from its account (except while detached), or `clear` or an `own_lists` move has no bound local machine ID |
 | `fed_target_unavailable` | the store or Fonsos and Projects failed, an earlier key or notification couldn't be settled for a choice other than `clear`, or the hold wasn't confirmed, was timed when a persistent hold was required, or expired. This also covers a changed target name or machine ID |
 
 A changed name or machine ID returns `fed_target_unavailable` without a cause.
@@ -6592,6 +6615,8 @@ refusals, `hub_move_unavailable` and `join_archived_agents_present` have no
 Missing confirmation follows [Why a confirmation is missing](#why-a-confirmation-is-missing).
 See [`hub-move-v2`](../test-vectors/hub-move-v2/README.md) and
 [`hub-set-v5`](../test-vectors/hub-set-v5/README.md) for generated examples.
+See [`hub-own-lists-v1-pretag`](../test-vectors/hub-own-lists-v1-pretag/README.md)
+for the `own_lists` cases.
 
 #### Rejoining another computer's hub
 
@@ -6643,8 +6668,8 @@ remain in effect. Activation isn't a user setting.
 
 ### Cancelling an unfinished join: `hub-leave/v1`
 
-`callosum.hub_leave {}` returns this computer to its own installed hub after an
-unfinished join. It keeps pairings and the shared choice unchanged, and does not
+`callosum.hub_leave {}` takes this computer out of an unfinished join. Normally
+it returns to its own installed hub. It keeps pairings and the shared choice unchanged, and does not
 move other computers. The operation takes exactly an empty object, checks for a
 direct caller before checking params, and is never federated. A caller implementing
 `ck hub join --cancel` calls this operation, not `callosum.join_cancel` first or
@@ -6661,7 +6686,7 @@ For a new cancellation, Connected Devices does the following in order:
    running Fonsos and Projects catalog. Calls use the same pinned registration
    that advertised the operation or capability.
 2. Reads `ckbus.own_hub_read {}` for `{own_hub:{hub_id,generation}}` or
-   `{own_hub:null}`, and `hub.leave_preview {}` for
+   `{own_hub:null}` (see below). When an own hub exists it asks `hub.leave_preview {}` for
    `{"result":{"fleet_id":…, "hub_id":…, "installed_hub_id":…, "join_id":…}}`.
    Fonsos and Projects may omit `fleet_id` when unknown; `null` isn't valid.
    An own hub ID is 64 lowercase hex characters; its generation is text or
@@ -6709,7 +6734,7 @@ known saved before another change can start. If the commit outcome is unknown,
 Callosum re-reads the store before aborting or finalizing. Once committed, it
 retries only finalization with the exact reservation, never an abort.
 
-`{}` means finalization was acknowledged **and saved** here, or had already been
+When there is a hub to return to, `{}` means finalization was acknowledged **and saved** here, or had already been
 saved for this detachment. Repeating the operation while an intent or finalization
 is outstanding resumes that work without asking a question or starting a new
 cancellation. A call that finds an outstanding abort still answers
@@ -6730,11 +6755,11 @@ failures retry only on a new registration of the program or another leave call.
 | --- | --- |
 | `fed_not_authorized` | The caller isn't direct |
 | `fed_bad_request` | Params aren't exactly `{}` |
-| `fed_not_ready` | Connected Devices' runtime isn't ready |
+| `fed_not_ready` | Connected Devices' runtime isn't ready, or a computer that was itself removed from its account tried to cancel without an own hub |
 | `hub_leave_unavailable` | New cancellations are disabled ("Update Connected Devices before cancelling this join."), or the running bus or Fonsos and Projects needs an update |
 | `no_join_pending` | No remote choice or no unfinished join to cancel |
 | `hub_move_held` | An earlier change of main computer couldn't be settled or Fonsos and Projects still holds the change |
-| `hub_record_unreadable` | The bus couldn't read an installed own hub or has none |
+| `hub_record_unreadable` | The bus couldn't read an installed own hub, or it has none and Fonsos and Projects doesn't support the cancellation below |
 | `hub_not_ready` | Before asking, the choice's pin or the bus or preview hub facts don't prove the choice; or before the intent, a required program or pinned registration isn't ready or didn't answer in time, or Fonsos and Projects reports that the hubs aren't ready |
 | `fed_target_unavailable` | Before the intent, a required program sent a malformed reply, refused this caller or gave an unrecognized refusal |
 | `fed_store_error` | The store couldn't be read or a write definitely failed; if an intent had been saved, its abort is complete |
@@ -6750,9 +6775,46 @@ Direct verification and missing answers use the existing refusal codes
 use local messages, not text from other programs, and omit `detail`. Only after
 commit may `hub_leave_pending` include `detail.hub_setup_error`, from the pinned
 bus's `hub_status`: a single line of at most 512 bytes that `display_safe` leaves
-unchanged. Otherwise the code and message stay the same without `detail`.
+unchanged. Otherwise the code and message stay the same without `detail`,
+except that a computer removed from its account receives the same
+`fed_not_ready` cause as when it tries to choose itself as the main computer.
 See [`hub-leave-v1`](../test-vectors/hub-leave-v1/README.md) for generated
 leave, bus-read and detached-hello examples.
+
+#### Cancelling when this computer never had its own hub
+
+Only an explicit `{own_hub:null}` uses this path, and only if the pinned Fonsos
+and Projects registration provides `hub-own-lists/v1` and target-aware admission.
+An unreadable own hub is still refused. This path requires a remote shared choice,
+but no pin for it and no proof from `ckbus.hub_status`. Before asking, Callosum
+uses `hub.leave_preview {"own_lists":true}` on the pinned registration to prove
+that a join is unfinished. The preview has the usual `result` envelope and must
+return a `join_id` of 32 lowercase hex characters. Callosum ignores
+`installed_hub_id`. A refusal such as `no_join_pending` or `join_not_cancellable`
+ends the request without asking. A cancellation that returns to an installed
+own hub still sends `hub.leave_preview {}`.
+A computer that was itself removed from its account is refused before the
+question and checked again at commit; signing out alone does not count as removal.
+
+The `cancel_join_and_go_on_alone` question requires a real yes and uses the
+verified pairing name when available. After the yes Callosum saves the key and
+calls `hub.admit_move` on the same registration with `"own_lists":true`, the
+local `target_machine_id`, and the preview's `join_id`, without
+`target_must_be_member`. The provider checks that exact join is still open and
+unapplied when it grants persistent admission. Callosum passes on
+`join_report_changed`, `no_join_pending` and `join_not_cancellable`.
+An uncommitted key is settled as a move, with `hub.cancel_move`; recovery never
+repeats admission. An `own_lists` move that is not cancelling a join omits
+`join_id`.
+
+The commit rechecks the shared choice and saves the detachment at that choice's
+decimal generation. It rotates sessions without changing the shared choice or
+pairings. There is no reservation and nothing to finalize: `{}` acknowledges
+the local commit, and recovery retries `hub.move_committed` with
+`"target_hub_id":null` until acknowledged, including after restarts. The bus
+reads `source:"self"` without `resume_hub_id` and can make this computer's first
+own hub. See [`hub-own-lists-v1-pretag`](../test-vectors/hub-own-lists-v1-pretag/README.md)
+for generated examples.
 
 ### Leaf bridges: `callosum.leaf_bridge_open`
 

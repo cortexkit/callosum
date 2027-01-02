@@ -401,6 +401,10 @@ pub(crate) enum HubQuestion<'a> {
         paired_name: Option<&'a str>,
         name_withheld: bool,
     },
+    StartOwnMainComputer,
+    CancelJoinAndGoOnAlone {
+        paired_name: Option<&'a str>,
+    },
 }
 
 impl HubQuestion<'_> {
@@ -415,6 +419,12 @@ impl HubQuestion<'_> {
                 paired_name,
                 name_withheld,
             } => Some(paired_hub_question(true, paired_name, name_withheld)),
+            Self::StartOwnMainComputer => Some(crate::trust_confirmation::Question::new(
+                "start_own_main_computer",
+                "Make this computer its own main computer? It goes on alone with what it has. Permissions for all your computers stop here, and its Fonsos ask you again.",
+                [],
+            )),
+            Self::CancelJoinAndGoOnAlone { paired_name } => Some(cancel_join_question(paired_name)),
         }
     }
 
@@ -435,7 +445,7 @@ impl HubQuestion<'_> {
             return Ok(HubConfirmation::AnsweredYes);
         }
         // Only ordinary changes accept the Direct app's own confirmation on a platform
-        // without a prompt. Rejoining or leaving requires an answer to its own question.
+        // without a prompt. Changes that affect only this computer require an answer to their own question.
         let answer = if matches!(self, Self::Ordinary { .. }) {
             crate::sharing::direct_confirmation(answer)
         } else {
@@ -444,6 +454,34 @@ impl HubQuestion<'_> {
         answer
             .map(|()| HubConfirmation::WithoutAnswer)
             .map_err(|refusal| crate::trust_confirmation::refused(&refusal, unchanged))
+    }
+}
+
+fn cancel_join_question(paired_name: Option<&str>) -> crate::trust_confirmation::Question {
+    use crate::trust_confirmation::{fit_prompt, Question};
+    use cortexkit_causes::Value as Word;
+    const KIND: &str = "cancel_join_and_go_on_alone";
+    const EFFECT: &str = "This computer goes on alone with what it last had. Permissions for all your computers stop here, and its Fonsos ask you again.";
+    match paired_name
+        .map(fed_core::pairing::display_safe)
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) => fit_prompt(&[&name], |names| {
+            let name = &names[0];
+            Question::new(
+                KIND,
+                format!("Call off syncing with \"{name}\"? {EFFECT}"),
+                [
+                    ("choice", Word::choice("named")),
+                    ("target", Word::name(name)),
+                ],
+            )
+        }),
+        None => Question::new(
+            KIND,
+            format!("Call off syncing with the other computer? {EFFECT}"),
+            [("choice", Word::choice("unnamed"))],
+        ),
     }
 }
 

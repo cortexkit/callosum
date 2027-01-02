@@ -1636,9 +1636,13 @@ fn assert_aborted(rig: &Rig, services: &Services, prefix: &[&str]) -> String {
 }
 
 fn restart_from_saved_store(rig: &Rig) -> InventoryFixture {
+    restart_from_saved_store_as(rig, "restarted")
+}
+
+fn restart_from_saved_store_as(rig: &Rig, name: &str) -> InventoryFixture {
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 
-    let dir = rig.account.dir.join("restarted");
+    let dir = rig.account.dir.join(name);
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("store.db").to_string_lossy().into_owned();
     rusqlite::Connection::open(&rig.account.path)

@@ -133,7 +133,7 @@ pub use kept_store::{kept_enrollment_name, latest_kept_folder, valid_kept_folder
 mod hub_leave;
 pub use hub_leave::{
     HubLeaveBegin, HubLeaveCommit, HubLeaveIntent, HubLeaveStatus, HubLeaveTarget,
-    HubLeaveTargetRead, HubMoveTurn,
+    HubLeaveTargetRead, HubMoveTurn, OwnListsLeavePlan,
 };
 
 #[path = "store/hub_local.rs"]
@@ -278,6 +278,7 @@ const COMPUTER_APPROVALS_SCHEMA: u32 = 130;
 const NEW_COMPUTER_JOIN_SCHEMA: u32 = 131;
 const COMPUTER_ADD_SCHEMA: u32 = 132;
 const WAITING_INTRODUCTIONS_SCHEMA: u32 = 133;
+const HUB_OWN_LISTS_SCHEMA: u32 = 134;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 

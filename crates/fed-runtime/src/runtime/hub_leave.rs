@@ -4,16 +4,17 @@
 mod finalize;
 pub(super) use finalize::{recover_finalize, FinalizeRetries, Registrations};
 
-use super::hub_move::{settle_saved, MoveHolds, PinnedHolds};
+use super::hub_move::{cancel_key, outside_account, settle_saved, MoveHolds, PinnedHolds};
 use super::hub_provider::{
-    HubReply, HubRequest, HubStatus, LeavePreview, OwnHub, ProviderError, ProviderRequirement,
+    AdmissionHold, HubReply, HubRequest, HubStatus, LeavePreview, OwnHub, ProviderError,
+    ProviderRequirement,
 };
 use super::RendezvousRuntime;
 use crate::hub::{self, HubLeaveActivation, HubQuestion};
 pub(super) use crate::store::HubLeaveCommit as LeaveCommit;
 use crate::store::{
     FedStore, HubLeaveBegin, HubLeaveIntent, HubLeaveStatus, HubLeaveTarget, HubLeaveTargetRead,
-    HubMoveTurn, PendingHubLeave,
+    HubMoveTurn, OwnListsLeavePlan, PendingHubLeave, PendingHubMove,
 };
 use crate::trust_confirmation::Question;
 use cortexkit_store::StoreError;
@@ -116,6 +117,19 @@ where
     let holds = holds.unwrap_or_else(|| super::hub_move::local_holds(&runtime));
     let proof = match before_question(&runtime, &holds, activation).await {
         Ok(BeforeQuestion::Ask(proof)) => *proof,
+        Ok(BeforeQuestion::AskOwnLists(proof)) => {
+            let question = HubQuestion::CancelJoinAndGoOnAlone {
+                paired_name: proof.plan.target_name.as_deref(),
+            };
+            if let Err(refusal) = question.confirm(confirm, "Nothing has changed.").await {
+                return without_detail(refusal);
+            }
+            return tokio::spawn(
+                async move { leave_with_own_lists(&runtime, &holds, *proof).await },
+            )
+            .await
+            .unwrap_or_else(|_| pending());
+        }
         Ok(BeforeQuestion::Resume(resume)) => {
             return tokio::spawn(async move { resume.run(&runtime.shared, &holds).await })
                 .await
@@ -159,8 +173,15 @@ struct Proof {
     ento: Box<dyn PinnedHolds>,
 }
 
+struct OwnListsProof {
+    plan: Arc<OwnListsLeavePlan>,
+    join_id: String,
+    admission: Box<dyn PinnedHolds>,
+}
+
 enum BeforeQuestion {
     Ask(Box<Proof>),
+    AskOwnLists(Box<OwnListsProof>),
     Resume(finalize::Finalize),
 }
 
@@ -205,7 +226,10 @@ async fn before_question(
         .connect(ProviderRequirement::OwnHubRead)
         .await
         .map_err(|why| before_intent(Program::Bus, why))?;
-    let (own, status) = read_bus(&*bus).await?;
+    let Some(own) = read_own_hub(&*bus).await? else {
+        return before_own_lists_question(runtime, holds).await;
+    };
+    let status = read_bus_status(&*bus).await?;
     let ento = Arc::clone(holds)
         .connect(ProviderRequirement::Leave)
         .await
@@ -235,24 +259,199 @@ async fn before_question(
     })))
 }
 
+async fn before_own_lists_question(
+    runtime: &RendezvousRuntime,
+    holds: &Arc<dyn MoveHolds>,
+) -> Result<BeforeQuestion, HandlerOutcome> {
+    let admission = Arc::clone(holds)
+        .connect(ProviderRequirement::TargetAdmission)
+        .await
+        .ok()
+        .filter(|provider| provider.supports_own_lists())
+        .ok_or_else(unreadable_hub)?;
+    let preview = Arc::clone(holds)
+        .connect(ProviderRequirement::Leave)
+        .await
+        .map_err(|why| before_intent(Program::Ento, why))?;
+    if preview.pin() != admission.pin() {
+        return Err(not_ready());
+    }
+    let key = runtime.shared.keypair.public();
+    if runtime.router.transiently_tombstoned(key)
+        || on_store(&runtime.shared.store, move |store| {
+            store.rdv_is_tombstoned(key)
+        })
+        .await?
+    {
+        return Err(outside_account());
+    }
+    let own = runtime.own_fingerprint();
+    let plan = on_store(&runtime.shared.store, move |store| {
+        store.hub_own_lists_leave_plan(&own)
+    })
+    .await?
+    .ok_or_else(no_join)?;
+    if plan.machine_id.is_none() {
+        return Err(not_ready());
+    }
+    let join_id = match preview.call(HubRequest::LeavePreviewForOwnLists).await {
+        Ok(HubReply::JoinId(join_id)) => join_id,
+        Ok(_) => return Err(unusable(Program::Ento)),
+        Err(why) => return Err(before_intent(Program::Ento, why)),
+    };
+    Ok(BeforeQuestion::AskOwnLists(Box::new(OwnListsProof {
+        plan: Arc::new(plan),
+        join_id,
+        admission,
+    })))
+}
+
 fn matches_upstream(target: &HubLeaveTarget, status: &HubStatus) -> bool {
     status.hub_id.as_deref() == Some(&target.pin.spki_sha256)
         && status.generation.as_deref() == Some(&target.generation.to_string())
 }
 
 async fn read_bus(bus: &dyn PinnedHolds) -> Result<(OwnHub, HubStatus), HandlerOutcome> {
-    let own = match bus.call(HubRequest::OwnHubRead).await {
-        Ok(HubReply::OwnHub(Some(own))) => own,
-        Ok(HubReply::OwnHub(None)) => return Err(unreadable_hub()),
-        Ok(_) => return Err(unusable(Program::Bus)),
-        Err(why) => return Err(before_intent(Program::Bus, why)),
+    let own = read_own_hub(bus).await?.ok_or_else(unreadable_hub)?;
+    Ok((own, read_bus_status(bus).await?))
+}
+
+async fn read_own_hub(bus: &dyn PinnedHolds) -> Result<Option<OwnHub>, HandlerOutcome> {
+    match bus.call(HubRequest::OwnHubRead).await {
+        Ok(HubReply::OwnHub(own)) => Ok(own),
+        Ok(_) => Err(unusable(Program::Bus)),
+        Err(why) => Err(before_intent(Program::Bus, why)),
+    }
+}
+
+async fn read_bus_status(bus: &dyn PinnedHolds) -> Result<HubStatus, HandlerOutcome> {
+    match bus.call(HubRequest::HubStatus).await {
+        Ok(HubReply::HubStatus(status)) => Ok(status),
+        Ok(_) => Err(unusable(Program::Bus)),
+        Err(why) => Err(before_intent(Program::Bus, why)),
+    }
+}
+
+async fn leave_with_own_lists(
+    runtime: &RendezvousRuntime,
+    holds: &Arc<dyn MoveHolds>,
+    proof: OwnListsProof,
+) -> HandlerOutcome {
+    let store = &runtime.shared.store;
+    let mut turn = store.hub_move_turn.lock().await;
+    match read_status(store, &mut turn).await {
+        Ok(state) => {
+            if let Err(outcome) = check_outstanding(store, holds, state).await {
+                return outcome;
+            }
+        }
+        Err(outcome) => return outcome,
+    }
+    if let Err(outcome) = settle_move(runtime, holds).await {
+        return outcome;
+    }
+    let own = runtime.own_fingerprint();
+    let key = format!("{:032x}", rand::random::<u128>());
+    match on_store(store, {
+        let (own, plan, key) = (own.clone(), Arc::clone(&proof.plan), key.clone());
+        move |store| store.hub_own_lists_leave_begin(&own, &plan, &key)
+    })
+    .await
+    {
+        Ok(HubLeaveBegin::Saved) => {}
+        Ok(HubLeaveBegin::Changed) => return report_changed(),
+        Ok(HubLeaveBegin::MoveHeld) => return move_held(),
+        Ok(HubLeaveBegin::Outstanding(state)) => {
+            return check_outstanding(store, holds, state)
+                .await
+                .err()
+                .unwrap_or_else(store_error);
+        }
+        Ok(HubLeaveBegin::SaveUnknown) | Err(_) => {
+            store.hub_move_wake.notify_one();
+            return pending();
+        }
+    }
+    let pending_move = PendingHubMove {
+        request_key: key.clone(),
+        targeted: true,
+        target_machine_id: proof.plan.machine_id.clone(),
+        own_lists: true,
     };
-    let status = match bus.call(HubRequest::HubStatus).await {
-        Ok(HubReply::HubStatus(status)) => status,
-        Ok(_) => return Err(unusable(Program::Bus)),
-        Err(why) => return Err(before_intent(Program::Bus, why)),
-    };
-    Ok((own, status))
+    let admission = proof
+        .admission
+        .call(HubRequest::AdmitMove {
+            request_key: &key,
+            target_machine_id: pending_move.target_machine_id.as_deref(),
+            target_must_be_member: false,
+            own_lists: true,
+            join_id: Some(&proof.join_id),
+        })
+        .await;
+    match admission {
+        Ok(HubReply::Admission(AdmissionHold::Persistent)) => {}
+        Err(why @ (ProviderError::NotSent(_) | ProviderError::Refused { .. })) => {
+            let refusal = before_intent(Program::Ento, why);
+            if on_store(store, move |store| store.hub_move_forget(&key))
+                .await
+                .is_err()
+            {
+                store.hub_move_wake.notify_one();
+            }
+            return refusal;
+        }
+        _ => return cancel_own_lists(store, holds, pending_move, move_held()).await,
+    }
+    let own = runtime.shared.keypair.public();
+    if runtime.router.transiently_tombstoned(own) {
+        return cancel_own_lists(store, holds, pending_move, outside_account()).await;
+    }
+    let commit = on_store(store, {
+        let key = key.clone();
+        move |store| store.hub_own_lists_leave_commit(own, &proof.plan, &key)
+    })
+    .await;
+    match commit {
+        Ok(LeaveCommit::Saved) => {}
+        Ok(LeaveCommit::Changed) => {
+            return cancel_own_lists(store, holds, pending_move, report_changed()).await;
+        }
+        Ok(LeaveCommit::OutsideAccount) => {
+            return cancel_own_lists(store, holds, pending_move, outside_account()).await;
+        }
+        Ok(LeaveCommit::SaveUnknown) | Err(_) => {
+            // The move key is either still pending or was replaced by the notification.
+            match on_store(store, FedStore::hub_move_recovery).await {
+                Ok(saved)
+                    if saved
+                        .notification
+                        .as_ref()
+                        .is_some_and(|sent| sent.request_key == key) => {}
+                Ok(saved) if saved.pending.as_ref() == Some(&pending_move) => {
+                    return cancel_own_lists(store, holds, pending_move, store_error()).await;
+                }
+                _ => {
+                    store.hub_move_wake.notify_one();
+                    return pending();
+                }
+            }
+        }
+    }
+    runtime.shared.health.own_record_sessions().record_changed();
+    store.hub_move_wake.notify_one();
+    success()
+}
+
+async fn cancel_own_lists(
+    store: &Arc<FedStore>,
+    holds: &Arc<dyn MoveHolds>,
+    pending_move: PendingHubMove,
+    refusal: HandlerOutcome,
+) -> HandlerOutcome {
+    if !cancel_key(store, holds, pending_move).await {
+        store.hub_move_wake.notify_one();
+    }
+    refusal
 }
 
 async fn prepare(
@@ -360,6 +559,9 @@ async fn commit_prepared(
         Ok(Ok(LeaveCommit::Saved)) => Ok((role_revision, expected)),
         Ok(Ok(LeaveCommit::Changed)) => {
             Err(abort_or_refuse(store, holds, &key, report_changed()).await)
+        }
+        Ok(Ok(LeaveCommit::OutsideAccount)) => {
+            Err(abort_or_refuse(store, holds, &key, outside_account()).await)
         }
         Ok(Err(why)) => {
             log_store_error(&why);

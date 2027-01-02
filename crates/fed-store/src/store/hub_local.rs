@@ -18,9 +18,11 @@ pub enum EffectiveHubChoice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetachedHubRole {
     pub fingerprint: String,
-    /// The local hub generation before the join, as exact text from ck-bus.
+    /// The local generation before the join, or the shared choice's decimal generation
+    /// when this computer had no hub of its own.
     pub generation: String,
     pub pin: Option<HubPin>,
+    /// Absent if the leave was finalized or there was no previous hub to resume.
     pub pending_leave: Option<PendingHubLeave>,
 }
 

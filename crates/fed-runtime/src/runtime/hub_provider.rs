@@ -12,6 +12,7 @@ use subc_control::RouteTargetPin;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const OWN_HUB_READ: &str = "ckbus.own_hub_read";
+const OWN_LISTS: &str = "hub-own-lists/v1";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ProviderRequirement {
@@ -37,6 +38,7 @@ pub(crate) struct HubProvider {
     requirement: ProviderRequirement,
     pin: RouteTargetPin,
     checks_membership: bool,
+    supports_own_lists: bool,
 }
 
 impl HubProvider {
@@ -74,6 +76,7 @@ impl HubProvider {
             requirement,
             pin,
             checks_membership: registration.capabilities.contains("hub-admit-member/v1"),
+            supports_own_lists: registration.capabilities.contains(OWN_LISTS),
         })
     }
 
@@ -84,6 +87,10 @@ impl HubProvider {
     /// Whether this registration can refuse a target that isn't in the shared list.
     pub(crate) fn checks_membership(&self) -> bool {
         self.checks_membership
+    }
+
+    pub(crate) fn supports_own_lists(&self) -> bool {
+        self.supports_own_lists
     }
 
     pub(crate) async fn call(
@@ -201,6 +208,9 @@ pub(crate) enum HubRequest<'a> {
         /// Refuse a target that isn't a member of the shared list yet. Only for a move of
         /// the main computer: a join names such a target by its nature.
         target_must_be_member: bool,
+        own_lists: bool,
+        /// A first cancellation can admit only the join that was described to the operator.
+        join_id: Option<&'a str>,
     },
     CancelMove {
         request_key: &'a str,
@@ -211,6 +221,7 @@ pub(crate) enum HubRequest<'a> {
         target_hub_id: Option<&'a str>,
     },
     LeavePreview,
+    LeavePreviewForOwnLists,
     LeavePrepare {
         request_key: &'a str,
         preview: &'a LeavePreview,
@@ -233,6 +244,7 @@ impl HubRequest<'_> {
             Self::CancelMove { .. } => Operation::CancelMove,
             Self::MoveCommitted { .. } => Operation::MoveCommitted,
             Self::LeavePreview => Operation::LeavePreview,
+            Self::LeavePreviewForOwnLists => Operation::LeavePreviewForOwnLists,
             Self::LeavePrepare { .. } => Operation::LeavePrepare,
             Self::LeaveAbort { .. } => Operation::LeaveAbort,
             Self::LeaveFinalize { .. } => Operation::LeaveFinalize,
@@ -250,6 +262,7 @@ impl HubRequest<'_> {
                 ProviderRequirement::TargetAdmission
             }
             Self::LeavePreview
+            | Self::LeavePreviewForOwnLists
             | Self::LeavePrepare { .. }
             | Self::LeaveAbort { .. }
             | Self::LeaveFinalize { .. } => ProviderRequirement::Leave,
@@ -263,11 +276,23 @@ impl HubRequest<'_> {
                 request_key,
                 target_machine_id,
                 target_must_be_member,
-            } if valid_local_id(request_key) && target_machine_id.is_none_or(valid_local_id) => {
+                own_lists,
+                join_id,
+            } if valid_local_id(request_key)
+                && target_machine_id.is_none_or(valid_local_id)
+                && (!own_lists || (target_machine_id.is_some() && !target_must_be_member))
+                && join_id.is_none_or(|id| own_lists && valid_local_id(id)) =>
+            {
                 let mut params =
                     json!({"request_key": request_key, "target_machine_id": target_machine_id});
                 if target_must_be_member {
                     params["target_must_be_member"] = json!(true);
+                }
+                if own_lists {
+                    params["own_lists"] = json!(true);
+                }
+                if let Some(join_id) = join_id {
+                    params["join_id"] = json!(join_id);
                 }
                 params
             }
@@ -309,6 +334,7 @@ impl HubRequest<'_> {
             } if valid_local_id(request_key) && valid_local_id(reservation_id) => {
                 json!({"request_key": request_key, "reservation_id": reservation_id})
             }
+            Self::LeavePreviewForOwnLists => json!({"own_lists": true}),
             Self::LeavePreview | Self::OwnHubRead | Self::HubStatus => json!({}),
             _ => return Err(ProviderError::InvalidRequest),
         };
@@ -332,6 +358,7 @@ pub(crate) enum HubReply {
     Cleared(bool),
     Acknowledged,
     LeavePreview(LeavePreview),
+    JoinId(String),
     LeavePrepared(LeavePrepared),
     OwnHub(Option<OwnHub>),
     HubStatus(HubStatus),
@@ -404,6 +431,7 @@ enum Operation {
     CancelMove,
     MoveCommitted,
     LeavePreview,
+    LeavePreviewForOwnLists,
     LeavePrepare,
     LeaveAbort,
     LeaveFinalize,
@@ -417,7 +445,7 @@ impl Operation {
             Self::AdmitMove => "hub.admit_move",
             Self::CancelMove => "hub.cancel_move",
             Self::MoveCommitted => "hub.move_committed",
-            Self::LeavePreview => "hub.leave_preview",
+            Self::LeavePreview | Self::LeavePreviewForOwnLists => "hub.leave_preview",
             Self::LeavePrepare => "hub.leave_prepare",
             Self::LeaveAbort => "hub.leave_abort",
             Self::LeaveFinalize => "hub.leave_finalize",
@@ -442,6 +470,11 @@ impl Operation {
             Self::LeavePreview => {
                 let preview: LeavePreview = serde_json::from_value(ento_result(body)?).ok()?;
                 preview.valid().then_some(HubReply::LeavePreview(preview))
+            }
+            Self::LeavePreviewForOwnLists => {
+                let result = ento_result(body)?;
+                let join_id = result.get("join_id")?.as_str()?;
+                valid_local_id(join_id).then(|| HubReply::JoinId(join_id.to_owned()))
             }
             Self::LeavePrepare => {
                 let prepared: LeavePrepared = serde_json::from_value(ento_result(body)?).ok()?;

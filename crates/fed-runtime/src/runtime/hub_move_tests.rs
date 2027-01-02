@@ -97,6 +97,7 @@ struct Holds {
     absent: AtomicBool,
     target_unsupported: AtomicBool,
     checks_membership: AtomicBool,
+    own_lists_supported: AtomicBool,
     scripts: StdMutex<VecDeque<Script>>,
     next_error: StdMutex<Option<ProviderError>>,
     calls: StdMutex<Vec<(String, String)>>,
@@ -206,6 +207,10 @@ impl MoveHolds for Holds {
 impl PinnedHolds for Arc<Holds> {
     fn checks_membership(&self) -> bool {
         self.checks_membership.load(Ordering::SeqCst)
+    }
+
+    fn supports_own_lists(&self) -> bool {
+        self.own_lists_supported.load(Ordering::SeqCst)
     }
 
     async fn call(&self, request: HubRequest<'_>) -> Result<HubReply, ProviderError> {
