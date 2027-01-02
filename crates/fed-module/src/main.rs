@@ -2475,13 +2475,10 @@ impl FedModuleHandler {
         if let Some(carrier) = self.state.fleet_carrier.get() {
             metrics["fleet_containers_dropped"] = serde_json::json!(carrier.dropped_containers());
             // The person's shared permissions are paused on this computer. That is no fault, so
-            // the status stays as it is, and a fault keeps the summary. Any other note, such as a
-            // moved port, gives way to this one; the causes still name both.
-            if summary.is_none() || status == subc_protocol::session::HealthStatus::Ok {
-                if let Some((note, cause)) = carrier.shared_permissions_health().await {
-                    summary = Some(note);
-                    causes = settings_health::prepend(cause, causes);
-                }
+            // the status stays as it is.
+            if let Some(note) = carrier.shared_permissions_health().await {
+                let is_fault = status != subc_protocol::session::HealthStatus::Ok;
+                (summary, causes) = settings_health::with_pause((summary, causes), is_fault, note);
             }
         }
         if let Some((stage, message)) = stage {
