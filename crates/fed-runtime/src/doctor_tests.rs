@@ -463,7 +463,7 @@ fn assert_repair_offered(finding: &Finding) {
     assert_eq!(finding.fix().class(), cortexkit_doctor::FixClass::Risky);
     assert!(finding.fix().needs_stop());
     assert_eq!(finding.fix().plan().unwrap().steps(), [
-        "Build the store anew from what can still be read. The damaged one is kept for 30 days."
+        "Build the database anew from what can still be read. The damaged one is kept for 30 days."
     ]);
     assert!(repair::preflight(finding).is_ok());
 }
@@ -520,7 +520,7 @@ fn doctor_repairs_an_audit_page_but_refuses_a_damaged_roster() {
             assert_eq!(store.roster_entries().unwrap(), original_roster);
         } else {
             assert_eq!(outcome, FixOutcome::failed("promise_missing", Vec::new()).unwrap()
-                .with_sentence("This store can't be repaired: a list of your paired devices or of removed ones is damaged. Nothing was changed. See https://docs.cortexkit.io/callosum/#repair-a-damaged-store").unwrap());
+                .with_sentence("This database can't be repaired: a list of your paired devices or of removed ones is damaged. Nothing was changed. See https://docs.cortexkit.io/callosum/#repair-a-damaged-store").unwrap());
             assert_eq!(files.map(|path| fs::read(path).ok()), before);
         }
     }

@@ -200,7 +200,7 @@ fn main() -> ExitCode {
         .build()
         .expect("tokio runtime build");
     let (registration_teardown, connection_end) = RegistrationTeardown::new();
-    match runtime.block_on(run_module(
+    match runtime.block_on(run_module_or_wait_damaged(
         Arc::clone(&registration_teardown),
         connection_end,
     )) {
@@ -1033,14 +1033,15 @@ static BOOT_STORE_OPEN_HOOK: std::sync::Mutex<Option<BootStoreOpenHook>> =
 const STORE_DAMAGED: (&str, &str) = (
     "store_damaged",
     "The database of Connected Devices is damaged, so this computer and your paired devices \
-     can't reach each other. Follow the steps at \
-     docs.cortexkit.io/callosum/#repair-a-damaged-store.",
+     can't reach each other. To repair it, run ck doctor --fix. If that isn't possible, follow \
+     the steps at docs.cortexkit.io/callosum/#repair-a-damaged-store.",
 );
 
 /// The same while Connected Devices runs: what doesn't need the damaged part still works.
 const STORE_DAMAGED_LIVE: &str =
-    "The database of Connected Devices is damaged, so some things may not work. Follow the steps \
-     at docs.cortexkit.io/callosum/#repair-a-damaged-store.";
+    "The database of Connected Devices is damaged, so some things may not work. To repair \
+     it, run ck doctor --fix. If that isn't possible, follow the steps at \
+     docs.cortexkit.io/callosum/#repair-a-damaged-store.";
 
 use boot_store::{open_boot_store_off_worker, BootStoreError};
 
@@ -1051,9 +1052,33 @@ mod boot_store_tests;
 #[path = "identity_startup_tests.rs"]
 mod identity_startup_tests;
 
-async fn run_module(
+/// Damage that the opening of the store didn't meet can still end the start, for example in the
+/// list of paired devices. Another start would end the same way, so stay and say what is wrong.
+async fn run_module_or_wait_damaged(
     registration_teardown: Arc<RegistrationTeardown>,
     mut connection_end: tokio::sync::oneshot::Receiver<ConnectionEnd>,
+) -> Result<Stop, String> {
+    let registered = std::sync::OnceLock::new();
+    let result = Box::pin(run_module(
+        registration_teardown,
+        &mut connection_end,
+        &registered,
+    ))
+    .await;
+    let (Err(error), Some(state)) = (&result, registered.get()) else {
+        return result;
+    };
+    let Some(store) = state.damaged_store() else {
+        return result;
+    };
+    boot_store::save_damage_notice(store).await;
+    Ok(state.wait_with_damaged_store(error, connection_end).await)
+}
+
+async fn run_module(
+    registration_teardown: Arc<RegistrationTeardown>,
+    mut connection_end: &mut tokio::sync::oneshot::Receiver<ConnectionEnd>,
+    registered: &std::sync::OnceLock<Arc<FedModuleHandlerState>>,
 ) -> Result<Stop, String> {
     // Read the supervisor's launch nonce before anything else in serve mode.
     // When the daemon passes it over a pipe, the descriptor stays inheritable
@@ -1130,6 +1155,7 @@ async fn run_module(
         .await
         .map_err(|e| format!("module registration failed: {e}"))?;
     let _ = handler_state.module_handle.set(handle.clone());
+    let _ = registered.set(Arc::clone(&handler_state));
     let service = Arc::new(local_service::LocalService(handle.clone()));
     let _ = handler_state.restore_service.set(service.clone());
     let _ = handler_state.computer_service.set(service.clone());
@@ -1216,17 +1242,9 @@ async fn run_module(
         // what to do. The file stays untouched. Any other failure ends the start: a store of a
         // newer version or a failed migration must make an update go back.
         Err(BootStoreError::Damaged(error)) => {
-            tracing::error!(target: "callosum", %error,
-                    "the store is damaged; waiting without serving any device");
-            handler_state.set_startup_stage(Some(STORE_DAMAGED));
-            // The CortexKit service tells callers of a module that isn't ready to try again, so a
-            // command would wait for minutes. Ready, this module refuses each call itself.
-            if let Err(error) = handle.set_ready(true).await {
-                tracing::warn!(target: "callosum", %error, "could not publish the refusal of calls");
-            }
-            return Ok(Stop::Closed(
-                connection_end.await.unwrap_or(ConnectionEnd::Closed),
-            ));
+            return Ok(handler_state
+                .wait_with_damaged_store(&error, connection_end)
+                .await);
         }
         Err(BootStoreError::Other(error)) => return Err(error),
     };
@@ -2252,6 +2270,36 @@ impl FedModuleHandlerState {
         self.module_handle
             .get()
             .is_some_and(|handle| handle.supports_approver_keys())
+    }
+
+    /// The open store, if SQLite has reported damage in it.
+    fn damaged_store(&self) -> Option<Arc<FedStore>> {
+        self.store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .filter(|store| store.store_is_damaged())
+    }
+
+    /// Stay registered until the connection ends, and refuse every call with what to do.
+    async fn wait_with_damaged_store(
+        &self,
+        error: &str,
+        connection_end: impl std::future::Future<
+            Output = Result<ConnectionEnd, tokio::sync::oneshot::error::RecvError>,
+        >,
+    ) -> Stop {
+        tracing::error!(target: "callosum", %error,
+            "the store is damaged; waiting without serving any device");
+        self.set_startup_stage(Some(STORE_DAMAGED));
+        // The CortexKit service tells callers of a module that isn't ready to try again, so a
+        // command would wait for minutes. Ready, this module refuses each call itself.
+        if let Some(handle) = self.module_handle.get() {
+            if let Err(error) = handle.set_ready(true).await {
+                tracing::warn!(target: "callosum", %error, "could not publish the refusal of calls");
+            }
+        }
+        Stop::Closed(connection_end.await.unwrap_or(ConnectionEnd::Closed))
     }
 
     fn store_damaged(&self) -> bool {

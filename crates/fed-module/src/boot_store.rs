@@ -136,6 +136,13 @@ fn log_damage_notice_result(result: std::io::Result<()>) {
     }
 }
 
+pub(super) async fn save_damage_notice(store: Arc<FedStore>) {
+    let _ = run_blocking("save store damage notice", move || {
+        log_damage_notice_result(store.write_damage_notice());
+    })
+    .await;
+}
+
 pub(super) fn spawn_daily_check(
     store: Arc<FedStore>,
     shutdown: CancellationToken,
@@ -147,10 +154,7 @@ pub(super) fn spawn_daily_check(
             tokio::select! {
                 biased;
                 () = store.damage_notice_due() => {
-                    let store = Arc::clone(&store);
-                    let _ = run_blocking("save store damage notice", move || {
-                        log_damage_notice_result(store.write_damage_notice());
-                    }).await;
+                    save_damage_notice(Arc::clone(&store)).await;
                 }
                 () = shutdown.cancelled() => return,
                 () = tokio::time::sleep_until(next) => {

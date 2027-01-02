@@ -24,16 +24,17 @@ use crate::store::{self, AuditChainState, STORE_SCHEMA_VERSION};
 
 mod repair;
 
-const STORE_UNREADABLE_SUMMARY: &str = "Connected Devices' store can't be read, so your devices can't connect. The page about Connected Devices says what to do, under 'Repair a damaged store'.";
-const STORE_NEWER_SUMMARY: &str = "Connected Devices' store was upgraded by a newer version, so this version won't start on it. Run `ck upgrade` to install the newest release.";
-const STORE_WAL_LARGE_SUMMARY: &str = "Connected Devices' store has a write-ahead log over 256 MiB. Restart it with `ck module restart callosum` to shrink it.";
+const STORE_UNREADABLE_SUMMARY: &str =
+    "The database of Connected Devices can't be read, so your devices can't connect.";
+const STORE_NEWER_SUMMARY: &str = "The database of Connected Devices was upgraded by a newer version, so this version won't start on it. Run `ck upgrade` to install the newest release.";
+const STORE_WAL_LARGE_SUMMARY: &str = "The database of Connected Devices has a write-ahead log over 256 MiB. Restart it with `ck module restart callosum` to shrink it.";
 const RETIREMENTS_UNREADABLE_SUMMARY: &str = "Connected Devices' record of removed devices is damaged, so restoring paired devices from a backup will fail. Send a doctor report so it can be repaired.";
 const ENGRAM_CATALOG_STALE_SUMMARY: &str = "Connected Devices' backup description file is missing or out of date, so backups may leave out its paired devices. Run `ck module restart callosum` to write it again.";
-const STORE_CORRUPT_SUMMARY: &str = "Connected Devices' store is damaged. The page about Connected Devices says what to do, under 'Repair a damaged store'.";
+const STORE_CORRUPT_SUMMARY: &str = "The database of Connected Devices is damaged.";
 const AUDIT_CHAIN_BROKEN_SUMMARY: &str =
     "Connected Devices' audit log has a break in its tamper-evident chain. Send a doctor report.";
 const STORE_CHECK_UNAVAILABLE: &str =
-    "Connected Devices' store integrity couldn't be checked. Run ck doctor again.";
+    "The database of Connected Devices couldn't be checked. Run ck doctor again.";
 const AUDIT_CHECK_UNAVAILABLE: &str =
     "Connected Devices' activity log couldn't be checked. Run ck doctor again.";
 const ENGRAM_CATALOG_ID: &str = "engram_catalog.stale";

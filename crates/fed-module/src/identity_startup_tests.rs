@@ -140,7 +140,7 @@ fn provider_readiness_is_published_after_catalog_and_listener_setup() {
     let (damaged, after_store) = damaged
         .split_once("Err(BootStoreError::Other(error))")
         .unwrap();
-    assert!(damaged.contains("return Ok(Stop::Closed("));
+    assert!(damaged.contains(".wait_with_damaged_store(&error, connection_end)"));
     assert!(!before_store.contains(".set_ready(true)"));
     assert!(!after_store.contains(".set_ready(true)"));
     assert!(after_both_listener_paths.contains(".set_ready(true)"));

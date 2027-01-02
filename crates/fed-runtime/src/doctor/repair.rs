@@ -13,7 +13,7 @@ use super::{data_home, finding_id, DoctorPaths};
 pub(super) const UNREADABLE: &str = "store.unreadable";
 pub(super) const CORRUPT: &str = "store.corrupt";
 const OFFER: &str =
-    "Build the store anew from what can still be read. The damaged one is kept for 30 days.";
+    "Build the database anew from what can still be read. The damaged one is kept for 30 days.";
 const REPAIR_HELP: &str = "https://docs.cortexkit.io/callosum/#repair-a-damaged-store";
 
 pub(super) fn finding(id: &str, summary: &str) -> Finding {
@@ -72,12 +72,12 @@ pub(super) fn apply_at(path: &Path, progress: &mut dyn FnMut(RepairStep)) -> Fix
             let code = reason.code.as_ref();
             let sentence = match code {
                 refusal::PROMISE_MISSING | refusal::PROMISE_IN_DOUBT | refusal::PROMISE_CHANGED | refusal::MISSING_TABLE => format!(
-                    "This store can't be repaired: a list of your paired devices or of removed ones is damaged. Nothing was changed. See {REPAIR_HELP}"
+                    "This database can't be repaired: a list of your paired devices or of removed ones is damaged. Nothing was changed. See {REPAIR_HELP}"
                 ),
-                "database_newer" => "A newer version of Connected Devices wrote this store, so upgrade CortexKit before trying again.".into(),
-                refusal::COMMITS_LOST => "The store's log may have lost recent changes, so the repair stopped without changing the store.".into(),
-                "ledger_meta_missing" => "The record of which calls have already run is damaged, so the repair stopped without changing the store.".into(),
-                _ => format!("This store can't be repaired and nothing was changed; see {REPAIR_HELP}"),
+                "database_newer" => "A newer version of Connected Devices wrote this database, so upgrade CortexKit before trying again.".into(),
+                refusal::COMMITS_LOST => "The database's log may have lost recent changes, so the repair stopped without changing anything.".into(),
+                "ledger_meta_missing" => "The record of which calls have already run is damaged, so the repair stopped without changing anything.".into(),
+                _ => format!("This database can't be repaired and nothing was changed; see {REPAIR_HELP}"),
             };
             with_sentence(failed(code), sentence)
         }
@@ -117,13 +117,13 @@ fn with_sentence(outcome: FixOutcome, sentence: impl Into<String>) -> FixOutcome
 
 fn show_step(step: RepairStep) {
     let sentence = match step.phase {
-        RepairPhase::Copying => "Making a copy of the damaged store.",
+        RepairPhase::Copying => "Making a copy of the damaged database.",
         RepairPhase::Checking => "Looking for damage.",
         RepairPhase::Reading => "Reading what can still be read.",
         RepairPhase::Indexing => "Organizing the recovered data.",
         RepairPhase::Settling => "Checking what can safely be kept.",
-        RepairPhase::Verifying => "Checking the new store.",
-        RepairPhase::Exchanging => "Putting the new store in place.",
+        RepairPhase::Verifying => "Checking the new database.",
+        RepairPhase::Exchanging => "Putting the new database in place.",
         _ => return,
     };
     let counts = (step.total_bytes != 0 && step.done_bytes <= step.total_bytes)

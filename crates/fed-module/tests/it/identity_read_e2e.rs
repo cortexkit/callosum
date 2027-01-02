@@ -10,14 +10,23 @@
 //!
 //! `--nocapture` is required to see the `IDENTITY_READ_VECTOR` line.
 
-use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use crate::common::{
     catalog_modules, ckdev_callosum, ckdev_subc_with_config_store, connect_consumer, control_rpc,
     fed_init, rig_profile, start_daemon_with_config_store, start_installed_daemon, unique_temp_dir,
     wait_for_callosum_address, DaemonRig,
 };
+use cortexkit_store::{
+    repair::kit::{Damager, PageUse},
+    Isolation, StorageBackend, StorageDescriptor,
+};
 use fed_core::identity::DeviceKeypair;
+use fed_module::store::FedStore;
 use serde_json::{json, Value};
 use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer, SubscribeOptions};
 use subc_protocol::{BindIdentity, RouteTarget};
@@ -339,11 +348,43 @@ async fn the_computers_state_comes_from_the_service() {
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds loopback ports"]
 async fn a_damaged_store_refuses_calls_instead_of_keeping_them_waiting() {
-    let rig = unique_temp_dir("damaged-store-e2e");
+    let garbage = [0x5a_u8; 8192];
+    let after = damage_is_named("damaged-store-e2e", |store| {
+        std::fs::write(store, garbage).unwrap();
+    })
+    .await;
+    assert_eq!(after, garbage);
+}
+
+/// The file opens, and only reading the paired devices meets the damage.
+#[tokio::test]
+#[ignore = "builds sibling binaries and binds loopback ports"]
+async fn a_damaged_list_of_paired_devices_is_named_instead_of_ending_every_start() {
+    damage_is_named("damaged-roster-e2e", |store| {
+        drop(
+            FedStore::open(&StorageDescriptor {
+                module_id: "callosum".into(),
+                storage_namespace: "default".into(),
+                isolation: Isolation::Module,
+                backend: StorageBackend::Sqlite {
+                    path: store.to_string_lossy().into_owned(),
+                },
+            })
+            .unwrap(),
+        );
+        let mut damager = Damager::new(store, 1).unwrap();
+        let page = damager.any_page_of("roster", PageUse::Leaf).unwrap();
+        damager.noise(page).unwrap();
+    })
+    .await;
+}
+
+/// Starts the service on a store that `damage` wrote, and returns the file as it is afterwards.
+async fn damage_is_named(name: &str, damage: impl FnOnce(&Path)) -> Vec<u8> {
+    let rig = unique_temp_dir(name);
     let store = rig.join("data/cortexkit/callosum/store.db");
     std::fs::create_dir_all(store.parent().unwrap()).unwrap();
-    let garbage = vec![0x5a_u8; 8192];
-    std::fs::write(&store, &garbage).unwrap();
+    damage(&store);
     let daemon = start_installed_daemon(
         &ckdev_subc_with_config_store(),
         rig,
@@ -370,7 +411,7 @@ async fn a_damaged_store_refuses_calls_instead_of_keeping_them_waiting() {
                 RouteTarget::ManagementSurface {
                     module_id: "callosum".to_string(),
                 },
-                BindIdentity::new("damaged-store-e2e".to_string(), "session-1".to_string()),
+                BindIdentity::new(name.to_string(), "session-1".to_string()),
                 br#"{"method":"callosum.identity_read","params":{}}"#.to_vec(),
                 CallOptions {
                     timeout: Duration::from_secs(2),
@@ -392,5 +433,5 @@ async fn a_damaged_store_refuses_calls_instead_of_keeping_them_waiting() {
         refusal.detail.unwrap()["causes"][0]["code"],
         "store_damaged"
     );
-    assert_eq!(std::fs::read(&store).unwrap(), garbage);
+    std::fs::read(store).unwrap()
 }
