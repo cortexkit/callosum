@@ -798,14 +798,25 @@
         let before = crate::reexport::manifest_builds_for_test();
         let generation = link.admission.session_generation().unwrap();
         assert_eq!(
-            link.reconcile_providers_serialized(generation, 1, &[provider_reconcile_test_module()])
-                .await,
+            link.reconcile_providers_serialized(
+                generation, 1, &[Arc::new(provider_reconcile_test_module())],
+            ).await,
             ProviderReconcileResult::Applied
         );
         assert_eq!(
             crate::reexport::manifest_builds_for_test() - before,
             1,
             "preflight and registration must build one manifest per module"
+        );
+        assert_eq!(
+            link.reconcile_providers_serialized(
+                generation, 2, &[Arc::new(provider_reconcile_test_module())],
+            ).await,
+            ProviderReconcileResult::Applied
+        );
+        assert_eq!(
+            crate::reexport::manifest_builds_for_test() - before, 1,
+            "an unchanged module needs no new manifest"
         );
         harness.cleanup();
     }
@@ -825,7 +836,7 @@
             .map(|id| {
                 let mut module = provider_reconcile_test_module();
                 module.module_id = format!("module-{id}");
-                module
+                Arc::new(module)
             })
             .collect::<Vec<_>>();
         {

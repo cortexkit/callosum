@@ -1,6 +1,13 @@
 use super::*;
+#[cfg(feature = "fault-hooks")]
+use crate::reexport::ManifestCache;
+use crate::{
+    reexport::{reexport_manifest, sdk_operation, sdk_tool},
+    subc::{to_subc_execution_mode, to_subc_operation_kind},
+};
+use fed_core::catalog::JsonDocument;
 use subc_protocol::manifest::{
-    ExecutionMode, ManagementOperationKind, ModuleManifest, OperationDelivery, ProviderRole,
+    Concurrency, ExecutionMode, ManagementOperationKind, ModuleManifest, ProviderRole,
 };
 
 /// What a module of another computer offers, as that computer said last: which
@@ -62,21 +69,8 @@ impl CurrentOffer {
     }
 }
 
-/// The parts of a manifest that follow a module's offer: its roles with their
-/// names, and which operations are watches.
-struct ManifestList {
-    roles: Vec<ProviderRole>,
-    delivery: BTreeMap<String, OperationDelivery>,
-}
-
-impl ManifestList {
-    fn of(manifest: &ModuleManifest) -> Self {
-        Self {
-            roles: manifest.provides.clone(),
-            delivery: manifest.operation_delivery.clone(),
-        }
-    }
-}
+/// The peer's offered roles and deliveries, before filtering for this registration.
+struct ManifestList(Arc<RemoteModule>);
 
 /// What the daemon holds fixed for as long as a registration lives. A
 /// `catalog.update` can add and remove names and change their descriptions and
@@ -84,123 +78,164 @@ impl ManifestList {
 /// concurrency, or another kind for a name that it has ever seen on this
 /// registration. An update has no place at all for which operations are watches.
 struct RegisteredList {
-    /// The roles from the HELLO, without their names.
-    roles: Vec<ProviderRole>,
-    delivery: BTreeMap<String, OperationDelivery>,
+    tools: Option<Concurrency>,
+    management: Option<(Concurrency, JsonDocument)>,
+    watches: HashSet<String>,
     tool_kinds: HashMap<String, ExecutionMode>,
     operation_kinds: HashMap<String, ManagementOperationKind>,
 }
 
+#[derive(Default)]
+struct SentNames {
+    tools: Vec<(String, ExecutionMode)>,
+    operations: Vec<(String, ManagementOperationKind)>,
+}
+
 impl RegisteredList {
     /// `manifest` is the one that is sent in the HELLO.
-    fn new(manifest: &ModuleManifest) -> Self {
-        let mut roles = manifest.provides.clone();
-        for role in &mut roles {
-            match role {
-                ProviderRole::ToolProvider { tools, .. } => tools.clear(),
-                ProviderRole::ManagementSurface { operations, .. } => operations.clear(),
-                _ => {}
-            }
-        }
+    fn new(manifest: &ModuleManifest, module: &RemoteModule) -> Self {
         let mut registered = Self {
-            roles,
-            delivery: manifest.operation_delivery.clone(),
+            tools: None,
+            management: None,
+            watches: manifest
+                .operation_delivery
+                .iter()
+                .filter(|(_, delivery)| delivery.is_watch())
+                .map(|(name, _)| name.clone())
+                .collect(),
             tool_kinds: HashMap::new(),
             operation_kinds: HashMap::new(),
         };
-        registered.remember(&manifest.provides);
+        for role in &manifest.provides {
+            match role {
+                ProviderRole::ToolProvider { concurrency, .. } => {
+                    registered.tools = Some(concurrency.clone())
+                }
+                ProviderRole::ManagementSurface { concurrency, .. } => {
+                    let schema = &module
+                        .management
+                        .as_ref()
+                        .expect("translated management surface")
+                        .config_schema;
+                    registered.management = Some((concurrency.clone(), schema.clone()));
+                }
+                _ => {}
+            }
+        }
+        registered.remember(registered.new_names(&manifest.provides));
         registered
     }
 
     /// The daemon has taken these roles. It keeps the kinds of removed names,
     /// too, because a caller may still have the older list.
-    fn remember(&mut self, sent: &[ProviderRole]) {
+    fn remember(&mut self, names: SentNames) {
+        self.tool_kinds.extend(names.tools);
+        self.operation_kinds.extend(names.operations);
+    }
+
+    fn new_names(&self, sent: &[ProviderRole]) -> SentNames {
+        let mut names = SentNames::default();
         for role in sent {
             match role {
-                ProviderRole::ToolProvider { tools, .. } => self.tool_kinds.extend(
+                ProviderRole::ToolProvider { tools, .. } => names.tools.extend(
                     tools
                         .iter()
+                        .filter(|tool| !self.tool_kinds.contains_key(&tool.name))
                         .map(|tool| (tool.name.clone(), tool.execution_mode)),
                 ),
-                ProviderRole::ManagementSurface { operations, .. } => self.operation_kinds.extend(
+                ProviderRole::ManagementSurface { operations, .. } => names.operations.extend(
                     operations
                         .iter()
+                        .filter(|op| !self.operation_kinds.contains_key(&op.name))
                         .map(|operation| (operation.name.clone(), operation.kind.clone())),
                 ),
                 _ => {}
             }
         }
+        names
     }
 
-    /// The part of `list` that this registration can carry, and whether that is
-    /// all of it.
+    fn tool_matches(&self, tool: &fed_core::catalog::RemoteTool) -> bool {
+        self.tool_kinds
+            .get(&tool.name)
+            .is_none_or(|kind| *kind == to_subc_execution_mode(tool.execution_mode))
+    }
+
+    fn operation_matches(
+        &self,
+        module: &RemoteModule,
+        op: &fed_core::catalog::ManagementOp,
+    ) -> bool {
+        let watch = module
+            .operation_delivery
+            .get(&op.name)
+            .is_some_and(|delivery| delivery == "watch");
+        self.watches.contains(&op.name) == watch
+            && self
+                .operation_kinds
+                .get(&op.name)
+                .is_none_or(|kind| *kind == to_subc_operation_kind(op.kind))
+    }
+
+    fn carries(&self, module: &RemoteModule) -> bool {
+        let has_tools = !module.tools.is_empty() && module.concurrency.is_some();
+        self.tools.is_some() == has_tools
+            && self.management.is_some() == module.management.is_some()
+            && (!has_tools || module.tools.iter().all(|tool| self.tool_matches(tool)))
+            && module
+                .management
+                .iter()
+                .flat_map(|surface| &surface.operations)
+                .all(|op| self.operation_matches(module, op))
+    }
+
+    /// Build the part of `module` that this registration can carry for the SDK.
     ///
     /// A name whose kind or delivery isn't the registered one is left out, so
     /// that the daemon never lists a change as a read or a watch as a plain
     /// call. A registered role stays, without names if need be.
-    fn fit(&self, list: &ManifestList) -> (Vec<ProviderRole>, bool) {
-        let is_watch = |delivery: &BTreeMap<String, OperationDelivery>, name: &str| {
-            delivery.get(name).is_some_and(OperationDelivery::is_watch)
-        };
-        let mut roles = self.roles.clone();
-        let mut whole = roles.len() == list.roles.len();
-        for role in &mut roles {
-            match role {
-                ProviderRole::ToolProvider { tools, .. } => {
-                    let Some(offered) = list.roles.iter().find_map(|role| match role {
-                        ProviderRole::ToolProvider { tools, .. } => Some(tools),
-                        _ => None,
-                    }) else {
-                        whole = false;
-                        continue;
-                    };
-                    tools.extend(
-                        offered
-                            .iter()
-                            .filter(|tool| {
-                                self.tool_kinds
-                                    .get(&tool.name)
-                                    .is_none_or(|kind| *kind == tool.execution_mode)
-                            })
-                            .cloned(),
-                    );
-                    whole &= tools.len() == offered.len();
-                }
-                ProviderRole::ManagementSurface {
-                    operations,
-                    config_schema,
-                    ..
-                } => {
-                    let Some((offered, schema)) = list.roles.iter().find_map(|role| match role {
-                        ProviderRole::ManagementSurface {
-                            operations,
-                            config_schema,
-                            ..
-                        } => Some((operations, config_schema)),
-                        _ => None,
-                    }) else {
-                        whole = false;
-                        continue;
-                    };
-                    operations.extend(
-                        offered
-                            .iter()
-                            .filter(|operation| {
-                                self.operation_kinds
-                                    .get(&operation.name)
-                                    .is_none_or(|kind| *kind == operation.kind)
-                                    && is_watch(&self.delivery, &operation.name)
-                                        == is_watch(&list.delivery, &operation.name)
-                            })
-                            .cloned(),
-                    );
-                    whole &= operations.len() == offered.len();
-                    config_schema.clone_from(schema);
-                }
-                _ => {}
-            }
+    fn fit(&self, module: &RemoteModule, tools_enabled: bool) -> Vec<ProviderRole> {
+        let mut roles = Vec::new();
+        if let Some(concurrency) = &self.tools {
+            let tools = if tools_enabled && module.concurrency.is_some() {
+                module
+                    .tools
+                    .iter()
+                    .filter(|tool| self.tool_matches(tool))
+                    .map(sdk_tool)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            roles.push(ProviderRole::ToolProvider {
+                tools,
+                identity_scope: vec![],
+                concurrency: concurrency.clone(),
+                emits_push: false,
+                sub_supervises: false,
+            });
         }
-        (roles, whole)
+        if let Some((concurrency, initial_schema)) = &self.management {
+            let operations = module
+                .management
+                .iter()
+                .flat_map(|surface| &surface.operations)
+                .filter(|op| self.operation_matches(module, op))
+                .map(sdk_operation)
+                .collect();
+            let schema = module
+                .management
+                .as_ref()
+                .map_or(initial_schema, |surface| &surface.config_schema);
+            roles.push(ProviderRole::ManagementSurface {
+                operations,
+                config_schema: schema.to_value(),
+                observability: vec![],
+                identity_scope: vec![],
+                concurrency: concurrency.clone(),
+            });
+        }
+        roles
     }
 }
 
@@ -474,6 +509,57 @@ struct ProviderCatalogState {
     published_tools_enabled: bool,
 }
 
+impl ProviderCatalogState {
+    fn new(module: &Arc<RemoteModule>, manifest: &ModuleManifest, tools_enabled: bool) -> Self {
+        Self {
+            peer: ManifestList(Arc::clone(module)),
+            registered: RegisteredList::new(manifest, module),
+            published_tools_enabled: tools_enabled,
+        }
+    }
+}
+
+/// Keeps the catalog-owned portions of one peer's pending and applied state
+/// alive for the allocation test, without starting daemon connections.
+#[cfg(feature = "fault-hooks")]
+#[doc(hidden)]
+pub struct RetainedPeerCatalog {
+    pending: Arc<[Arc<RemoteModule>]>,
+    cache: ManifestCache,
+    _applied: Vec<(ProviderCatalogState, ModuleOffer)>,
+}
+
+#[cfg(feature = "fault-hooks")]
+impl RetainedPeerCatalog {
+    pub fn new(fingerprint: &str, modules: Vec<RemoteModule>) -> Self {
+        let pending: Arc<[_]> = modules.into_iter().map(Arc::new).collect();
+        let mut cache = ManifestCache::default();
+        let (_, mut manifests) =
+            preflight_manifests(&mut cache, fingerprint, pending.iter()).unwrap();
+        let _applied = pending
+            .iter()
+            .map(|module| {
+                let manifest = manifests.remove(&module.module_id).unwrap();
+                (
+                    ProviderCatalogState::new(module, &manifest, true),
+                    ModuleOffer::of(module),
+                )
+            })
+            .collect();
+        Self {
+            pending,
+            cache,
+            _applied,
+        }
+    }
+
+    pub fn preflight_again(&mut self, fingerprint: &str) -> usize {
+        preflight_manifests(&mut self.cache, fingerprint, self.pending.iter())
+            .unwrap()
+            .0
+    }
+}
+
 fn hide_remote_tools(roles: &mut [ProviderRole]) {
     for role in roles {
         if let ProviderRole::ToolProvider { tools, .. } = role {
@@ -502,24 +588,29 @@ impl ProviderCatalog {
     }
 
     /// Send the daemon what the registration can carry of `peer`, and return
-    /// what was sent.
+    /// the new kinds it has now seen.
     async fn publish(
         &self,
         registered: &RegisteredList,
         peer: &ManifestList,
         tools_enabled: bool,
-    ) -> Result<Vec<ProviderRole>, String> {
-        let (mut roles, _) = registered.fit(peer);
-        if !tools_enabled {
-            hide_remote_tools(&mut roles);
-        }
-        self.handle.catalog_update(roles.clone()).await?;
-        Ok(roles)
+    ) -> Result<SentNames, String> {
+        let roles = registered.fit(&peer.0, tools_enabled);
+        let names = registered.new_names(&roles);
+        self.handle.catalog_update(roles).await?;
+        Ok(names)
     }
 
     /// Whether this registration can carry all of `peer`.
     async fn carries(&self, peer: &ManifestList) -> bool {
-        self.state.lock().await.registered.fit(peer).1
+        self.state.lock().await.registered.carries(&peer.0)
+    }
+
+    async fn share_unchanged(&self, peer: ManifestList) {
+        let mut state = self.state.lock().await;
+        if !Arc::ptr_eq(&state.peer.0, &peer.0) && state.peer.0 == peer.0 {
+            state.peer = peer;
+        }
     }
 
     async fn update(&self, peer: ManifestList) -> Result<(), String> {
@@ -528,7 +619,7 @@ impl ProviderCatalog {
         let sent = self
             .publish(&state.registered, &peer, tools_enabled)
             .await?;
-        state.registered.remember(&sent);
+        state.registered.remember(sent);
         state.peer = peer;
         state.published_tools_enabled = tools_enabled;
         Ok(())
@@ -541,7 +632,7 @@ impl ProviderCatalog {
             let sent = self
                 .publish(&state.registered, &state.peer, tools_enabled)
                 .await?;
-            state.registered.remember(&sent);
+            state.registered.remember(sent);
             state.published_tools_enabled = tools_enabled;
         }
         Ok(())
@@ -763,12 +854,7 @@ impl ProviderSet {
     /// registration needs a new one, and taking the old one away cuts off the
     /// calls that run on it. So that waits until no call runs, for at most as
     /// long as a call may take.
-    async fn follow_list(
-        &mut self,
-        remote_id: &str,
-        module: &RemoteModule,
-        manifest: &ModuleManifest,
-    ) -> bool {
+    async fn follow_list(&mut self, remote_id: &str, module: &Arc<RemoteModule>) -> bool {
         let call_limit = Duration::from_millis(
             self.session
                 .limits()
@@ -795,7 +881,7 @@ impl ProviderSet {
         // when the two don't belong together: it is bounded, callers go by names
         // and kinds, and the only other way is to refuse new calls or to cut off
         // the running ones.
-        let list = ManifestList::of(manifest);
+        let list = ManifestList(Arc::clone(module));
         let mut fits = module.module_version == entry.module_version
             && module.concurrency == entry.concurrency
             && entry.catalog.carries(&list).await;
@@ -817,6 +903,8 @@ impl ProviderSet {
                         "catalog update for a re-exported module failed; registering it again when no call runs");
                 }
             }
+        } else {
+            entry.catalog.share_unchanged(list).await;
         }
         if fits {
             entry.replacement = None;
@@ -904,7 +992,7 @@ impl ProviderSet {
     pub(super) async fn stage_reconcile(
         &mut self,
         generation: u64,
-        modules: &[RemoteModule],
+        modules: &[Arc<RemoteModule>],
     ) -> ProviderReconcileStage {
         #[cfg(test)]
         crate::lock_poison::lock(&self.reconcile_generations).push(generation);
@@ -923,7 +1011,7 @@ impl ProviderSet {
             }
         }
         let mut registration_failed = false;
-        let incoming: HashMap<String, &RemoteModule> = modules
+        let incoming: HashMap<String, &Arc<RemoteModule>> = modules
             .iter()
             .filter(|module| reexportable_for_peer(&self.fingerprint, self.roster.1, module))
             .map(|module| (module.module_id.clone(), module))
@@ -961,7 +1049,7 @@ impl ProviderSet {
         for (id, module) in &incoming {
             if !self.providers.contains_key(id) {
                 spawn_ids.insert(id.clone());
-            } else if !self.follow_list(id, module, &manifests[id]).await {
+            } else if !self.follow_list(id, module).await {
                 drains.push(self.retire_registration(id.clone(), "catalog re-registration", true));
                 spawn_ids.insert(id.clone());
             }
@@ -1065,7 +1153,7 @@ impl ProviderSet {
                 spawn_ids.contains(&id).then(|| {
                     let manifest = manifests
                         .remove(&id)
-                        .expect("preflight manifest must exist");
+                        .unwrap_or_else(|| reexport_manifest(&self.fingerprint, module));
                     (id, module, manifest)
                 })
             })
@@ -1158,7 +1246,7 @@ impl ProviderSet {
     async fn spawn_provider(
         &self,
         remote_id: &str,
-        module: &RemoteModule,
+        module: &Arc<RemoteModule>,
         mut manifest: subc_protocol::manifest::ModuleManifest,
     ) -> Result<SpawnedProvider, String> {
         let registered_module_version = manifest.module_version.clone();
@@ -1215,15 +1303,10 @@ impl ProviderSet {
         let settings = self.shared.settings.clone();
         let published_tools_enabled =
             crate::settings::AccessSettings::from_live(settings.as_ref()).remote_tools_enabled;
-        let peer = ManifestList::of(&manifest);
         if !published_tools_enabled {
             hide_remote_tools(&mut manifest.provides);
         }
-        let catalog_state = ProviderCatalogState {
-            peer,
-            registered: RegisteredList::new(&manifest),
-            published_tools_enabled,
-        };
+        let catalog_state = ProviderCatalogState::new(module, &manifest, published_tools_enabled);
         #[cfg(test)]
         if self
             .fake_provider_spawn

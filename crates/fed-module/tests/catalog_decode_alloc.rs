@@ -13,14 +13,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use fed_core::frame::EffectRef;
+use fed_core::{
+    catalog::{translate_snapshot, CatalogNegotiation, RemoteModule},
+    frame::EffectRef,
+};
 use fed_runtime::forwarder::{
     AdmissionDecision, CallMeta, EffectAdmission, EffectRegistry, RingAdmission,
 };
 use serde_json::json;
 use subc_control::{CatalogEntry, ClientControlRequest, ClientControlResponse};
 use subc_protocol::manifest::{
-    Concurrency, ExecutionMode, ManagementOperation, ManagementOperationKind, ProviderRole, Tool,
+    Concurrency, ExecutionMode, ManagementOperation, ManagementOperationKind, ModuleManifest,
+    ProviderRole, Tool,
 };
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 
@@ -372,6 +376,169 @@ fn busy_catalog() -> Vec<serde_json::Value> {
             serde_json::to_value(entry).unwrap()
         })
         .collect()
+}
+
+const PEER: &str = "00000000000000000000000000000000";
+type OldSizes = std::collections::HashMap<String, (RemoteModule, usize)>;
+
+// Previously every preflight built SDK manifests, even on a hit in the size cache.
+fn reference_peer_preflight(
+    cache: &mut OldSizes,
+    modules: &[RemoteModule],
+) -> (usize, std::collections::HashMap<String, ModuleManifest>) {
+    let mut previous = std::mem::take(cache);
+    let mut manifests = std::collections::HashMap::new();
+    let mut size = 2 + modules.len().saturating_sub(1);
+    for module in modules {
+        let manifest = fed_runtime::reexport::reexport_manifest(PEER, module);
+        let entry = previous
+            .remove(&module.module_id)
+            .filter(|(old, _)| old == module)
+            .unwrap_or_else(|| (module.clone(), serde_json::to_vec(&manifest).unwrap().len()));
+        size += entry.1;
+        manifests.insert(module.module_id.clone(), manifest);
+        cache.insert(module.module_id.clone(), entry);
+    }
+    (size, manifests)
+}
+
+struct ReferenceRoles {
+    _peer: Vec<ProviderRole>,
+    _registered: Vec<ProviderRole>,
+    _tool_history: std::collections::HashMap<String, ExecutionMode>,
+    _operation_history: std::collections::HashMap<String, ManagementOperationKind>,
+    _tool_offer: std::collections::HashMap<String, ExecutionMode>,
+    _operation_offer: std::collections::HashMap<String, ManagementOperationKind>,
+}
+
+fn reference_roles(manifest: ModuleManifest) -> ReferenceRoles {
+    let mut registered = manifest.provides.clone();
+    let mut tools = std::collections::HashMap::new();
+    let mut operations = std::collections::HashMap::new();
+    for role in &mut registered {
+        match role {
+            ProviderRole::ToolProvider { tools: list, .. } => {
+                tools.extend(
+                    list.iter()
+                        .map(|tool| (tool.name.clone(), tool.execution_mode)),
+                );
+                list.clear();
+            }
+            ProviderRole::ManagementSurface {
+                operations: list, ..
+            } => {
+                operations.extend(list.iter().map(|op| (op.name.clone(), op.kind.clone())));
+                list.clear();
+            }
+            _ => unreachable!("re-export role"),
+        }
+    }
+    ReferenceRoles {
+        _peer: manifest.provides,
+        _registered: registered,
+        _tool_offer: tools.clone(),
+        _operation_offer: operations.clone(),
+        _tool_history: tools,
+        _operation_history: operations,
+    }
+}
+
+#[test]
+fn paired_catalog_retained_bytes_and_warm_preflight_time() {
+    use fed_runtime::runtime::RetainedPeerCatalog;
+    let entries: Vec<_> = busy_catalog().into_iter().map(|entry| {
+        let tools = &entry["roles"][0];
+        let management = &entry["roles"][1];
+        json!({
+            "module_id": entry["module_id"], "module_version":"1.0.0",
+            "concurrency":"module_managed", "tools":tools["tools"],
+            "management":{"operations":management["operations"],"config_schema":management["config_schema"]}
+        })
+    }).collect();
+    let bytes = serde_json::to_vec(&json!({"modules":entries})).unwrap();
+    let decode = || {
+        translate_snapshot(
+            &bytes,
+            CatalogNegotiation {
+                subscriptions: true,
+            },
+        )
+        .unwrap()
+    };
+    let modules = decode();
+    assert_eq!(modules.len(), 25);
+    assert_eq!(
+        modules
+            .iter()
+            .map(|module| module.tools.len())
+            .sum::<usize>(),
+        120
+    );
+    assert_eq!(
+        modules
+            .iter()
+            .map(|module| module.management.as_ref().unwrap().operations.len())
+            .sum::<usize>(),
+        1400
+    );
+
+    let ((pending, mut cache, _applied), before) = live_bytes_during(|| {
+        let pending = decode();
+        let mut cache = OldSizes::new();
+        let (_, manifests) = reference_peer_preflight(&mut cache, &pending);
+        let applied = manifests
+            .into_values()
+            .map(reference_roles)
+            .collect::<Vec<_>>();
+        (pending, cache, applied)
+    });
+    let (mut catalog, after) = live_bytes_during(|| RetainedPeerCatalog::new(PEER, decode()));
+    let (_sdk, sdk_roles) = live_bytes_during(|| {
+        modules
+            .iter()
+            .map(|module| fed_runtime::reexport::reexport_manifest(PEER, module).provides)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        reference_peer_preflight(&mut cache, &pending).0,
+        catalog.preflight_again(PEER)
+    );
+    eprintln!("paired catalog retained: before {before} B, after {after} B, one SDK role-list copy {sdk_roles} B");
+    assert!(
+        after < 512 * 1024 && after * 2 < before,
+        "paired catalog retained {after} B, before {before} B"
+    );
+
+    if !cfg!(debug_assertions) {
+        let mut time = |compact: bool| {
+            let start = Instant::now();
+            for _ in 0..50 {
+                if compact {
+                    black_box(catalog.preflight_again(PEER));
+                } else {
+                    black_box(reference_peer_preflight(&mut cache, &pending));
+                }
+            }
+            start.elapsed() / 50
+        };
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        for round in 0..7 {
+            if round % 2 == 0 {
+                old.push(time(false));
+                new.push(time(true));
+            } else {
+                new.push(time(true));
+                old.push(time(false));
+            }
+        }
+        old.sort_unstable();
+        new.sort_unstable();
+        eprintln!(
+            "paired catalog unchanged preflight medians: {:?} before, {:?} after",
+            old[3], new[3]
+        );
+        assert!(new[3] <= old[3], "unchanged preflight got slower");
+    }
 }
 
 #[test]

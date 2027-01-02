@@ -4,19 +4,19 @@
 use super::*;
 use serde_json::json;
 
-fn manifest(module: serde_json::Value) -> ModuleManifest {
+fn remote_module(module: serde_json::Value) -> Arc<RemoteModule> {
     let mut module = module;
     module["module_id"] = json!("files");
     module["module_version"] = json!("1");
     let body = serde_json::to_vec(&json!({ "modules": [module] })).unwrap();
-    let modules = fed_core::catalog::translate_snapshot(
+    let mut modules = fed_core::catalog::translate_snapshot(
         &body,
         CatalogNegotiation {
             subscriptions: true,
         },
     )
     .unwrap();
-    crate::reexport::reexport_manifest("peer", &modules[0])
+    Arc::new(modules.pop().unwrap())
 }
 
 fn module(tools: &[(&str, &str)], operations: &[(&str, &str, bool)]) -> serde_json::Value {
@@ -69,8 +69,8 @@ struct Registration {
 
 impl Registration {
     fn new(tools_enabled: bool, module: serde_json::Value) -> Self {
-        let mut manifest = manifest(module);
-        let peer = ManifestList::of(&manifest);
+        let module = remote_module(module);
+        let mut manifest = reexport_manifest("peer", &module);
         if !tools_enabled {
             hide_remote_tools(&mut manifest.provides);
         }
@@ -83,8 +83,8 @@ impl Registration {
             )),
             Some(receiver),
             ProviderCatalogState {
-                peer,
-                registered: RegisteredList::new(&manifest),
+                registered: RegisteredList::new(&manifest, &module),
+                peer: ManifestList(module),
                 published_tools_enabled: tools_enabled,
             },
         );
@@ -106,7 +106,7 @@ impl Registration {
     /// Send this list, and return whether the registration carries all of it.
     /// The fake daemon refuses what the real one refuses.
     async fn takes(&self, module: serde_json::Value) -> bool {
-        let list = ManifestList::of(&manifest(module));
+        let list = ManifestList(remote_module(module));
         let whole = self.catalog.carries(&list).await;
         self.catalog.update(list).await.unwrap();
         whole

@@ -1981,7 +1981,7 @@ struct PendingProviderReconcile {
     token: u64,
     session_generation: u64,
     generation: u64,
-    modules: Vec<RemoteModule>,
+    modules: Arc<[Arc<RemoteModule>]>,
     attempts: usize,
     /// When to try again what couldn't be registered.
     retry_at: Option<tokio::time::Instant>,
@@ -2987,6 +2987,8 @@ use peer_session::*;
 
 mod providers;
 use providers::ModuleOffer;
+#[cfg(feature = "fault-hooks")]
+pub use providers::RetainedPeerCatalog;
 #[cfg(test)]
 use providers::*;
 

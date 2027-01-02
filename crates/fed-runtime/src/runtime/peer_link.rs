@@ -1015,7 +1015,7 @@ impl PeerLink {
                 token,
                 session_generation,
                 generation,
-                modules,
+                modules: modules.into_iter().map(Arc::new).collect(),
                 attempts: 0,
                 retry_at: None,
                 replacements: Vec::new(),
@@ -1207,6 +1207,7 @@ impl PeerLink {
             .session_generation()
             .expect("test provider reconcile requires a live session");
         let _peer_reconcile = self.catalog_processing.lock().await;
+        let modules: Vec<_> = modules.into_iter().map(Arc::new).collect();
         let _ = self
             .reconcile_providers_serialized(session_generation, generation, &modules)
             .await;
@@ -1216,7 +1217,7 @@ impl PeerLink {
         &self,
         session_generation: u64,
         generation: u64,
-        modules: &[RemoteModule],
+        modules: &[Arc<RemoteModule>],
     ) -> ProviderReconcileResult {
         #[cfg(test)]
         self.provider_reconcile_revalidations

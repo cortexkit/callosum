@@ -474,6 +474,7 @@ impl PeerLink {
             .translate_catalog(body, CatalogSource::Stored)
             .await
             .map_err(|error| RestoreError::Invalid(error.to_string()))?;
+        let modules: Vec<_> = modules.into_iter().map(Arc::new).collect();
         let _processing = self.catalog_processing.lock().await;
         if self.admission.lock_state().session.is_some() {
             return Err(RestoreError::Invalid("peer is no longer away".into()));
