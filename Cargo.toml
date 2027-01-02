@@ -24,10 +24,10 @@ members = ["crates/fed-core", "crates/fed-module", "crates/fed-base", "crates/fe
 # cortexkit-store provides the managed sqlite (incarnation uuid, seq/generation
 # block reservation, audit log) delivered via the HELLO_ACK storage descriptor.
 [workspace.dependencies]
-subc-protocol = "=0.40.34"
+subc-protocol = "=0.40.35"
 subc-transport = "=0.20.8"
-subc-control = "=0.52.45"
-subc-client-rs = "=0.52.55"
+subc-control = "=0.52.47"
+subc-client-rs = "=0.52.57"
 # Commons crates come from crates.io, not the ../commons checkout: a path
 # dependency puts the sibling's exact version in Cargo.lock, so every commons
 # release would break `--locked` gates here until the lock is refreshed. Move
@@ -86,7 +86,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 [workspace.package]
 # The version of the program `ck-callosum`, shared by the crates it is made of.
 # The published crates keep versions of their own.
-version = "0.1.25"
+version = "0.1.26"
 edition = "2021"
 publish = false
 # The newest API the code relies on, `AtomicU64::try_update`, is stable since
