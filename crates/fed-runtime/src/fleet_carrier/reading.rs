@@ -212,7 +212,8 @@ impl FleetCarrier {
         const MAX_KINDS: usize = 32;
         let mut warned = crate::lock_poison::lock(&self.unknown_kinds);
         if warned.len() < MAX_KINDS && warned.insert(kind.to_owned()) {
-            tracing::warn!(target: "runtime", kind,
+            // The kind comes from another computer and can be any text.
+            tracing::warn!(target: "runtime", detail = kind,
                 "a record from another computer is of a kind that this version doesn't know; it's left out");
         }
     }
