@@ -386,6 +386,24 @@ impl ControlHooks for CallosumControl<'_> {
             .management_signals
             .account_adds
             .connected(account, offered);
+        let store = Arc::clone(&self.shared.store);
+        let saved = if offered {
+            account.into()
+        } else {
+            serde_json::Value::Null
+        };
+        tokio::task::spawn_blocking(move || {
+            use fed_base::account_adds::SAVED_OFFER;
+            let result = store.enrollment_field(SAVED_OFFER).and_then(|before| {
+                if before.unwrap_or_default() == saved {
+                    return Ok(());
+                }
+                store.set_enrollment_field(SAVED_OFFER, &saved)
+            });
+            if let Err(error) = result {
+                tracing::warn!(target: "rdv-control", %error, "could not save whether the account adds computers by code");
+            }
+        });
     }
 
     fn begin_reconnect(&self) -> u64 {

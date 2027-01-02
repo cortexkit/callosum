@@ -4590,8 +4590,9 @@ everything stands. The capability `computer-add/v1` in `capabilities.provides` s
 these operations are there, and `offered` whether the account may use them. With
 `computer-add-quiet-watch/v1` (from version 0.1.21 on) a program can hold
 `computer_add_watch` for as long as it runs: this computer then takes `offered` and the
-news of other devices' additions from its connection to the account service. An older
-version asks the service every 15 seconds for as long as somebody watches, so there hold
+news of other devices' additions from its connection to the account service. Until the first
+connection after a start, `offered` is what the service said last (from version 0.1.28 on;
+before, it was `false`). An older version asks the service every 15 seconds for as long as somebody watches, so there hold
 the watch only while a page shows it.
 
 The new computer's own page doesn't come from here. `ck account login --pair --json --new`

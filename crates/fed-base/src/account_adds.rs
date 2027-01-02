@@ -2,8 +2,13 @@
 
 use tokio::sync::watch;
 
-/// Kept in memory only, from the service's own messages, so that an Alfonso that is
-/// open all day doesn't make this computer ask the service again and again.
+/// Where the account service's last word is saved: the account that may add computers by
+/// code, or `null`. It stands until the first connection after a start, which can take a while
+/// without a network. Without it, apps would hide the page from somebody who may use it.
+pub const SAVED_OFFER: &str = "account_adds_by_code";
+
+/// From the service's own messages, so that an Alfonso that is open all day doesn't make
+/// this computer ask the service again and again.
 #[derive(Default)]
 pub struct AccountAdds(watch::Sender<Adds>);
 
@@ -16,9 +21,10 @@ pub struct Adds {
 
 impl Adds {
     /// Whether the account may add computers by code, as the last connection said it.
-    /// The service makes all connections anew when that changes.
-    pub fn offered_to(&self, account: &str) -> bool {
-        self.offered && self.account == account
+    /// The service makes all connections anew when that changes. `None` before this
+    /// account's first connection since the start.
+    pub fn offered_to(&self, account: &str) -> Option<bool> {
+        (self.account == account).then_some(self.offered)
     }
 
     /// Grows whenever the account's list of additions can have changed.

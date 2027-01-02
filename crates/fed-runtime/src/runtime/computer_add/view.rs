@@ -319,7 +319,14 @@ impl Hub {
             Err(error) => return Err(error),
         };
         let adds = self.store().management_signals.account_adds.read();
-        let offered = adds.offered_to(&enrolled.account.id);
+        let offered = match adds.offered_to(&enrolled.account.id) {
+            Some(offered) => offered,
+            None => self
+                .store()
+                .enrollment_field(fed_base::account_adds::SAVED_OFFER)
+                .map_err(|_| failure())?
+                .is_some_and(|account| account == enrolled.account.id.as_str()),
+        };
         // A slow approval or take-back must not delay the local snapshot.
         if offered && refresh && self.work.try_lock().is_ok() {
             self.refresh_view(&enrolled, adds.revision()).await?;

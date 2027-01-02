@@ -1598,5 +1598,17 @@ async fn the_list_is_asked_for_news_and_regularly_only_while_an_addition_is_open
     news.connected("01JZXH6E7V5F4T0Q9N8M7K6J5H", true);
     assert_eq!(page().await["offered"], false);
     assert_eq!(calls(), 5);
+    // Before this account's first connection, the service's last word stands.
+    for (saved, offered) in [
+        (json!(ACCOUNT), true),
+        (Value::Null, false),
+        (json!("01JZXH6E7V5F4T0Q9N8M7K6J5H"), false),
+    ] {
+        rig.fixture
+            .store
+            .set_enrollment_field(fed_base::account_adds::SAVED_OFFER, &saved)
+            .unwrap();
+        assert_eq!(page().await["offered"], offered);
+    }
     hub.stop.cancel();
 }
