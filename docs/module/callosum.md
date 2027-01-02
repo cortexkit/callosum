@@ -42,7 +42,7 @@ These modules use Connected Devices:
   switch;
 - Message Bus: it reaches the hub computer through Connected Devices and uses
   the `ckbus/hub` switch;
-- Agents and Projects: hub moves use the `entorhinal/hub-move` switch;
+- Fonsos and Projects: hub moves use the `entorhinal/hub-move` switch;
 - Agent Coordination: it sends push notifications and agent notices, and sees
   which paired computers offer which modules. A notice for you, for example that a
   phone has a new approval key, waits here until Agent Coordination can show it;
@@ -1313,8 +1313,8 @@ them only if there is no other reason. The sentences are:
   permissions until you allow it. After you agree, pair the devices from the former
   account again if you want to use them here.
   If the former main computer loses access, this computer tries to use its own hub.
-  If Agents and Projects cannot confirm the change, Connected Devices keeps the
-  choice and tries again when Agents and Projects next starts. Your yes still counts.
+  If Fonsos and Projects cannot confirm the change, Connected Devices keeps the
+  choice and tries again when Fonsos and Projects next starts. Your yes still counts.
 - **This computer was replaced by another of your computers.** You brought its data
   back onto another computer, and its Fonsos work there now. This isn't an error
   (`ok`). See "You find an old computer that was replaced".
@@ -1535,7 +1535,7 @@ to pair your devices again:
 4. Pair your devices again. A computer that still lists this one as paired has to
    unpair it first.
 5. If this is your only computer, or it was your main computer, run
-   `ck callosum hub set self`. Without it, Agents and Projects can't take new projects.
+   `ck callosum hub set self`. Without it, Fonsos and Projects can't take new projects.
    Otherwise pair it with your main computer first, then run `ck hub join <its name>`.
 
 Your account and your other devices keep working meanwhile. What you had set for each
