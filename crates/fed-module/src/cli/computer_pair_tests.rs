@@ -260,6 +260,29 @@ fn hub_cli_shows_conflicts_and_how_to_reach_an_unpaired_hub() {
 }
 
 #[test]
+fn hub_show_names_the_main_computer_and_says_whether_it_is_connected() {
+    let (own, studio) = ("11".repeat(16), "22".repeat(16));
+    for (chosen, tunnel, expected) in [
+        (&own, "away", "This computer is its own main computer."),
+        (&studio, "established", "Your main computer is Studio."),
+        (
+            &studio,
+            "away",
+            "Your main computer is Studio. It isn't connected at the moment.",
+        ),
+    ] {
+        let inventory = serde_json::json!({
+            "hub": {"fingerprint": chosen}, "self": {"fingerprint": own},
+            "devices": [{"name": "Studio", "fingerprint": studio, "device_class": "computer",
+                "trust": "verified", "tunnel": tunnel}],
+        });
+        let (json, lines) = hub_show(&inventory);
+        assert_eq!(json, serde_json::json!({"hub": inventory["hub"]}));
+        assert_eq!(lines, [expected]);
+    }
+}
+
+#[test]
 fn hub_conflict_does_not_suggest_setting_an_ineligible_hub() {
     let theirs = "33".repeat(16);
     let inventory = serde_json::json!({"hub": {"fingerprint": "11".repeat(16)}, "devices": [

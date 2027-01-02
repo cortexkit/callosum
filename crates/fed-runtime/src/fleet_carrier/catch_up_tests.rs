@@ -953,6 +953,38 @@ async fn returned_computer_card_command_requires_a_direct_checked_request_and_wi
     computer.stop().await;
 }
 
+/// Nobody can answer a computer whose account was deleted while it waited, so the person has to
+/// be able to end the waiting there, too.
+#[tokio::test(start_paused = true)]
+async fn the_command_ends_the_waiting_also_after_the_account_was_deleted() {
+    let mut computer = Computer::new();
+    computer.use_own_hub();
+    computer.return_with_other_computers();
+    computer.store().record_deleted_account(HOME, 1).unwrap();
+    computer.start();
+    computer.never_told("nobody can answer", 0).await;
+    for (params, expected) in [
+        (json!({"check":true}), json!({"will_ask":true})),
+        (json!({"use":true}), json!({"changed":true})),
+    ] {
+        let reply = returned_card::serve_use(
+            Some(&computer.fixture.carrier),
+            Some(&subc_protocol::Principal::Direct),
+            &json!({"method":crate::SHARED_PERMISSIONS_USE_OPERATION,"params":params}),
+            true,
+            |_| async { Ok(()) },
+            std::future::pending(),
+        )
+        .await;
+        let subc_client_rs::HandlerOutcome::Response(body) = reply else {
+            panic!("the command refused without an account");
+        };
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+    }
+    computer.is_done().await;
+    computer.stop().await;
+}
+
 /// Removed while its hub is another computer's, and back in the account.
 #[tokio::test(start_paused = true)]
 async fn a_computer_outside_its_account_never_says_caught_up_and_says_it_after_its_return() {

@@ -1045,6 +1045,22 @@ pub(super) fn say_hub_removal_warning(mut notices: impl Write, name: &str) -> Re
 
 fn hub_show(inventory: &Value) -> (Value, Vec<String>) {
     let mut lines = Vec::new();
+    let chosen = &inventory["hub"]["fingerprint"];
+    if chosen.is_string() && *chosen == inventory["self"]["fingerprint"] {
+        lines.push("This computer is its own main computer.".to_owned());
+    } else if let Some(main) = inventory["devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|device| chosen.is_string() && device["fingerprint"] == *chosen)
+    {
+        let name = fed_core::pairing::display_safe(main["name"].as_str().unwrap_or_default());
+        lines.push(if main["tunnel"] == "established" {
+            format!("Your main computer is {name}.")
+        } else {
+            format!("Your main computer is {name}. It isn't connected at the moment.")
+        });
+    }
     let unpaired = &inventory["unpaired_hub"];
     if let Some(name) = unpaired["name"].as_str() {
         let name = fed_core::pairing::display_safe(name);
