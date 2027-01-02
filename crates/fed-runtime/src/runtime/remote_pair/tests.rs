@@ -26,6 +26,30 @@ mod kept_yes_tests;
 
 const WAIT: Duration = Duration::from_secs(30);
 
+struct TestWatch(tokio::sync::watch::Receiver<Option<Arc<confirmer::PairingSnapshot>>>);
+
+impl TestWatch {
+    fn body(snapshot: &Option<Arc<confirmer::PairingSnapshot>>) -> serde_json::Value {
+        snapshot
+            .as_ref()
+            .map_or(serde_json::Value::Null, |snapshot| snapshot.body.value())
+    }
+
+    fn borrow(&self) -> serde_json::Value {
+        Self::body(&self.0.borrow())
+    }
+
+    async fn wait_for(
+        &mut self,
+        mut matches: impl FnMut(&serde_json::Value) -> bool,
+    ) -> Result<serde_json::Value, tokio::sync::watch::error::RecvError> {
+        self.0
+            .wait_for(|snapshot| matches(&Self::body(snapshot)))
+            .await
+            .map(|snapshot| Self::body(&snapshot))
+    }
+}
+
 fn assign_group(store: &FedStore, class: &str, name: &str) {
     store
         .edit_device_configuration(|state| {
@@ -916,7 +940,7 @@ async fn remote_pair_confirmer_expires_opened_windows_and_quarantines_unanswered
                 .control_frame(&link.control, Frame::Opened(window))
                 .await;
         }
-        let mut watch = rig.hub.confirmer.subscribe();
+        let mut watch = TestWatch(rig.hub.confirmer.subscribe());
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(wire::WINDOW_LIFETIME_S)).await;
         // An opened window only starts cancelling at the deadline; the
@@ -925,8 +949,7 @@ async fn remote_pair_confirmer_expires_opened_windows_and_quarantines_unanswered
         let notice = timeout(WAIT, watch.wait_for(|value| value["state"] == state))
             .await
             .unwrap()
-            .unwrap()
-            .clone();
+            .unwrap();
         assert_eq!(notice["attempt_id"], id);
         tokio::time::resume();
         if opened {
@@ -958,7 +981,7 @@ async fn remote_pair_confirmer_expires_opened_windows_and_quarantines_unanswered
                 .control_frame(&link.control, Frame::Opened(window))
                 .await;
             assert_eq!(
-                *watch.borrow(),
+                watch.borrow(),
                 notice,
                 "late open response never revives the expired attempt"
             );
@@ -1015,7 +1038,7 @@ async fn remote_pair_confirmer_deadline_after_open_waits_for_the_targets_done() 
             },
         )
         .await;
-    let mut watch = rig.hub.confirmer.subscribe();
+    let mut watch = TestWatch(rig.hub.confirmer.subscribe());
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(wire::WINDOW_LIFETIME_S)).await;
     let notice = timeout(
@@ -1079,7 +1102,7 @@ async fn remote_pair_confirmer_cancel_without_done_ends_result_unknown() {
     rig.hub
         .control_frame(&link.control, Frame::Opened(window))
         .await;
-    let mut watch = rig.hub.confirmer.subscribe();
+    let mut watch = TestWatch(rig.hub.confirmer.subscribe());
     rig.hub.confirmer.cancel(&id).await.unwrap();
     assert_eq!(watch.borrow()["state"], "cancelling");
     assert!(
@@ -2331,7 +2354,7 @@ async fn remote_pair_confirmer_session_loss_is_result_unknown_only_after_a_confi
             }
             id
         };
-        let mut watch = rig.hub.confirmer.subscribe();
+        let mut watch = TestWatch(rig.hub.confirmer.subscribe());
         link.control.ended.cancel();
         let terminal = timeout(
             WAIT,
@@ -2409,7 +2432,7 @@ async fn remote_pair_confirmer_stale_pairing_reports_not_paired_and_ends_the_win
                 [rig.confirmer.public().to_hex()],
             )
             .unwrap();
-        let watch = rig.hub.confirmer.subscribe();
+        let watch = TestWatch(rig.hub.confirmer.subscribe());
         if at_code {
             rig.hub.control_frame(&link.control, code).await;
             assert!(
@@ -2427,7 +2450,7 @@ async fn remote_pair_confirmer_stale_pairing_reports_not_paired_and_ends_the_win
                 matches!(link.next().await, FedHeader::RemotePairConfirm { attempt: sent, decision: Decision::Decline } if sent == attempt)
             );
         }
-        let terminal = watch.borrow().clone();
+        let terminal = watch.borrow();
         assert_eq!(terminal["attempt_id"], id);
         assert_eq!(terminal["state"], "declined", "{terminal}");
         assert_eq!(terminal["reason"], "fed_not_paired", "{terminal}");
@@ -2492,7 +2515,7 @@ async fn remote_pair_confirmer_quarantine_requests_a_session_rotation() {
         link.next().await,
         FedHeader::RemotePairOpen { .. }
     ));
-    let mut watch = rig.hub.confirmer.subscribe();
+    let mut watch = TestWatch(rig.hub.confirmer.subscribe());
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(wire::WINDOW_LIFETIME_S)).await;
     let notice = timeout(WAIT, watch.wait_for(|value| value["state"] == "expired"))

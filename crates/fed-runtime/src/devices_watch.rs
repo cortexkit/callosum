@@ -22,7 +22,12 @@
 //! that opens while the reader runs gets the latest snapshot at once, which is
 //! at most one interval old.
 
-use crate::{devices_read, runtime::RendezvousRuntime, DEVICES_WATCH_OPERATION};
+use crate::{
+    devices_read,
+    runtime::RendezvousRuntime,
+    watch_snapshot::{masked_key, Reply, Snapshot},
+    DEVICES_WATCH_OPERATION,
+};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::{
@@ -133,7 +138,7 @@ where
     match runtime {
         Some(runtime) => {
             let feed = runtime.devices_feed().join(read, interval);
-            follow(feed, emit, ended, interval, change_key).await
+            follow(feed, emit, ended, interval).await
         }
         // Without a runtime the read refuses at once, as devices_read does.
         None => run(read, emit, ended, interval).await,
@@ -160,7 +165,7 @@ impl Refusal {
     }
 }
 
-type FeedSnapshot = Option<Result<Value, Refusal>>;
+type FeedSnapshot = Option<Result<Snapshot, Refusal>>;
 
 /// The one inventory reader every open `callosum.devices_watch` follows.
 ///
@@ -222,7 +227,9 @@ async fn refresh_feed<R, RF>(
             () = stop.cancelled() => return,
             snapshot = read() => snapshot,
         };
-        publish.send_replace(Some(snapshot.map_err(Refusal::from_outcome)));
+        publish.send_replace(Some(
+            snapshot.map(feed_snapshot).map_err(Refusal::from_outcome),
+        ));
         tokio::select! {
             biased;
             () = stop.cancelled() => return,
@@ -243,7 +250,6 @@ async fn follow<E, EF>(
     mut emit: E,
     ended: impl Future<Output = ()>,
     interval: Duration,
-    change_key: impl Fn(&Value) -> Value,
 ) -> HandlerOutcome
 where
     E: FnMut(Vec<u8>) -> EF,
@@ -251,45 +257,41 @@ where
 {
     tokio::pin!(ended);
     let mut snapshots = feed.snapshots.clone();
-    let mut last_sent: Option<Value> = None;
+    let mut last_sent = None;
     let mut next = tokio::time::Instant::now();
     loop {
         let current = snapshots.borrow_and_update().clone();
         match current {
-            None => {}
             Some(Err(refusal)) => {
                 return HandlerOutcome::Error {
                     code: refusal.code,
                     message: refusal.message,
                 }
             }
-            Some(Ok(snapshot)) => {
-                let key = change_key(&snapshot);
-                if last_sent.as_ref() != Some(&key) {
-                    if tokio::time::Instant::now() < next {
-                        tokio::select! {
-                            biased;
-                            () = &mut ended => return HandlerOutcome::Streamed,
-                            () = tokio::time::sleep_until(next) => {}
-                        }
-                        // Follow the freshest snapshot at the deadline, not
-                        // the intermediate value that started the wait.
-                        continue;
-                    }
-                    let body =
-                        serde_json::to_vec(&snapshot).expect("inventory snapshot serializes");
-                    let delivered = tokio::select! {
+            Some(Ok(snapshot)) if last_sent.as_ref() != Some(&snapshot.key) => {
+                if tokio::time::Instant::now() < next {
+                    tokio::select! {
                         biased;
                         () = &mut ended => return HandlerOutcome::Streamed,
-                        delivered = emit(body) => delivered,
-                    };
-                    if !delivered {
-                        return HandlerOutcome::Streamed;
+                        () = tokio::time::sleep_until(next) => {}
                     }
-                    last_sent = Some(key);
-                    next = tokio::time::Instant::now() + interval;
+                    // Follow the freshest snapshot at the deadline, not
+                    // the intermediate value that started the wait.
+                    continue;
                 }
+                let body = snapshot.body.to_vec();
+                let delivered = tokio::select! {
+                    biased;
+                    () = &mut ended => return HandlerOutcome::Streamed,
+                    delivered = emit(body) => delivered,
+                };
+                if !delivered {
+                    return HandlerOutcome::Streamed;
+                }
+                last_sent = Some(snapshot.key);
+                next = tokio::time::Instant::now() + interval;
             }
+            _ => {}
         }
         tokio::select! {
             biased;
@@ -361,7 +363,7 @@ pub(crate) async fn run_with_key<R, RF, E, EF>(
     mut emit: E,
     ended: impl Future<Output = ()>,
     interval: Duration,
-    change_key: impl Fn(&Value) -> Value,
+    change_key: impl Fn(&Value) -> Reply,
 ) -> HandlerOutcome
 where
     R: FnMut() -> RF,
@@ -370,7 +372,7 @@ where
     EF: Future<Output = bool>,
 {
     tokio::pin!(ended);
-    let mut last_sent: Option<Value> = None;
+    let mut last_sent = None;
     loop {
         if last_sent.is_some() {
             tokio::select! {
@@ -393,6 +395,7 @@ where
             continue;
         }
         let body = serde_json::to_vec(&snapshot).expect("inventory snapshot serializes");
+        drop(snapshot);
         let delivered = tokio::select! {
             biased;
             () = &mut ended => return HandlerOutcome::Streamed,
@@ -473,28 +476,28 @@ impl ChangeSignals {
 /// reads again only when one of `signals` changed, or when `backstop` passed
 /// without any, and never sooner than `interval` after the previous read: a
 /// burst of signals inside that window is folded into one read. As in
-/// [`run_with_key`], a snapshot is sent only when its `change_key` differs
-/// from the last one sent. A read may withhold a snapshot until a later signal;
-/// a failed read ends the watch with its refusal.
+/// [`run_with_key`], a snapshot is sent only when its key differs from the
+/// last one sent. A read may withhold a snapshot until a later signal; a failed
+/// read ends the watch with its refusal.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_on_signals<R, RF, E, EF, Snapshot>(
+pub(crate) async fn run_on_signals<R, RF, E, EF, Reading, Item>(
     mut read: R,
     mut emit: E,
     ended: impl Future<Output = ()>,
     mut signals: ChangeSignals,
     interval: Duration,
     backstop: Duration,
-    change_key: impl Fn(&Value) -> Value,
+    compact: fn(Item) -> Snapshot,
 ) -> HandlerOutcome
 where
     R: FnMut() -> RF,
-    RF: Future<Output = Result<Snapshot, HandlerOutcome>>,
-    Snapshot: Into<Option<Value>>,
+    RF: Future<Output = Result<Reading, HandlerOutcome>>,
+    Reading: Into<Option<Item>>,
     E: FnMut(Vec<u8>) -> EF,
     EF: Future<Output = bool>,
 {
     tokio::pin!(ended);
-    let mut last_sent: Option<Value> = None;
+    let mut last_sent = None;
     let mut last_read: Option<tokio::time::Instant> = None;
     loop {
         if let Some(read_at) = last_read {
@@ -520,35 +523,30 @@ where
             },
             Err(refusal) => return refusal,
         };
-        let key = change_key(&snapshot);
-        if last_sent.as_ref() == Some(&key) {
+        let snapshot = compact(snapshot);
+        if last_sent.as_ref() == Some(&snapshot.key) {
             continue;
         }
-        let body = serde_json::to_vec(&snapshot).expect("inventory snapshot serializes");
         let delivered = tokio::select! {
             biased;
             () = &mut ended => return HandlerOutcome::Streamed,
-            delivered = emit(body) => delivered,
+            delivered = emit(snapshot.body.to_vec()) => delivered,
         };
         if !delivered {
             return HandlerOutcome::Streamed;
         }
-        last_sent = Some(key);
+        last_sent = Some(snapshot.key);
     }
 }
 
 /// The snapshot without [`UNWATCHED_DEVICE_FIELDS`]: what decides whether a
 /// new snapshot is worth a notice.
-fn change_key(snapshot: &Value) -> Value {
-    let mut key = snapshot.clone();
-    if let Some(devices) = key["devices"].as_array_mut() {
-        for device in devices.iter_mut().filter_map(Value::as_object_mut) {
-            for field in UNWATCHED_DEVICE_FIELDS {
-                device.remove(field);
-            }
-        }
-    }
-    key
+fn change_key(snapshot: &Value) -> Reply {
+    masked_key(snapshot, "devices", &UNWATCHED_DEVICE_FIELDS)
+}
+
+fn feed_snapshot(value: Value) -> Snapshot {
+    Snapshot::new(Reply::new(&value), change_key(&value))
 }
 
 #[cfg(test)]

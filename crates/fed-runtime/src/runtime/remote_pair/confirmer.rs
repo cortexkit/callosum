@@ -1,4 +1,5 @@
 use super::*;
+use crate::watch_snapshot::Reply;
 use fed_core::causes;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -16,12 +17,28 @@ const RETAINED_FOR: Duration = Duration::from_secs(600);
 #[derive(Default)]
 pub(crate) struct Confirmer {
     current: Mutex<Option<Outgoing>>,
-    updates: watch::Sender<Value>,
+    updates: watch::Sender<Option<Arc<PairingSnapshot>>>,
     /// Terminal states of recently ended attempts, oldest first, with when
     /// they ended. `updates` keeps only the newest state, so a newer attempt
     /// can replace an older one's result before its watch reads it; a watch
     /// that names its attempt finds the result here.
-    retained: Mutex<std::collections::VecDeque<(String, Value, Instant)>>,
+    retained: Mutex<std::collections::VecDeque<(Arc<PairingSnapshot>, Instant)>>,
+}
+
+pub(crate) struct PairingSnapshot {
+    pub(crate) attempt: String,
+    pub(crate) terminal: bool,
+    pub(crate) body: Reply,
+}
+
+impl PairingSnapshot {
+    fn new(attempt: &str, terminal: bool, value: &Value) -> Arc<Self> {
+        Arc::new(Self {
+            attempt: attempt.to_owned(),
+            terminal,
+            body: Reply::new(value),
+        })
+    }
 }
 
 struct Outgoing {
@@ -97,35 +114,33 @@ pub(crate) fn question_samples(long: &str) -> Vec<crate::trust_confirmation::Que
 
 impl Confirmer {
     fn publish(&self, outgoing: &Outgoing, state: &str, fields: Value) {
+        let value = Self::state(outgoing, state, fields);
         self.updates
-            .send_replace(Self::state(outgoing, state, fields));
+            .send_replace(Some(PairingSnapshot::new(&outgoing.id, false, &value)));
     }
 
     fn state(outgoing: &Outgoing, state: &str, fields: Value) -> Value {
         let mut value = json!({"attempt_id": outgoing.id, "state": state});
-        if let Some(fields) = fields.as_object() {
-            value
-                .as_object_mut()
-                .expect("watch object")
-                .extend(fields.clone());
+        if let Value::Object(fields) = fields {
+            value.as_object_mut().expect("watch object").extend(fields);
         }
         value
     }
 
-    pub(crate) fn subscribe(&self) -> watch::Receiver<Value> {
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Option<Arc<PairingSnapshot>>> {
         self.updates.subscribe()
     }
 
     /// The terminal state of the recently ended attempt `id`, if it is still
     /// retained.
-    pub(crate) fn retained(&self, id: &str) -> Option<Value> {
+    pub(crate) fn retained(&self, id: &str) -> Option<Arc<PairingSnapshot>> {
         let mut retained = self.retained.lock().ok()?;
         let now = Instant::now();
-        retained.retain(|(_, _, ended)| now < *ended + RETAINED_FOR);
+        retained.retain(|(_, ended)| now < *ended + RETAINED_FOR);
         retained
             .iter()
-            .find(|(attempt, _, _)| attempt == id)
-            .map(|(_, state, _)| state.clone())
+            .find(|(snapshot, _)| snapshot.attempt == id)
+            .map(|(snapshot, _)| Arc::clone(snapshot))
     }
 
     /// End the attempt running on `control` without waiting for the target's
@@ -199,15 +214,16 @@ impl Confirmer {
             Some(cause) => causes::Causes::from(cause).add_to_object(Some(state)),
             None => state,
         };
+        let state = PairingSnapshot::new(&attempt.id, true, &state);
         // Retain before publishing: a watcher woken by a newer attempt's
         // state must already find this one's result.
         if let Ok(mut retained) = self.retained.lock() {
             if retained.len() == RETAINED_RESULTS {
                 retained.pop_front();
             }
-            retained.push_back((attempt.id.clone(), state.clone(), Instant::now()));
+            retained.push_back((Arc::clone(&state), Instant::now()));
         }
-        self.updates.send_replace(state);
+        self.updates.send_replace(Some(state));
     }
 
     /// End a cancelled attempt whose target never sent its final `done`

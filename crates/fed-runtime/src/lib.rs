@@ -129,6 +129,7 @@ pub mod effect_status_list;
 pub mod fixture;
 pub mod fleet_carrier;
 pub mod forwarder;
+mod watch_snapshot;
 pub use fed_store::kept_yes;
 pub mod ledger;
 mod listener_rate;

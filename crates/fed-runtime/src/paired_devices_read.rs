@@ -525,7 +525,7 @@ where
         signals,
         interval,
         backstop,
-        Value::clone,
+        crate::watch_snapshot::Snapshot::from_value,
     )
     .await
 }

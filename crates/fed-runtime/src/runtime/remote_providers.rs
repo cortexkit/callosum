@@ -119,7 +119,15 @@ impl RendezvousRuntime {
         ready
     }
 
+    #[cfg(test)]
     pub(crate) fn remote_providers_read(&self) -> Result<serde_json::Value, StoreError> {
+        self.remote_providers_snapshot()
+            .map(|snapshot| snapshot.body.value())
+    }
+
+    pub(crate) fn remote_providers_snapshot(
+        &self,
+    ) -> Result<crate::watch_snapshot::Snapshot, StoreError> {
         #[cfg(test)]
         self.count_inventory_read();
         let registrations = &self.shared.dispatch.remote_provider_registrations;
@@ -188,6 +196,6 @@ impl RendezvousRuntime {
                 away_since_ms,
             });
         }
-        Ok(revision.snapshot(computers))
+        Ok(revision.snapshot_reply(computers))
     }
 }

@@ -577,7 +577,13 @@ async fn the_watch_ends_with_stream_end_on_cancel_drain_and_shutdown() {
 
 #[tokio::test(start_paused = true)]
 async fn late_devices_watcher_gets_an_immediate_first_notice_then_waits() {
-    let (publish, snapshots) = watch::channel(Some(Ok(serde_json::json!({"version": 1}))));
+    let snapshot = |version, last_seen, exposed| {
+        Some(Ok(feed_snapshot(serde_json::json!({
+            "version": version,
+            "devices": [{"last_seen_unix_ms":last_seen,"exposed":exposed}]
+        }))))
+    };
+    let (publish, snapshots) = watch::channel(snapshot(1, 0, 0.0));
     let feed = Arc::new(FeedHandle {
         snapshots,
         stop: CancellationToken::new(),
@@ -589,19 +595,32 @@ async fn late_devices_watcher_gets_an_immediate_first_notice_then_waits() {
         move |body| std::future::ready(send.send(body).is_ok()),
         stop.clone().cancelled_owned(),
         NOTICE_INTERVAL,
-        change_key,
     ));
     assert_eq!(next_notice(&mut notices).await["version"], 1);
     tokio::time::advance(Duration::from_millis(100)).await;
-    publish.send_replace(Some(Ok(serde_json::json!({"version": 2}))));
+    publish.send_replace(snapshot(2, 0, 0.0));
     assert!(
         tokio::time::timeout(Duration::from_millis(100), notices.recv())
             .await
             .is_err(),
         "the second notice followed the first too soon"
     );
-    publish.send_replace(Some(Ok(serde_json::json!({"version": 3}))));
+    publish.send_replace(snapshot(3, 0, 0.0));
     assert_eq!(next_notice(&mut notices).await["version"], 3);
+    for (last_seen, exposed) in [(1, 0.0), (1, -0.0)] {
+        publish.send_replace(snapshot(3, last_seen, exposed));
+        assert!(tokio::time::timeout(NOTICE_INTERVAL * 2, notices.recv())
+            .await
+            .is_err());
+    }
+    publish.send_replace(snapshot(4, 1, -0.0));
+    let changed = next_notice(&mut notices).await;
+    assert_eq!(changed["version"], 4);
+    assert_eq!(changed["devices"][0]["last_seen_unix_ms"], 1);
+    assert!(changed["devices"][0]["exposed"]
+        .as_f64()
+        .unwrap()
+        .is_sign_negative());
     stop.cancel();
     assert!(matches!(follower.await.unwrap(), HandlerOutcome::Streamed));
 }
