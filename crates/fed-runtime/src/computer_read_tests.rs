@@ -258,6 +258,10 @@ async fn the_samples_match_what_an_app_gets() {
         "asks_there",
         "unfinished",
         "not_checked_yet",
+        "two_approvals_before_start",
+        "after_two_approvals_one_run_starts",
+        "remote_run_finished",
+        "remote_run_failed",
     ] {
         asks.push((state, READ, Ok(snapshots[state].clone())));
     }

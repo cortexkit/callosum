@@ -109,6 +109,13 @@ fn update_error(error: ScopeCallError) -> ServiceError {
             message,
             detail,
         },
+        // CortexKit 0.25.81 knows the operations, but it doesn't refuse an approval that comes
+        // after its withdrawal. The library counts it as too old for them, like one without them.
+        ScopeCallError::NotSupported { .. } => ServiceError::Refused {
+            code: UNKNOWN_CONTROL_OP.to_owned(),
+            message: error.to_string(),
+            detail: None,
+        },
         _ => ServiceError::NotReady,
     }
 }
@@ -147,8 +154,11 @@ impl UpdateService for LocalService {
     }
 
     async fn withdraw(&self, request: WithdrawRequest<'_>) -> Result<Value, ServiceError> {
-        let call = self.0.updates_withdraw(request.device, request.plan_digest);
-        update_answer(call.await)
+        let (device, plan_digest) = (request.device, request.plan_digest);
+        update_answer(match request.issued_at_ms {
+            Some(time) => self.0.updates_withdraw_at(device, plan_digest, time).await,
+            None => self.0.updates_withdraw(device, plan_digest).await,
+        })
     }
 }
 
@@ -251,6 +261,10 @@ mod tests {
             };
             assert_eq!(kept, code);
         }
+        let old = update_error(ScopeCallError::NotSupported {
+            op: "updates.start",
+        });
+        assert!(matches!(old, ServiceError::Refused { code, .. } if code == UNKNOWN_CONTROL_OP));
         assert!(matches!(
             update_error(ScopeCallError::Timeout),
             ServiceError::NotReady
