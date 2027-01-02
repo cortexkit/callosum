@@ -9,7 +9,7 @@ needs no question. Everything under "Ask first" does.
   filtered test runs, lint and formatting. Set `workdir` to your checkout and
   never `cd` inside the remote command, since an absolute Mac path doesn't exist
   there.
-- **For the library tests of `fed-runtime`, use `runon: "linux,4c,16gb"` and put
+- **For the library tests of `fed-runtime`, use `runon: "linux,4c,14gb"` and put
   `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_BUILD_JOBS=2` in
   front of `cargo test`.** The compiler alone needs more than 12 GB for them, even
   without debug information. Give the job 50 minutes, and put all tests that you
