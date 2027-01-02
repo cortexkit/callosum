@@ -62,7 +62,11 @@ pub(super) fn apply_at(path: &Path, progress: &mut dyn FnMut(RepairStep)) -> Fix
         ),
         Ok(StoreRepairOutcome::NoSpace { needed_bytes, free_bytes }) => with_sentence(
             failed("not_enough_space"),
-            format!("The repair needs {needed_bytes} bytes of space, but only {free_bytes} bytes are free."),
+            format!(
+                "The repair needs {} MB of free space on this disk, and {} MB are free. Nothing was changed.",
+                needed_bytes.div_ceil(1_000_000),
+                free_bytes / 1_000_000
+            ),
         ),
         Ok(StoreRepairOutcome::NotRepairable(reason)) => {
             let code = reason.code.as_ref();

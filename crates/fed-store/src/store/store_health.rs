@@ -67,7 +67,7 @@ fn write_damage_notice(dir: &Path, instance: Option<String>) -> io::Result<()> {
 }
 
 // Every serving connection borrow observes its result. The shared gate allows
-// readers and writers to overlap as before, but admits a check only when idle.
+// readers and writers to overlap as before, and tells a check whether one is running.
 pub(super) struct LiveSqlite {
     sqlite: SqliteStore,
     calls: RwLock<()>,
@@ -171,11 +171,11 @@ impl FedStore {
         if self.store_is_damaged() {
             return StoreCheck::Damaged;
         }
-        let _idle = match self.store.calls.try_write() {
-            Ok(idle) => idle,
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(TryLockError::WouldBlock) => return StoreCheck::Unavailable,
-        };
+        // Only asks whether a call is running. Calls that come during the check must not wait for
+        // it: on a large store it takes seconds, and its own connection disturbs nobody.
+        if let Err(TryLockError::WouldBlock) = self.store.calls.try_write() {
+            return StoreCheck::Unavailable;
+        }
         let checked = (|| {
             let reader =
                 Connection::open_with_flags(&self.database_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;

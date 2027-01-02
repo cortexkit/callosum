@@ -1032,9 +1032,15 @@ static BOOT_STORE_OPEN_HOOK: std::sync::Mutex<Option<BootStoreOpenHook>> =
 /// next start, and the health answer is `failing` as long as it does.
 const STORE_DAMAGED: (&str, &str) = (
     "store_damaged",
-    "The database of Connected Devices is damaged. Follow the steps at \
+    "The database of Connected Devices is damaged, so this computer and your paired devices \
+     can't reach each other. Follow the steps at \
      docs.cortexkit.io/callosum/#repair-a-damaged-store.",
 );
+
+/// The same while Connected Devices runs: what doesn't need the damaged part still works.
+const STORE_DAMAGED_LIVE: &str =
+    "The database of Connected Devices is damaged, so some things may not work. Follow the steps \
+     at docs.cortexkit.io/callosum/#repair-a-damaged-store.";
 
 use boot_store::{open_boot_store_off_worker, BootStoreError};
 
@@ -2397,7 +2403,7 @@ impl FedModuleHandler {
             .startup_stage
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let mut store_damaged = stage == Some(STORE_DAMAGED);
+        let mut store_damaged = (stage == Some(STORE_DAMAGED)).then_some(STORE_DAMAGED.1);
         let (mut status, mut summary, mut metrics, mut causes) =
             self.state.health.report_async().await;
         if let Some(carrier) = self.state.fleet_carrier.get() {
@@ -2478,12 +2484,14 @@ impl FedModuleHandler {
             {
                 metrics["delivery_outboxes"] = outboxes;
             }
-            store_damaged |= store.store_is_damaged();
+            if store.store_is_damaged() {
+                store_damaged = Some(STORE_DAMAGED_LIVE);
+            }
         }
-        let (summary, causes) = if store_damaged {
+        let (summary, causes) = if let Some(message) = store_damaged {
             status = subc_protocol::session::HealthStatus::Failing;
             (
-                Some(STORE_DAMAGED.1.into()),
+                Some(message.into()),
                 Some(fed_core::causes::store_damaged().into()),
             )
         } else {

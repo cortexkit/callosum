@@ -137,7 +137,7 @@ async fn boot_store_health_reports_damage_found_while_serving_but_keeps_working(
     assert!(store.roster_entries().unwrap().is_empty());
     let (after, causes) = handler.health_report_and_causes().await;
     assert_eq!(after.status, subc_protocol::session::HealthStatus::Failing);
-    assert_eq!(after.summary.as_deref(), Some(STORE_DAMAGED.1));
+    assert_eq!(after.summary.as_deref(), Some(STORE_DAMAGED_LIVE));
     assert_eq!(causes.unwrap().first(), &fed_core::causes::store_damaged());
     assert!(
         !handler.state.store_damaged(),

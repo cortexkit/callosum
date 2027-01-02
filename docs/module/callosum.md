@@ -1517,12 +1517,14 @@ devices still connect directly. Nothing needs to change; you can set
 
 ### Repair a damaged store
 
-Run `ck doctor --fix` and choose the repair for Connected Devices. Your paired
-devices and what they may do stay as before, but the log of calls may have a gap
-and you may no longer know what happened to some older calls. The repair keeps
-the damaged copy for 30 days.
+If `ck health` or `ck doctor` says that the database of Connected Devices is damaged,
+run `ck doctor --fix` and choose the repair for Connected Devices. Your paired devices and
+what they may do stay as before. The log of calls may have a gap afterwards, and the outcome
+of some older calls may no longer be known. The damaged database is kept for 30 days.
 
-If the store can't be repaired, start with an empty one:
+If a list of your paired or removed devices itself is damaged, the repair stops and changes
+nothing. Then start with an empty database. It holds no keys, chats or Fonsos, but you have
+to pair your devices again:
 
 1. Run `ck module stop callosum`.
 2. Move `store.db` out of `~/.local/share/cortexkit/callosum` (on Windows,
