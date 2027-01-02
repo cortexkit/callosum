@@ -1,4 +1,4 @@
-//! Allocation count of decoding a `catalog.list` response.
+//! Allocation checks for catalog decoding and retained effect history.
 //!
 //! The catalog client decodes the whole local catalog on every refresh. It
 //! used to parse the response into a `serde_json::Value` tree, patch it, and
@@ -9,9 +9,14 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    hint::black_box,
     time::{Duration, Instant},
 };
 
+use fed_core::frame::EffectRef;
+use fed_runtime::forwarder::{
+    AdmissionDecision, CallMeta, EffectAdmission, EffectRegistry, RingAdmission,
+};
 use serde_json::json;
 use subc_control::{CatalogEntry, ClientControlRequest, ClientControlResponse};
 use subc_protocol::manifest::{
@@ -89,6 +94,92 @@ fn allocations_during<T>(operation: impl FnOnce() -> T) -> (T, usize) {
     let value = operation();
     let (_, allocations) = ALLOCATIONS.with(|state| state.replace((false, 0)));
     (value, allocations)
+}
+
+fn live_bytes_during<T>(operation: impl FnOnce() -> T) -> (T, isize) {
+    CATALOG_BYTES.with(|state| state.set(Some(ByteCounts::default())));
+    let value = operation();
+    let live = CATALOG_BYTES.with(|state| state.take().unwrap().live);
+    (value, live)
+}
+
+#[test]
+fn settled_registry_retained_bytes() {
+    const CAPACITY: u64 = 4096;
+    const SAMPLES: u64 = 100_000;
+    let (registry, idle) = live_bytes_during(EffectRegistry::new);
+    let admission = RingAdmission::with_tracker(registry);
+    let mut calls: Vec<_> = (0..20)
+        .map(|n| CallMeta {
+            effect: EffectRef {
+                incarnation: "00112233-4455-6677-8899-aabbccddeeff".into(),
+                seq: 0,
+            },
+            on_behalf_of: Some(json!({"kind": "agent", "agent_id": format!("agent-{n}")})),
+            mutating: Some(false),
+            confirmed_watermark: None,
+        })
+        .collect();
+    let mut settle = |seq: u64| {
+        let call = &mut calls[(seq % 20) as usize];
+        call.effect.seq = seq;
+        admission
+            .settle("peer", call, "response", b"ok", false)
+            .unwrap();
+    };
+    let ((), history) = live_bytes_during(|| {
+        for seq in 0..CAPACITY {
+            settle(seq);
+        }
+    });
+    eprintln!(
+        "settled registry: {idle} idle bytes, {} full bytes",
+        idle + history
+    );
+
+    if !cfg!(debug_assertions) {
+        let mut insert_times = [Duration::ZERO; 5];
+        for (sample, elapsed) in insert_times.iter_mut().enumerate() {
+            let start = Instant::now();
+            let first = CAPACITY + sample as u64 * SAMPLES;
+            for seq in first..first + SAMPLES {
+                settle(black_box(seq));
+            }
+            *elapsed = start.elapsed();
+        }
+        let mut replay_times = [Duration::ZERO; 5];
+        for elapsed in &mut replay_times {
+            let start = Instant::now();
+            for n in 0..SAMPLES {
+                let seq = 5 * SAMPLES + black_box(n % CAPACITY);
+                let call = &mut calls[(seq % 20) as usize];
+                call.effect.seq = seq;
+                assert!(matches!(
+                    black_box(admission.admit("peer", call)),
+                    AdmissionDecision::Refuse {
+                        code: "fed_duplicate_effect",
+                        ..
+                    }
+                ));
+            }
+            *elapsed = start.elapsed();
+        }
+        insert_times.sort_unstable();
+        replay_times.sort_unstable();
+        eprintln!("100,000 full-ring settlements: {insert_times:?}; replays: {replay_times:?}");
+    }
+
+    assert!(
+        (1..=512).contains(&idle),
+        "new registry retains {idle} bytes"
+    );
+    // 64 KiB for 4,096 rows and about 24 KiB for the membership table;
+    // allow for interned text and the registry without room for a second FIFO.
+    assert!(
+        (1..=100 * 1024).contains(&(idle + history)),
+        "full registry retains {} bytes",
+        idle + history
+    );
 }
 
 /// A catalog shaped like a busy machine's: 24 modules with 20 tools each and

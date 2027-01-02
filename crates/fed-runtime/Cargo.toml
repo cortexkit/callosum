@@ -39,6 +39,7 @@ cortexkit-causes = "0.1.3"
 cortexkit-fleet-records = "=0.2.7"
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
+hashbrown = { version = "=0.17.1", default-features = false }
 tokio = { workspace = true, features = ["process"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }

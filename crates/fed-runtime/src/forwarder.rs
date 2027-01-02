@@ -64,20 +64,21 @@ mod phone_mutation;
 pub(crate) use phone_mutation::AdmittedPhoneMutation;
 mod never_federate;
 mod restart_wait;
+mod settled_ring;
 
 pub(crate) use audit_queue::AuditJob;
 pub use canonical::{canonicalize_call_body, CanonicalCall};
 pub(crate) use canonical::{canonicalize_framed_management_body, canonicalize_management_body};
 #[cfg(test)]
 use canonical::{number_round_trips, ExactDecimal};
-#[cfg(test)]
-use effect_registry::SETTLED_RING;
 pub use effect_registry::{EffectRegistry, RingAdmission};
 use effect_registry::{
     LedgeredHold, OtherCopy, Promotion, PureReservationGuard, ReserveError, SessionOwner,
 };
 pub(crate) use never_federate::NEVER_FEDERATE_MANAGEMENT_OPERATIONS;
 use restart_wait::{RestartWait, ResumedRead};
+#[cfg(test)]
+use settled_ring::SETTLED_RING;
 
 const FED_DISPATCH_AMBIGUOUS: &str = "fed_dispatch_ambiguous";
 const FED_MUTABILITY_STALE: &str = "fed_mutability_stale";
@@ -6349,8 +6350,11 @@ mod tests {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            assert_eq!(state.settled, reference);
-            assert_eq!(state.settled_members.len(), state.settled.len());
+            assert!(state.settled.entries().eq(reference.iter().map(|effect| (
+                effect.incarnation.as_str(),
+                effect.seq,
+                None
+            ))));
         }
 
         for seq in 0..total {
@@ -6397,15 +6401,6 @@ mod tests {
         let admission = RingAdmission::new();
         let settled = effect(7);
         admission.settle_pure(&settled);
-        let before = {
-            let state = admission
-                .effect_registry
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (state.settled.clone(), state.settled_members.clone())
-        };
-
         admission.settle_pure(&settled);
 
         let state = admission
@@ -6413,9 +6408,10 @@ mod tests {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        assert_eq!(state.settled, before.0);
-        assert_eq!(state.settled_members, before.1);
-        assert_eq!(state.settled_members.len(), state.settled.len());
+        assert!(state
+            .settled
+            .entries()
+            .eq([(settled.incarnation.as_str(), settled.seq, None)]));
     }
 
     #[tokio::test]
@@ -6960,7 +6956,9 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .settled
-            .is_empty());
+            .entries()
+            .next()
+            .is_none());
         assert_eq!(store.ledger_quota_usage("fp").unwrap(), (0, 0));
         assert_eq!(store.ledger_meta_get("fp", INC).unwrap(), None);
         std::fs::remove_dir_all(&dir).ok();

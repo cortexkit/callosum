@@ -148,24 +148,11 @@ impl From<Source> for TrialSource {
     }
 }
 
+#[derive(Default)]
 struct FailedTrials {
     sources: HashMap<TrialSource, (Instant, u32)>,
     global: Option<(Instant, u32)>,
     window: Option<(i64, i64)>,
-}
-
-impl Default for FailedTrials {
-    fn default() -> Self {
-        Self {
-            // Allocate up front so a first failure never grows the table.
-            // Inserting a bucket instead of incrementing one is intentional:
-            // that allocation-free bookkeeping is negligible beside the
-            // dummy-PSK Noise trial, not a network-observable work difference.
-            sources: HashMap::with_capacity(TRACKED_TRIAL_SOURCES),
-            global: None,
-            window: None,
-        }
-    }
 }
 
 impl TrialLimits {
@@ -252,6 +239,11 @@ impl TrialLimits {
         let source = source.into();
         let now = Instant::now();
         let mut limits = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        // The check runs before both real and dummy PSK trials. Reserve here
+        // so recording a first failure never allocates a source bucket.
+        if limits.sources.capacity() == 0 {
+            limits.sources.reserve(TRACKED_TRIAL_SOURCES);
+        }
         limits
             .sources
             .retain(|_, (start, _)| now.duration_since(*start) < FAILED_TRIAL_PERIOD);

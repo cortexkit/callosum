@@ -171,6 +171,38 @@ pub fn identity(claim: &Option<Value>) -> Option<Value> {
     })
 }
 
+/// A compact key for in-memory replay comparisons, not a wire or ledger value.
+pub fn compact_identity(claim: Option<&Value>) -> Option<String> {
+    claim.map(|value| {
+        if let Ok(remote) = Claim::parse_remote(value) {
+            // Serialize the same validated identity as `identity`, without
+            // building another JSON object. It round-trips as a valid claim,
+            // so its identity cannot match one that failed validation.
+            serde_json::to_string(&remote).expect("claim identity serializes")
+        } else {
+            // As in `identity`, preserve everything except the top-level
+            // display names when this is not a standalone claim (e.g. replay
+            // metadata also carrying an origin). Preserve Value equality for
+            // objects and for floating-point zero, irrespective of spelling.
+            let mut value = without_display_names(value);
+            value.sort_all_objects();
+            normalize_zero(&mut value);
+            serde_json::to_string(&value).expect("JSON value serializes")
+        }
+    })
+}
+
+fn normalize_zero(value: &mut Value) {
+    match value {
+        Value::Array(values) => values.iter_mut().for_each(normalize_zero),
+        Value::Object(object) => object.values_mut().for_each(normalize_zero),
+        Value::Number(number) if number.is_f64() && number.as_f64() == Some(0.0) => {
+            *value = Value::from(0.0);
+        }
+        _ => {}
+    }
+}
+
 fn without_display_names(value: &Value) -> Value {
     let mut value = value.clone();
     if let Some(object) = value.as_object_mut() {
@@ -189,7 +221,7 @@ pub struct Claim {
 }
 
 impl Claim {
-    pub fn parse(value: &Value) -> Result<Self, String> {
+    fn parse_remote(value: &Value) -> Result<RemoteClaim, String> {
         if value
             .get("on_behalf_of")
             .is_some_and(|value| !value.is_string())
@@ -201,9 +233,19 @@ impl Claim {
                 return Err(format!("{member} must be an opaque token"));
             }
         }
-        let remote: RemoteClaim = serde_json::from_value(without_display_names(value))
+        let remote: RemoteClaim =
+            if value.get("agent_name").is_some() || value.get("flow_name").is_some() {
+                serde_json::from_value(without_display_names(value))
+            } else {
+                RemoteClaim::deserialize(value)
+            }
             .map_err(|error| error.to_string())?;
         remote.validate()?;
+        Ok(remote)
+    }
+
+    pub fn parse(value: &Value) -> Result<Self, String> {
+        let remote = Self::parse_remote(value)?;
         let name = |field: &str| {
             value
                 .get(field)

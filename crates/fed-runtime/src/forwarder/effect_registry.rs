@@ -8,7 +8,7 @@
 //! happened; pure calls hold it until their terminal.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{Arc, Mutex as StdMutex},
 };
 
@@ -16,11 +16,8 @@ use fed_core::frame::EffectRef;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::{AdmissionDecision, CallMeta, EffectAdmission};
+use super::{settled_ring::SettledRing, AdmissionDecision, CallMeta, EffectAdmission};
 use crate::store::{FedStore, LedgerAdmitDecision};
-
-/// Settled-effect memory per peer (fed-wire §8.2): bounded ring, not a ledger.
-pub(super) const SETTLED_RING: usize = 4096;
 
 /// A capability identifying one pure-effect reservation.
 ///
@@ -80,7 +77,7 @@ impl Drop for PureReservationGuard {
 
 struct PureInFlight {
     token: u64,
-    claim: Option<Value>,
+    claim: Option<String>,
     owner: SessionOwner,
     cancel: CancellationToken,
 }
@@ -91,7 +88,7 @@ struct LedgeredEntry {
     token: u64,
     owner: SessionOwner,
     cancel: CancellationToken,
-    claim: Option<Value>,
+    claim: Option<String>,
     /// Set once the admitted row was handed to its dispatch task.
     dispatching: bool,
 }
@@ -109,8 +106,7 @@ pub(super) struct RegistryState {
     in_flight: HashMap<EffectRef, PureInFlight>,
     ledgered: HashMap<EffectRef, Vec<LedgeredEntry>>,
     watched: HashMap<EffectRef, EffectWatchCount>,
-    pub(super) settled: VecDeque<EffectRef>,
-    pub(super) settled_members: HashMap<EffectRef, Option<Value>>,
+    pub(super) settled: SettledRing,
 }
 
 impl RegistryState {
@@ -229,8 +225,7 @@ impl EffectRegistry {
                 in_flight: HashMap::new(),
                 ledgered: HashMap::new(),
                 watched: HashMap::new(),
-                settled: VecDeque::with_capacity(SETTLED_RING),
-                settled_members: HashMap::with_capacity(SETTLED_RING),
+                settled: SettledRing::default(),
             }),
         })
     }
@@ -284,12 +279,12 @@ impl EffectRegistry {
         claim: Option<Value>,
         watch: Option<&EffectWatch>,
     ) -> Result<PureReservation, ReserveError> {
-        let claim = crate::claims::identity(&claim);
+        let claim = crate::claims::compact_identity(claim.as_ref());
         let mut state = self
             .state
             .lock()
             .map_err(|_| ReserveError::Refused(Self::unavailable()))?;
-        if let Some(refusal) = Self::refusal(&state, effect, &claim, false) {
+        if let Some(refusal) = Self::refusal(&state, effect, claim.as_deref(), false) {
             return Err(ReserveError::Refused(refusal));
         }
         if watch.is_some_and(|watch| {
@@ -328,11 +323,11 @@ impl EffectRegistry {
         ledgered: bool,
         watch: &EffectWatch,
     ) -> OtherCopy {
-        let incoming = crate::claims::identity(&call.on_behalf_of);
+        let incoming = crate::claims::compact_identity(call.on_behalf_of.as_ref());
         let Ok(state) = self.state.lock() else {
             return OtherCopy::Found(Self::unavailable());
         };
-        if let Some(refusal) = Self::refusal(&state, &call.effect, &incoming, ledgered) {
+        if let Some(refusal) = Self::refusal(&state, &call.effect, incoming.as_deref(), ledgered) {
             return OtherCopy::Found(refusal);
         }
         if ledgered && state.ledgered.contains_key(&call.effect) {
@@ -383,9 +378,9 @@ impl EffectRegistry {
         cancel: CancellationToken,
         claim: Option<Value>,
     ) -> Result<LedgeredHold, AdmissionDecision> {
-        let claim = crate::claims::identity(&claim);
+        let claim = crate::claims::compact_identity(claim.as_ref());
         let mut state = self.state.lock().map_err(|_| Self::unavailable())?;
-        if let Some(refusal) = Self::refusal(&state, effect, &claim, true) {
+        if let Some(refusal) = Self::refusal(&state, effect, claim.as_deref(), true) {
             return Err(refusal);
         }
         let token = state.next_token();
@@ -422,7 +417,7 @@ impl EffectRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let state = &mut *state;
         let pure_owned = state.in_flight.contains_key(&hold.effect)
-            || state.settled_members.contains_key(&hold.effect);
+            || state.settled.contains(&hold.effect).unwrap_or(true);
         let Some(entries) = state.ledgered.get_mut(&hold.effect) else {
             return Promotion::NotPromoted;
         };
@@ -502,11 +497,11 @@ impl EffectRegistry {
     /// serializes the two and answers the later one from the earlier one's
     /// row (fed-wire §8.8 steps 1-3).
     pub(crate) fn classify(&self, call: &CallMeta, ledgered: bool) -> AdmissionDecision {
-        let incoming = crate::claims::identity(&call.on_behalf_of);
+        let incoming = crate::claims::compact_identity(call.on_behalf_of.as_ref());
         self.state.lock().map_or_else(
             |_| Self::unavailable(),
             |state| {
-                Self::refusal(&state, &call.effect, &incoming, ledgered)
+                Self::refusal(&state, &call.effect, incoming.as_deref(), ledgered)
                     .unwrap_or(AdmissionDecision::Admit)
             },
         )
@@ -515,25 +510,28 @@ impl EffectRegistry {
     fn refusal(
         state: &RegistryState,
         effect: &EffectRef,
-        incoming: &Option<Value>,
+        incoming: Option<&str>,
         ledgered: bool,
     ) -> Option<AdmissionDecision> {
         let ledgered_entries = state.ledgered.get(effect).map_or(&[][..], Vec::as_slice);
         if ledgered_entries
             .iter()
-            .any(|entry| entry.claim != *incoming)
+            .any(|entry| entry.claim.as_deref() != incoming)
         {
             return Some(AdmissionDecision::Refuse {
                 code: "fed_claim_mismatch",
                 message: "effect claim differs from the original call".into(),
             });
         }
-        let Some(claim) = state
-            .in_flight
-            .get(effect)
-            .map(|entry| &entry.claim)
-            .or_else(|| state.settled_members.get(effect))
-        else {
+        let claim = if let Some(entry) = state.in_flight.get(effect) {
+            Some(entry.claim.as_deref())
+        } else {
+            match state.settled.claim(effect) {
+                Ok(claim) => claim,
+                Err(_) => return Some(Self::unavailable()),
+            }
+        };
+        let Some(claim) = claim else {
             return (!ledgered && !ledgered_entries.is_empty()).then(|| {
                 AdmissionDecision::Refuse {
                     code: "fed_duplicate_effect",
@@ -557,7 +555,7 @@ impl EffectRegistry {
     #[cfg(test)]
     pub(crate) fn contains(&self, effect: &EffectRef) -> bool {
         let state = self.state.lock().unwrap();
-        state.in_flight.contains_key(effect) || state.settled_members.contains_key(effect)
+        state.in_flight.contains_key(effect) || state.settled.contains(effect).unwrap()
     }
 
     /// Drop every ledgered entry for `effect`, as if its calls had ended, so
@@ -584,11 +582,7 @@ impl EffectRegistry {
 
     #[cfg(test)]
     pub(crate) fn is_settled(&self, effect: &EffectRef) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .settled_members
-            .contains_key(effect)
+        self.state.lock().unwrap().settled.contains(effect).unwrap()
     }
 
     #[cfg(test)]
@@ -610,14 +604,16 @@ impl EffectRegistry {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
-        let claim = state
-            .in_flight
-            .get(&reservation.effect)
-            .and_then(|entry| entry.claim.clone());
-        if !Self::remove_matching(&mut state, reservation) {
+        let Some(entry) = Self::remove_matching(&mut state, reservation) else {
+            return false;
+        };
+        if state
+            .settled
+            .insert(&reservation.effect, entry.claim.as_deref())
+            .is_err()
+        {
             return false;
         }
-        Self::remember_settled(&mut state, &reservation.effect, claim);
         state.touch(&reservation.effect);
         true
     }
@@ -625,7 +621,7 @@ impl EffectRegistry {
     pub(crate) fn release_ambiguous(&self, reservation: &PureReservation) -> bool {
         self.state
             .lock()
-            .is_ok_and(|mut state| Self::remove_matching(&mut state, reservation))
+            .is_ok_and(|mut state| Self::remove_matching(&mut state, reservation).is_some())
     }
 
     /// Calls `owner` is running: pure reservations and ledgered calls
@@ -648,15 +644,18 @@ impl EffectRegistry {
         })
     }
 
-    fn remove_matching(state: &mut RegistryState, reservation: &PureReservation) -> bool {
+    fn remove_matching(
+        state: &mut RegistryState,
+        reservation: &PureReservation,
+    ) -> Option<PureInFlight> {
         if !state
             .in_flight
             .get(&reservation.effect)
             .is_some_and(|entry| entry.token == reservation.token)
         {
-            return false;
+            return None;
         }
-        let removed = state.in_flight.remove(&reservation.effect).is_some();
+        let removed = state.in_flight.remove(&reservation.effect);
         state.touch(&reservation.effect);
         removed
     }
@@ -664,36 +663,19 @@ impl EffectRegistry {
     pub(crate) fn settle_without_reservation(
         &self,
         effect: &EffectRef,
-        claim: Option<Value>,
+        claim: Option<&Value>,
     ) -> Result<(), String> {
+        let claim = crate::claims::compact_identity(claim);
         let mut state = self
             .state
             .lock()
             .map_err(|_| "effect replay state is unavailable".to_string())?;
-        Self::remember_settled(&mut state, effect, claim);
+        state
+            .settled
+            .insert(effect, claim.as_deref())
+            .map_err(|_| "effect replay state is unavailable".to_string())?;
         state.touch(effect);
         Ok(())
-    }
-
-    fn remember_settled(state: &mut RegistryState, effect: &EffectRef, claim: Option<Value>) {
-        let claim = crate::claims::identity(&claim);
-        if state.settled_members.contains_key(effect) {
-            return;
-        }
-        if state.settled.len() == SETTLED_RING {
-            let evicted = state
-                .settled
-                .pop_front()
-                .expect("full settled-effect ring must have an oldest entry");
-            let removed = state.settled_members.remove(&evicted);
-            debug_assert!(
-                removed.is_some(),
-                "settled-effect membership must track FIFO eviction"
-            );
-        }
-        state.settled.push_back(effect.clone());
-        state.settled_members.insert(effect.clone(), claim);
-        debug_assert_eq!(state.settled_members.len(), state.settled.len());
     }
 }
 
@@ -718,8 +700,9 @@ impl RingAdmission {
     }
 
     /// A ring sharing `effect_registry` but reading no ledger, for tests.
-    #[cfg(test)]
-    pub(crate) fn with_tracker(effect_registry: Arc<EffectRegistry>) -> Self {
+    #[cfg(any(test, feature = "fault-hooks"))]
+    #[doc(hidden)]
+    pub fn with_tracker(effect_registry: Arc<EffectRegistry>) -> Self {
         Self {
             effect_registry,
             ledger: None,
@@ -805,6 +788,6 @@ impl EffectAdmission for RingAdmission {
         _binary: bool,
     ) -> Result<(), String> {
         self.effect_registry
-            .settle_without_reservation(&call.effect, call.on_behalf_of.clone())
+            .settle_without_reservation(&call.effect, call.on_behalf_of.as_ref())
     }
 }

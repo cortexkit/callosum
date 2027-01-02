@@ -731,7 +731,7 @@ impl EffectAdmission for LedgerAdmission {
         if !matches!(call.mutating, Some(true)) {
             return self
                 .effect_registry
-                .settle_without_reservation(&call.effect, call.on_behalf_of.clone());
+                .settle_without_reservation(&call.effect, call.on_behalf_of.as_ref());
         }
         self.settle_audited(peer_fp, call, outcome_kind, body, binary, &[])
             .map(|_| ())

@@ -3,8 +3,10 @@
 
 use serde_json::Value;
 
+#[cfg(test)]
+pub(crate) use fed_base::claims::identity;
 pub(crate) use fed_base::claims::{
-    derive, identity, replay_identity, validate_call_origin, Attribution, Claim, Origin,
+    compact_identity, derive, replay_identity, validate_call_origin, Attribution, Claim, Origin,
 };
 
 pub(crate) async fn with_local_name(
