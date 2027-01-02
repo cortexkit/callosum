@@ -22,7 +22,7 @@ fed-core = { package = "cortexkit-fed-core", path = "../fed-core" }
 subc-protocol = { workspace = true }
 subc-client-rs = { workspace = true }
 rand = { workspace = true }
-cortexkit-store = { workspace = true }
+cortexkit-store = { workspace = true, features = ["repair"] }
 cortexkit-lease = { workspace = true }
 # Reads a volume's free space before the store file is rewritten.
 subc-os = "0.1.69"
@@ -42,6 +42,7 @@ rusqlite = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
 
 [dev-dependencies]
+cortexkit-store = { workspace = true, features = ["test-support"] }
 cortexkit-fed-client = { path = "../fed-client", features = ["store-tests", "test-probes"] }
 cortexkit-fleet-records = { version = "=0.2.7", features = ["test-vectors"] }
 p256 = { workspace = true }

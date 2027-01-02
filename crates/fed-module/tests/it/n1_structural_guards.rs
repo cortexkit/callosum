@@ -40,6 +40,8 @@ const ALLOWED: &[(&str, &str)] = &[
     ("roster.rs", "record_session_facts_with_barrier"),
     // Schema: the migration that creates the column and the table.
     ("migrations.rs", "MIGRATIONS"),
+    // The repair inventory lists table names, not queries that read peer facts.
+    ("repair.rs", "TABLES"),
     // Pairing checks for a clone, writes the binding and clears the facts.
     ("pairing_cli.rs", "machine_id_holder"),
     ("pairing_cli.rs", "roster_cli_compare_and_grant_tx"),
