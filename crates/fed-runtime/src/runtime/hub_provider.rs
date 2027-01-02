@@ -58,8 +58,11 @@ impl HubProvider {
                 registration.capabilities.contains("hub-move-callosum/v1")
             }
             ProviderRequirement::Leave => registration.capabilities.contains("hub-leave/v1"),
+            // Only a cancelled join reads this. Agents and Projects then asks the bus for the
+            // chosen hub, too, and only a bus with this capability answers it.
             ProviderRequirement::OwnHubRead => {
                 registration.management_operations.contains(OWN_HUB_READ)
+                    && registration.capabilities.contains("bus-hub-renew/v1")
             }
         };
         // A pinned registration that lacks the required support is incompatible,

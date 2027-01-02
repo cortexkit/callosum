@@ -617,8 +617,10 @@ async fn provider_catalog_does_not_mix_advertisements_and_pins() {
     no_spawn.spawn = None;
     let mut no_incarnation = ento.clone();
     no_incarnation.incarnation = None;
-    let bus = provider_entry("ckbus", 20, &[], &[OWN_HUB_READ]);
-    let no_bus_op = provider_entry("ckbus", 21, &[OWN_HUB_READ], &[]);
+    let bus = provider_entry("ckbus", 20, &["bus-hub-renew/v1"], &[OWN_HUB_READ]);
+    let no_bus_op = provider_entry("ckbus", 21, &["bus-hub-renew/v1"], &[]);
+    // It refuses to tell Agents and Projects which hub is chosen.
+    let older_bus = provider_entry("ckbus", 22, &[], &[OWN_HUB_READ]);
     let (catalog, server, _, reads) = phone_catalog_script_modules(vec![
         (None, 1, vec![ento.clone()], Duration::ZERO),
         (
@@ -632,7 +634,8 @@ async fn provider_catalog_does_not_mix_advertisements_and_pins() {
         (None, 5, vec![no_incarnation], Duration::ZERO),
         (None, 6, vec![restarting], Duration::ZERO),
         (None, 7, vec![no_bus_op], Duration::ZERO),
-        (None, 8, vec![bus], Duration::ZERO),
+        (None, 8, vec![older_bus], Duration::ZERO),
+        (None, 9, vec![bus], Duration::ZERO),
     ])
     .await;
     let registration = catalog
@@ -677,6 +680,7 @@ async fn provider_catalog_does_not_mix_advertisements_and_pins() {
             ProviderError::Unavailable,
         ),
         (ProviderRequirement::OwnHubRead, ProviderError::Unsupported),
+        (ProviderRequirement::OwnHubRead, ProviderError::Unsupported),
     ] {
         assert_eq!(
             HubProvider::connect(&catalog, requirement)
@@ -689,7 +693,7 @@ async fn provider_catalog_does_not_mix_advertisements_and_pins() {
         .await
         .unwrap();
     assert_eq!(bus.pin().spawn, 20);
-    assert_eq!(reads.load(Ordering::SeqCst), 8);
+    assert_eq!(reads.load(Ordering::SeqCst), 9);
     server.await.unwrap();
 }
 
@@ -697,7 +701,7 @@ async fn provider_catalog_does_not_mix_advertisements_and_pins() {
 async fn provider_pins_the_original_registration_and_keeps_whole_call_proof() {
     let old = provider_entry(ENTORHINAL_MODULE, 10, &["hub-admit-target/v1"], &[]);
     let new = provider_entry(ENTORHINAL_MODULE, 11, &["hub-admit-target/v1"], &[]);
-    let bus = provider_entry("ckbus", 20, &[], &[OWN_HUB_READ]);
+    let bus = provider_entry("ckbus", 20, &["bus-hub-renew/v1"], &[OWN_HUB_READ]);
     let (catalog, server, _, reads) = phone_catalog_script_modules(vec![
         (None, 1, vec![old], Duration::ZERO),
         (None, 2, vec![new], Duration::ZERO),
