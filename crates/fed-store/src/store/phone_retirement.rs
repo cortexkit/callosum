@@ -267,6 +267,7 @@ impl FedStore {
         before_commit: impl FnOnce() -> H,
     ) -> Result<(PublicKey, H), PhoneRetirementError> {
         use PhoneRetirementError::*;
+        let _call = self.store.enter_call();
         let store_dir = self.data_dir();
         // The daemon creates the journal at startup. Do not recreate a missing
         // journal as a side effect of a request that may be refused.
@@ -313,6 +314,7 @@ impl FedStore {
         };
         if renamed {
             instance::name_only_current(&mut conn, store_dir);
+            self.refresh_damage_notice();
         }
         Ok((target, hold))
     }

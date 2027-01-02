@@ -14,7 +14,7 @@ use std::{
 
 use cortexkit_doctor::{
     module::{self, CheckError},
-    store::{Store, READ_PRAGMAS},
+    store::{NotRead, Store, READ_PRAGMAS},
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, Severity,
 };
 use fed_core::causes::{self, Cause};
@@ -29,7 +29,7 @@ const STORE_NEWER_SUMMARY: &str = "Connected Devices' store was upgraded by a ne
 const STORE_WAL_LARGE_SUMMARY: &str = "Connected Devices' store has a write-ahead log over 256 MiB. Restart it with `ck module restart callosum` to shrink it.";
 const RETIREMENTS_UNREADABLE_SUMMARY: &str = "Connected Devices' record of removed devices is damaged, so restoring paired devices from a backup will fail. Send a doctor report so it can be repaired.";
 const ENGRAM_CATALOG_STALE_SUMMARY: &str = "Connected Devices' backup description file is missing or out of date, so backups may leave out its paired devices. Run `ck module restart callosum` to write it again.";
-const STORE_CORRUPT_SUMMARY: &str = "Connected Devices' store failed its integrity check. The page about Connected Devices says what to do, under 'Repair a damaged store'.";
+const STORE_CORRUPT_SUMMARY: &str = "Connected Devices' store is damaged. The page about Connected Devices says what to do, under 'Repair a damaged store'.";
 const AUDIT_CHAIN_BROKEN_SUMMARY: &str =
     "Connected Devices' audit log has a break in its tamper-evident chain. Send a doctor report.";
 const STORE_CHECK_UNAVAILABLE: &str =
@@ -112,24 +112,44 @@ impl DoctorPaths {
             store,
         }
     }
+
+    fn dir(&self) -> &Path {
+        self.store.parent().expect("the store has a directory")
+    }
 }
 
 fn check_at(data_home: &Path, mode: Mode) -> Vec<Finding> {
     let paths = DoctorPaths::new(data_home);
     let mut findings = Vec::new();
+    let marked = store::has_damage_notice(paths.dir());
 
     // Leftover `-wal` and `-shm` files say nothing about whether the store is in
     // use. `Store` asks the operating system before and after reading and hands
     // back a URI that changes no file, or the finding to report when it won't read.
-    let (mut store_quick, store_full) =
+    let (mut store_quick, mut store_full) =
         match Store::new(&paths.store).read(|uri| read_store(uri, &paths.store, mode)) {
             Ok(None) => {
                 check_non_store_findings(&paths, false, &mut findings);
                 return findings;
             }
             Ok(Some(readings)) => readings,
+            Err(NotRead::InUse | NotRead::LogNeedsWrite) if marked => (Vec::new(), Vec::new()),
             Err(not_read) => (vec![not_read.finding()], Vec::new()),
         };
+    // Keep the same finding and plan across the stop, when SQLite might be
+    // readable again but the repair still needs to check it for itself.
+    if marked
+        && !store_quick
+            .iter()
+            .any(|finding| finding.id().as_str() == "store.in_use")
+        && !store_full
+            .iter()
+            .any(|finding| finding.id().as_str() == repair::CORRUPT)
+    {
+        store_quick.retain(|finding| finding.id().as_str() != repair::UNREADABLE);
+        store_quick.push(repair::finding(repair::CORRUPT, STORE_CORRUPT_SUMMARY));
+        store_full.retain(|finding| finding.id().as_str() != "store.integrity_unchecked");
+    }
     findings.append(&mut store_quick);
 
     if let Some(wal_bytes) =

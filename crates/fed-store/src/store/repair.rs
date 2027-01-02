@@ -333,26 +333,23 @@ fn settle_shares(tx: &Transaction<'_>, now_ms: u64) -> rusqlite::Result<()> {
 pub struct StoreRepairSummary {
     pub audit_gap: bool,
     pub unknown_send_outcomes: u64,
-    pub send_outcome_bound_exceeds_capacity: bool,
+    pub send_outcomes_exact: bool,
 }
 
 impl From<&Repaired> for StoreRepairSummary {
     fn from(report: &Repaired) -> Self {
-        let unknown_send_outcomes = report
+        let missing_sends = report
             .missing
             .iter()
-            .find(|entry| entry.table == "send_log")
-            .map_or(0, |entry| send_outcome_bound(entry, report.kept.bytes));
+            .find(|entry| entry.table == "send_log");
         Self {
             audit_gap: report
                 .missing
                 .iter()
                 .any(|entry| entry.table == "fed_audit"),
-            unknown_send_outcomes,
-            // Even the smallest send_log row needs more than 16 bytes: the
-            // SQLite record header for 11 columns and at least five bytes of
-            // text for its state. Allow the entire kept copy for those rows.
-            send_outcome_bound_exceeds_capacity: unknown_send_outcomes > report.kept.bytes / 16,
+            unknown_send_outcomes: missing_sends
+                .map_or(0, |entry| send_outcome_bound(entry, report.kept.bytes)),
+            send_outcomes_exact: missing_sends.is_none_or(|entry| entry.exact),
         }
     }
 }

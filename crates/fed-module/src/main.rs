@@ -74,6 +74,7 @@ use fed_module::{
 };
 use fed_runtime::{computer_read, computer_update, removal_other, restore_status};
 mod approval_service;
+mod boot_store;
 mod computer_add_surface;
 mod local_service;
 mod management_request_pools;
@@ -1022,96 +1023,20 @@ fn record_daemon_machine_id(
 }
 
 #[cfg(test)]
-static BOOT_STORE_OPEN_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+type BootStoreOpenHook = (String, Box<dyn FnOnce() + Send>);
+#[cfg(test)]
+static BOOT_STORE_OPEN_HOOK: std::sync::Mutex<Option<BootStoreOpenHook>> =
     std::sync::Mutex::new(None);
 
 /// The stage of a start whose store SQLite calls damaged. It stays until the
 /// next start, and the health answer is `failing` as long as it does.
 const STORE_DAMAGED: (&str, &str) = (
     "store_damaged",
-    "The database of Connected Devices is damaged, so this computer and your paired devices \
-     can't reach each other. Follow the steps at \
+    "The database of Connected Devices is damaged. Follow the steps at \
      docs.cortexkit.io/callosum/#repair-a-damaged-store.",
 );
 
-/// Why the store didn't open.
-#[derive(Debug)]
-enum BootStoreError {
-    /// SQLite calls the file damaged, so another start wouldn't help.
-    Damaged(String),
-    Other(String),
-}
-
-/// Open the managed store, then record the daemon's machine id in it and
-/// write the engram backup catalog beside it.
-///
-/// Blocking: the open runs every pending schema migration, and both writes
-/// touch the disk. Boot reaches it through [`open_boot_store_off_worker`].
-fn open_boot_store(
-    descriptor: &cortexkit_store_types::StorageDescriptor,
-    machine_id: Option<&MachineId>,
-    lease: Option<cortexkit_store::StoreLease>,
-) -> Result<FedStore, BootStoreError> {
-    #[cfg(test)]
-    if let Some(hook) = BOOT_STORE_OPEN_HOOK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    {
-        hook();
-    }
-    let store = FedStore::open_for_serving_with_lease(descriptor, lease).map_err(|error| {
-        let message = format!("store open: {error}");
-        if error.is_damaged() {
-            BootStoreError::Damaged(message)
-        } else {
-            BootStoreError::Other(message)
-        }
-    })?;
-    // A failed write of the machine id is logged, not fatal: the id is a name,
-    // and failing to record it must not take federation down. The cost is
-    // weaker protection for this one store: it exports no `machine_id`, so a
-    // later import of it skips the machine comparison, exactly as for a store
-    // served by a daemon that predates the id.
-    if let Err(error) = record_daemon_machine_id(&store, machine_id) {
-        tracing::warn!(target: "callosum", %error,
-            "could not record this computer's machine id; continuing without it");
-    }
-    // The backup catalog only tells engram what to copy, so failing to write
-    // it is logged rather than fatal: federation keeps running unbacked.
-    if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
-        let store_dir = std::path::Path::new(path)
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."));
-        match fed_module::store::ensure_engram_catalog(store_dir) {
-            Ok(true) => {
-                tracing::info!(target: "callosum", path = %store_dir.display(),
-                    "wrote the backup catalog for Engram")
-            }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(target: "callosum", path = %store_dir.display(), %error,
-                    "could not write the backup catalog for Engram")
-            }
-        }
-    }
-    Ok(store)
-}
-
-/// [`open_boot_store`] on the blocking pool, so the async worker that runs
-/// boot stays free for other tasks while migrations and file writes run.
-async fn open_boot_store_off_worker(
-    descriptor: cortexkit_store_types::StorageDescriptor,
-    machine_id: Option<MachineId>,
-    lease: Option<cortexkit_store::StoreLease>,
-) -> Result<Arc<FedStore>, BootStoreError> {
-    run_blocking("boot store setup", move || {
-        open_boot_store(&descriptor, machine_id.as_ref(), lease)
-    })
-    .await
-    .map_err(|error| BootStoreError::Other(format!("store open task failed: {error}")))?
-    .map(Arc::new)
-}
+use boot_store::{open_boot_store_off_worker, BootStoreError};
 
 #[cfg(test)]
 #[path = "boot_store_tests.rs"]
@@ -1272,10 +1197,8 @@ async fn run_module(
         Ok(None) => lease,
     };
     handler_state.set_startup_stage(Some(("store", "Opening the Connected Devices store")));
-    // The store open runs every pending migration, and the two writes after
-    // it touch the disk, so all three run on the blocking pool rather than
-    // holding an async worker for their duration.
-    let store = match open_boot_store_off_worker(
+    // Opening and preparing the store touches disk and runs pending migrations.
+    let (store, store_check_after) = match open_boot_store_off_worker(
         descriptor.clone(),
         handle.machine_id().cloned(),
         Some(lease),
@@ -1309,6 +1232,10 @@ async fn run_module(
         .store
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&store));
+    let shutdown = CancellationToken::new();
+    let _cancel_on_early_exit = shutdown.clone().drop_guard();
+    let store_health =
+        boot_store::spawn_daily_check(Arc::clone(&store), shutdown.clone(), store_check_after);
 
     // With the vault serving secrets this path is never opened. It only names
     // the sealing keys, as the file-backed store used in tests does.
@@ -1522,7 +1449,6 @@ async fn run_module(
         Some(_) => secrets.boot_tombstones()?,
         None => Vec::new(),
     };
-    let shutdown = CancellationToken::new();
     let startup_secrets = secrets.clone();
     run_blocking("QR credential selection", move || {
         startup_secrets.select_startup_pairing_credential()
@@ -1994,6 +1920,7 @@ async fn run_module(
             ("paired device changes", device_configuration),
             ("catalog hub", catalog_hub_supervisor),
             ("audit retention", audit_retention_task),
+            ("store health", store_health),
             ("hub pin refresh", hub_pin_refresh),
             ("main computer change recovery", hub_move_recovery),
             ("device removal publisher", device_removed_publisher),
@@ -2470,6 +2397,7 @@ impl FedModuleHandler {
             .startup_stage
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let mut store_damaged = stage == Some(STORE_DAMAGED);
         let (mut status, mut summary, mut metrics, mut causes) =
             self.state.health.report_async().await;
         if let Some(carrier) = self.state.fleet_carrier.get() {
@@ -2483,11 +2411,6 @@ impl FedModuleHandler {
         }
         if let Some((stage, message)) = stage {
             metrics["startup_stage"] = serde_json::json!(stage);
-            if stage == STORE_DAMAGED.0 {
-                status = subc_protocol::session::HealthStatus::Failing;
-                summary = Some(message.into());
-                causes = Some(fed_core::causes::store_damaged().into());
-            }
             // The daemon delays opening new routes until the module is ready.
             // Waiting for the first vault attempt is normal. Once an attempt
             // failed, keep its non-OK status until the vault answers.
@@ -2547,14 +2470,25 @@ impl FedModuleHandler {
         if let Some(store) = store {
             metrics["audit"]["read_summaries"] = serde_json::to_value(store.read_summary_health())
                 .expect("read summary health serializes");
+            let outbox_store = Arc::clone(&store);
             if let Ok(Ok(outboxes)) = run_blocking("outbox backlog health", move || {
-                store.outbox_backlog_health(fed_core::time::now_ms())
+                outbox_store.outbox_backlog_health(fed_core::time::now_ms())
             })
             .await
             {
                 metrics["delivery_outboxes"] = outboxes;
             }
+            store_damaged |= store.store_is_damaged();
         }
+        let (summary, causes) = if store_damaged {
+            status = subc_protocol::session::HealthStatus::Failing;
+            (
+                Some(STORE_DAMAGED.1.into()),
+                Some(fed_core::causes::store_damaged().into()),
+            )
+        } else {
+            (summary, causes)
+        };
         if let Some(runtime) = self.state.peer_keys.lock().ok().and_then(|r| r.clone()) {
             metrics["accept_drop_log_overflow"] = runtime.accept_drop_log_overflow().into();
         }

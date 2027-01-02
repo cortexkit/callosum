@@ -55,9 +55,19 @@ pub(super) enum Renewal {
     Unpaired,
 }
 
-fn current(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
+pub(super) fn current(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
     Ok(super::enrollment::read_field(conn, STORE_INSTANCE)?
         .and_then(|id| id.as_str().map(str::to_owned)))
+}
+
+/// Ids that can identify the live store without opening its database.
+pub(super) fn named_ids(store_dir: &Path) -> Vec<String> {
+    read_file(store_dir)
+        .ok()
+        .flatten()
+        .into_iter()
+        .flat_map(|named| named.instances.into_iter().flatten())
+        .collect()
 }
 
 /// The file's contents, or `None` if there is no file.
@@ -173,6 +183,7 @@ impl FedStore {
         report(with_maybe_write_transaction(self, |tx| {
             Ok((write_current(tx, self.data_dir())?, false))
         }));
+        self.refresh_damage_notice();
     }
 }
 

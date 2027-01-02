@@ -42,6 +42,7 @@ pub(super) fn apply(finding: Finding) -> FixOutcome {
 pub(super) fn apply_at(path: &Path, progress: &mut dyn FnMut(RepairStep)) -> FixOutcome {
     match repair_store(path, progress) {
         Ok(StoreRepairOutcome::Repaired(summary)) => {
+            clear_notice(path);
             let mut sentence = "Repaired. Your devices and what they may do are as before.".to_owned();
             if summary.audit_gap {
                 sentence.push_str(" The log of calls has a gap.");
@@ -52,7 +53,8 @@ pub(super) fn apply_at(path: &Path, progress: &mut dyn FnMut(RepairStep)) -> Fix
             with_sentence(fixed(), sentence)
         }
         Ok(StoreRepairOutcome::NotDamaged) => {
-            with_sentence(fixed(), "The store isn't damaged. Nothing was changed.")
+            clear_notice(path);
+            with_sentence(fixed(), "The database is in order. Nothing had to be repaired.")
         }
         Ok(StoreRepairOutcome::InUse) => with_sentence(
             FixOutcome::refused(FixRefusal::FilesInUse),
@@ -79,10 +81,17 @@ pub(super) fn apply_at(path: &Path, progress: &mut dyn FnMut(RepairStep)) -> Fix
     }
 }
 
+fn clear_notice(path: &Path) {
+    if let Some(dir) = path.parent() {
+        // A start checks the marker again if it couldn't be removed here.
+        let _ = crate::store::clear_damage_notice(dir);
+    }
+}
+
 fn older_calls(summary: StoreRepairSummary) -> Option<String> {
     match summary.unknown_send_outcomes {
         0 => None,
-        _ if summary.send_outcome_bound_exceeds_capacity => Some("some older calls".into()),
+        count if !summary.send_outcomes_exact || count > 1_000 => Some("some older calls".into()),
         1 => Some("one older call".into()),
         count => Some(format!("up to {count} older calls")),
     }
@@ -116,4 +125,28 @@ fn show_step(step: RepairStep) {
     let counts = (step.total_bytes != 0 && step.done_bytes <= step.total_bytes)
         .then_some((step.done_bytes, step.total_bytes));
     module::progress(sentence, counts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_call_counts_are_small_and_grounded_in_exact_rows() {
+        for (count, exact, wording) in [
+            (0, true, None),
+            (1, true, Some("one older call")),
+            (3, true, Some("up to 3 older calls")),
+            (1_000, true, Some("up to 1000 older calls")),
+            (1_001, true, Some("some older calls")),
+            (3, false, Some("some older calls")),
+        ] {
+            let summary = StoreRepairSummary {
+                audit_gap: false,
+                unknown_send_outcomes: count,
+                send_outcomes_exact: exact,
+            };
+            assert_eq!(older_calls(summary).as_deref(), wording);
+        }
+    }
 }

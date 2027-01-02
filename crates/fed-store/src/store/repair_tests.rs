@@ -92,6 +92,30 @@ fn noise(path: &Path, owner: &str, leaf: usize) {
     damager.noise(leaves[leaf.min(leaves.len() - 1)]).unwrap();
 }
 
+#[test]
+fn repair_daily_check_skips_an_active_call_and_notices_damage_when_idle() {
+    use crate::store::StoreCheck;
+
+    let (_dir, path, store) = database();
+    assert_eq!(store.quick_check_if_idle(), StoreCheck::Healthy);
+    seed_audit(&store);
+    drop(store);
+    noise(&path, "fed_audit", 1);
+    let store = FedStore::open(&trust_store_descriptor(&path)).unwrap();
+
+    store
+        .store
+        .with_read(|_| {
+            assert_eq!(store.quick_check_if_idle(), StoreCheck::Unavailable);
+            assert!(!store.store_is_damaged());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.quick_check_if_idle(), StoreCheck::Damaged);
+    assert!(store.store_is_damaged());
+    assert!(store.roster_entries().unwrap().is_empty());
+}
+
 fn repair_at(path: &Path, now_ms: u64) -> Result<StoreRepairOutcome, StoreError> {
     repair_with_clock(path, || now_ms, &mut |_| {})
 }
