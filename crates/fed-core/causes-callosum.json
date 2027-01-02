@@ -816,7 +816,7 @@
     {
       "code": "store_damaged",
       "group": "disk",
-      "about": "The database of Connected Devices with the paired devices and their permissions is damaged or can't be read. A backup doesn't bring it back: the person starts with an empty one and pairs the devices again."
+      "about": "The database of Connected Devices is damaged or can't be read. The person can try to repair it with `ck doctor --fix` and keep their paired devices and permissions."
     },
     {
       "code": "store_log_large",

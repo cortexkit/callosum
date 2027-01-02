@@ -192,7 +192,7 @@ impl FedStore {
         })?;
 
         let result = Self {
-            store,
+            store: store_health::LiveSqlite::new(store),
             management_signals: crate::management_watch::Signals::default(),
             unpaired_devices: Default::default(),
             vault_group: Default::default(),
@@ -554,7 +554,7 @@ fn load_reserved(store: &SqliteStore, name: &str) -> Result<u64, StoreError> {
 
 #[cfg(not(any(test, feature = "fault-hooks")))]
 fn with_write_connection<T>(
-    store: &SqliteStore,
+    store: &store_health::LiveSqlite,
     run: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
 ) -> Result<T, StoreError> {
     store.with_conn(run)
@@ -562,7 +562,7 @@ fn with_write_connection<T>(
 
 #[cfg(any(test, feature = "fault-hooks"))]
 fn with_write_connection<T>(
-    store: &SqliteStore,
+    store: &store_health::LiveSqlite,
     run: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
 ) -> Result<T, StoreError> {
     // Keep the writer locked from busy-handler installation through its reset.
