@@ -697,7 +697,7 @@
       "about": "Parts of CortexKit here can't use the permissions for all the person's computers until the main computer can be reached. They ask for them again by themselves.",
       "values": [
         {
-          "name": "computer",
+          "name": "target",
           "type": "thing",
           "of": "computer"
         }

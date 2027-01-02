@@ -1330,7 +1330,7 @@ them only if there is no other reason. The sentences are:
 - **Permissions for all your computers are paused for Browser and Computer Use until
   your main computer is on again** (or for other parts of CortexKit). Those parts can't
   use the permissions you share across your computers yet. This is normal (`ok`). Turn
-  that computer on; if it's gone for good, run `ck callosum hub set self`.
+  that computer on.
 - **Connected Devices couldn't check its own health.** The check ended with an error,
   so nothing is known about the other reasons in this list. The Connected Devices log
   has the error. If the line stays, restart Connected Devices.
