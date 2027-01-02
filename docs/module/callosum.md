@@ -943,21 +943,6 @@ module, phone, and result in the audit log, but not the prompt or signature.
   device from it; sign in then. But a permission that you took away since counts
   again, because nothing beside the store remembers it. Check the sharing switches
   and permission groups then.
-- **`ck upgrade --undo` can bring removed devices back until the next update.** It
-  puts the previous version back, too, and a version from before this check doesn't
-  make it. If the undo also puts an older store back, a device that you unpaired or
-  removed from your account since is trusted again while that version runs. The
-  next update notices it at its first start. Until then, look at your list of
-  paired devices after an undo.
-- **The previous version needs its own store.** `ck upgrade --undo` puts back a store
-  that fits. If only the older program is put in place, it doesn't open the newer
-  store, and no paired device can connect. Then update again; nothing in the store is
-  lost.
-- **After an undo, a computer that you signed in since the update isn't connected to
-  your account.** Update again. Connected Devices then says what to do.
-- **After an undo on a signed-out computer that has paired devices, the CortexKit app
-  can take the next update back.** Sign in first with `ck account login --pair`, then
-  update.
 - **`ck account login --pair` can say that this computer is already enrolled**, if
   `ck account` is an older version. Take the computer's account key out first: run
   `ck account devices list`, then `ck account devices remove <key ID>`. Then run
@@ -1350,7 +1335,7 @@ them only if there is no other reason. The sentences are:
   problem.
 - **A device that was unpaired here is unpaired again, after an older copy of the
   device list was put back** (or several devices). Connected Devices started with an
-  older copy of its store, for example after `ck upgrade --undo`. The copy still had a
+  older copy of its store. The copy still had a
   device that you unpaired since, so it was unpaired again. The log names it. If you
   want it back, pair it again. This is normal (`ok`). The sentence goes away then, or
   when Connected Devices next starts.
