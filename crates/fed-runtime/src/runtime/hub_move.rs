@@ -873,7 +873,7 @@ where
                 _ => {
                     return plain(
                         "fed_target_unavailable",
-                        "could not read hub choice or paired computers",
+                        "Couldn't read the main computer. Try again.",
                     )
                 }
             }
@@ -929,7 +929,12 @@ where
     {
         Ok(Ok(target)) => target,
         Ok(Err(refusal)) => return refusal,
-        Err(_) => return plain("fed_target_unavailable", "could not read hub target"),
+        Err(_) => {
+            return plain(
+                "fed_target_unavailable",
+                "Couldn't read the main computer. Try again.",
+            )
+        }
     };
     let clear = matches!(selector, SetSelector::Clear);
     if let Err(refusal) = reader_preflight(&runtime, &holds, clear).await {

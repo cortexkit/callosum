@@ -649,7 +649,10 @@ impl RendezvousRuntime {
                 "fed_hub_confirmation_required",
                 "a computer was paired; confirm the hub choice",
             ),
-            _ => crate::sharing::error("fed_target_unavailable", "could not save hub choice"),
+            _ => crate::sharing::error(
+                "fed_target_unavailable",
+                "Couldn't save the main computer. Check it before you try again.",
+            ),
         }
     }
 
@@ -677,7 +680,10 @@ impl RendezvousRuntime {
             Ok(Ok(target)) => target,
             Ok(Err(refusal)) => return refusal,
             Err(_) => {
-                return crate::sharing::error("fed_target_unavailable", "could not read hub target")
+                return crate::sharing::error(
+                    "fed_target_unavailable",
+                    "Couldn't read the main computer. Try again.",
+                )
             }
         };
         let _turn = match reader_turn(self, holds, false, target.fingerprint.as_deref()).await {
@@ -831,9 +837,10 @@ impl RendezvousRuntime {
                         }
                     }
                 }
-                Err(_) => {
-                    crate::sharing::error("fed_target_unavailable", "could not save hub choice")
-                }
+                Err(_) => crate::sharing::error(
+                    "fed_target_unavailable",
+                    "Couldn't save the main computer. Check it before you try again.",
+                ),
             }
         };
         let outcome = if let Some(peer) = peer {
@@ -843,7 +850,10 @@ impl RendezvousRuntime {
             crate::blocking::run_blocking("hub choice publication", work).await
         };
         outcome.unwrap_or_else(|_| {
-            crate::sharing::error("fed_target_unavailable", "could not save hub choice")
+            crate::sharing::error(
+                "fed_target_unavailable",
+                "Couldn't save the main computer. Check it before you try again.",
+            )
         })
     }
 }
