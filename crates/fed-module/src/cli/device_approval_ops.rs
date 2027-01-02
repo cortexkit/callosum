@@ -5,6 +5,12 @@ use super::*;
 use serde_json::json;
 use std::io::{BufRead, Write};
 
+#[path = "device_link_notes.rs"]
+mod device_link_notes;
+#[cfg(test)]
+#[path = "device_link_notes_tests.rs"]
+mod device_link_notes_tests;
+
 fn ops_error((code, message): (String, String)) -> CliError {
     if crate::trust_confirmation::speaks_to_person(&code)
         || code == "fed_device_approval_refused"
@@ -16,9 +22,8 @@ fn ops_error((code, message): (String, String)) -> CliError {
 }
 
 fn read_account_devices(
-    store: Option<PathBuf>,
+    path: Option<&Path>,
 ) -> Result<crate::store::RegistryAccountDeviceList, CliError> {
-    let path = daemon_store_path(store);
     // No store file yet means the daemon never wrote one here, so there is no
     // synced account list to show; the plain-line fallback covers that state.
     let Some(path) = path.filter(|path| path.exists()) else {
@@ -30,12 +35,18 @@ fn read_account_devices(
             devices: Vec::new(),
         });
     };
-    crate::store::rdv_cli_registry_account_devices(&path).map_err(|error| {
+    crate::store::rdv_cli_registry_account_devices(path).map_err(|error| {
         CliError::new(
             EXIT_FAILURE,
             format!("could not read the account device list: {error}"),
         )
     })
+}
+
+fn account_device_name(name: Option<&str>) -> String {
+    name.map(fed_core::pairing::display_safe)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "(unnamed)".to_owned())
 }
 
 fn account_devices_json(list: &crate::store::RegistryAccountDeviceList) -> Value {
@@ -171,12 +182,7 @@ fn write_account_devices_text(
     writeln!(output, "Devices in your account")
         .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
     for device in &list.devices {
-        let name = device
-            .name
-            .as_deref()
-            .map(fed_core::pairing::display_safe)
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "(unnamed)".to_owned());
+        let name = account_device_name(device.name.as_deref());
         let platform = if device.platform.is_empty() {
             "unknown"
         } else {
@@ -255,10 +261,18 @@ pub(super) async fn execute_in(
         .as_array()
         .ok_or_else(|| CliError::new(EXIT_FAILURE, "unreadable device approvals reply"))?;
     let Some(decision) = decision else {
-        let account = read_account_devices(store)?;
+        let path = daemon_store_path(store);
+        let account = read_account_devices(path.as_deref())?;
+        let inventory = device_link_notes::live_inventory(ops, path.as_deref()).await;
         if json {
             let mut reply = reply.clone();
             reply["devices"] = account_devices_json(&account);
+            if let Some(links) = inventory
+                .get("missing_links")
+                .filter(|links| links.as_array().is_some_and(|links| !links.is_empty()))
+            {
+                reply["missing_links"] = links.clone();
+            }
             writeln!(
                 output,
                 "{}",
@@ -271,6 +285,8 @@ pub(super) async fn execute_in(
             write_approvals_text(&mut output, approvals, unreadable_count(&reply))?;
             writeln!(output).map_err(output_error)?;
             write_account_devices_text(&mut output, &account)?;
+            device_link_notes::write(&mut output, path.as_deref(), &account, &inventory)
+                .map_err(output_error)?;
             output.flush().map_err(output_error)?;
         }
         return Ok(());
@@ -458,6 +474,7 @@ mod tests {
     }
     #[tokio::test]
     async fn list_approve_cancel_use_daemon_operations() {
+        let f = fed_runtime::fixture::Fixture::new();
         for action in ["list", "approve", "cancel"] {
             let ops = Ops {
                 calls: Mutex::new(vec![]),
@@ -466,12 +483,21 @@ mod tests {
             if action != "list" {
                 args.push(ID.into());
             }
-            execute(&ops, &args, false, &b"123456789012\n"[..], Vec::new())
-                .await
-                .unwrap();
+            execute_in(
+                &ops,
+                &args,
+                false,
+                Some(f.path.clone()),
+                &b"123456789012\n"[..],
+                Vec::new(),
+            )
+            .await
+            .unwrap();
             let calls = ops.calls.lock().unwrap();
             assert_eq!(calls[0], (crate::device_approvals::READ.into(), json!({})));
-            if action != "list" {
+            if action == "list" {
+                assert_eq!(calls[1], (crate::DEVICES_READ_OPERATION.into(), json!({})));
+            } else {
                 assert_eq!(
                     calls[1],
                     (
@@ -480,7 +506,7 @@ mod tests {
                     )
                 );
             }
-            assert_eq!(calls.len(), if action == "list" { 1 } else { 2 });
+            assert_eq!(calls.len(), 2);
         }
     }
     /// The person reads the sentence alone. Every other failure of the daemon keeps its code.
@@ -670,7 +696,7 @@ mod tests {
         }
     }
 
-    fn apply_list(
+    pub(super) fn apply_list(
         f: &fed_runtime::fixture::Fixture,
         entries: &[(PublicKey, &str, &str, Option<&str>)],
     ) {
@@ -756,8 +782,13 @@ mod tests {
         );
 
         let (text, calls) = run_list(&f.path, false).await;
-        assert_eq!(calls.len(), 1, "no extra daemon or cloud calls: {calls:?}");
-        assert_eq!(calls[0].0, crate::device_approvals::READ);
+        assert_eq!(
+            calls,
+            [
+                (crate::device_approvals::READ.into(), json!({})),
+                (crate::DEVICES_READ_OPERATION.into(), json!({})),
+            ]
+        );
         let section = section_after_approvals(&text);
         let lines: Vec<&str> = section.lines().collect();
         assert_eq!(lines.len(), 2, "one line per account device: {section}");
@@ -816,8 +847,9 @@ mod tests {
         );
 
         let (json_text, json_calls) = run_list(&f.path, true).await;
-        assert_eq!(json_calls.len(), 1);
+        assert_eq!(json_calls, calls);
         let value: Value = serde_json::from_str(&json_text).unwrap();
+        assert!(value.get("missing_links").is_none());
         assert_eq!(value["approvals"].as_array().unwrap().len(), 1);
         assert_eq!(value["approvals"][0]["id"], json!(ID));
         let devices = value["devices"].as_array().unwrap();
@@ -999,12 +1031,22 @@ mod tests {
 
     struct ScriptedApprovalsOps {
         reply: Value,
+        inventory: Option<Value>,
         calls: Mutex<Vec<(String, Value)>>,
     }
     impl PairOps for ScriptedApprovalsOps {
         async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
             self.calls.lock().unwrap().push((method.into(), params));
-            Ok(self.reply.clone())
+            match method {
+                crate::device_approvals::READ => Ok(self.reply.clone()),
+                crate::DEVICES_READ_OPERATION => self.inventory.clone().ok_or_else(|| {
+                    (
+                        "fed_not_ready".to_owned(),
+                        "the inventory is not ready".to_owned(),
+                    )
+                }),
+                other => panic!("unexpected call {other}"),
+            }
         }
         async fn watch(
             &self,
@@ -1015,8 +1057,18 @@ mod tests {
     }
 
     async fn run_list_with_approvals(store: &Path, approvals: Value, json: bool) -> String {
+        run_list_with_inventory(store, approvals, None, json).await
+    }
+
+    pub(super) async fn run_list_with_inventory(
+        store: &Path,
+        approvals: Value,
+        inventory: Option<Value>,
+        json: bool,
+    ) -> String {
         let ops = ScriptedApprovalsOps {
             reply: json!({"approvals": approvals}),
+            inventory,
             calls: Mutex::new(Vec::new()),
         };
         let args = vec![
@@ -1029,9 +1081,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            ops.calls.lock().unwrap().len(),
-            1,
-            "listing makes only the approvals read"
+            *ops.calls.lock().unwrap(),
+            [
+                (crate::device_approvals::READ.into(), json!({})),
+                (crate::DEVICES_READ_OPERATION.into(), json!({})),
+            ]
         );
         String::from_utf8(output).unwrap()
     }
