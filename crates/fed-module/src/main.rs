@@ -195,7 +195,12 @@ fn main() -> ExitCode {
     // log lines with command results.
     let _log_handle = init_serve_logging();
 
+    // Tokio's default is a thread per core, and every one that ever ran keeps its stack
+    // and its own part of the heap. The work here is mostly waiting, and the store and the
+    // heavy checks have threads of their own.
+    let workers = std::thread::available_parallelism().map_or(2, |cores| cores.get().clamp(2, 4));
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
         .enable_all()
         .build()
         .expect("tokio runtime build");
