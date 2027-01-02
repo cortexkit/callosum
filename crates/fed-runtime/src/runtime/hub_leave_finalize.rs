@@ -4,7 +4,6 @@ use crate::runtime::hub::{ckbus_target_pin, BusReadiness, HUB_PIN_FAST_RETRIES};
 use crate::runtime::hub_move::RECOVERY_INTERVAL;
 use crate::runtime::Shared;
 use crate::store::FedStore;
-use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use subc_client_rs::HandlerOutcome;
@@ -14,11 +13,14 @@ use tokio::time::Instant;
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::runtime) struct Registrations {
     pub(in crate::runtime) bus: Option<RouteTargetPin>,
-    ento: Option<Value>,
+    ento: Option<fed_core::catalog::JsonDocument>,
 }
 
 impl Registrations {
-    pub(in crate::runtime) fn read(shared: &Shared, ento: Option<Value>) -> Self {
+    pub(in crate::runtime) fn read(
+        shared: &Shared,
+        ento: Option<fed_core::catalog::JsonDocument>,
+    ) -> Self {
         Self {
             bus: ckbus_target_pin(&shared.catalog_tx.borrow()),
             ento,

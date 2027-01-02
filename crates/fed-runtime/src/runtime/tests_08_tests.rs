@@ -191,7 +191,7 @@
                 name: "read".to_string(),
                 description: None,
                 execution_mode: WireExecutionMode::Pure,
-                schema: serde_json::json!({"type": "object"}),
+                schema: serde_json::json!({"type": "object"}).into(),
             }],
             management: None,
         }
@@ -234,7 +234,7 @@
                     name,
                     description: None,
                     execution_mode: WireExecutionMode::Pure,
-                    schema: serde_json::json!({"type": "object"}),
+                    schema: serde_json::json!({"type": "object"}).into(),
                 })
                 .collect(),
             management: (!operation_names.is_empty()).then(|| {
@@ -247,7 +247,7 @@
                             kind: WireOpKind::Query,
                         })
                         .collect(),
-                    config_schema: serde_json::json!({"type": "object"}),
+                    config_schema: serde_json::json!({"type": "object"}).into(),
                 }
             }),
         }

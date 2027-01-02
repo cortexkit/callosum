@@ -2019,7 +2019,7 @@ struct AcceptedPeerCatalog {
     /// same incarnation must not replace this snapshot with an older one.
     peer_incarnation: Option<String>,
     generation: u64,
-    body: Vec<u8>,
+    body: Arc<[u8]>,
 }
 
 struct PeerLink {

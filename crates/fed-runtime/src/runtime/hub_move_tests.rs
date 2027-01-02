@@ -685,11 +685,11 @@ async fn hub_move_after_account_confirmation_retries_on_registration() {
     ] {
         rig.holds
             .script(move || Err(refusal(Some(code), Value::Null)));
-        registry.send_replace(Some(json!({"registration":generation})));
+        registry.send_replace(Some(json!({"registration":generation}).into()));
         expected_issue(issue).await;
         assert_eq!(rig.holds.methods().len(), generation);
     }
-    registry.send_replace(Some(json!({"registration":3})));
+    registry.send_replace(Some(json!({"registration":3}).into()));
     tokio::time::timeout(SOON, async {
         while store.account_hub_move().unwrap().is_some() {
             tokio::time::sleep(Duration::from_millis(5)).await;

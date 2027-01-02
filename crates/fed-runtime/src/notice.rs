@@ -21,7 +21,7 @@ use crate::{
 pub const AGENT_COORDINATION: &str = "prefrontal";
 
 /// Agent Coordination's entry in the list of modules. `None` while it has none.
-pub type Registration = tokio::sync::watch::Receiver<Option<Value>>;
+pub type Registration = crate::subc::CatalogRegistration;
 
 const POST_TIMEOUT: Duration = Duration::from_secs(5);
 const TRY_AGAIN: Duration = Duration::from_secs(30);
@@ -355,7 +355,7 @@ mod tests {
         let story = async {
             module.tried.notified().await;
             module.up.store(true, std::sync::atomic::Ordering::SeqCst);
-            modules.send_replace(Some(json!({"state": "running"})));
+            modules.send_replace(Some(json!({"state": "running"}).into()));
             while !store.waiting_notices().unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }

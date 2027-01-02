@@ -378,11 +378,12 @@ fn notes_catalog() -> LocalCatalog {
             operations: BTreeMap::from([(
                 (PhoneOperationSurface::Tool, "search".into()),
                 PhoneOperation {
-                    audiences: BTreeSet::from([PhoneAudience::Phone]),
+                    audiences: crate::subc::PhoneAudiences::from([PhoneAudience::Phone]),
                     ..PhoneOperation::default()
                 },
             )]),
-        },
+        }
+        .into(),
     )]));
     catalog
 }

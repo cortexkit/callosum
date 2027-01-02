@@ -697,7 +697,8 @@ async fn a_phone_and_app_declaration_does_not_grant_the_paired_host() {
                 incarnation: Some("daemon".into()),
                 spawn: Some(7),
                 effective_digest: Some("effective".into()),
-            },
+            }
+            .into(),
         );
         publish_catalog_if_changed(&session.shared, local.clone())
             .await
@@ -1092,14 +1093,14 @@ async fn phone_declaration_catalog_is_release_phone_only_and_narrows_live() {
                 (
                     (PhoneOperationSurface::Tool, "read".into()),
                     PhoneOperation {
-                        audiences: std::collections::BTreeSet::from([PhoneAudience::Phone]),
+                        audiences: crate::subc::PhoneAudiences::from([PhoneAudience::Phone]),
                         ..Default::default()
                     },
                 ),
                 (
                     (PhoneOperationSurface::Management, "usage.reset".into()),
                     PhoneOperation {
-                        audiences: std::collections::BTreeSet::from([PhoneAudience::Phone]),
+                        audiences: crate::subc::PhoneAudiences::from([PhoneAudience::Phone]),
                         ..Default::default()
                     },
                 ),
@@ -1108,7 +1109,8 @@ async fn phone_declaration_catalog_is_release_phone_only_and_narrows_live() {
             incarnation: Some("daemon".into()),
             spawn: Some(7),
             effective_digest: Some("effective".into()),
-        },
+        }
+        .into(),
     );
     publish_catalog_if_changed(&session.shared, local.clone())
         .await

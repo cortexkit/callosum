@@ -128,7 +128,7 @@ impl HubMembersSource for ConsumerDispatchShared {
 
 pub(super) struct Membership {
     source: Arc<dyn HubMembersSource>,
-    catalog: watch::Receiver<Option<Value>>,
+    catalog: crate::subc::CatalogRegistration,
     view: watch::Sender<Option<Arc<HubMembers>>>,
     unread: HourlyWarning,
 }
@@ -136,7 +136,7 @@ pub(super) struct Membership {
 impl Membership {
     pub(super) fn new(
         source: Arc<dyn HubMembersSource>,
-        catalog: watch::Receiver<Option<Value>>,
+        catalog: crate::subc::CatalogRegistration,
     ) -> Self {
         Self {
             source,

@@ -9,49 +9,75 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    time::{Duration, Instant},
 };
 
 use serde_json::json;
-use subc_control::{CatalogEntry, ClientControlResponse};
+use subc_control::{CatalogEntry, ClientControlRequest, ClientControlResponse};
 use subc_protocol::manifest::{
     Concurrency, ExecutionMode, ManagementOperation, ManagementOperationKind, ProviderRole, Tool,
 };
+use subc_protocol::{Flags, Frame, FrameType, Priority};
 
 thread_local! {
     /// (counting enabled, allocations seen) for this thread only, so tests
     /// running in parallel on other threads do not disturb the count.
     static ALLOCATIONS: Cell<(bool, usize)> = const { Cell::new((false, 0)) };
+    static CATALOG_BYTES: Cell<Option<ByteCounts>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy, Default)]
+struct ByteCounts {
+    live: isize,
+    allocated: usize,
 }
 
 struct CountingAllocator;
 
-fn note_allocation() {
+fn note_allocation(size: usize, freed: usize) {
     let _ = ALLOCATIONS.try_with(|state| {
         let (enabled, count) = state.get();
-        if enabled {
+        if enabled && size != 0 {
             state.set((enabled, count + 1));
+        }
+    });
+    let _ = CATALOG_BYTES.try_with(|state| {
+        if let Some(mut counts) = state.get() {
+            counts.live += size as isize - freed as isize;
+            counts.allocated += size;
+            state.set(Some(counts));
         }
     });
 }
 
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        note_allocation();
-        unsafe { System.alloc(layout) }
+        let pointer = unsafe { System.alloc(layout) };
+        if !pointer.is_null() {
+            note_allocation(layout.size(), 0);
+        }
+        pointer
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        note_allocation();
-        unsafe { System.alloc_zeroed(layout) }
+        let pointer = unsafe { System.alloc_zeroed(layout) };
+        if !pointer.is_null() {
+            note_allocation(layout.size(), 0);
+        }
+        pointer
     }
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        note_allocation();
-        unsafe { System.realloc(pointer, layout, new_size) }
+        let pointer = unsafe { System.realloc(pointer, layout, new_size) };
+        if !pointer.is_null() {
+            note_allocation(new_size, layout.size());
+        }
+        pointer
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         unsafe { System.dealloc(pointer, layout) };
+        note_allocation(0, layout.size());
     }
 }
 
@@ -183,5 +209,238 @@ fn catalog_decode_does_not_build_an_owned_json_tree() {
         decoded_allocations * 4 < reference_allocations * 3,
         "decoding must not build an owned JSON tree first: {decoded_allocations} allocations \
          against {reference_allocations} for the Value-tree reference"
+    );
+}
+
+fn busy_catalog() -> Vec<serde_json::Value> {
+    (0..25)
+        .map(|module| {
+            let schema = json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "folder": {"type": "string", "description": "Folder relative to the workspace"},
+                    "query": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "paging": {"type": "object", "properties": {
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                        "cursor": {"oneOf": [{"type": "string"}, {"type": "null"}]}
+                    }},
+                    "filters": {"type": "array", "maxItems": 20, "items": {
+                        "type": "object", "required": ["field", "values"], "properties": {
+                            "field": {"enum": ["name", "author", "created", "size"]},
+                            "values": {"type": "array", "items": {"type": "string"}},
+                            "match": {"enum": ["any", "all", "none"], "default": "any"}
+                        }
+                    }},
+                    "sort": {"enum": ["newest", "oldest", "alphabetical"]}
+                },
+                "required": ["folder", "query"],
+                "examples": [{"folder": "inbox", "query": "draft", "filters": [
+                    {"field": "author", "values": ["Alice", "Bob"]}
+                ]}],
+            });
+            let tools = (0..if module < 20 { 5 } else { 4 })
+                .map(|tool| Tool {
+                    name: format!("tool_{tool}"),
+                    description: Some(format!("Search the workspace using index {tool}.")),
+                    execution_mode: ExecutionMode::Pure,
+                    schema: schema.clone(),
+                })
+                .collect();
+            let tool_role = ProviderRole::ToolProvider {
+                tools,
+                identity_scope: vec![],
+                concurrency: Concurrency::ModuleManaged,
+                emits_push: false,
+                sub_supervises: false,
+            };
+            let management = ProviderRole::ManagementSurface {
+                operations: (0..56)
+                    .map(|op| ManagementOperation {
+                        name: format!("workspace.read_{op}"),
+                        kind: ManagementOperationKind::Query,
+                        description: Some(format!(
+                            "Read workspace resource {op} and its metadata."
+                        )),
+                    })
+                    .collect(),
+                config_schema: schema,
+                observability: vec![],
+                identity_scope: vec![],
+                concurrency: Concurrency::StatelessParallel,
+            };
+            let mut entry = CatalogEntry::new(
+                format!("module_{module}"),
+                vec![tool_role, management],
+                vec![],
+            );
+            entry.incarnation = Some(format!("incarnation-{module}"));
+            entry.spawn = Some(1);
+            entry.effective_declarations_digest = Some(format!("declarations-{module}"));
+            serde_json::to_value(entry).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn catalog_read_retained_and_repeat_allocation_bytes() {
+    use std::collections::BTreeMap;
+    use subc_transport::{connection_file, read_frame, write_frame};
+
+    let response = |modules| {
+        serde_json::to_vec(&json!({
+            "op":"catalog.list", "generation":7, "modules":modules, "subc_ops":["catalog.list"]
+        }))
+        .unwrap()
+    };
+    let modules = busy_catalog();
+    let full = response(modules.clone());
+    let filtered: BTreeMap<_, _> = modules
+        .into_iter()
+        .map(|mut entry| {
+            let id = entry["module_id"].as_str().unwrap().to_owned();
+            let operations: Vec<_> = (0..20)
+                .map(|op| {
+                    json!({"surface":"management", "name":format!("workspace.read_{op}"),
+                           "audience":["phone", "app"], "title":format!("Read resource {op}"),
+                           "description":"Read a resource from the current workspace."})
+                })
+                .collect();
+            entry["effective_declarations"] =
+                json!({"callosum":{"version":1,"phone_operations":operations}});
+            (id, response(vec![entry]))
+        })
+        .collect();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let dir = std::env::temp_dir().join(format!("catalog-memory-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("connection.json");
+    const KEY: [u8; connection_file::MIN_KEY_LEN] = [7; connection_file::MIN_KEY_LEN];
+    const DAEMON: [u8; connection_file::DAEMON_ID_LEN] = [8; connection_file::DAEMON_ID_LEN];
+    connection_file::write_atomic(
+        &path,
+        &connection_file::ConnectionInfo {
+            schema: connection_file::SCHEMA_VERSION,
+            wire_version: Some(subc_protocol::PROTOCOL_VERSION),
+            endpoints: vec![connection_file::Endpoint {
+                host: address.ip().to_string(),
+                port: address.port(),
+            }],
+            key: KEY.to_vec(),
+            daemon_id: DAEMON,
+            pid: std::process::id(),
+            daemon_ver: "99.0.0".into(),
+        },
+    )
+    .unwrap();
+
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    // Keep daemon-side allocations out of the measured client's thread.
+    let daemon = std::thread::spawn(move || {
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.set_nodelay(true).unwrap();
+            subc_transport::authenticate_server(
+                &mut socket,
+                &KEY,
+                &DAEMON,
+                "test",
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+            while let Some(request) = read_frame(&mut socket).await.unwrap() {
+                let ClientControlRequest::CatalogList { module_id } =
+                    serde_json::from_slice(&request.body).unwrap()
+                else {
+                    panic!("expected catalog.list");
+                };
+                let body = module_id.as_ref().map_or(&full, |id| &filtered[id]);
+                let reply = Frame::build(
+                    FrameType::Response,
+                    Flags::new(false, Priority::Passive, false),
+                    0,
+                    0,
+                    request.header.corr,
+                    body.clone(),
+                )
+                .unwrap();
+                write_frame(&mut socket, &reply).await.unwrap();
+            }
+        });
+    });
+
+    let (first, second, rounds) = runtime().block_on(async {
+        let client = fed_module::subc::CatalogClient::new(&path);
+        CATALOG_BYTES.with(|state| state.set(Some(ByteCounts::default())));
+        let mut latest = client.list().await.unwrap();
+        let first = CATALOG_BYTES.with(|state| state.get().unwrap());
+        latest = {
+            let next = client.list().await.unwrap();
+            drop(latest);
+            next
+        };
+        let second = CATALOG_BYTES.with(|state| state.replace(None).unwrap());
+        assert_eq!(latest.modules.len(), 25);
+        assert_eq!(
+            latest.modules.iter().map(|m| m.tools.len()).sum::<usize>(),
+            120
+        );
+        assert_eq!(
+            latest
+                .modules
+                .iter()
+                .map(|m| m.management.as_ref().unwrap().operations.len())
+                .sum::<usize>(),
+            1400
+        );
+        assert_eq!(
+            latest
+                .phone_declarations
+                .values()
+                .map(|d| d.operations.len())
+                .sum::<usize>(),
+            500
+        );
+
+        let mut rounds = Vec::new();
+        if !cfg!(debug_assertions) {
+            for _ in 0..7 {
+                let start = Instant::now();
+                for _ in 0..20 {
+                    latest = client.list().await.unwrap();
+                    std::hint::black_box(&latest);
+                }
+                rounds.push(start.elapsed() / 20);
+            }
+        }
+        (first, second, rounds)
+    });
+    daemon.join().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let repeat = second.allocated - first.allocated;
+    eprintln!("catalog bytes: first retained {}, second retained {}, repeat allocated {repeat}; release time/read by round: {rounds:?}", first.live, second.live);
+    assert!(
+        first.live <= 1024 * 1024,
+        "first read retained {} bytes",
+        first.live
+    );
+    assert!(
+        second.live <= 1024 * 1024,
+        "second read retained {} bytes",
+        second.live
+    );
+    assert!(
+        repeat <= 6_500 * 1024,
+        "second read allocated {repeat} bytes"
     );
 }

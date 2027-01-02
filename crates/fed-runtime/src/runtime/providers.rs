@@ -1511,7 +1511,7 @@ pub(super) fn module_hash(module: &RemoteModule) -> u64 {
             tool.name.hash(&mut hasher);
             tool.description.hash(&mut hasher);
             format!("{:?}", tool.execution_mode).hash(&mut hasher);
-            tool.schema.to_string().hash(&mut hasher);
+            tool.schema.as_str().hash(&mut hasher);
         }
     }
     if let Some(management) = module.management.as_ref() {
@@ -1519,7 +1519,7 @@ pub(super) fn module_hash(module: &RemoteModule) -> u64 {
             operation.name.hash(&mut hasher);
             format!("{:?}", operation.kind).hash(&mut hasher);
         }
-        management.config_schema.to_string().hash(&mut hasher);
+        management.config_schema.as_str().hash(&mut hasher);
     }
     hasher.finish()
 }

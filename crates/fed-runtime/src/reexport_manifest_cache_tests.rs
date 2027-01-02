@@ -23,7 +23,8 @@ fn module(id: &str, tools: usize) -> RemoteModule {
                 schema: json!({
                     "type": "object",
                     "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}},
-                }),
+                })
+                .into(),
             })
             .collect(),
         management: Some(ManagementSurface {
@@ -39,7 +40,7 @@ fn module(id: &str, tools: usize) -> RemoteModule {
                     kind: WireOpKind::Mutate,
                 },
             ],
-            config_schema: json!({"type": "object"}),
+            config_schema: json!({"type": "object"}).into(),
         }),
     }
 }
@@ -137,7 +138,7 @@ fn any_change_to_a_module_measures_it_again() {
             m.tools[1].execution_mode = WireExecutionMode::Mutating
         }),
         ("tool schema", 0, |m| {
-            m.tools[2].schema = json!({"type": "string"})
+            m.tools[2].schema = json!({"type": "string"}).into()
         }),
         ("tool description", 0, |m| m.tools[0].description = None),
         ("operation kind", 1, |m| {
@@ -155,7 +156,7 @@ fn any_change_to_a_module_measures_it_again() {
                 })
         }),
         ("config schema", 1, |m| {
-            m.management.as_mut().unwrap().config_schema = json!({"type": "array"})
+            m.management.as_mut().unwrap().config_schema = json!({"type": "array"}).into()
         }),
         ("management-only concurrency", 1, |m| {
             m.concurrency = Some(WireConcurrency::ModuleManaged)

@@ -330,7 +330,7 @@ fn scripted(
     replies: impl IntoIterator<Item = Result<HubMembers, String>>,
 ) -> (
     Membership,
-    watch::Sender<Option<Value>>,
+    watch::Sender<Option<fed_core::catalog::JsonDocument>>,
     mpsc::UnboundedReceiver<()>,
 ) {
     let (catalog, registration) = watch::channel(None);
@@ -423,7 +423,7 @@ async fn membership_refreshes_on_start_catalog_and_five_minute_backstop_and_keep
     assert!(!view.members[OTHER].removed);
     assert!(changes.borrow_and_update().is_some());
 
-    catalog.send_replace(Some(json!({"spawn": 2})));
+    catalog.send_replace(Some(json!({"spawn": 2}).into()));
     next_read(&mut reads).await;
     assert!(!changes.has_changed().unwrap());
     assert!(Arc::ptr_eq(

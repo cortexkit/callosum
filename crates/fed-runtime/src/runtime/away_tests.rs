@@ -899,7 +899,8 @@ async fn an_agent_is_told_later_what_could_not_be_posted() {
             change,
         );
     };
-    let appears = |state: &str| modules.send_replace(Some(serde_json::json!({"state": state})));
+    let appears =
+        |state: &str| modules.send_replace(Some(serde_json::json!({"state": state}).into()));
     let back = "“Studio” is back.";
 
     happens("away");

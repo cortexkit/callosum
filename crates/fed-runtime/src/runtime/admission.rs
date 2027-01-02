@@ -929,11 +929,11 @@ impl PeerAdmission {
                 && old
                     .declarations
                     .get(&operation.module)
-                    .and_then(declared_operations::fence)
+                    .and_then(|declaration| declared_operations::fence(declaration))
                     != next
                         .declarations
                         .get(&operation.module)
-                        .and_then(declared_operations::fence)
+                        .and_then(|declaration| declared_operations::fence(declaration))
         };
         universe.members.keys().any(target_changed)
             && crate::device_access::evaluate(&universe, choices)

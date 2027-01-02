@@ -1112,7 +1112,7 @@ fn test_constructor_catalog() -> crate::subc::LocalCatalog {
                 name: (*name).to_string(),
                 description: None,
                 execution_mode: WireExecutionMode::Pure,
-                schema: serde_json::json!({"type": "object"}),
+                schema: serde_json::json!({"type": "object"}).into(),
             })
             .collect(),
         management: (!operations.is_empty()).then(|| ManagementSurface {
@@ -1124,7 +1124,7 @@ fn test_constructor_catalog() -> crate::subc::LocalCatalog {
                     kind: WireOpKind::Query,
                 })
                 .collect(),
-            config_schema: serde_json::json!({"type": "object"}),
+            config_schema: serde_json::json!({"type": "object"}).into(),
         }),
     };
     crate::subc::LocalCatalog {
@@ -5885,7 +5885,7 @@ mod tests {
                     name: "stub_echo".to_string(),
                     description: None,
                     execution_mode,
-                    schema: json!({"type": "object"}),
+                    schema: json!({"type": "object"}).into(),
                 }],
                 management: None,
             }],
@@ -5916,7 +5916,7 @@ mod tests {
                         name: "usage.set".to_string(),
                         kind,
                     }],
-                    config_schema: json!({"type": "object"}),
+                    config_schema: json!({"type": "object"}).into(),
                 }),
             }],
         }

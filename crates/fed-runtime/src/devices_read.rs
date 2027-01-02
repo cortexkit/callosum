@@ -1261,7 +1261,7 @@ pub(crate) mod fixture {
                                 kind: WireOpKind::Query,
                             },
                         ],
-                        config_schema: serde_json::json!({}),
+                        config_schema: serde_json::json!({}).into(),
                     }),
                     management_concurrency: WireConcurrency::Serial,
                     operation_payload: Default::default(),

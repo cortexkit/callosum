@@ -36,7 +36,7 @@ fn module_without_concurrency(management: bool) -> LocalModule {
             name: "usage_tool".into(),
             description: None,
             execution_mode: WireExecutionMode::Pure,
-            schema: json!({"type": "object"}),
+            schema: json!({"type": "object"}).into(),
         }],
         management: management.then(|| ManagementSurface {
             operations: vec![ManagementOp {
@@ -44,7 +44,7 @@ fn module_without_concurrency(management: bool) -> LocalModule {
                 name: "usage.get".into(),
                 kind: WireOpKind::Query,
             }],
-            config_schema: json!({}),
+            config_schema: json!({}).into(),
         }),
         management_concurrency: WireConcurrency::Serial,
         operation_payload: Default::default(),

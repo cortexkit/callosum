@@ -436,7 +436,8 @@ async fn named_resync_health_waits_for_the_main_computer_even_when_signed_out() 
                 spawn: Some(1),
                 effective_digest: None,
                 unread: false,
-            },
+            }
+            .into(),
         )])),
         operation_metadata: BTreeMap::new(),
         drain_offers: None,

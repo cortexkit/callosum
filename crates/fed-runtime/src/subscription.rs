@@ -3651,7 +3651,7 @@ mod tests {
                         kind: WireOpKind::Query,
                     })
                     .collect(),
-                config_schema: serde_json::json!({"type": "object"}),
+                config_schema: serde_json::json!({"type": "object"}).into(),
             }),
             management_concurrency: concurrency,
             operation_payload: Default::default(),
