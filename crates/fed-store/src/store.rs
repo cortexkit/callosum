@@ -188,6 +188,9 @@ pub use replacement::{
     replacement_id, KeepReplacement, NewReplacement, Replacement, ReplacementState,
 };
 
+#[path = "store/repair.rs"]
+pub mod repair;
+
 #[path = "store/shared_permissions.rs"]
 mod shared_permissions;
 pub use shared_permissions::CATCHING_UP_AFTER_RETURN;

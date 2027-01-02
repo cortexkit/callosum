@@ -919,8 +919,10 @@ dependencies = [
  "cortexkit-causes",
  "cortexkit-lease",
  "cortexkit-store-types",
+ "fs2",
  "libc",
  "rusqlite",
+ "rustix",
  "serde_json",
  "sha2",
 ]
