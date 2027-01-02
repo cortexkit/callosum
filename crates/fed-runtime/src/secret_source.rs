@@ -900,6 +900,15 @@ impl SecretSource {
             .unwrap_or(true)
     }
 
+    /// Call it right before this computer asks the service for its own removal.
+    pub(crate) fn note_own_removal(
+        &self,
+        account: &str,
+        bearer: &str,
+    ) -> Result<(), cortexkit_store::StoreError> {
+        self.store.note_own_removal(account, &sign_in_of(bearer))
+    }
+
     fn same_key_replacement(
         &self,
         by: cortexkit_fed_client::device_copy::SameKeyReplacement,

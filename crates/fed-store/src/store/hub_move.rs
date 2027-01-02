@@ -7,11 +7,14 @@ use fed_core::frame::HubAnnouncement;
 
 pub(super) const ACCOUNT_HUB_MOVE: &str = "account_hub_move";
 
-/// A confirmed account move took access away from the chosen main computer. Keep this intent
-/// until the ordinary hub move commits or the choice no longer names that pairing.
+/// After a confirmed account move, the chosen main computer isn't paired here: the move took
+/// its access away, or the pairing had ended before, when this computer left the former
+/// account. Keep this intent until the ordinary hub move commits or the choice can be used.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AccountHubMove {
     pub id: String,
+    /// Empty if the pairing had ended before the move. Only versions up to 0.1.21 read it, and
+    /// they refuse an intent without the member.
     former_key: String,
     former_fingerprint: String,
     generation: u64,
@@ -52,15 +55,20 @@ pub(super) fn note_account_hub_move(
     else {
         return Ok(());
     };
-    let Some((peer, _)) = formerly_paired
+    let own = super::shared_permissions::own_key(tx)?;
+    if own.is_none_or(|own| own.fingerprint() == fingerprint)
+        || hub::is_paired_hub(tx, &fingerprint)?
+    {
+        return Ok(());
+    }
+    let former_key = formerly_paired
         .iter()
         .find(|(peer, _)| peer.fingerprint() == fingerprint)
-    else {
-        return Ok(());
-    };
+        .map(|(peer, _)| peer.to_hex())
+        .unwrap_or_default();
     let saved = AccountHubMove {
         id: uuid::Uuid::new_v4().to_string(),
-        former_key: peer.to_hex(),
+        former_key,
         former_fingerprint: fingerprint,
         generation: hub.choice.generation,
         set_by: hub.choice.set_by,
@@ -85,7 +93,7 @@ fn account_hub_move(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Acco
             && hub.choice.set_by == saved.set_by);
     if !same_choice
         || super::shared_permissions::is_outside(conn)?
-        || !super::gone_device::is_gone(conn, &saved.former_key)?
+        || hub::is_paired_hub(conn, &saved.former_fingerprint)?
     {
         return Ok(None);
     }

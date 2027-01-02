@@ -151,7 +151,7 @@ async fn hub_join_waits_for_an_empty_computer_before_it_leaves_the_choice_to_the
     pair.settles_after = Some(3);
     assert_eq!(
         settled(&pair, std::future::pending()).await,
-        format!("{checking}Studio joined. This computer is the main computer.\n")
+        format!("{checking}Studio uses this computer as its main computer now. If Studio asks what comes along, answer there.\n")
     );
 }
 

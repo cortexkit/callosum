@@ -836,12 +836,16 @@ async fn share_exposure_checks_body_method_and_share_profile_then_fences_again()
         true,
     );
     {
+        use crate::computer_update::{ACCEPT, START, WITHDRAW};
         use crate::restore_status::{READ, TODO_SET, WATCH};
         let control = "callosum.share_probe";
         let blocked = [
             READ,
             WATCH,
             TODO_SET,
+            ACCEPT,
+            START,
+            WITHDRAW,
             "callosum.computer_page_read",
             "callosum.computer_page_watch",
             "callosum.phone_rename",

@@ -1409,7 +1409,7 @@ Three callers receive additional members:
 | --- | --- | --- |
 | `reserved:claustrum` | `connected`, `last_seen_ms` | — |
 | `reserved:entorhinal` | `verified_by_person`, `introduced_by` | — |
-| `reserved:engram` | `verified_by_person`, `introduced_by`, `same_account`, `connected`, `last_seen_ms`, `pair_again` | Optional `self.enrollment_id` and the `removed` array below |
+| `reserved:engram` | `verified_by_person`, `introduced_by`, `same_account`, `connected`, `last_seen_ms`, `pair_again` | Optional `self.enrollment_id`, `self.account_id` and `self.left_account_id`, and the `removed` array below |
 
 `verified_by_person` is always present for the last two. It is true only for a
 locally verified pairing with a recorded ceremony, or for a computer that a person
@@ -1442,6 +1442,22 @@ out or has been removed from its account, the matching list is not stored, the
 list has no live, approved row for this key, or the id is empty. A pending join
 or a list from another account does not supply the id. A list saved by an older
 Callosum may need to be refreshed before the id is available.
+
+`self.account_id` and `self.left_account_id` are for `reserved:engram` only. Both are
+account ids as the account service gives them (26 characters), and never there together.
+`account_id` is the account that this computer is in now. `left_account_id` is the one
+that it isn't in any more, because it left by itself or was taken out. It stays until
+this computer joins an account again. Neither is `null`: a missing member says nothing.
+Both are missing if this computer was never in an account, after its account was deleted,
+and with an older Connected Devices. So compare them with an account that you keep:
+
+- `account_id` equals it: this computer belongs there.
+- `account_id` is another one, or `left_account_id` equals it: it no longer does.
+- Otherwise it isn't known. Change nothing.
+
+Both come from the local store, so a restart, a locked vault or a service that can't be
+reached takes none of them away. A computer that was taken out while it was off still has
+`account_id` until it reaches the account service again.
 
 `connected` says whether a session with that computer is up now.
 `last_seen_ms` is when Callosum last heard from it, as a number in Unix
@@ -1494,7 +1510,8 @@ leaves it out. The `machine_ids` filter applies to it too.
   takes a computer off a list of its own does so only if the computer was put on
   that list before `removed_at_ms`, and acts on each `removal_id` once.
 
-See `test-vectors/computers-read-v1.9/` for samples.
+See `test-vectors/computers-read-v1.9/` for samples, and
+`test-vectors/computers-read-v1.10/` for the account ids.
 
 ## Paired device names by fingerprint: `callosum.device_names`
 
@@ -1791,6 +1808,9 @@ padding; see [Adding a computer with one code](add-computer-wire.md).
 | `leave` | `{}` | `{"left":"<account id>"}`. Confirms locally, then takes this computer out of its account, or ends its saved approval while it is still waiting. |
 
 `new-start` asks the person at this computer once, unless the computer is known to be new.
+It's new if it was never in an account, was never paired, and Agents and Projects (0.1.190
+or later) answers `agents.ever_here {}` with `{"ever":false}`. Any other answer, and none
+within five seconds, means that the person is asked.
 That yes also covers the next codes, when one was used up or got old: each has to start
 within a minute after the one before ended, and an hour after the yes it's asked again.
 A saved approval or `leave` ends it. `new-start` can refuse with `not_confirmed`, `too_many_codes` (with
@@ -2097,6 +2117,27 @@ ask. It is omitted when this computer wasn't added with a code, and once the
 account has answered `companion_not_allowed` for this stay in the account. It
 stays `ready` after a successful call, so that the app can repeat a join that
 broke off. See `test-vectors/own-app-state-v1`.
+
+`self.catching_up` is there from the moment at which this computer is back in its account
+until it has heard from the others, or until the person goes on without them
+([how it ends](#when-caught-up-comes-after-a-removal)). Meanwhile this computer doesn't use
+the permissions that the person gave for all computers, because one of them may have been
+taken away on another computer. `began` says how the waiting began: `returned` after a return to the
+account. Another word can come; then don't say that the computer was away. `since_ms` is when
+it began. `waits_for` names computers
+with `fingerprint` and, if the account has one, `name`. If `one_is_enough`, an answer from
+any one of them ends the waiting; otherwise all of them have to answer. It's `[]` until the
+account's list has arrived. `because` says what holds the answer up:
+
+| `because` | Meaning |
+| --- | --- |
+| `off` | Not enough of them are connected. They have to be switched on. |
+| `not_joined` | Enough are connected, but they use another main computer. The answer travels over a shared one, so this computer has to join first. |
+| `asking` | The answer is on its way. It takes seconds, unless the main computer itself is off. |
+
+`callosum.shared_permissions_use {"use":true}` ends the waiting without them. What that gives
+up is in [its contract](#use-the-permissions-without-waiting-for-the-others). Samples are in
+[`catching-up-v1`](../test-vectors/catching-up-v1/README.md).
 
 When two computers each chose themselves as hub and disagree, a client can
 compare when they joined the account: the one that joined later has the larger
@@ -2784,6 +2825,81 @@ If the service is unreachable or too old to know the operation, the answer is
 `not_ready`. Invalid params return `bad_request`, and an unauthorized caller
 at the module gets `not_authorized`. See the
 [samples](../test-vectors/restore-status-v1/README.md).
+
+#### How a computer is doing: `callosum.computer_read`, `computer_watch` and `computer_notes`
+
+An app reads over its own connection to a computer what the CortexKit service there says
+about it: CortexKit's version, its parts with their state and health, memory and processor
+use, and the updates that wait. The same callers as for the restore status get these three
+queries, by declaration. They can be switched off on the computer.
+
+- `callosum.computer_read {}` returns `{"computer": {…}}`. The object is the service's
+  `computer.read` reply without `op`, otherwise unchanged. Its form is `ck.computer/v1`,
+  which the service defines. Skip members that you don't know.
+- `callosum.computer_watch {}` has watch delivery. Use `subscribe`, not `call`. Each notice
+  has the form of the reply, complete, and the first one comes at once. Each open watch has
+  one service subscription and ends with it, also when it can't keep up. Then subscribe
+  again. Keep a watch open only while somebody looks at the page.
+- `callosum.computer_notes {part}` returns `{"notes": {…}}`, the service's `computer.notes`
+  reply for the part with that module id: what is new in the update that waits for it. The
+  other two leave these notes out because of their size. A phone asks when the person opens
+  the row of that part.
+
+Connected Devices may add members beside `computer` and `notes`.
+
+| Code | Meaning |
+| --- | --- |
+| `not_ready` | The service there doesn't answer at the moment. Ask again. |
+| `service_too_old` | CortexKit there is from before this read. It has to be updated on that computer once. |
+| `bad_request` | The params don't have the form above. |
+| `not_authorized` | The caller may not ask. |
+
+The service's own refusals keep their `code`, `message` and optional `detail`. On the paired
+connection a service refusal whose code begins with `fed_` is wrapped as `executor_error`.
+
+If an operation is missing in the computer's catalog, look at the words in `provides` of the
+entry `callosum` (fed-wire §7.1). With `computer-read/v1`, somebody switched the operation
+off there for this device. Without the word, Connected Devices there is older than 0.1.22.
+
+#### Starting an update on this computer
+
+A release-proven paired phone or paired Alfonso app uses its own connection to the computer
+that is to update. These three `mutate` operations are offered by declaration. A paired
+computer or a direct caller cannot use them; to start there, use `ck upgrade` on that computer.
+
+- `callosum.computer_update_accept {plan_digest, approval: {statement, signature}}` calls
+  `updates.accept` and returns `{accepted: true, plan_digest, good_until_ms}`. The CortexKit
+  service checks the signed statement and keeps the approval. Repeating the same statement
+  returns the same answer.
+- `callosum.computer_update_start {plan_digest}` calls `updates.start` and returns
+  `{run_id, plan_digest}` when the update writes its first run record. Allow 60 seconds for
+  the service to answer. Repeating the call for the same approved start returns the same run;
+  use a new call if the answer was lost.
+- `callosum.computer_update_withdraw {plan_digest, issued_at_ms?}` calls `updates.withdraw` and
+  returns `{withdrawn: true}`, or `false` if there was nothing to withdraw; either way,
+  nothing is kept afterwards. It does not stop a run. `issued_at_ms` is the signed time of the
+  approval, the same text as in the statement. Send it: then the service also refuses that
+  approval if it arrives after its withdrawal.
+
+`plan_digest` is 64 lowercase hex characters. `statement` and `signature` are nonempty
+unpadded base64url strings, at most 32 KiB and 512 bytes as encoded, respectively. Unknown
+params, including `device` and `pairing_id`, are refused. Connected Devices takes the device
+fingerprint from the connection and reads its current pairing before each call. It supplies the
+pairing id to `updates.accept` and `updates.start`; `updates.withdraw` takes only the device
+and plan. Only the service interprets and verifies the statement.
+
+| Code | Meaning |
+| --- | --- |
+| `not_ready` | There is no current pairing, or the service there doesn't answer at the moment. |
+| `service_too_old` | CortexKit there doesn't know this operation. Update it on that computer once. |
+| `bad_request` | The params don't have the form above. |
+| `not_authorized` | The caller may not ask. |
+
+Replies omit the service's `op`. Its refusals keep their `code`, `message` and optional
+`detail`, such as `detail.run_id` for `update_running`. An operation can be switched off on
+the computer for each device. Access is checked on every call, so switching off start still
+refuses it after a successful accept. If the `callosum` catalog entry has `computer-update/v1`
+in `provides` but an operation is missing, it was switched off for this device.
 
 #### A phone's own proof of the genuine app: `callosum.own_proof_read`
 
@@ -5274,6 +5390,12 @@ it.
 | `callosum.restore_read` | Direct caller or eligible paired app on a Callosum route | By declaration only: release-proven phone or paired Alfonso |
 | `callosum.restore_watch` | Direct caller or eligible paired app on a Callosum route | By declaration only: release-proven phone or paired Alfonso |
 | `callosum.restore_todo_set` | Direct caller or eligible paired app on a Callosum route; no presence check | By declaration only: release-proven phone or paired Alfonso |
+| `callosum.computer_read` | Direct caller or eligible paired app on a Callosum route; no presence check | By declaration only: release-proven phone or paired Alfonso |
+| `callosum.computer_watch` | Direct caller or eligible paired app on a Callosum route; no presence check | By declaration only: release-proven phone or paired Alfonso |
+| `callosum.computer_notes` | Direct caller or eligible paired app on a Callosum route; no presence check | By declaration only: release-proven phone or paired Alfonso |
+| `callosum.computer_update_accept` | Eligible paired phone or app on a Callosum route; service verifies the approval | By declaration only: release-proven phone or paired Alfonso |
+| `callosum.computer_update_start` | Eligible paired phone or app on a Callosum route; service checks the kept approval | By declaration only: release-proven phone or paired Alfonso |
+| `callosum.computer_update_withdraw` | Eligible paired phone or app on a Callosum route; no presence check | By declaration only: release-proven phone or paired Alfonso |
 | `callosum.pairing_qr_open` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_watch` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_confirm` | Direct caller (`ck` terminal app) | Never federated |
@@ -6381,9 +6503,9 @@ decides whether the target belongs to the same fleet, from verified active
 membership. An explicit `null` is cross-fleet.
 
 If Agents and Projects provides `hub-admit-member/v1`, a `hub_move` also sends
-`"target_must_be_member": true`. It then refuses a target that hasn't joined the
+`"target_must_be_member": true`. Agents and Projects then refuses a target that hasn't joined the
 shared list, or whose ID is `null`, with `target_not_joined` and holds nothing.
-The member is absent, never `false`, for `hub_set`, while this computer is
+`target_must_be_member` is absent, never `false`, for `hub_set`, while this computer is
 detached and while no main computer is chosen: there, such a target is the
 beginning of a join.
 
@@ -7468,6 +7590,32 @@ the book says this. Connected Devices never makes or chooses a group; it repeats
 `current` of the vault's `fleet.list`. The order is recorded in
 [`key-book-first-computer-v1`](../test-vectors/key-book-first-computer-v1/README.md).
 
+#### Who removed this computer: `removed_from_account`
+
+Only for `reserved:entorhinal`, the key book says that this computer was removed from its
+account, and who did it:
+
+```json
+"removed_from_account": {"by": "other_device", "at_ms": 1798836408848}
+```
+
+- `by` is `this_computer` if somebody took this computer out of the account on this
+  computer itself, and `other_device` otherwise. Connected Devices writes its own request
+  down before it sends it, so a lost answer doesn't change the word. `by` is missing if
+  the removal was written down by 0.1.21 or earlier: don't guess then.
+- `at_ms` is when this computer learned of the removal, by its own clock. It stays the same
+  over restarts. A later value is another removal, after this computer was in an account
+  again in between.
+- The member ends with the next sign-in to any account. It is missing for a computer that is
+  outside for another reason, such as unconfirmed work.
+- This computer learns of a removal at its first contact with the account service. Until
+  then it can't know, and nothing says so.
+- It doesn't say that the computer's Fonsos live elsewhere now, and it comes from the
+  account service without a signature. Never delete anything because of it. If a new
+  computer took this one's place, `callosum.replacement_read` says so.
+
+Samples: [`key-book-own-removal-v1`](../test-vectors/key-book-own-removal-v1/README.md).
+
 #### Noticing a removal while you were stopped
 
 `membership` is a random local value of 32 lowercase hex characters. It changes
@@ -7519,7 +7667,11 @@ current fleet. Connected Devices then sends it by these rules:
 The waiting survives a restart. A trust backup doesn't carry it. A new removal ends it, because
 the computer is outside again, and a later return starts it anew. A sign-in to a different
 account doesn't end it. A return because the vault names another group doesn't start it: this
-computer never had that group's records, so there is nothing old to mistake for new.
+computer never had that group's records, so there is nothing old to mistake for new. For the
+same reason, the waiting ends when the vault names a group that this computer has never been
+in, for example after a computer from another account was added. Connected Devices notes the
+groups for this. A store that is older than these notes, or that took in a trust backup,
+can't tell, and goes on waiting.
 
 After ten minutes of waiting the module's health has the status `ok` with this summary:
 "This computer was away from your account. Permissions for all your computers count here again
@@ -7568,6 +7720,13 @@ was confirmed, the same operation instead asks whether to keep its work in the n
 account. While signed out, pass `{"use":true,"account":"<id>"}` to ask before joining
 that account. The yes before a join applies once, to that account only, and expires
 after 24 hours by this computer's clock. An older version refuses the `account` member.
+
+Once this computer is signed in, `account` may name that same account; the operation then
+does the same as without it, except that it never asks for a computer that only returned
+to its account. Any other account gets `{"changed":false}`. Connected Devices 0.1.14 to
+0.1.21 answered that (and `{"will_ask":false}`) for every `account` while signed in, so a
+program that asks after a join needs 0.1.22. The answer after a join is final: whether this
+computer's work is confirmed is settled in the same transaction as the sign-in.
 
 The yes takes effect in one transaction. If the sign-in changed while the question
 was open, the operation refuses with `fed_operator_confirmation_stale` and asks the caller to try
@@ -8108,6 +8267,7 @@ the test-vector set that publishes them.
 | `join-cancel-v1` | `callosum.join_cancel` takes an optional `enrollment_id` and then stops only the join saved under it. Without the member nothing changed. |
 | `computers-read-v1.6` | The reply of `callosum.computers_read` for `reserved:engram` has the new member `removed`: the computers that were taken out of the account, with the time. Every other reply keeps its bytes. |
 | `computers-read-v1.7` | Only `reserved:engram` can see the optional boolean `self` on `removed` rows. It is omitted unless the signed tombstone establishes the origin. Removal IDs and previous replies are unchanged. |
+| `computers-read-v1.10` | Only `reserved:engram` gets `account_id` or `left_account_id` in `self`: the account that this computer is in, or the one that it left. Every other reply keeps its bytes. |
 | `computers-read-v1.9` | Only `reserved:engram` can see the optional `"pair_again":true` on `computers` rows: the pairing is over for the other computer, and the two have to be paired again. Every other reply keeps its bytes. |
 | `computers-read-v1.8` | Only `reserved:engram` can see the optional string `enrollment_id` on `self` and on `removed` rows, to distinguish a removed registration from a later registration of the same key. Every other reply keeps its bytes. |
 | `computers-read-v1.5` | The rows of `callosum.computers_read` for `reserved:claustrum` have `connected` and `last_seen_ms`, with the same meaning as for `reserved:engram`. Every other reply keeps its bytes. |

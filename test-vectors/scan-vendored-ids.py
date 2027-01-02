@@ -226,6 +226,86 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
+        f"test-vectors/key-book-own-removal-v1/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated key-book-own-removal-v1 samples)",
+            "source_path": (
+                "crates/fed-runtime/src/fleet_carrier/removed_tests.rs"
+                if name == "cases.json"
+                else f"test-vectors/key-book-own-removal-v1/{name}"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "442f301f3ce0bcc53a846c4449df23b781c0f3a2dcdafea25b581ba3b1d547d6",
+            "SHA256SUMS": "c9217a5c2afd83351244011851e8a75c7e6cbc9d487fa5f8573b86ee81e21659",
+            "cases.json": "49a19f19fd1090a4548c8f99f12a417042ceb724759594c617b5863785c0c4cc",
+        }.items()
+    },
+    **{
+        f"test-vectors/shared-permissions-check-v1/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated shared-permissions-check-v1 samples)",
+            "source_path": (
+                "crates/fed-runtime/src/fleet_carrier/removed_tests.rs"
+                if name == "cases.json"
+                else f"test-vectors/shared-permissions-check-v1/{name}"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "3d54775c675e2f1762aabed439215d949986e17979a402f836ad964ae0db92e5",
+            "SHA256SUMS": "de1959c73be2a96b9902f7d8e8891597c3ba3c22b872a4964980dca6422a860d",
+            "cases.json": "ecb263151ad1879d289dfb4b14844886144079c3549d6117af31ae11bd6eaf1e",
+        }.items()
+    },
+    **{
+        f"test-vectors/computer-update-v1/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated computer-update-v1 samples)",
+            "source_path": (
+                "crates/fed-runtime/src/computer_update_tests.rs"
+                if name == "cases.json"
+                else f"test-vectors/computer-update-v1/{name}"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "1489fc52fdb441f6b95fd5212208387f9086eba64692a2194fd415bae9765b8e",
+            "SHA256SUMS": "0ff5e92d775d8c34e2ccaae9b52cb35673c5b345acaf92d276a4b7c9b4a33d86",
+            "cases.json": "b0761877ee79b1d095f0afdd9f65a70081aa2a3cf8b5959b74da2ff5a4795f4a",
+        }.items()
+    },
+    **{
+        f"test-vectors/computer-read-v1/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated computer-read-v1 samples)",
+            "source_path": (
+                "crates/fed-runtime/src/computer_read_tests.rs"
+                if name == "cases.json"
+                else f"test-vectors/computer-read-v1/{name}"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "bd8c9e243f92f274f133ba94c08257fb0c7dfc602d57d7f017f4978f723cce9a",
+            "SHA256SUMS": "a6bf787c74d61e981f2b3e072741defc4394e4dbe091e4e003e5506697c959de",
+            "cases.json": "72c1419c3ccf392683444ab8b2ab0414a26dd747489a86ea6a0d07b951415fb4",
+        }.items()
+    },
+    **{
+        f"test-vectors/catching-up-v1/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated catching-up-v1 samples)",
+            "source_path": (
+                "crates/fed-runtime/src/runtime/device_reads_tests.rs"
+                if name == "cases.json"
+                else f"test-vectors/catching-up-v1/{name}"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "9f37534381364812356115aa18a7b6c5be6ace9f134813dc6808a6ed74946351",
+            "SHA256SUMS": "f13a969cad6b6360180c0a0ab5fc0a3aed264bb56bad889df2bed3660c982d07",
+            "cases.json": "e2574c8367c5863d017e0fa126d66f6dfd2cd2a9e3e556da2ce14baf5d163451",
+        }.items()
+    },
+    **{
         f"test-vectors/own-app-state-v1/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (production-generated own-app-state-v1 samples)",
@@ -3701,6 +3781,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated computers-read-v1.8 vectors)",
         "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
+    "test-vectors/computers-read-v1.10/README.md": {
+        "sha256": "35b0c1aab9392f7c0b5c474e5a2310cadc95d2a3e70a4946f6606fdcf7bb867d",
+        "source_repo": "callosum (production-generated computers-read-v1.10 vectors)",
+        "source_path": "test-vectors/computers-read-v1.10/README.md",
+    },
+    "test-vectors/computers-read-v1.10/SHA256SUMS": {
+        "sha256": "ab9f7a5379117a792135dfdd2c86d629054777580380784b93ad7944bac80971",
+        "source_repo": "callosum (production-generated computers-read-v1.10 vectors)",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
+    },
+    "test-vectors/computers-read-v1.10/cases.json": {
+        "sha256": "d4b164893b6ec1b3dea5b06f4e2975cbe420126b2bee70f3aaa92281ded2bc72",
+        "source_repo": "callosum (production-generated computers-read-v1.10 vectors)",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
+    },
     "test-vectors/computers-read-v1.9/README.md": {
         "sha256": "d57a84e9442743123f9b5c2c1ee293aec9e908326502b78acc6690619906708c",
         "source_repo": "callosum (production-generated computers-read-v1.9 vectors)",
@@ -4232,6 +4327,7 @@ SCOPED_SCENARIO_IDS = {
     "test-vectors/declared-operations-v3/release-phone.json": {"remote"},
     "test-vectors/declared-operations-v3/watch.json": {"remote"},
     "test-vectors/restore-status-v1/cases.json": {"example"},  # The service's invented module.
+    "test-vectors/computer-read-v1/cases.json": {"bus", "example", "helper", "sample"},  # Invented, too.
     # The access fixtures use a notes module and an unresolved dependency, not fleet ids.
     "test-vectors/device-access-v1/operations.json": {"remote", "missing"},
     "test-vectors/device-access-v1/watch.json": {"remote", "missing"},

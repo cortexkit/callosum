@@ -660,11 +660,16 @@ pub(crate) fn self_revoke(
     account: &str,
     target: &ConfirmedTarget,
     warning_acknowledged: bool,
+    before_request: impl FnOnce() -> Result<(), Failure>,
 ) -> Result<Option<RemovalView>, Failure> {
+    let mut before_request = Some(before_request);
     for attempt in 0..2 {
         let (challenge_id, transcript, warns) = check_self_challenge(http, account, target)?;
         if warns && !warning_acknowledged {
             return Err(Failure::ReviewRequired);
+        }
+        if let Some(before_request) = before_request.take() {
+            before_request()?;
         }
         let result: Result<Reply<RemovalResult>, _> = http.request_signed(
             "v1/device/removals/self",
@@ -982,6 +987,10 @@ pub(crate) fn daemon_remove(
             &account,
             params.confirmed.as_ref().expect("validated target"),
             params.acknowledged_last_approver_account.is_some(),
+            || {
+                let noted = context.secrets.note_own_removal(&account, &token);
+                noted.map_err(invalid)
+            },
         )
         .map_err(removal_error)?;
         let Some(view) = view else {

@@ -75,8 +75,8 @@ pub(crate) fn question(name: &str, main: bool, last_approver: bool) -> confirmat
             ""
         };
         confirmation::Question::new(
-            "leave_account_on_this_computer",
-            format!("Take \"{}\" out of your account? It loses the shared sign-ins and keys, and its pairings end.{main_text}{last_text}", names[0]),
+            "leave_account_keeps_keys",
+            format!("Take \"{}\" out of your account? Its pairings and shared sign-ins end. Saved keys stay on it.{main_text}{last_text}", names[0]),
             [
                 ("target", Word::name(&names[0])),
                 ("main", Word::choice(if main { "yes" } else { "no" })),
@@ -342,9 +342,12 @@ where
             .filter(|a| record.request.as_deref() == Some(&a.request))
         {
             Some(approval) if record.phase == Phase::Waiting => approval.material.name,
-            _ => crate::cli::enrollment::enrollment_name(context, None)
-                .await
-                .map_err(|error| HostName.unavailable(error))?,
+            _ => match name_in_account(context).await? {
+                Some(name) => name,
+                None => crate::cli::enrollment::enrollment_name(context, None)
+                    .await
+                    .map_err(|error| HostName.unavailable(error))?,
+            },
         };
         // Do not block unrelated local work while the verification window is open.
         drop(writer);
@@ -486,6 +489,18 @@ fn not_left(error: removal::Failure) -> JoinError {
     JoinError::Service(JoinStep::Leave, message, detail)
 }
 
+/// The name that the person's other devices show. The host name can be another one.
+async fn name_in_account(context: &Arc<Context>) -> Result<Option<String>, JoinError> {
+    let context = context.clone();
+    blocking(LocalStore, "read this computer's name", move || {
+        let own = context.secrets.keypair().public();
+        let name = context.secrets.store().rdv_own_account_display_name(own);
+        let name = name.map_err(|error| LocalStore.unavailable(error))?;
+        Ok(name.filter(|name| !name.is_empty()))
+    })
+    .await
+}
+
 async fn main_computer(context: &Arc<Context>) -> Result<bool, JoinError> {
     let path = context.store_path.clone();
     let own = context.secrets.keypair().public().fingerprint();
@@ -544,6 +559,7 @@ async fn remove_member(context: &Arc<Context>, record: &mut Leave) -> Result<(),
         .confirmed
         .as_ref()
         .is_some_and(|yes| yes.last_approver);
+    let secrets = Arc::clone(&context.secrets);
     let result = blocking(
         JoinStep::Leave,
         "remove this computer for account leave",
@@ -556,6 +572,12 @@ async fn remove_member(context: &Arc<Context>, record: &mut Leave) -> Result<(),
                 &account,
                 &member.target,
                 last_approver,
+                || {
+                    let bearer = &member.credential.device_token;
+                    secrets
+                        .note_own_removal(&account, bearer)
+                        .map_err(|error| removal::Failure::Invalid(error.to_string()))
+                },
             ))
         },
     )

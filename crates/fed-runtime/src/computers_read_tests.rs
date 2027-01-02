@@ -74,7 +74,20 @@ async fn this_computer_has_a_name_without_an_account_too() {
     );
 }
 
+/// A reply without the account ids of version 1.10, which has samples of its own.
 fn response(outcome: HandlerOutcome) -> Value {
+    without_account_ids(full_response(outcome))
+}
+
+fn without_account_ids(mut reply: Value) -> Value {
+    if let Some(own) = reply.get_mut("self").and_then(Value::as_object_mut) {
+        own.remove("account_id");
+        own.remove("left_account_id");
+    }
+    reply
+}
+
+fn full_response(outcome: HandlerOutcome) -> Value {
     match outcome {
         HandlerOutcome::Response(bytes) => serde_json::from_slice(&bytes).unwrap(),
         HandlerOutcome::Error { code, message } => json!({"code":code,"message":message}),
@@ -498,7 +511,15 @@ async fn computers_read_vectors_match_production() {
         )
         .as_bytes(),
     );
-    cases.extend(crate::rdv_control::tombstone_self_cases().await);
+    cases.extend(
+        crate::rdv_control::tombstone_self_cases()
+            .await
+            .into_iter()
+            .map(|mut case| {
+                case["reply"] = without_account_ids(case["reply"].take());
+                case
+            }),
+    );
     let published = std::fs::read(vectors.join("computers-read-v1.7/cases.json")).unwrap();
     assert_eq!(
         published,
@@ -531,6 +552,81 @@ async fn computers_read_vectors_match_production() {
     if let Some(output) = std::env::var_os("WRITE_COMPUTERS_READ_VECTORS") {
         std::fs::write(output, generated).unwrap();
     } else {
+        assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
+    }
+}
+
+/// Which account this computer is in or left: the backup compares it with its own.
+#[tokio::test]
+async fn computers_read_account_vectors_match_production() {
+    const FIRST: &str = "01J8Z3K4M5N6P7Q8R9S0T1V2W3";
+    const OTHER: &str = "01J8Z3K4M5N6P7Q8R9S0T1V2W4";
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    store
+        .record_machine_id(&MachineId::from_bytes([0x11; 16]))
+        .unwrap();
+    let read = |caller: &'static str| {
+        let fixture = &fixture;
+        async move {
+            let principal = Principal::Reserved {
+                module_id: caller.into(),
+            };
+            let value = request(json!({}));
+            let outcome = handle_value(
+                Arc::clone(&fixture.store),
+                Some(&fixture.local),
+                Some(&principal),
+                &value,
+                away,
+            )
+            .await;
+            (value, full_response(outcome))
+        }
+    };
+    let mut cases = Vec::new();
+    for (name, account, left) in [
+        ("in_an_account", Some(FIRST), None),
+        ("left_or_removed", None, Some(FIRST)),
+        ("in_another_account", Some(OTHER), None),
+        ("account_deleted", None, None),
+    ] {
+        match name {
+            "left_or_removed" => store
+                .record_sign_out_of_removed_computer(FIRST, &json!({}), SEEN_MS, None)
+                .map(|_| ())
+                .unwrap(),
+            "account_deleted" => store
+                .record_sign_out_of_deleted_account(OTHER, &json!({}), SEEN_MS)
+                .map(|_| ())
+                .unwrap(),
+            _ => fixture.change_account(account.unwrap(), "11"),
+        }
+        let (request, reply) = read("engram").await;
+        assert_eq!(
+            reply["self"].get("account_id"),
+            account.map(Value::from).as_ref(),
+            "{name}"
+        );
+        assert_eq!(
+            reply["self"].get("left_account_id"),
+            left.map(Value::from).as_ref(),
+            "{name}"
+        );
+        cases.push(json!({"name":name,"caller":"reserved:engram","request":request,"reply":reply}));
+        let (_, other) = read("claustrum").await;
+        assert!(other["self"].get("account_id").is_none());
+        assert!(other["self"].get("left_account_id").is_none());
+    }
+    let generated = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({"version":1,"cases":cases})).unwrap()
+    );
+    if let Some(output) = std::env::var_os("WRITE_COMPUTERS_READ_ACCOUNT_VECTORS") {
+        std::fs::write(output, generated).unwrap();
+    } else {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/computers-read-v1.10/cases.json");
         assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
     }
 }

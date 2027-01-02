@@ -597,10 +597,19 @@ impl FedStore {
                 })
                 .map(|name| fed_core::pairing::display_safe(&name))
                 .filter(|name| !name.is_empty());
+            let (own_account, left_account) = match account_for {
+                Some(_) => (
+                    super::shared_permissions::current_account(&tx)?,
+                    super::shared_permissions::left_account(&tx)?,
+                ),
+                None => (None, None),
+            };
             tx.commit()?;
             Ok(Computers {
                 paired,
                 removed,
+                own_account,
+                left_account,
                 own_enrollment_id,
                 own_account_name,
             })

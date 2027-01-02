@@ -252,7 +252,7 @@ fn cmd_use_shared_permissions(args: &[OsString]) -> Result<(), CliError> {
         // before it how to answer no.
         if will_ask == Some(true) {
             let after_no = if account.is_some() {
-                "This computer then doesn't join the account."
+                "The earlier work on this computer then stays apart."
             } else {
                 "Nothing changes then, and you can run this command again."
             };

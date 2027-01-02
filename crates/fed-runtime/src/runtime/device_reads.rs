@@ -419,6 +419,9 @@ impl RendezvousRuntime {
         {
             own["own_app"] = serde_json::json!(if accepted { "ready" } else { "continue" });
         }
+        if let Some(wait) = self.shared.store.return_wait()? {
+            own["catching_up"] = catching_up(&wait, &devices);
+        }
         let mut reply = self.hub_projection(&hub.role, true)?;
         reply["devices"] = serde_json::json!(devices);
         let adding = super::computer_approval::adding(&self.shared.store)?;
@@ -435,3 +438,61 @@ impl RendezvousRuntime {
         Ok(reply)
     }
 }
+
+/// For whom a returned computer waits, and why it hasn't heard from them yet, by the rows of
+/// the same reply.
+fn catching_up(
+    wait: &crate::store::ReturnWait,
+    devices: &[serde_json::Value],
+) -> serde_json::Value {
+    let mut asked = 0;
+    let mut connected = 0;
+    let waits_for: Vec<_> = wait
+        .computers
+        .iter()
+        .map(|(key, name)| {
+            let fingerprint = key.fingerprint();
+            if let Some(row) = devices
+                .iter()
+                .find(|row| row["fingerprint"] == fingerprint.as_str())
+                .filter(|row| row["tunnel"] == "established")
+            {
+                connected += 1;
+                // The question and the answer travel over the main computer that both use.
+                asked += usize::from(row.get("hub_conflict").is_none());
+            }
+            let mut computer = serde_json::json!({"fingerprint": fingerprint});
+            if let Some(name) = name
+                .as_deref()
+                .map(fed_core::pairing::display_safe)
+                .filter(|name| !name.trim().is_empty())
+            {
+                computer["name"] = name.into();
+            }
+            computer
+        })
+        .collect();
+    let enough = if wait.one_is_enough {
+        1
+    } else {
+        waits_for.len().max(1)
+    };
+    let because = if asked >= enough {
+        "asking"
+    } else if connected >= enough {
+        "not_joined"
+    } else {
+        "off"
+    };
+    serde_json::json!({
+        "began": "returned",
+        "since_ms": wait.since_ms,
+        "one_is_enough": wait.one_is_enough,
+        "waits_for": waits_for,
+        "because": because,
+    })
+}
+
+#[cfg(test)]
+#[path = "device_reads_tests.rs"]
+mod tests;

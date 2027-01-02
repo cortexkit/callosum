@@ -1,0 +1,169 @@
+{
+  "cases": [
+    {
+      "account": "none",
+      "reply": {
+        "will_ask": false
+      },
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "check": true
+        }
+      },
+      "state": "signed_out_before_a_join"
+    },
+    {
+      "account": "the_account_to_join_or_in",
+      "reply": {
+        "will_ask": true
+      },
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "account": "01ARZ3NDEKTSV4RRFFQ69G5FB1",
+          "check": true
+        }
+      },
+      "state": "signed_out_before_a_join"
+    },
+    {
+      "account": "another",
+      "reply": {
+        "will_ask": false
+      },
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+          "check": true
+        }
+      },
+      "state": "signed_out_before_a_join"
+    },
+    {
+      "account": "none",
+      "reply": {
+        "will_ask": true
+      },
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "check": true
+        }
+      },
+      "state": "in_an_account_with_the_work_of_another"
+    },
+    {
+      "account": "the_account_to_join_or_in",
+      "reply": {
+        "will_ask": true
+      },
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "account": "01ARZ3NDEKTSV4RRFFQ69G5FB1",
+          "check": true
+        }
+      },
+      "state": "in_an_account_with_the_work_of_another"
+    },
+    {
+      "account": "another",
+      "reply": {
+        "will_ask": false
+      },
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+          "check": true
+        }
+      },
+      "state": "in_an_account_with_the_work_of_another"
+    },
+    {
+      "account": "none",
+      "reply": {
+        "will_ask": true
+      },
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "check": true
+        }
+      },
+      "state": "in_an_account_after_the_yes"
+    },
+    {
+      "account": "the_account_to_join_or_in",
+      "reply": {
+        "will_ask": false
+      },
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "account": "01ARZ3NDEKTSV4RRFFQ69G5FB1",
+          "check": true
+        }
+      },
+      "state": "in_an_account_after_the_yes"
+    },
+    {
+      "account": "another",
+      "reply": {
+        "will_ask": false
+      },
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+          "check": true
+        }
+      },
+      "state": "in_an_account_after_the_yes"
+    },
+    {
+      "account": "none",
+      "reply": {
+        "will_ask": false
+      },
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "check": true
+        }
+      },
+      "state": "in_an_account_with_its_own_work"
+    },
+    {
+      "account": "the_account_to_join_or_in",
+      "reply": {
+        "will_ask": false
+      },
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "account": "01ARZ3NDEKTSV4RRFFQ69G5FB1",
+          "check": true
+        }
+      },
+      "state": "in_an_account_with_its_own_work"
+    },
+    {
+      "account": "another",
+      "reply": {
+        "will_ask": false
+      },
+      "request": {
+        "method": "callosum.shared_permissions_use",
+        "params": {
+          "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+          "check": true
+        }
+      },
+      "state": "in_an_account_with_its_own_work"
+    }
+  ],
+  "version": 1
+}

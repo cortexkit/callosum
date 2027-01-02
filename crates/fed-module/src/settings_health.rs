@@ -6,6 +6,9 @@ use serde_json::{json, Value};
 use subc_protocol::session::{HealthStatus, HEALTH_SUMMARY_MAX_CHARS};
 
 const SEPARATOR: &str = "; ";
+/// The pause in a few words, for a line that a fault already fills.
+const PAUSED_SHORT: &str =
+    "permissions for all your computers are paused here: run ck callosum use-shared-permissions";
 
 /// `may_start` says whether settings have come that Connected Devices can start
 /// with. Until then a failure means that it's off.
@@ -80,6 +83,34 @@ pub(super) fn prepend(first: Option<Cause>, rest: Option<Causes>) -> Option<Caus
     .ok()
 }
 
+/// Adds that the shared permissions are paused. A fault stays in front of it, because the pause
+/// can last as long as the fault does, and the person needs to hear of both. Any other note, such
+/// as a moved port, gives way in the summary; the causes still name it.
+pub(super) fn with_pause(
+    (summary, causes): (Option<String>, Option<Causes>),
+    is_fault: bool,
+    (pause, cause): (String, Option<Cause>),
+) -> (Option<String>, Option<Causes>) {
+    let Some(mut fault) = summary.filter(|_| is_fault) else {
+        return (Some(pause), prepend(cause, causes));
+    };
+    // A pause without a cause ends with another command than the short words name.
+    let words = if cause.is_some() {
+        PAUSED_SHORT
+    } else {
+        &pause
+    };
+    if fits(&fault, words) {
+        append(&mut fault, words);
+    }
+    let mut all = causes.map(Causes::into_vec).unwrap_or_default();
+    // Right behind the first, so that a long list of faults doesn't push it out.
+    let second = all.len().min(1);
+    all.splice(second..second, cause);
+    all.truncate(MAX_CAUSES);
+    (Some(fault), Causes::new(all).ok())
+}
+
 fn failure_line(delivery: &Delivery, may_start: bool) -> Option<(String, Option<Cause>)> {
     match delivery {
         Delivery::Failed(refusal) => Some((plain(&format!(
@@ -147,6 +178,37 @@ fn append(line: &mut String, next: &str) {
 mod tests {
     use super::*;
     use fed_module::settings::SettingsFailure;
+
+    #[test]
+    fn a_pause_of_the_shared_permissions_is_told_beside_a_fault() {
+        let pause = || ("It waits.".to_owned(), Some(causes::permissions_paused()));
+        let codes = |list: Option<Causes>| {
+            let list = list.unwrap().into_vec();
+            list.iter()
+                .map(|cause| cause.code.clone())
+                .collect::<Vec<_>>()
+        };
+        let paused = causes::permissions_paused().code;
+        let waiting = causes::identity_waiting().code;
+        let faults = || Causes::new(vec![causes::identity_waiting(); MAX_CAUSES]).ok();
+
+        let (summary, list) = with_pause((Some("A fault".into()), faults()), true, pause());
+        assert_eq!(summary.unwrap(), format!("A fault; {PAUSED_SHORT}"));
+        let list = codes(list);
+        assert_eq!(list[..2], [waiting.clone(), paused.clone()]);
+        assert_eq!(list.len(), MAX_CAUSES);
+
+        // The pause has to be in the causes also if the line has no room for it.
+        let long = "z".repeat(HEALTH_SUMMARY_MAX_CHARS);
+        let (summary, list) = with_pause((Some(long.clone()), faults()), true, pause());
+        assert_eq!((summary, &codes(list)[1]), (Some(long), &paused));
+
+        for base in [None, Some("A moved port".to_owned())] {
+            let (summary, list) = with_pause((base, faults()), false, pause());
+            assert_eq!(summary.as_deref(), Some("It waits."));
+            assert_eq!(codes(list)[..2], [paused.clone(), waiting.clone()]);
+        }
+    }
 
     #[test]
     fn settings_health_reports_the_displayed_settings_problem_before_runtime_causes() {

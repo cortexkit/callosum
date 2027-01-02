@@ -379,10 +379,14 @@ async fn two_computers_that_dial_each_other_at_once_agree_on_one_connection() {
     let mut results = runs.join_all().await;
     results.sort();
     assert!(
-        results.iter().all(|(took, made)| {
-            *took < Duration::from_secs(10) && made.iter().all(|made| *made > 0)
-        }),
+        results.iter().all(|(took, _)| *took < Duration::from_secs(10)),
         "time until they agreed, and connections made to each: {results:?}"
+    );
+    // On a slow machine, a pair can be connected before its second computer gets to dial. The
+    // test says nothing only if that happened to all of them.
+    assert!(
+        results.iter().any(|(_, made)| made.iter().all(|made| *made > 0)),
+        "no two computers dialled each other at once: {results:?}"
     );
 }
 

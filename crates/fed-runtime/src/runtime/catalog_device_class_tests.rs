@@ -767,6 +767,35 @@ async fn phone_and_app_management_declaration_gates_dispatch() {
     .await;
 }
 
+#[tokio::test]
+async fn computer_update_declaration_gates_dispatch_and_honors_the_start_switch() {
+    use crate::computer_update::{self, ACCEPT, START, WITHDRAW};
+    use fed_core::catalog::WireOpKind;
+    use subc_protocol::manifest::{Concurrency, ProviderRole};
+
+    let mut entry = subc_control::CatalogEntry::new(
+        "callosum",
+        vec![ProviderRole::ManagementSurface {
+            operations: computer_update::operations().collect(),
+            config_schema: serde_json::json!({}),
+            observability: vec![],
+            identity_scope: vec![],
+            concurrency: Concurrency::ModuleManaged,
+        }],
+        vec![],
+    );
+    entry.effective_declarations = Some(
+        serde_json::from_value(serde_json::json!({"callosum": {"version": 1,
+            "phone_operations": computer_update::phone_operations().collect::<Vec<_>>()}}))
+        .unwrap(),
+    );
+    check_phone_app_management_dispatch(
+        entry,
+        &[ACCEPT, START, WITHDRAW].map(|name| (name, WireOpKind::Mutate, false)),
+    )
+    .await;
+}
+
 async fn check_phone_app_management_dispatch(
     mut entry: subc_control::CatalogEntry,
     operations: &[(&str, fed_core::catalog::WireOpKind, bool)],
@@ -834,7 +863,7 @@ async fn check_phone_app_management_dispatch(
         let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
         roster.device_class = Some(class);
         let roster = harness.commit_access_fixture_roster(roster);
-        assert!(harness.admission.publish_roster_entry(roster));
+        assert!(harness.admission.publish_roster_entry(roster.clone()));
         let client = CatalogClient::new(&harness.root.join("unused-connection.json"));
         let (mut session, events, dispatch, _) =
             harness.peer_session_with_catalog_and_exposure(None, None, &[], client);
@@ -851,6 +880,15 @@ async fn check_phone_app_management_dispatch(
         publish_catalog_if_changed(&session.shared, local.clone())
             .await
             .unwrap();
+        let update_runtime = (allowed && module == "callosum").then(|| {
+            let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&session.shared));
+            runtime.publish_roster_entry_startup(harness.peer_public, roster);
+            session
+                .shared
+                .health
+                .track_release_build(harness.peer_public, &session.release_build);
+            runtime
+        });
         harness.register_access_catalog(&session, &local);
         let routes = ScriptedRoutes::new();
         session.subscriptions = session_subscription_relay_with_routes(
@@ -901,7 +939,15 @@ async fn check_phone_app_management_dispatch(
                 );
             } else {
                 let before = dispatch.dispatched_calls();
-                let request = json!({"method":name, "params":{}});
+                let params = match name {
+                    crate::computer_update::ACCEPT => json!({"plan_digest":"ab".repeat(32),
+                        "approval":{"statement":"YQ", "signature":"YQ"}}),
+                    crate::computer_update::START | crate::computer_update::WITHDRAW => {
+                        json!({"plan_digest":"ab".repeat(32)})
+                    }
+                    _ => json!({}),
+                };
+                let request = json!({"method":name, "params":params});
                 let header = json!({
                     "type": "call", "effect": {"incarnation": INC_B, "seq": id},
                     "module": module, "surface": "management",
@@ -929,6 +975,51 @@ async fn check_phone_app_management_dispatch(
                     "{case}"
                 );
             }
+        }
+
+        if let Some(runtime) = update_runtime {
+            use crate::computer_update::START;
+            let revision = harness
+                .store
+                .device_access_choices(harness.peer_public)
+                .unwrap()
+                .unwrap()
+                .revision;
+            let saved = device_access::handle_with_test_approval(
+                Some(&runtime),
+                Some(&subc_protocol::Principal::Direct),
+                &json!({"method":device_access::SAVE, "params":{
+                    "fingerprint":harness.peer_public.fingerprint(), "revision":revision,
+                    "request_id":"update-start-off", "changes":[{"module":module,
+                        "surface":"management", "name":START, "enabled":false}]
+                }}),
+                true,
+            )
+            .await;
+            let subc_client_rs::HandlerOutcome::Response(bytes) = saved else {
+                panic!("saving start switch failed: {saved:?}");
+            };
+            assert_eq!(connector_json(&bytes)["refused"], json!([]));
+
+            let before = dispatch.dispatched_calls();
+            let id = (operations.len() + 1) as u64;
+            send_connector_frame(
+                &mut harness,
+                json!({
+                    "type":"call", "effect":{"incarnation":INC_B,"seq":id}, "module":module,
+                    "surface":"management", "mutating":true, "deadline_ms":30_000,
+                }),
+                &serde_json::to_vec(
+                    &json!({"method":START,"params":{"plan_digest":"ab".repeat(32)}}),
+                )
+                .unwrap(),
+            )
+            .await;
+            let result = connector_call_result(&mut harness, id, CallFrameKind::Error).await;
+            // The profile names no Callosum operations, so without the start grant
+            // the forwarder treats the module as unknown to this call.
+            assert_eq!(result["code"], "fed_unknown_module");
+            assert_eq!(dispatch.dispatched_calls(), before);
         }
 
         harness.handle.fence();

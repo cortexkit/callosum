@@ -96,9 +96,10 @@ pub struct Context {
     pub(crate) control_url: String,
     pub(crate) allow_insecure_enrollment: bool,
     pub(crate) store_path: PathBuf,
-    /// The vault, for the public half of this computer's account machine key when it
-    /// joins an account (`pair_join`). Absent until the daemon's vault route is set.
-    pub(crate) vault: Option<Arc<dyn crate::subc::LocalManagementCall>>,
+    /// This computer's modules, for a join: the vault has the public half of the account
+    /// machine key, and Agents and Projects knows whether a Fonso ever lived here. Absent
+    /// until the daemon's routes are set.
+    pub(crate) modules: Option<Arc<dyn crate::subc::LocalManagementCall>>,
     pub(crate) join_poll_floor: std::sync::Mutex<Option<crate::pair_join::PollFloor>>,
     pub(crate) new_computer_join: std::sync::Mutex<crate::new_computer_join::State>,
     pub(crate) new_computer_connection: Option<NewComputerConnection>,
@@ -144,7 +145,7 @@ impl Context {
             control_url: base.to_string(),
             allow_insecure_enrollment,
             store_path,
-            vault: None,
+            modules: None,
             join_poll_floor: Default::default(),
             new_computer_join: Default::default(),
             new_computer_connection: None,
@@ -154,8 +155,8 @@ impl Context {
         })
     }
 
-    pub fn with_vault(mut self, vault: Arc<dyn crate::subc::LocalManagementCall>) -> Self {
-        self.vault = Some(vault);
+    pub fn with_modules(mut self, modules: Arc<dyn crate::subc::LocalManagementCall>) -> Self {
+        self.modules = Some(modules);
         self
     }
 

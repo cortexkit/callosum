@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-fed-client"
-version = "0.26.1"
+version = "0.26.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-fed-core"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -912,15 +912,17 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-store"
-version = "0.5.15"
+version = "0.5.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc41fac81f850ad79840676332f69b7c9b7219730d74b1c8db25e5c774e3e569"
+checksum = "670815201d7363133a33c6a0718b4e4ee1e2a2a49967dfe53d31267653ba380c"
 dependencies = [
  "cortexkit-causes",
  "cortexkit-lease",
  "cortexkit-store-types",
+ "libc",
  "rusqlite",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -1290,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "fed-base"
-version = "0.1.21"
+version = "0.1.23"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1319,7 +1321,7 @@ dependencies = [
 
 [[package]]
 name = "fed-module"
-version = "0.1.21"
+version = "0.1.23"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1372,7 +1374,7 @@ dependencies = [
 
 [[package]]
 name = "fed-runtime"
-version = "0.1.21"
+version = "0.1.23"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -1439,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "fed-store"
-version = "0.1.21"
+version = "0.1.23"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3193,9 +3195,9 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "subc-client-rs"
-version = "0.52.49"
+version = "0.52.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86c2b59dfd1092c47717bbe1ac7686c1888e019f70fdeeb8e1b7832aba7a40c9"
+checksum = "2c412f35b2e22a19259f75182a08a269cd4c2b19325bacdabfd881e5deda269f"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3228,9 +3230,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.52.41"
+version = "0.52.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06359e90f5c7e91c0e11480e33fb92556904c6ff9d9db365607f7d098e0512e9"
+checksum = "95915f797bf40e587dc2697e527dad7be27a54b47229b44758b67b8a97683e73"
 dependencies = [
  "serde",
  "serde_json",
@@ -3249,9 +3251,9 @@ dependencies = [
 
 [[package]]
 name = "subc-os"
-version = "0.1.105"
+version = "0.1.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1a619204e7794815e7aa8db015f82cf8880d5695129e41759c70a4a7ba4015f"
+checksum = "bb14448221a604557b185fe29bf67fe3a7546ffdf69c8bdcf078294d04cadb4d"
 dependencies = [
  "libc",
  "plist",
@@ -3283,9 +3285,9 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.40.31"
+version = "0.40.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f4ff245b4611d8528e818ba9c061ce653fab4e6648276a5de40bfeb7112eb7e"
+checksum = "fb0fce54bb3e3b441947cc8b18d25382bd3d84884d42fa6e2cf472d6afc03831"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",
@@ -3298,9 +3300,9 @@ dependencies = [
 
 [[package]]
 name = "subc-transport"
-version = "0.20.7"
+version = "0.20.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a235d24cc949fcb19e728f478f3473ca63b8eb31da5b9d38181fbb3d6db5944"
+checksum = "321b92859f955455deb941458c3fdd84b609865612319f526d0d6ca979118289"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",

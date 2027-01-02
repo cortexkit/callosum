@@ -177,7 +177,7 @@ pub(crate) use enrollment::PAIRINGS_BEFORE_REJOIN;
 pub use enrollment::{
     enrollment_cli_account_binding, identity_cli_public_key, identity_cli_signing_key,
 };
-pub use enrollment::{DELETED_ACCOUNT, REMOVED_FROM_ACCOUNT};
+pub use enrollment::{OwnRemoval, DELETED_ACCOUNT, REMOVED_FROM_ACCOUNT};
 
 #[path = "store/removal_other.rs"]
 pub mod removal_other;
@@ -191,7 +191,7 @@ pub use replacement::{
 #[path = "store/shared_permissions.rs"]
 mod shared_permissions;
 pub use shared_permissions::CATCHING_UP_AFTER_RETURN;
-pub use shared_permissions::{AccountMove, AccountMoveResult, FormerDevices};
+pub use shared_permissions::{AccountMove, AccountMoveResult, FormerDevices, ReturnWait};
 pub use shared_permissions::{ConnectedHub, HubOwner, ReturnDecision, SharedStanding};
 pub(crate) use shared_permissions::{DEVICE_LIST_IS_WHOLE, OUTSIDE_SHARED_PERMISSIONS};
 
@@ -2003,6 +2003,10 @@ pub struct Computers {
     pub paired: Vec<PairedComputer>,
     /// Read only together with the account's facts, otherwise empty.
     pub removed: Vec<RemovedComputer>,
+    /// The account this computer is in.
+    pub own_account: Option<String>,
+    /// The account it left or was removed from, until it joins one again.
+    pub left_account: Option<String>,
     pub own_enrollment_id: Option<String>,
     pub own_account_name: Option<String>,
 }

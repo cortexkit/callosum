@@ -170,6 +170,184 @@ async fn key_book_first_computer_vectors_match_production() {
     assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
 }
 
+/// Fonsos and Projects lets the Fonsos of a shared list rest when another device removed this
+/// computer, so it has to hear that and nothing that only looks like it.
+#[tokio::test]
+async fn key_book_own_removal_vectors_match_production() {
+    const AT: u64 = 1_798_836_408_848;
+    let fixture = with_second_keys();
+    let store = &fixture.carrier.store;
+    store
+        .set_shared_membership_for_test("11111111111111111111111111111111")
+        .unwrap();
+    assert!(set_fleet(&fixture, Ok(Some(FLEET.into()))).await);
+    sign_in(&fixture, HOME);
+    let mut agents = Client::new(&fixture, "reserved:entorhinal").await;
+    let mut guard = Client::new(&fixture, "reserved:test-guard").await;
+    let mut cases = Vec::new();
+    for (name, expected) in [
+        ("in_the_account", None),
+        (
+            "removed_by_another_device",
+            Some(json!({"by": "other_device", "at_ms": AT})),
+        ),
+        ("in_another_account_whose_work_is_not_confirmed", None),
+        (
+            "left_by_itself",
+            Some(json!({"by": "this_computer", "at_ms": AT + 1000})),
+        ),
+        (
+            "removal_written_down_by_an_older_version",
+            Some(json!({"at_ms": AT + 1000})),
+        ),
+        ("back_in_the_account", None),
+        (
+            "removed_by_another_device_after_an_own_leave_that_never_went_out",
+            Some(json!({"by": "other_device", "at_ms": AT + 2000})),
+        ),
+    ] {
+        match name {
+            "removed_by_another_device" => store.record_removed_computer(HOME, AT).unwrap(),
+            "in_another_account_whose_work_is_not_confirmed" => {
+                sign_in(&fixture, OTHER_ACCOUNT);
+                assert!(store.work_not_confirmed().unwrap());
+            }
+            "left_by_itself" => {
+                store.note_own_removal(OTHER_ACCOUNT, &Value::Null).unwrap();
+                store
+                    .record_removed_computer(OTHER_ACCOUNT, AT + 1000)
+                    .unwrap();
+            }
+            "removal_written_down_by_an_older_version" => {
+                let field = crate::store::REMOVED_FROM_ACCOUNT;
+                let mut record = store.enrollment_field(field).unwrap().unwrap();
+                record.as_object_mut().unwrap().remove("asked_here");
+                store.set_enrollment_field(field, &record).unwrap();
+            }
+            "back_in_the_account" => {
+                sign_in(&fixture, HOME);
+                store
+                    .set_shared_membership_for_test("22222222222222222222222222222222")
+                    .unwrap();
+            }
+            "removed_by_another_device_after_an_own_leave_that_never_went_out" => {
+                // The leave was noted for an earlier sign-in, so it says nothing about this one.
+                store
+                    .note_own_removal(HOME, &json!({"token": "an earlier sign-in"}))
+                    .unwrap();
+                store.record_removed_computer(HOME, AT + 2000).unwrap();
+            }
+            _ => {}
+        }
+        let reply = agents.reply(&read(), FrameType::Response).await;
+        assert_eq!(
+            reply.get("removed_from_account"),
+            expected.as_ref(),
+            "{name}"
+        );
+        assert!(
+            guard
+                .reply(&read(), FrameType::Response)
+                .await
+                .get("removed_from_account")
+                .is_none(),
+            "{name}: for Fonsos and Projects only"
+        );
+        cases.push(json!({"name": name, "request": read(), "reply": reply}));
+    }
+    let generated = json!({"version": 1, "caller": "Fonsos and Projects", "cases": cases});
+    let generated = serde_json::to_string_pretty(&generated).unwrap() + "\n";
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/key-book-own-removal-v1/cases.json");
+    if std::env::var_os("WRITE_KEY_BOOK_OWN_REMOVAL_VECTORS").is_some() {
+        std::fs::write(path, generated).unwrap();
+    } else {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
+    }
+}
+
+/// What `ck account` asks before a join and after it. Both tell it whether a question is open.
+#[tokio::test]
+async fn shared_permissions_check_vectors_match_production() {
+    use subc_client_rs::HandlerOutcome;
+
+    let fixture = Fixture::new();
+    let store = &fixture.carrier.store;
+    let mut cases = Vec::new();
+    let mut state = async |name: &str, this_account: &str, other_account: &str| {
+        for (named, account) in [
+            ("none", None),
+            ("the_account_to_join_or_in", Some(this_account)),
+            ("another", Some(other_account)),
+        ] {
+            let mut params = json!({"check": true});
+            if let Some(account) = account {
+                params["account"] = json!(account);
+            }
+            let request =
+                json!({"method": crate::SHARED_PERMISSIONS_USE_OPERATION, "params": params});
+            let outcome = returned_card::serve_use(
+                Some(&fixture.carrier),
+                Some(&Principal::Direct),
+                &request,
+                true,
+                |_| async { panic!("a check asks nothing") },
+                std::future::pending(),
+            )
+            .await;
+            let HandlerOutcome::Response(body) = outcome else {
+                panic!("expected a reply")
+            };
+            cases.push(json!({
+                "state": name,
+                "account": named,
+                "request": request,
+                "reply": serde_json::from_slice::<Value>(&body).unwrap(),
+            }));
+        }
+    };
+    remove(&fixture);
+    state("signed_out_before_a_join", OTHER_ACCOUNT, HOME).await;
+    sign_in(&fixture, OTHER_ACCOUNT);
+    state(
+        "in_an_account_with_the_work_of_another",
+        OTHER_ACCOUNT,
+        HOME,
+    )
+    .await;
+    let asked = store.account_move(Some(OTHER_ACCOUNT)).unwrap().unwrap();
+    assert!(matches!(
+        store.accept_account_move(&asked).unwrap(),
+        crate::store::AccountMoveResult::Moved(_)
+    ));
+    state("in_an_account_after_the_yes", OTHER_ACCOUNT, HOME).await;
+    let waiting = store.shared_standing(None).unwrap().catching_up.unwrap();
+    store.finish_catching_up(&waiting.nonce).unwrap();
+    state("in_an_account_with_its_own_work", OTHER_ACCOUNT, HOME).await;
+
+    let answers: Vec<_> = cases
+        .iter()
+        .map(|case| &case["reply"]["will_ask"])
+        .collect();
+    assert_eq!(
+        json!(answers),
+        json!([false, true, false, true, true, false, true, false, false, false, false, false])
+    );
+    let output = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({"version": 1, "cases": cases})).unwrap()
+    );
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../test-vectors/shared-permissions-check-v1/cases.json"
+    );
+    if std::env::var_os("WRITE_SHARED_PERMISSIONS_CHECK_VECTORS").is_some() {
+        std::fs::write(path, output).unwrap();
+    } else {
+        assert_eq!(output, std::fs::read_to_string(path).unwrap());
+    }
+}
+
 #[tokio::test]
 async fn shared_permissions_use_account_move_vectors_match_production() {
     use subc_client_rs::{HandlerOutcome, OperatorConfirmError};

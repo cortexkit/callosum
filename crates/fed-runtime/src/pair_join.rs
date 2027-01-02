@@ -538,7 +538,7 @@ fn status_waiting_date(params: Value) -> Result<(bool, bool), JoinError> {
 
 fn vault(context: &Context) -> Result<&Arc<dyn LocalManagementCall>, JoinError> {
     context
-        .vault
+        .modules
         .as_ref()
         .ok_or_else(|| MachineKeyRead.unavailable("the vault is not connected yet"))
 }
